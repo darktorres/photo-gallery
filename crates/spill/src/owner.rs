@@ -22,11 +22,14 @@ pub enum Owner {
     TreeGenerations,
     /// The facet log.
     FacetLog,
+    /// The copies of originals an outside tool reads (ExifTool), so its reads leave the originals' last-access times
+    /// alone.
+    ToolInputs,
 }
 
 impl Owner {
     /// Every owner.
-    pub const ALL: [Owner; 9] = [
+    pub const ALL: [Owner; 10] = [
         Owner::Sqlite,
         Owner::ScanFrames,
         Owner::JournalRuns,
@@ -36,6 +39,7 @@ impl Owner {
         Owner::GridRuns,
         Owner::TreeGenerations,
         Owner::FacetLog,
+        Owner::ToolInputs,
     ];
 
     /// The owner's folder name under the root.
@@ -50,6 +54,7 @@ impl Owner {
             Owner::GridRuns => "grid_runs",
             Owner::TreeGenerations => "tree_generations",
             Owner::FacetLog => "facet_log",
+            Owner::ToolInputs => "tool_inputs",
         }
     }
 }

@@ -9,7 +9,6 @@
 //! be far off (`pg_yandex::OtherSize`). The results come in Yandex's order, which no size reorders.
 
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io::{self, Read};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -346,7 +345,7 @@ const SNIFF_BYTES: u64 = 16;
 /// What the search uploads of the photo at `path`: its bytes, read once from one open of the file. See
 /// [`photo_bytes`].
 fn read_photo(path: &Path) -> Result<Vec<u8>, SearchError> {
-    let file = File::open(path).map_err(unreadable)?;
+    let file = pg_platform::file::open_path_keep_times(path, None, None).map_err(unreadable)?;
     photo_bytes(file)
 }
 

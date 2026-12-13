@@ -227,7 +227,9 @@ impl Maker {
     fn read_file(&mut self, path: &Path) -> std::io::Result<()> {
         use std::io::Read;
         self.file.clear();
-        let result = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut self.file)).map(drop);
+        let result = pg_platform::file::open_path_keep_times(path, None, None)
+            .and_then(|mut f| f.read_to_end(&mut self.file))
+            .map(drop);
         if result.is_err() {
             release_over(&mut self.file, MAKER_KEEP_BYTES);
         }

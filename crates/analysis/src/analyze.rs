@@ -4,7 +4,6 @@
 
 use crate::{Error, Failures, Result, count_failure, side};
 use pg_model::turns::Turns;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -53,7 +52,7 @@ const BORDERS_DETECT: pg_span::Class = pg_span::Class::nested("borders.detect");
 /// is a tick, a `hashes.video_read` and a `hashes.video_hash` step (items: its bytes), so a long video's hash moves and
 /// its I/O is told from its hashing.
 fn file_hash_of(path: &Path, stopped: &dyn Fn() -> bool) -> io::Result<Option<FileHash>> {
-    let mut file = File::open(path)?;
+    let mut file = pg_platform::file::open_path_keep_times(path, Some(pg_platform::file::ReadHint::Sequential), None)?;
     let mut hasher = blake3::Hasher::new();
     let mut chunk = vec![0u8; HASH_CHUNK];
     let mut total = 0u64;

@@ -65,6 +65,7 @@ mod error;
 #[cfg(any(test, feature = "fault"))]
 pub mod fault;
 mod file;
+pub mod input;
 
 mod inplace;
 mod prober;
@@ -75,6 +76,7 @@ use error::{copy_started_temp, io_kind};
 use file::{SNIFF_BYTES, copy_into, hash_file, read_head, remove_temp_file, stat, sync};
 pub use file::{discard_temps, temp_of};
 pub use inplace::{ReplaceError, replace};
+use input::Inputs;
 use prober::{PROBE_WAIT, Prober};
 
 /// A rating is written once it has been left alone this long, so quick changes (triage) coalesce.
@@ -156,6 +158,8 @@ struct Inner {
     catalog_path: PathBuf,
     /// The ExifTool program the writes start: read once, when the writer starts.
     exiftool: pg_exiftool::Program,
+    /// Where the copies of the originals ExifTool reads are made (it never reads an original: `input`).
+    inputs: Inputs,
     thumbs: Arc<ThumbCache>,
     status: Watch<WriteStatus>,
     /// Files turned so far: their pixels changed, so the app reloads them and the job re-analyzes them.
@@ -231,6 +235,7 @@ impl Writer {
         mounts: Arc<Mounts>,
     ) -> Result<Writer> {
         Writer::spawn(Inner {
+            inputs: Inputs::for_catalog(Some(&catalog_path))?,
             catalog_path,
             exiftool: pg_exiftool::Program::from_env(),
             thumbs,
@@ -260,6 +265,7 @@ impl Writer {
         mounts: Arc<Mounts>,
     ) -> Result<Writer> {
         Writer::spawn(Inner {
+            inputs: Inputs::for_catalog(Some(&catalog_path))?,
             catalog_path,
             exiftool: pg_exiftool::Program::from_env(),
             thumbs,
@@ -742,7 +748,7 @@ impl Inner {
         // ExifTool's, made from the file on disk, and never held here.
         let rotated = job.kind() == WriteKind::Rotation;
         let bytes = if rotated {
-            std::fs::read(&path).map_err(|e| Error::io(format!("reading {shown}"), e))?
+            pg_platform::file::read_keep_times(&path).map_err(|e| Error::io(format!("reading {shown}"), e))?
         } else {
             Vec::new()
         };
@@ -779,12 +785,16 @@ impl Inner {
         // the bytes a turn made in memory (`exif_tag`), and none for a rating.
         let exif = match job.write {
             Write::Rating(rating) => {
+                // ExifTool reads a copy of the original, so the original's last-access time is left alone (`input`).
+                let input = self.inputs.copy_of(&path)?;
                 let tool = ExifTool::running(exiftool, self.exiftool.as_os_str())?;
                 // Unrated is written as 0 stars, and reads back as no rating.
-                tool.write_rating(&path, &temp, rating.map_or(0, |stars| stars.get()))?;
+                tool.write_rating(input.path(), &temp, rating.map_or(0, |stars| stars.get()))?;
+                drop(input);
                 // The read-back takes the temp whole (`Meta::read` reads a slice): the one whole-file read left in a
                 // rating's write, and it is dropped before the copy.
-                let written = std::fs::read(&temp).map_err(|e| Error::io(format!("reading {shown_temp}"), e))?;
+                let written = pg_platform::file::read_keep_times(&temp)
+                    .map_err(|e| Error::io(format!("reading {shown_temp}"), e))?;
                 if Meta::read(&written, format, &mut MetaScratch::default()).rating != rating {
                     remove_temp_file(&temp);
                     return Err(Error::invalid(format!("{shown}: the rating didn't read back after writing it")));
@@ -810,10 +820,12 @@ impl Inner {
                         None => {
                             // No tag to change: ExifTool adds one. A format it can't add EXIF to keeps the turn in
                             // the catalog.
+                            // ExifTool reads a copy of the bytes read, not the original (`input`).
+                            let input = self.inputs.with_bytes(&path, &bytes)?;
                             let tool = ExifTool::running(exiftool, self.exiftool.as_os_str())?;
-                            let written = match tool.write_orientation(&path, &temp, o.get()) {
+                            let written = match tool.write_orientation(input.path(), &temp, o.get()) {
                                 Ok(()) => Some(
-                                    std::fs::read(&temp)
+                                    pg_platform::file::read_keep_times(&temp)
                                         .map_err(|e| Error::io(format!("reading {}", rules.display(&temp_rule)), e))?,
                                 )
                                 .filter(|written| pg_metadata::orientation(written, format) == o),
@@ -1047,7 +1059,7 @@ impl Inner {
         match job.write {
             Write::Rating(_) => Ok(None),
             Write::Rotation(_) => {
-                let data = std::fs::read(path)
+                let data = pg_platform::file::read_keep_times(path)
                     .map_err(|e| Error::io(format!("reading {}", pg_platform::names::shown(path)), e))?;
                 Ok(Some(exif_tag(&data)))
             }
@@ -1130,6 +1142,7 @@ mod tests {
         )
         .unwrap();
         let inner = Inner {
+            inputs: Inputs::for_catalog(Some(&dir.join("catalog.sqlite"))).unwrap(),
             catalog_path: dir.join("catalog.sqlite"),
             exiftool: pg_exiftool::Program::from_env(),
             thumbs: Arc::new(cache),

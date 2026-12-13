@@ -112,7 +112,8 @@ impl Input {
     /// Windows would change (a trailing dot or space) reaches the file it names and not a sibling's.
     pub(crate) fn open(path: &Path) -> Result<Self> {
         api()?;
-        let file = std::fs::File::open(path).map_err(|e| unreadable(path, e))?;
+        // Opened as every original is: FFmpeg's reads leave its last-access time alone.
+        let file = pg_platform::file::open_path_keep_times(path, None, None).map_err(|e| unreadable(path, e))?;
         let len = file.metadata().map_err(|e| unreadable(path, e))?.len();
         Self::from_source(path, file, len)
     }

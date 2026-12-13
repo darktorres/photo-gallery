@@ -886,6 +886,10 @@ impl Feed for Owed<'_> {
             }
         }
     }
+
+    fn volume(item: &Item) -> Option<u64> {
+        Some(item.work.folder_volume)
+    }
 }
 
 #[cfg(test)]

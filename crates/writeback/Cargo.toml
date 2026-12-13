@@ -26,6 +26,8 @@ pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 # The probe threads register with the watchdog's pulse, so a probe that hangs on a sleeping drive is seen.
 pg-span = { path = "../span" }
+# The scratch root the copies of originals ExifTool reads are claimed under (`input`).
+pg-spill = { path = "../spill" }
 pg-thumbcache = { path = "../thumbcache" }
 thiserror.workspace = true
 tracing.workspace = true

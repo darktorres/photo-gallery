@@ -114,7 +114,7 @@ pub fn shared<T: AsRef<[u8]> + Send + Sync + 'static>(
 
 /// The loader of an animation file at `path`: its bytes, read on the player's thread, or the reason they can't be.
 pub fn read_file(path: PathBuf) -> impl FnOnce() -> Result<animation::Bytes, String> + Send + 'static {
-    move || match std::fs::read(&path) {
+    move || match pg_platform::file::read_keep_times(&path) {
         Ok(bytes) => Ok(animation::Bytes::from(bytes)),
         Err(e) => Err(format!("the file couldn't be read: {e}")),
     }

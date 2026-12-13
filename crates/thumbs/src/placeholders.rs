@@ -205,6 +205,10 @@ impl Feed for PlaceholdersFeed<'_> {
     fn size_hint(&self) -> Option<usize> {
         self.cursor.size_hint()
     }
+
+    fn volume(work: &PlaceholderWork) -> Option<u64> {
+        Some(work.item.folder_volume)
+    }
 }
 
 /// A worker's maker, and the bytes of the cached thumbnail it reads a placeholder from, kept from file to file.
@@ -366,7 +370,7 @@ pub fn run_while(
             let whole = if bytes.is_empty() {
                 let disk = pg_platform::names::disk_path_of(&item.full(mounts).unwrap_or_default());
                 let mut file_read = tallies.file_read.timer();
-                read = std::fs::read(&disk).map_err(|source| {
+                read = pg_platform::file::read_keep_times(&disk).map_err(|source| {
                     file_failed(Error::Read { what: format!("can't read {}", disk.display()), source })
                 })?;
                 file_read.items(count_u64(read.len()));

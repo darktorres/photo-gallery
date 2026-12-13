@@ -106,6 +106,10 @@ impl Feed for ListFeed<'_> {
     fn unit(item: &WorkItem) -> Option<pg_span::Unit> {
         Some(file_unit(item))
     }
+
+    fn volume(item: &WorkItem) -> Option<u64> {
+        Some(item.folder_volume)
+    }
 }
 
 /// A work item's unit: its file.

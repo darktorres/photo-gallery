@@ -2307,6 +2307,7 @@ dependencies = [
  "pg-model",
  "pg-platform",
  "pg-span",
+ "pg-spill",
  "pg-testkit",
  "pg-thumbcache",
  "thiserror 2.0.21",

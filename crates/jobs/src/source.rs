@@ -34,8 +34,9 @@ pub struct Opened {
 
 /// Opens the files a pipeline reads. One virtual call per file.
 pub trait FileSource: Send + Sync {
-    /// The file at `path`, opened for `access`, with its size. An error is the item's read error.
-    fn open(&self, path: &NativePath, access: Access) -> io::Result<Opened>;
+    /// The file at `path`, opened for `access`, with its size. `volume` is the serial of the volume the item's feed says
+    /// the file is on ([`crate::pipeline::Feed::volume`]), if it says. An error is the item's read error.
+    fn open(&self, path: &NativePath, access: Access, volume: Option<u64>) -> io::Result<Opened>;
 }
 
 /// A file read through a meter: the time its reads and seeks spend in the source (the disk, for [`OsFiles`]), and the
@@ -83,16 +84,18 @@ impl io::Seek for Metered<'_> {
     }
 }
 
-/// The system's files: `pg_platform::file::open_read` for a whole read, `open_read_random` for a gather, and the size
-/// from the open handle's metadata.
+/// The system's files, opened as every read of an original is (`pg_platform::file::open_read_keep_times`, so the reads
+/// leave the files' last-access times alone): with no hint for a whole read, as reads here and there for a gather; and
+/// the size from the open handle's metadata.
 pub struct OsFiles;
 
 impl FileSource for OsFiles {
-    fn open(&self, path: &NativePath, access: Access) -> io::Result<Opened> {
-        let file = match access {
-            Access::Sequential => pg_platform::file::open_read(path)?,
-            Access::Random => pg_platform::file::open_read_random(path)?,
+    fn open(&self, path: &NativePath, access: Access, volume: Option<u64>) -> io::Result<Opened> {
+        let hint = match access {
+            Access::Sequential => None,
+            Access::Random => Some(pg_platform::file::ReadHint::Random),
         };
+        let file = pg_platform::file::open_read_keep_times(path, hint, volume)?;
         let size =
             usize::try_from(file.metadata()?.len()).map_err(|e| io::Error::new(io::ErrorKind::FileTooLarge, e))?;
         Ok(Opened { file: Box::new(file), size })

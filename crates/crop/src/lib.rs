@@ -30,6 +30,7 @@ use pg_platform::file::TempFile;
 use pg_platform::names::disk_path_of;
 use pg_platform::names::{set_path, shown};
 use pg_platform::native::NativePath;
+use pg_writeback::input::Inputs;
 use pg_writeback::{ReplaceError, replace};
 
 use pg_model::num::count_u64;
@@ -443,6 +444,8 @@ pub fn save_with(
         return Ok(stats);
     }
 
+    // ExifTool reads copies of the originals, made here (`pg_writeback::input`), never the originals.
+    let inputs = Inputs::for_catalog(catalog.file().map(Path::new))?;
     // The phase ends when this is dropped, however the pass leaves.
     let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
     let mut done = vec![false; jobs.len()];
@@ -454,7 +457,7 @@ pub fn save_with(
             set_path(native, paths.get(job.full));
             Read::File
         },
-        || Ok::<CopyWorker, Error>(CopyWorker { exiftool: None, program: program.to_os_string() }),
+        || Ok::<CopyWorker, Error>(CopyWorker { exiftool: None, program: program.to_os_string(), inputs: &inputs }),
         |worker: &mut CopyWorker, i, bytes| {
             let job = jobs.get(i).ok_or_else(|| Error::Invalid("an item outside the pass".into()))?;
             let label = || format!("{} bytes, {:?}", bytes.len(), job.source.format);
@@ -581,10 +584,11 @@ enum Written {
 }
 
 /// What a worker of `save` keeps from one copy to the next: its ExifTool, started for the first copy that needs its tags
-/// copied over, and the program that starts it.
-struct CopyWorker {
+/// copied over, the program that starts it, and where the copies of the originals it reads are made.
+struct CopyWorker<'a> {
     exiftool: Option<ExifTool>,
     program: OsString,
+    inputs: &'a Inputs,
 }
 
 /// What `cut` did: the counts for the report, the files whose originals changed (the caller forgets their thumbnails),
@@ -629,10 +633,11 @@ enum CutWritten {
 }
 
 /// What a worker of `cut` keeps from one original to the next: its ExifTool, started for the first original that needs
-/// its tags copied over, and the program that starts it.
-struct CutWorker {
+/// its tags copied over, the program that starts it, and where the copies of the originals it reads are made.
+struct CutWorker<'a> {
     exiftool: Option<ExifTool>,
     program: OsString,
+    inputs: &'a Inputs,
 }
 
 /// Cut the borders off the originals of `ids`, in place: each file's borders as the catalog has them, cut exactly into
@@ -732,6 +737,8 @@ pub fn cut_with(
         return Ok(stats);
     }
 
+    // ExifTool reads copies of the originals, made here (`pg_writeback::input`), never the originals.
+    let inputs = Inputs::for_catalog(catalog.file().map(Path::new))?;
     let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
     let mut done = vec![false; jobs.len()];
     let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -742,7 +749,7 @@ pub fn cut_with(
             set_path(native, paths.get(job.full));
             Read::File
         },
-        || Ok::<CutWorker, Error>(CutWorker { exiftool: None, program: program.to_os_string() }),
+        || Ok::<CutWorker, Error>(CutWorker { exiftool: None, program: program.to_os_string(), inputs: &inputs }),
         |worker: &mut CutWorker, i, bytes| {
             let job = jobs.get(i).ok_or_else(|| Error::Invalid("an item outside the pass".into()))?;
             let label = || format!("{} bytes, {:?}", bytes.len(), job.source.format);
@@ -848,11 +855,7 @@ fn cut_original(
         step.items(count_u64(bytes.len()));
         crop::cut(bytes, s.format, s.width, s.height, s.cut)?
     };
-    let new = if cropped.metadata {
-        cropped.bytes
-    } else {
-        with_tags(&path, &cropped.bytes, &mut worker.exiftool, &worker.program)?
-    };
+    let new = if cropped.metadata { cropped.bytes } else { with_tags(&path, bytes, &cropped.bytes, worker)? };
     let mut native = NativePath::default();
     set_path(&mut native, paths.get(job.full));
     let temp = temp_beside(&path, ".cut.pg-write").ok_or_else(|| Error::Invalid("a file without a name".into()))?;
@@ -884,13 +887,16 @@ fn temp_beside(path: &Path, suffix: &str) -> Option<PathBuf> {
 
 /// `bytes` (the cut of `original`, which came out without its metadata) with the original's tags copied onto them by
 /// ExifTool. They are written to a temporary beside the original, tagged there, and read back; the temporary is removed
-/// on every path. Nothing of the original is written.
-fn with_tags(original: &Path, bytes: &[u8], exiftool: &mut Option<ExifTool>, program: &OsStr) -> Result<Vec<u8>> {
+/// on every path. ExifTool reads the tags from a copy of `read`, the original's bytes as the pass read them, so the
+/// original's last-access time is left alone. Nothing of the original is written.
+fn with_tags(original: &Path, read: &[u8], bytes: &[u8], worker: &mut CutWorker<'_>) -> Result<Vec<u8>> {
     let temp = tags_temp_beside(original).ok_or_else(|| Error::Invalid("a file without a name".into()))?;
     let guard = TempFile::new(&temp);
     std::fs::write(&temp, bytes).map_err(|e| io(format!("writing {}", shown(&temp)), e))?;
-    copy_tags_timed(exiftool, program, original, &temp)?;
-    let tagged = std::fs::read(&temp).map_err(|e| io(format!("reading {}", shown(&temp)), e))?;
+    let input = worker.inputs.with_bytes(original, read)?;
+    copy_tags_timed(&mut worker.exiftool, &worker.program, input.path(), &temp)?;
+    drop(input);
+    let tagged = pg_platform::file::read_keep_times(&temp).map_err(|e| io(format!("reading {}", shown(&temp)), e))?;
     drop(guard);
     Ok(tagged)
 }
@@ -949,8 +955,9 @@ fn write_copy(job: &Job, paths: &PathArena, bytes: &[u8], worker: &mut CopyWorke
         let guard = TempFile::new(&tagged);
         std::fs::write(&tagged, &cropped.bytes).map_err(|e| io(format!("writing {}", shown(&out_path)), e))?;
         // ExifTool reads and writes by the disk paths too, so a folder whose name ends in a dot is the one it reaches.
-        tag_copy(&mut worker.exiftool, &worker.program, &source_path, &tagged)?;
-        let tagged_bytes = std::fs::read(&tagged).map_err(|e| io(format!("reading {}", shown(&tagged)), e))?;
+        tag_copy(worker, &source_path, bytes, &tagged)?;
+        let tagged_bytes =
+            pg_platform::file::read_keep_times(&tagged).map_err(|e| io(format!("reading {}", shown(&tagged)), e))?;
         drop(guard);
         tagged_bytes
     };
@@ -963,8 +970,12 @@ fn write_copy(job: &Job, paths: &PathArena, bytes: &[u8], worker: &mut CopyWorke
 }
 
 /// Give the published copy at `out` the tags of `source` that the crop left out (ExifTool), and its modification time.
-fn tag_copy(exiftool: &mut Option<ExifTool>, program: &OsStr, source: &Path, out: &Path) -> Result<()> {
-    copy_tags_timed(exiftool, program, source, out)?;
+/// ExifTool reads the tags from a copy of `read`, the source's bytes as the pass read them, so the source's last-access
+/// time is left alone.
+fn tag_copy(worker: &mut CopyWorker<'_>, source: &Path, read: &[u8], out: &Path) -> Result<()> {
+    let input = worker.inputs.with_bytes(source, read)?;
+    copy_tags_timed(&mut worker.exiftool, &worker.program, input.path(), out)?;
+    drop(input);
     keep_time(source, out)
 }
 

@@ -212,6 +212,10 @@ impl Feed for BordersFeed<'_> {
     fn size_hint(&self) -> Option<usize> {
         self.cursor.size_hint()
     }
+
+    fn volume(due: &Due) -> Option<u64> {
+        Some(due.item.folder_volume)
+    }
 }
 
 #[cfg(feature = "fault")]

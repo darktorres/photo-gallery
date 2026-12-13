@@ -22,14 +22,16 @@ pub(crate) const SNIFF_BYTES: usize = 4096;
 /// The first [`SNIFF_BYTES`] of the file at `path` (its disk path), for [`pg_model::format::Format::sniff`].
 pub(crate) fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(SNIFF_BYTES);
-    File::open(path)?.take(u64::try_from(SNIFF_BYTES).unwrap_or(u64::MAX)).read_to_end(&mut head)?;
+    pg_platform::file::open_path_keep_times(path, None, None)?
+        .take(u64::try_from(SNIFF_BYTES).unwrap_or(u64::MAX))
+        .read_to_end(&mut head)?;
     Ok(head)
 }
 
 /// The BLAKE3 of the file at `path` (its disk path), streamed through a [`STREAM_BUF`] buffer. The file is closed on
 /// return, before anything removes it. The same as `FileHash::of` on its bytes.
 pub(crate) fn hash_file(path: &Path) -> std::io::Result<FileHash> {
-    let mut file = File::open(path)?;
+    let mut file = pg_platform::file::open_path_keep_times(path, Some(pg_platform::file::ReadHint::Sequential), None)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; STREAM_BUF];
     loop {
@@ -56,7 +58,8 @@ pub(crate) fn hash_file(path: &Path) -> std::io::Result<FileHash> {
 /// rename (`Staged`) is not the way to copy into it.
 pub(crate) fn copy_into(source: &Path, target: &File) -> Result<u64> {
     let shown = pg_platform::names::shown(source);
-    let mut from = File::open(source).map_err(|e| Error::io(format!("reading {shown}"), e))?;
+    let mut from = pg_platform::file::open_path_keep_times(source, Some(pg_platform::file::ReadHint::Sequential), None)
+        .map_err(|e| Error::io(format!("reading {shown}"), e))?;
     let mut buf = vec![0u8; STREAM_BUF];
     let mut at = 0u64;
     loop {

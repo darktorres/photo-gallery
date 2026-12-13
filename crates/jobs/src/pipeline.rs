@@ -1024,6 +1024,17 @@ pub trait Feed: Send {
         let _ = item;
         None
     }
+
+    /// The serial of the volume an item's file is on, if the feed knows it (a catalog file's `folder_volume`): the
+    /// source opens the file with it ([`FileSource::open`]), so what the volume allows is learnt once. `None` (the
+    /// default) when the feed doesn't say.
+    fn volume(item: &Self::Item) -> Option<u64>
+    where
+        Self: Sized,
+    {
+        let _ = item;
+        None
+    }
 }
 
 /// A slice as a feed: its items in order, a page at a time. The slice forms [`run`] and [`batched`] run over it.
@@ -1864,7 +1875,8 @@ where
                         let plain = unit.is_none();
                         let _unit = unit.map(|unit| pg_span::unit_here(READ_STEP, unit, &label));
                         let _plain = plain.then(|| pg_span::tally_timer(READ_STEP));
-                        let reader = Reader { pool, source, timing, i, failed_at: Cell::new("pipeline_read") };
+                        let volume = F::volume(&item);
+                        let reader = Reader { pool, source, timing, i, volume, failed_at: Cell::new("pipeline_read") };
                         let outcome = match panics::catch(AssertUnwindSafe(|| read(&item, &mut wide))) {
                             Ok(Read::File) => reader.whole(&wide).map(|bytes| (bytes.map_err(read_error), 0)),
                             Ok(Read::Gather { hint, gather }) => {
@@ -2601,6 +2613,8 @@ struct Reader<'p> {
     source: &'p dyn FileSource,
     timing: &'p Timing,
     i: usize,
+    /// The volume the feed says the item's file is on ([`Feed::volume`]).
+    volume: Option<u64>,
     failed_at: Cell<&'static str>,
 }
 
@@ -2610,7 +2624,7 @@ impl<'p> Reader<'p> {
     fn open(&self, path: &NativePath, access: Access) -> std::io::Result<crate::source::Opened> {
         let step = pg_span::tally_timer(OPEN_STEP);
         let opening = Instant::now();
-        let opened = self.source.open(path, access);
+        let opened = self.source.open(path, access, self.volume);
         let took = opening.elapsed();
         drop(step);
         self.timing.open.add_time(took);
@@ -3426,7 +3440,12 @@ mod tests {
     }
 
     impl FileSource for Slow {
-        fn open(&self, _path: &NativePath, _access: Access) -> std::io::Result<crate::source::Opened> {
+        fn open(
+            &self,
+            _path: &NativePath,
+            _access: Access,
+            _volume: Option<u64>,
+        ) -> std::io::Result<crate::source::Opened> {
             let file = SlowFile {
                 data: std::io::Cursor::new(vec![7; 64 << 10]),
                 delay: self.delay,
@@ -3479,7 +3498,12 @@ mod tests {
     }
 
     impl FileSource for Changing {
-        fn open(&self, _path: &NativePath, _access: Access) -> std::io::Result<crate::source::Opened> {
+        fn open(
+            &self,
+            _path: &NativePath,
+            _access: Access,
+            _volume: Option<u64>,
+        ) -> std::io::Result<crate::source::Opened> {
             let file = std::io::Cursor::new(vec![7; self.actual]);
             Ok(crate::source::Opened { file: Box::new(file), size: self.listed })
         }
@@ -3957,7 +3981,7 @@ mod feed_tests {
     struct Refuse;
 
     impl FileSource for Refuse {
-        fn open(&self, _path: &NativePath, _access: Access) -> std::io::Result<Opened> {
+        fn open(&self, _path: &NativePath, _access: Access, _volume: Option<u64>) -> std::io::Result<Opened> {
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, "refused"))
         }
     }

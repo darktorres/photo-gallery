@@ -6,6 +6,8 @@
 
 Measured results moved here from the former `FINDINGS.md` log. Each entry says where and when it was measured. Newest entries first within each section. The test set and the quick-test subset are defined in [../eval/TEST_SET.md](../eval/TEST_SET.md).
 
+- **Reads keep the last-access time (2026-12-13, `docs/plans/DISK_ORDER_READS_PLAN.md` A1):** from this date every read of an original, the benches' included (`read_bench`, `jpeg_read_bench`, through `open_read_hinted`), opens the file for reading and for writing its attributes and freezes its last-access time (`SetFileTime` with -1) where the file system is NTFS or ReFS and NTFS's updates aren't off system-wide. Before, a read updated the time, and NTFS wrote it back on close (`$Mft` writes). The figures below were measured with the old open, so a rerun is not like for like. On E: (record order, 5,000 files, serial 16 KiB unbuffered reads opened by file ID, importer paused) the frozen time gave 122–123 files/s against 100–103; the app's own open by path was not measured.
+
 - **Reader sweep on the SSDs (`tools/readers_sweep.ps1`, 2026-11-28; release driver built after `23b121fc`):** the import of 10,000 JPEGs (1.28 GB), cold cache (standby list purged before each run), three rounds in rotating order, reads in flight pinned at 1, 2, 4 and 8, and tuned (auto). Median (range) of the import time:
 
   | Count | NVMe, D:               | SATA SSD, C:           |

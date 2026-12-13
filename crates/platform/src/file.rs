@@ -1,11 +1,13 @@
 //! Files as the library opens them, and their times.
 
-#![expect(unsafe_code, reason = "FFI: the Windows file handle calls, and libc's posix_fadvise on Unix")]
+#![expect(unsafe_code, reason = "FFI: the Windows file handle, time and registry calls, and libc's calls on Unix")]
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
 
 /// Writes `bytes` to a new file at `path` and flushes them to disk: the step that both an atomic replace and a claimed
 /// save start with (each names its temporary its own way).
@@ -48,31 +50,334 @@ impl std::error::Error for ReadFailed {
     }
 }
 
-/// Open the file at `path` for reading, with every sharing mode and no flags: the call std makes, without std's
-/// conversion of the path into a new buffer for each file.
-#[cfg(windows)]
+/// The read a file is opened for, which the system's read-ahead follows (see [`open_read_keep_times`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadHint {
+    /// Reads here and there in the file: the system reads no further ahead than each read asks
+    /// (`FILE_FLAG_RANDOM_ACCESS`; `POSIX_FADV_RANDOM` on Linux), so a read of a file's two ends doesn't pull in the
+    /// bytes after each.
+    Random,
+    /// The file read from its start to its end: the system reads ahead (`FILE_FLAG_SEQUENTIAL_SCAN`;
+    /// `POSIX_FADV_SEQUENTIAL` on Linux).
+    Sequential,
+}
+
+/// The file at `path` opened for reading with `hint` (`None`: no hint), without changing its last-access time where the
+/// file system lets the open say so: the library's reads of a user's files leave that time as the user's own reads set
+/// it (`docs/plans/DISK_ORDER_READS_PLAN.md` A1). Every read of an original opens it here, so a bench and the pipeline
+/// open a file the same way.
+///
+/// `volume` is the serial of the volume the caller knows the file is on (the catalog's `folder_volume`), or `None`.
+/// With it, what the volume's file system allows is learnt once ([`KeepTimes`]) and later opens there take one call;
+/// without it, each open finds out from its own handle.
+///
+/// On Windows the file is opened for reading and for writing its attributes, and its last-access time is then frozen
+/// for the handle (`SetFileTime` with -1, which per MS-FSA 2.1.5.15.2 records no change, leaves the change time alone
+/// and breaks no oplock), where the file system is NTFS or ReFS and NTFS's own updates aren't off system-wide; elsewhere
+/// it gets the plain open. An open refused for any reason but the file's absence, its name or another program's
+/// sharing is made again plainly, so a file that can be read is read; the plain open's error is the error when both
+/// fail. On Linux the open asks for `O_NOATIME`, and opens plainly when that is refused. Elsewhere the plain open.
+pub fn open_read_keep_times(path: &NativePath, hint: Option<ReadHint>, volume: Option<u64>) -> io::Result<File> {
+    KEEP.open(path, hint, volume)
+}
+
+/// [`open_read_keep_times`] of a path held as a `Path` (a `names::disk_path`, which names the file exactly).
+pub fn open_path_keep_times(path: &Path, hint: Option<ReadHint>, volume: Option<u64>) -> io::Result<File> {
+    let mut native = NativePath::default();
+    crate::native::set_os_str(&mut native, path.as_os_str());
+    open_read_keep_times(&native, hint, volume)
+}
+
+/// [`open_read_keep_times`] with no hint and no volume.
 pub fn open_read(path: &NativePath) -> io::Result<File> {
-    open_read_with(path, 0)
+    open_read_keep_times(path, None, None)
 }
 
-/// [`open_read`] for reads here and there in the file: the system reads no further ahead than each read asks
-/// (`FILE_FLAG_RANDOM_ACCESS`), so a read of a file's two ends doesn't pull in the bytes after each.
-#[cfg(windows)]
-pub fn open_read_random(path: &NativePath) -> io::Result<File> {
-    open_read_with(path, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_RANDOM_ACCESS)
+/// [`open_read_keep_times`] with no volume.
+pub fn open_read_hinted(path: &NativePath, hint: Option<ReadHint>) -> io::Result<File> {
+    open_read_keep_times(path, hint, None)
 }
 
-/// [`open_read`] for a file read from its start to its end, one read after another: the system reads ahead of each read
-/// (`FILE_FLAG_SEQUENTIAL_SCAN`).
-#[cfg(windows)]
-pub fn open_read_sequential(path: &NativePath) -> io::Result<File> {
-    open_read_with(path, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN)
+/// The whole file at `path` (a `names::disk_path`), read as every original is ([`open_path_keep_times`], read ahead):
+/// `std::fs::read` without the last-access update. Its buffer is sized from the open handle, so it is allocated once.
+pub fn read_keep_times(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_path_keep_times(path, Some(ReadHint::Sequential), None)?;
+    let size = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(size);
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
+/// The process's [`KeepTimes`]: what each volume allows, learnt once for every reader.
+static KEEP: LazyLock<KeepTimes> = LazyLock::new(KeepTimes::new);
+
+/// How a volume's files are opened for reading, once it is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opening {
+    /// With their last-access time kept.
+    Kept,
+    /// Plainly: the file system can't be asked to keep it (or refuses the open that asks).
+    Plain,
+}
+
+/// The opens that keep last-access times, and what they have learnt: how each volume's files are opened (by the serial
+/// its callers pass), and the refusals already said. Both grow with the volumes and the kinds of refusal met, never with
+/// the files. A test makes one of its own, so what one test teaches it doesn't reach another.
+pub(crate) struct KeepTimes {
+    volumes: RwLock<HashMap<u64, Opening>>,
+    said: Mutex<HashSet<(Option<u64>, i32, &'static str)>>,
+    /// Whether NTFS's last-access updates are off system-wide (`NtfsDisableLastAccessUpdate`'s low bit), read once: an
+    /// NTFS volume then needs nothing kept.
+    #[cfg(windows)]
+    ntfs_off: bool,
+}
+
+impl KeepTimes {
+    /// Knowing nothing of any volume yet.
+    pub(crate) fn new() -> KeepTimes {
+        KeepTimes {
+            volumes: RwLock::new(HashMap::new()),
+            said: Mutex::new(HashSet::new()),
+            #[cfg(windows)]
+            ntfs_off: ntfs_updates_off(),
+        }
+    }
+
+    /// How `volume`'s files are opened, if that is known.
+    fn known(&self, volume: Option<u64>) -> Option<Opening> {
+        let volume = volume?;
+        self.volumes.read().unwrap_or_else(PoisonError::into_inner).get(&volume).copied()
+    }
+
+    /// `volume`'s files are opened as `opening` from now on.
+    fn learn(&self, volume: Option<u64>, opening: Opening) {
+        if let Some(volume) = volume {
+            self.volumes.write().unwrap_or_else(PoisonError::into_inner).insert(volume, opening);
+        }
+    }
+
+    /// Counts a refusal (`what`, with its OS `code`) once per volume and code: the first of each is the failure's
+    /// warning or trace, the rest are not said again.
+    fn say(&self, volume: Option<u64>, code: i32, what: &'static str, error: &io::Error) {
+        let first = self.said.lock().unwrap_or_else(PoisonError::into_inner).insert((volume, code, what));
+        if first {
+            let on = volume.map_or_else(|| "a volume not named".to_string(), |v| format!("volume {v:016x}"));
+            crate::diag::failure("atime_kept_refused", &format!("{what} on {on}: {error}"));
+        }
+    }
+
+    /// The file at `path` opened as [`open_read_keep_times`] says.
+    #[cfg(windows)]
+    pub(crate) fn open(&self, path: &NativePath, hint: Option<ReadHint>, volume: Option<u64>) -> io::Result<File> {
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_RANDOM_ACCESS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_WRITE_ATTRIBUTES,
+        };
+        let flags = match hint {
+            None => 0,
+            Some(ReadHint::Random) => FILE_FLAG_RANDOM_ACCESS,
+            Some(ReadHint::Sequential) => FILE_FLAG_SEQUENTIAL_SCAN,
+        };
+        let known = self.known(volume);
+        if known == Some(Opening::Plain) {
+            return create(path, GENERIC_READ, flags);
+        }
+        match create(path, GENERIC_READ | FILE_WRITE_ATTRIBUTES, flags) {
+            Ok(file) => {
+                let opening = known.unwrap_or_else(|| {
+                    let opening = self.opening_of(&file);
+                    self.learn(volume, opening);
+                    opening
+                });
+                if opening == Opening::Kept
+                    && let Err(error) = freeze_last_access(&file)
+                {
+                    self.say(volume, error.raw_os_error().unwrap_or(0), "the last-access freeze", &error);
+                }
+                Ok(file)
+            }
+            Err(error) => {
+                let code = error.raw_os_error().unwrap_or(0);
+                if ends_the_read(code) {
+                    return Err(error);
+                }
+                let file = create(path, GENERIC_READ, flags)?;
+                if is_volume_wide(code) {
+                    self.learn(volume, Opening::Plain);
+                }
+                self.say(volume, code, "the open with attribute writes", &error);
+                Ok(file)
+            }
+        }
+    }
+
+    /// How the volume `file` is on is opened, from its file system's name: NTFS (unless its updates are off) and ReFS
+    /// keep the time; any other, or one whose name can't be read, is opened plainly (a file system that took the -1 as a
+    /// time would store it).
+    #[cfg(windows)]
+    fn opening_of(&self, file: &File) -> Opening {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+        let mut name = [0u16; 32];
+        let size = u32::try_from(name.len()).unwrap_or(0);
+        // SAFETY: the handle is open for the call; the name buffer is writable for `size` units, and the null pointers are
+        // the parts not asked for.
+        let read = unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                name.as_mut_ptr(),
+                size,
+            )
+        };
+        if read == 0 {
+            return Opening::Plain;
+        }
+        let end = name.iter().position(|&u| u == 0).unwrap_or(name.len());
+        let fs = name.get(..end).map(String::from_utf16_lossy).unwrap_or_default();
+        match fs.as_str() {
+            "NTFS" if !self.ntfs_off => Opening::Kept,
+            "ReFS" => Opening::Kept,
+            _ => Opening::Plain,
+        }
+    }
+
+    /// The file at `path` opened as [`open_read_keep_times`] says: with `O_NOATIME`, or plainly where that is refused.
+    /// The refusal (`EPERM`) is the file's owner's rule for a file the user doesn't own; for one the user owns it is the
+    /// file system's (a network one), and the volume is then opened plainly from now on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open(&self, path: &NativePath, hint: Option<ReadHint>, volume: Option<u64>) -> io::Result<File> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let name = std::ffi::OsStr::from_bytes(path.units());
+        let file = if self.known(volume) == Some(Opening::Plain) {
+            File::open(name)?
+        } else {
+            match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOATIME).open(name) {
+                Ok(file) => file,
+                Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                    let file = File::open(name)?;
+                    // SAFETY: geteuid takes nothing and can't fail.
+                    let me = unsafe { libc::geteuid() };
+                    if file.metadata().is_ok_and(|meta| meta.uid() == me) {
+                        self.learn(volume, Opening::Plain);
+                    }
+                    self.say(volume, libc::EPERM, "the open with O_NOATIME", &error);
+                    file
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if let Some(hint) = hint {
+            use std::os::fd::AsRawFd;
+            let advice = match hint {
+                ReadHint::Random => libc::POSIX_FADV_RANDOM,
+                ReadHint::Sequential => libc::POSIX_FADV_SEQUENTIAL,
+            };
+            // SAFETY: the descriptor is open for the call; the advice is a hint, and its failure is not an error.
+            let advised = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, advice) };
+            if advised != 0 {
+                tracing::trace!(advised, "file.fadvise_refused");
+            }
+        }
+        Ok(file)
+    }
+
+    /// Elsewhere, the plain open by the path's bytes (no hint is given to the system).
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub(crate) fn open(&self, path: &NativePath, hint: Option<ReadHint>, volume: Option<u64>) -> io::Result<File> {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = (hint, volume);
+        File::open(std::ffi::OsStr::from_bytes(path.units()))
+    }
+}
+
+/// The open errors after which no other open is tried: the file or its folder isn't there, its name can't be one,
+/// the network path is gone, or another program's sharing refuses it. A retry would fail the same way.
 #[cfg(windows)]
-fn open_read_with(path: &NativePath, flags: u32) -> io::Result<File> {
+fn ends_the_read(code: i32) -> bool {
+    const NOT_FOUND: [i32; 9] = [
+        2,    // ERROR_FILE_NOT_FOUND
+        3,    // ERROR_PATH_NOT_FOUND
+        32,   // ERROR_SHARING_VIOLATION
+        53,   // ERROR_BAD_NETPATH
+        67,   // ERROR_BAD_NET_NAME
+        123,  // ERROR_INVALID_NAME
+        206,  // ERROR_FILENAME_EXCED_RANGE
+        267,  // ERROR_DIRECTORY
+        1167, // ERROR_DEVICE_NOT_CONNECTED
+    ];
+    NOT_FOUND.contains(&code)
+}
+
+/// The refusals of the open with attribute writes that are the volume's, not the file's: write-protected media, a file
+/// system or network share that doesn't take the access. Its files are opened plainly from then on. A file's own
+/// refusal (`ERROR_ACCESS_DENIED`: its ACL, or a delete pending) is not one: it is retried for each file.
+#[cfg(windows)]
+fn is_volume_wide(code: i32) -> bool {
+    const VOLUME_WIDE: [i32; 5] = [
+        1,  // ERROR_INVALID_FUNCTION
+        19, // ERROR_WRITE_PROTECT
+        50, // ERROR_NOT_SUPPORTED
+        65, // ERROR_NETWORK_ACCESS_DENIED
+        87, // ERROR_INVALID_PARAMETER
+    ];
+    VOLUME_WIDE.contains(&code)
+}
+
+/// Freezes `file`'s last-access time for the handle: -1 in that time of `SetFileTime`, the other times left alone.
+#[cfg(windows)]
+fn freeze_last_access(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+    let keep = FILETIME { dwLowDateTime: u32::MAX, dwHighDateTime: u32::MAX };
+    // SAFETY: the handle is open for the call; `keep` outlives it, and the null pointers are the times left alone.
+    if unsafe { SetFileTime(file.as_raw_handle(), std::ptr::null(), &raw const keep, std::ptr::null()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether NTFS's last-access updates are off for the whole system: the low bit of `NtfsDisableLastAccessUpdate`
+/// (0 and 1 set by the user, `0x80000002` and `0x80000003` by the system; the even ones are updates on). A value that
+/// can't be read counts as on.
+#[cfg(windows)]
+fn ntfs_updates_off() -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let (key, value) = (wide(r"SYSTEM\CurrentControlSet\Control\FileSystem"), wide("NtfsDisableLastAccessUpdate"));
+    let mut data = 0u32;
+    // A DWORD's bytes.
+    let mut size = 4u32;
+    // SAFETY: both names are NUL-terminated and outlive the call; `data` is writable for `size` bytes, and the null
+    // pointer is the type not asked for.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &raw mut size,
+        )
+    };
+    status == ERROR_SUCCESS && data & 1 == 1
+}
+
+/// The file at `path` opened for `access`, with every sharing mode, `flags`, and no conversion of the path into a new
+/// buffer (as std's open would make for each file).
+#[cfg(windows)]
+fn create(path: &NativePath, access: u32, flags: u32) -> io::Result<File> {
     use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
@@ -82,7 +387,7 @@ fn open_read_with(path: &NativePath, flags: u32) -> io::Result<File> {
     let h = unsafe {
         CreateFileW(
             path.as_ptr(),
-            GENERIC_READ,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -95,66 +400,6 @@ fn open_read_with(path: &NativePath, flags: u32) -> io::Result<File> {
     }
     // SAFETY: a handle just opened, owned by nothing else; the `File` closes it.
     Ok(unsafe { File::from_raw_handle(h) })
-}
-
-/// Elsewhere, the same file, opened by its bytes.
-#[cfg(unix)]
-pub fn open_read(path: &NativePath) -> io::Result<File> {
-    use std::os::unix::ffi::OsStrExt;
-    File::open(std::ffi::OsStr::from_bytes(path.units()))
-}
-
-/// [`open_read`] for reads here and there in the file: on Linux the kernel is told so (`POSIX_FADV_RANDOM`), and reads
-/// no further ahead than each read asks; elsewhere the plain open.
-#[cfg(unix)]
-pub fn open_read_random(path: &NativePath) -> io::Result<File> {
-    let file = open_read(path)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor is open for the call; the advice is a hint, and its failure is not an error.
-        let advice = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
-        if advice != 0 {
-            tracing::trace!(advice, "file.fadvise_refused");
-        }
-    }
-    Ok(file)
-}
-
-/// [`open_read`] for a file read from its start to its end: on Linux the kernel is told so (`POSIX_FADV_SEQUENTIAL`);
-/// elsewhere the plain open.
-#[cfg(unix)]
-pub fn open_read_sequential(path: &NativePath) -> io::Result<File> {
-    let file = open_read(path)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor is open for the call; the advice is a hint, and its failure is not an error.
-        let advice = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
-        if advice != 0 {
-            tracing::trace!(advice, "file.fadvise_refused");
-        }
-    }
-    Ok(file)
-}
-
-/// The read a file is opened for, which the system's read-ahead follows (see [`open_read_hinted`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReadHint {
-    /// Reads here and there in the file: the system reads no further ahead than each read asks.
-    Random,
-    /// The file read from its start to its end: the system reads ahead.
-    Sequential,
-}
-
-/// The file at `path` opened for reading with `hint` (`None`: the plain open, [`open_read`]). The one place a read's
-/// hint is turned into the system's open, so a bench and the pipeline open a file the same way.
-pub fn open_read_hinted(path: &NativePath, hint: Option<ReadHint>) -> io::Result<File> {
-    match hint {
-        None => open_read(path),
-        Some(ReadHint::Random) => open_read_random(path),
-        Some(ReadHint::Sequential) => open_read_sequential(path),
-    }
 }
 
 /// Open the file at `path` to write it in place (the writer's copy of a new content into the original), while denying
@@ -386,11 +631,12 @@ pub fn created_time(meta: &Metadata) -> Option<i64> {
 /// The file at `path` (a `names::disk_path`), open for reading, as the raw handle the video player takes over and
 /// closes: a `HANDLE` on Windows, a descriptor on Unix, as one integer. The player can't be given the file by name: on
 /// Windows Qt's file engine normalizes every name it opens, the verbatim one too (`GetFullPathNameW`), which drops a
-/// folder's trailing dot, and on Unix a name with a byte that isn't UTF-8 has no `QString` form.
+/// folder's trailing dot, and on Unix a name with a byte that isn't UTF-8 has no `QString` form. It is opened as every
+/// read of an original is ([`open_path_keep_times`]), so playing the file leaves its last-access time alone.
 #[cfg(windows)]
 pub fn player_handle(path: &Path) -> io::Result<i64> {
     use std::os::windows::io::IntoRawHandle;
-    let handle = File::open(path)?.into_raw_handle();
+    let handle = open_path_keep_times(path, None, None)?.into_raw_handle();
     // A handle is a small kernel table index, well inside an i64; one that weren't is closed and refused.
     i64::try_from(handle.addr()).map_err(|_| {
         // SAFETY: the handle was just taken from the `File`, and nothing else owns it.
@@ -403,7 +649,7 @@ pub fn player_handle(path: &Path) -> io::Result<i64> {
 #[cfg(unix)]
 pub fn player_handle(path: &Path) -> io::Result<i64> {
     use std::os::unix::io::IntoRawFd;
-    Ok(i64::from(File::open(path)?.into_raw_fd()))
+    Ok(i64::from(open_path_keep_times(path, None, None)?.into_raw_fd()))
 }
 
 /// The suffix of a lock file, beside the file it locks (`beside(path, LOCK_SUFFIX)`).
@@ -760,6 +1006,134 @@ mod tests {
         assert!(err.to_string().contains("can't check"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"main", "the file is back at its name");
         assert!(!dir.join("db.sqlite.moved").exists(), "nothing is left half moved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The open's errors: those that end the read are not retried, and only the volume's own refusals are remembered (a
+    // file's ACL, ERROR_ACCESS_DENIED, is neither).
+    #[cfg(windows)]
+    #[test]
+    fn only_the_volumes_refusals_are_remembered() {
+        for ends in [2, 3, 32, 53, 67, 123, 206, 267, 1167] {
+            assert!(ends_the_read(ends), "{ends}");
+            assert!(!is_volume_wide(ends), "{ends}");
+        }
+        for wide in [1, 19, 50, 65, 87] {
+            assert!(is_volume_wide(wide), "{wide}");
+            assert!(!ends_the_read(wide), "{wide}");
+        }
+        assert!(!ends_the_read(5) && !is_volume_wide(5), "access denied is retried, and not remembered");
+    }
+
+    /// The last-access and change times of the file at `path` (FILETIME ticks), read through a handle that opens it for
+    /// its attributes only, so the read itself accesses nothing.
+    #[cfg(windows)]
+    fn times_of(path: &Path) -> (i64, i64) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
+        };
+        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path).unwrap();
+        let mut info = FILE_BASIC_INFO::default();
+        let size = u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>()).unwrap();
+        // SAFETY: the handle is open for the call, and `info` is writable for `size` bytes.
+        let read =
+            unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo, (&raw mut info).cast(), size) };
+        assert_ne!(read, 0, "{}", io::Error::last_os_error());
+        (info.LastAccessTime, info.ChangeTime)
+    }
+
+    /// The file at `path` given a last-access time two days back: NTFS updates a time only when it is over an hour
+    /// old, so a read after this shows whether it was updated.
+    #[cfg(windows)]
+    fn set_access_back(path: &Path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+        let back = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        let file = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_accessed(back)).unwrap();
+    }
+
+    /// The whole file at `path` read through `keep`, opened with `volume`.
+    #[cfg(windows)]
+    fn read_through(keep: &KeepTimes, path: &Path, volume: Option<u64>) -> Vec<u8> {
+        let mut native = NativePath::default();
+        crate::native::set_os_str(&mut native, path.as_os_str());
+        let mut bytes = Vec::new();
+        keep.open(&native, Some(ReadHint::Sequential), volume).unwrap().read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    // A read through the opener leaves the file's last-access and change times as they were, once a plain read is seen
+    // to change the last-access time (the control); a volume known to be plain gets the plain open, which changes it.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_through_the_opener_keeps_the_last_access_time() {
+        let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "keep-times").unwrap()).unwrap();
+        let path = dir.join("a.jpg");
+        std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+        set_access_back(&path);
+        let before = times_of(&path);
+        let mut plain = Vec::new();
+        File::open(&path).unwrap().read_to_end(&mut plain).unwrap();
+        if times_of(&path).0 == before.0 {
+            eprintln!("skipped: a plain read doesn't update last-access times on {} here", dir.display());
+            return;
+        }
+        let keep = KeepTimes::new();
+        set_access_back(&path);
+        let before = times_of(&path);
+        assert_eq!(read_through(&keep, &path, Some(1)).len(), 64 << 10);
+        assert_eq!(times_of(&path), before, "the last-access and change times are as they were");
+        assert_eq!(keep.known(Some(1)), Some(Opening::Kept), "the volume's answer is learnt");
+        assert_eq!(read_through(&keep, &path, None).len(), 64 << 10);
+        assert_eq!(times_of(&path), before, "and without a volume, from the handle");
+        keep.learn(Some(2), Opening::Plain);
+        assert_eq!(read_through(&keep, &path, Some(2)).len(), 64 << 10);
+        assert_ne!(times_of(&path).0, before.0, "a volume known to be plain gets the plain open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A file whose ACL denies writing its attributes is still read (the plain open), and that refusal, the file's own, is
+    // not remembered for its volume.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_refuses_attribute_writes_is_read_plainly() {
+        let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "keep-denied").unwrap()).unwrap();
+        let path = dir.join("a.jpg");
+        std::fs::write(&path, b"denied").unwrap();
+        let icacls = |args: &[&str]| {
+            let done = std::process::Command::new("icacls").arg(&path).args(args).output().unwrap();
+            assert!(done.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&done.stdout));
+        };
+        // Everyone (S-1-1-0) is denied writing the attributes.
+        icacls(&["/deny", "*S-1-1-0:(WA)"]);
+        let mut native = NativePath::default();
+        crate::native::set_os_str(&mut native, path.as_os_str());
+        let refused = create(
+            &native,
+            windows_sys::Win32::Foundation::GENERIC_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
+            0,
+        );
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(5), "the deny is in force");
+        let keep = KeepTimes::new();
+        assert_eq!(read_through(&keep, &path, Some(3)), b"denied");
+        assert_eq!(keep.known(Some(3)), None, "a file's own refusal is not the volume's");
+        icacls(&["/remove:d", "*S-1-1-0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A missing file is the open's own error, with no retry.
+    #[test]
+    fn a_missing_file_is_the_opens_error() {
+        let dir = crate::testing::run_folder("scratch_platform", "keep-missing").unwrap();
+        let mut native = NativePath::default();
+        crate::native::set_os_str(&mut native, dir.join("missing.jpg").as_os_str());
+        let keep = KeepTimes::new();
+        assert_eq!(keep.open(&native, None, Some(4)).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(keep.known(Some(4)), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

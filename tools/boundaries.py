@@ -33,6 +33,11 @@
    entry points listed in `PG_LOG_CALLERS`, each with its reason. Reading the log (`read`, `summary`) is not a runtime call.
 8. Standard streams: `stderr()` and `stdout()` are called only from the files in `STDIO_OWNERS`, each with its reason.
    The output of a command goes through its entry point, and the emitters write through `tracing`.
+9. File reads: std's opens and whole-file reads (`File::open`, `File::options`, `OpenOptions`, `fs::read`,
+   `fs::read_to_string`, `fs::copy`, and a `use` of std's `read`, `read_to_string` or `copy`) appear only in the files of
+   `FILE_OPENERS`, each with its reason. Every read of an original goes through pg-platform's
+   `open_read_keep_times` (or its `open_path_keep_times` and `read_keep_times` forms), which leaves the file's
+   last-access time alone (`docs/plans/DISK_ORDER_READS_PLAN.md` A4); a std open would update it.
 
 Production code is a crate's `src/` and its build script, without `#[cfg(test)]` items (an inline module, or a
 `mod name;` whose file is then left out too). The test helpers are checked like the rest: pg-testkit's folders are pg-platform's
@@ -127,6 +132,51 @@ STDIO_OWNERS: dict[str, str] = {
     "crates/desktop/src/lib.rs": "the command line's refusal of a screenshot run, and the console line of a fatal error",
     "crates/platform/src/testing.rs": "the test harness's stderr line (`eprintln!` goes through libtest's capture)",
     "crates/log/src/pipeline/console.rs": "the driver's console layer: one line per admitted event, on stderr",
+}
+
+
+# std's opens and whole-file reads (rule 9): a call, or a `use` that brings std's `read`, `read_to_string` or `copy` in
+# by its bare name.
+STD_FILE_OPEN = re.compile(
+    r"\bFile::(?:open|options)\s*\(|\bOpenOptions\b|\bfs::(?:read|read_to_string|copy)\s*\("
+    r"|\buse\s+std::fs::(?:\{[^}]*\b(?:read|read_to_string|copy)\b[^}]*\}|(?:read|read_to_string|copy)\b)"
+)
+# The files whose production code opens files with std (rule 9), each with its reason: none of them reads an original.
+FILE_OPENERS: dict[str, str] = {
+    "crates/app/src/inbox/journal.rs": "the inbox's own journal file",
+    "crates/app/src/store.rs": "the preferences file",
+    "crates/app/src/yandex/replay.rs": "a recorded search's replay files",
+    "crates/app/src/yandex/save.rs": "a downloaded picture, written new",
+    "crates/catalog/src/fixture/state.rs": "the fixture's read of a write's temporary, for a test's state",
+    "crates/catalog/src/rebuild.rs": "the catalog's own files: the copy, the kept catalog, the manifest",
+    "crates/crop/src/lib.rs": "the published copy opened to set its modification time (a write, not a read)",
+    "crates/dbfile/src/lock.rs": "the catalog's lock and liveness files",
+    "crates/desktop-library/src/lane_model.rs": "the `--lane-rows` fixture file",
+    "crates/log/src/pipeline/read.rs": "the log's own files",
+    "crates/log/src/pipeline/stacks.rs": "the log's stacks file",
+    "crates/log/src/pipeline/trace.rs": "the log's trace stream",
+    "crates/platform/src/append.rs": "the append-only files (logs, journals)",
+    "crates/platform/src/dir.rs": "a folder entry opened, not read, for its file system's id; udev's database",
+    "crates/platform/src/drive.rs": "sysfs's drive attributes",
+    "crates/platform/src/file.rs": (
+        "the opener itself (its plain retry and Unix opens), the temporaries, the staged writes, the copy of a link a "
+        "file system refuses, and the folder syncs"
+    ),
+    "crates/platform/src/live.rs": "the liveness sidecars",
+    "crates/platform/src/mft/windows.rs": "the raw volume, for the MFT reader",
+    "crates/platform/src/mounts/points.rs": "udev's database",
+    "crates/platform/src/mounts/source/linux.rs": "the mount table",
+    "crates/platform/src/mounts.rs": "/proc/self/mountinfo",
+    "crates/platform/src/process.rs": "/proc's files",
+    "crates/platform/src/readers.rs": "the log's files, read by its viewers",
+    "crates/platform/src/testing/held.rs": "the test helpers' held files",
+    "crates/platform/src/testing/lock.rs": "the test folders' locks",
+    "crates/spill/src/extsort.rs": "the sort's run files",
+    "crates/spill/src/paged.rs": "the paged spill's file",
+    "crates/spill/src/reorder.rs": "the reorder buffer's segments",
+    "crates/spill/src/spill.rs": "the spill queue's and stack's segments",
+    "crates/video/build.rs": "the build script's own sources and the DLLs it copies",
+    "crates/writeback/src/file.rs": "the original opened to flush it after the copy into it (a write, not a read)",
 }
 
 
@@ -443,6 +493,23 @@ def check_stdio(files):
     return failures
 
 
+def check_file_opens(files):
+    """Rule 9: std's opens and whole-file reads only in the files of FILE_OPENERS (an original is read through
+    pg-platform's `open_read_keep_times`)."""
+    failures = []
+    for path, text in files.items():
+        if rel(path) in FILE_OPENERS:
+            continue
+        for m in STD_FILE_OPEN.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            code = text.splitlines()[line - 1].strip()
+            failures.append(
+                f"{rel(path)}:{line}: {code} (an original is read through pg_platform::file::open_read_keep_times; "
+                "see FILE_OPENERS)"
+            )
+    return failures
+
+
 TEMP_IN_MEMORY = re.compile(r"\btemp_store\s*=\s*(?:MEMORY|2)\b", re.IGNORECASE)
 
 
@@ -475,6 +542,7 @@ def main():
         ("tracing_subscriber only in span, log and testkit", check_subscriber(files)),
         ("logging pipeline started only by an entry point", check_pg_log_calls(files)),
         ("standard streams written only by their owners", check_stdio(files)),
+        ("files opened with std only by their owners (originals keep their last-access time)", check_file_opens(files)),
     ]
     failed = 0
     for title, failures in sections:

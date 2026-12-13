@@ -180,6 +180,24 @@ const PNG_HINT: usize = 64 << 10;
 /// is measured on larger files only.
 const PNG_GATHER_FROM: usize = 256 << 10;
 
+/// How the import reads an image named `name` of `size` bytes: the one rule, so a bench reads a file as the pass does.
+/// The gathers are for the JPEG and PNG names: the format the name's last extension is (`Ext`, case-blind). The read is
+/// chosen by name: another format under a JPEG's or a PNG's name is gathered as one too, and then read whole, as the
+/// gather finds no header of that format. The gathers read through the pipeline's source (`pg_jobs::source::ReadSeek`), a
+/// trait object: the container's readers take it by a reference to it, which is `Read + Seek` itself. (A video is not
+/// read by the pipeline: the pass streams it.)
+pub fn image_read(name: &[u8], size: u64) -> Read {
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    let format = Ext::of_name_bytes(name).and_then(Ext::format);
+    if size > JPEG_HINT && format == Some(Format::Jpeg) {
+        return Read::Gather { hint: JPEG_HINT, gather: |mut file| pg_container::jpeg_import_bytes(&mut file) };
+    }
+    if size > PNG_GATHER_FROM && format == Some(Format::Png) {
+        return Read::Gather { hint: PNG_HINT, gather: |mut file| pg_container::png_import_bytes(&mut file) };
+    }
+    Read::File
+}
+
 /// What the import pass did over the files it had to import: the counts its report states.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportStats {
@@ -346,20 +364,7 @@ pub fn import_at(
                 return Read::Streamed { bytes: item.size };
             }
             pg_platform::names::set_full(wide, item.full(mounts).as_deref());
-            let size = usize::try_from(item.size).unwrap_or(usize::MAX);
-            // The gathers read through the pipeline's source (`pg_jobs::source::ReadSeek`), a trait object: the
-            // container's readers take it by a reference to it, which is `Read + Seek` itself.
-            // The gathers are for the JPEG and PNG names: the format the name's last extension is (`Ext`, case-blind). The
-            // read is chosen by name: another format under a JPEG's or a PNG's name is gathered as one too, and then read
-            // whole, as the gather finds no header of that format.
-            let format = Ext::of_name_bytes(&item.name).and_then(Ext::format);
-            if size > JPEG_HINT && format == Some(Format::Jpeg) {
-                return Read::Gather { hint: JPEG_HINT, gather: |mut file| pg_container::jpeg_import_bytes(&mut file) };
-            }
-            if size > PNG_GATHER_FROM && format == Some(Format::Png) {
-                return Read::Gather { hint: PNG_HINT, gather: |mut file| pg_container::png_import_bytes(&mut file) };
-            }
-            Read::File
+            image_read(&item.name, item.size)
         },
         || Analyzer::with_failures(Arc::clone(&failures)).map_err(Error::Analysis),
         |analyzer, item: &WorkItem, bytes| {

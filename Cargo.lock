@@ -1635,6 +1635,7 @@ dependencies = [
  "pg-container",
  "pg-dbfile",
  "pg-dedup",
+ "pg-import",
  "pg-jobs",
  "pg-log",
  "pg-model",

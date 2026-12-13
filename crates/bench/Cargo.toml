@@ -26,6 +26,8 @@ pg-model = { path = "../model" }
 pg-dbfile = { path = "../dbfile" }
 # The file identities the PNG read bench orders its files by (examples/png_read_bench.rs).
 pg-platform = { path = "../platform" }
+# The import's read of each file (`image_read`), which the order bench reads by (examples/order_read_bench.rs).
+pg-import = { path = "../import" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gungraun.workspace = true

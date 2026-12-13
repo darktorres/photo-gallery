@@ -54,7 +54,7 @@ thumbcache: dbfile jobs model platform span
 borders: analysis catalog jobs model platform span
 import: analysis catalog container dedup jobs model platform span
 thumbs: catalog jobs model platform render thumbcache span spill
-bench: analysis catalog codec container dedup dbfile jobs model platform render scan thumbcache thumbs
+bench: analysis catalog codec container dedup dbfile import jobs model platform render scan thumbcache thumbs
 writeback: catalog edit exiftool jobs metadata model platform spill thumbcache span
 crop: catalog edit exiftool jobs model platform writeback span
 

@@ -11,6 +11,9 @@
 //!   reads in extent order: every record's header, and the directories' attributes (security ID, parent, reparse tag).
 //!   Writes `dirs-<first>.bin` (32 bytes a directory: record, parent, security ID, reparse tag, sequence, flags) to
 //!   `<out>`.
+//! - `positions <X:> <in flight> <out file>`: the same sweep over the whole MFT, writing each file's disk position (the
+//!   first cluster of its data) for `docs/plans/DISK_ORDER_READS_PLAN.md`'s Step 0b: 16 bytes a file, its reference then
+//!   the cluster (-1: none).
 //! - `access <X:> <dir>`: `$Secure:$SDS`'s descriptors, and the access check of each against this user's unelevated token
 //!   (`pg_platform::mft::AccessChecker`), timed; with the directories of `<dir>`, how many each security ID covers and how
 //!   many are denied.
@@ -51,8 +54,9 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("probe") => probe(rest),
         Some("records") => records(rest),
+        Some("positions") => positions(rest),
         Some("access") => access(rest),
-        _ => Err("usage: measure probe|records|access ... (see the module doc)".into()),
+        _ => Err("usage: measure probe|records|positions|access ... (see the module doc)".into()),
     }
 }
 
@@ -297,23 +301,13 @@ impl Sweep {
     }
 }
 
-/// `records <X:> <in flight> <first record> <records> <out>`.
-fn records(args: &[String]) -> Result<()> {
-    let root = root(args)?;
-    let inflight = inflight(args)?;
-    let from: u64 = arg(args, 2, "the first record")?;
-    let want: u64 = arg(args, 3, "the count of records")?;
-    let out = PathBuf::from(args.get(4).ok_or("missing the output folder")?);
-    fs::create_dir_all(&out)?;
-    let volume = device::Volume::open(&root)?;
-    let mft = Mft::open(&volume)?;
+/// A sweep's reads, each with its first record and its count of records.
+type SweepReads = (Vec<Read>, Vec<(u64, u64)>);
+
+/// The reads of a sweep of records `from..end`, in extent order, each with its first record and its count of records.
+fn sweep_reads(mft: &Mft, from: u64, end: u64) -> Result<SweepReads> {
     let rs = u64::from(mft.boot.record_size);
     let cl = mft.boot.bytes_per_cluster;
-    if !(from * rs).is_multiple_of(u64::try_from(ALIGN)?) {
-        return Err("the first record must start a 4 KiB unit".into());
-    }
-    let end = (from + want).min(mft.records());
-    // The reads, in extent order, each with its first record and its count of records.
     let mut reads = Vec::new();
     let mut firsts = Vec::new();
     let chunk = u64::try_from(CHUNK)?;
@@ -332,6 +326,99 @@ fn records(args: &[String]) -> Result<()> {
             at += len;
         }
     }
+    Ok((reads, firsts))
+}
+
+/// The disk position a file record gives its file: `Some((file_ref, cluster))` with the first cluster of the unnamed
+/// `$DATA`'s first real run, or -1 when the record holds that attribute's start with no real run (resident data, all
+/// sparse); `None` when the record says nothing of it (a directory, a free record, a later segment, or a base whose
+/// attribute list puts the start in an extension record, which then gives it under the base's reference).
+fn position_of(n: u64, rec: &mut [u8]) -> Option<(u64, i64)> {
+    if rec.get(..4) == Some(&[0u8; 4]) {
+        return None;
+    }
+    let header = record::parse(rec).ok()?;
+    if !header.in_use() || header.directory() {
+        return None;
+    }
+    let (mut start, mut list) = (None, false);
+    for a in record::attributes(rec, &header) {
+        let Ok(a) = a else { break };
+        match (a.kind, a.body) {
+            (record::ATTRIBUTE_LIST, _) => list = true,
+            (record::DATA, Body::Resident(_)) if a.name.is_empty() => start = Some(-1),
+            (record::DATA, Body::NonResident { start_vcn: 0, pairs, .. }) if a.name.is_empty() => {
+                let runs = pg_volume::runs::decode(pairs, 0).ok()?;
+                let first = runs.iter().find_map(|r| r.lcn);
+                start = Some(first.and_then(|lcn| i64::try_from(lcn).ok()).unwrap_or(-1));
+            }
+            _ => {}
+        }
+    }
+    let file_ref = if header.extension() { header.base.0 } else { n | (u64::from(header.sequence) << 48) };
+    match start {
+        Some(pos) => Some((file_ref, pos)),
+        // A base record with neither: no data stream of its own (a file with none), unless its list names another record.
+        None if !header.extension() && !list => Some((file_ref, -1)),
+        None => None,
+    }
+}
+
+/// `positions <X:> <in flight> <out file>`: the sweep over the whole MFT, writing each file's disk position
+/// ([`position_of`]) as 16 bytes, its file reference then its first cluster (-1: none), both little-endian: the
+/// positions Step 0b's sweep arm reads in (`docs/plans/DISK_ORDER_READS_PLAN.md`, the prototype of B1).
+fn positions(args: &[String]) -> Result<()> {
+    let root = root(args)?;
+    let inflight = inflight(args)?;
+    let out = PathBuf::from(args.get(2).ok_or("missing the output file")?);
+    let volume = device::Volume::open(&root)?;
+    let mft = Mft::open(&volume)?;
+    let rs = u64::from(mft.boot.record_size);
+    let end = mft.records();
+    let (reads, firsts) = sweep_reads(&mft, 0, end)?;
+    let mut file = BufWriter::with_capacity(1 << 20, File::create(&out)?);
+    let (mut files, mut none) = (0u64, 0u64);
+    let record_len = usize::try_from(rs)?;
+    let time = read_all(&root, &reads, inflight, |i, bytes| {
+        let (first, n) = firsts.get(i).copied().ok_or("no read")?;
+        for (k, rec) in bytes.chunks_exact_mut(record_len).take(usize::try_from(n)?).enumerate() {
+            if let Some((file_ref, pos)) = position_of(first + u64::try_from(k)?, rec) {
+                file.write_all(&file_ref.to_le_bytes())?;
+                file.write_all(&pos.to_le_bytes())?;
+                files += 1;
+                none += u64::from(pos < 0);
+            }
+        }
+        Ok(())
+    })?;
+    file.flush()?;
+    println!(
+        "{}: positions of {files} files ({none} with none), records 0..{end} ({:.2} GB), {inflight} in flight: \
+         {:.1} s, {:.0} MB/s",
+        root.display(),
+        size(end * rs) / 1e9,
+        time.as_secs_f64(),
+        mbps(end * rs, time)
+    );
+    Ok(())
+}
+
+/// `records <X:> <in flight> <first record> <records> <out>`.
+fn records(args: &[String]) -> Result<()> {
+    let root = root(args)?;
+    let inflight = inflight(args)?;
+    let from: u64 = arg(args, 2, "the first record")?;
+    let want: u64 = arg(args, 3, "the count of records")?;
+    let out = PathBuf::from(args.get(4).ok_or("missing the output folder")?);
+    fs::create_dir_all(&out)?;
+    let volume = device::Volume::open(&root)?;
+    let mft = Mft::open(&volume)?;
+    let rs = u64::from(mft.boot.record_size);
+    if !(from * rs).is_multiple_of(u64::try_from(ALIGN)?) {
+        return Err("the first record must start a 4 KiB unit".into());
+    }
+    let end = (from + want).min(mft.records());
+    let (reads, firsts) = sweep_reads(&mft, from, end)?;
     let mut sweep =
         Sweep { tally: Tally::default(), dirs: BufWriter::new(File::create(out.join(format!("dirs-{from}.bin")))?) };
     let record_len = usize::try_from(rs)?;

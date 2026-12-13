@@ -17,6 +17,7 @@
 //! The name bytes are passed to `LCMapStringEx` as UTF-16 (`from_utf8_lossy`): an unpaired surrogate becomes U+FFFD there.
 
 #[cfg(not(windows))]
+#[expect(clippy::print_stderr, reason = "off Windows the example only says where to run it")]
 fn main() {
     eprintln!("catalog_order_probe measures Windows' collation: run it on Windows");
 }

@@ -10,25 +10,29 @@ amendments and docs.
 
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
-| A1 | Opener `open_read_keep_times`: -1 last-access where the file system honours it, fallback and memo, Linux `O_NOATIME` | Built, not committed | `crates/platform/src/file.rs` (`open_read_keep_times`, `open_path_keep_times`, `read_keep_times`, `KeepTimes`); `Feed::volume` (`crates/jobs/src/pipeline.rs`) carries the item's volume to `FileSource::open` (`crates/jobs/src/source.rs`), set by the import, hashes, borders, thumbnails and placeholders feeds; workspace `windows-sys` gains `Win32_System_Registry`. Tests (`cargo test -p pg-platform`, 2026-12-13, Windows): the control (a plain read changed a time set 2 days back) passed, then the opener kept last-access and change time, with and without a volume; a volume learnt as plain got the plain open; an ACL denying `FILE_WRITE_ATTRIBUTES` (icacls) fell back and was not remembered; a missing file is the open's own error; the error classes. The Linux branch is not compiled here (no `check-linux` run) | Linux build and the `EPERM` test when Linux is checked; the elevated FAT/exFAT VHD and USN checks (Open items) |
-| A2 | Every read site of an original through the opener | Built, not committed | `crates/render/src/{maker.rs,player.rs}`, `crates/video/src/ffi.rs`, `crates/thumbs/src/placeholders.rs`, `crates/analysis/src/analyze.rs`, `crates/app/src/yandex.rs`, `crates/writeback/src/{lib.rs,file.rs}` (temp reads too), `crates/crop/src/lib.rs` (temp reads), `player_handle`. `cargo check --workspace --all-targets` clean; tests of platform, jobs, spill, writeback, crop, thumbs, render, analysis, video and pg-library (unit and all 14 integration suites, ExifTool present) pass | Viewer check: Qt playing through `player_handle` keeps last-access (needs a windowed run) |
-| A3 | ExifTool reads a copy of the original, never the original | Built, not committed | Route chosen by measurement: ExifTool from stdin gave byte-identical output (rating: JPEG, PNG, TIFF, DNG, CR2; orientation: JPEG; `-tagsfromfile -`), but each stdin read is its own process (~230 ms a start, ExifTool 13.64) against ~25 ms to copy 8 MB; a same-named copy also gives identical output (same formats, and the tag copy). `crates/writeback/src/input.rs` (`Inputs`, `ToolInput`): a copy under the catalog's scratch root (`Owner::ToolInputs`, `crates/spill/src/owner.rs`), the original's file name, made through the opener (ratings) or from the bytes already read (orientation; crop's cut and copy); the folder goes with the copy, a crash's is swept when the root opens. `writeback` now depends on `spill` (`tools/crate-layers.txt`). Tests: `input` (name, scratch location, removal; a catalog in memory), pg-library `writeback` (ratings read back through copies) | — |
-| A4 | `tools/boundaries.py` rule against reads that bypass the opener | Built, not committed | Rule 9 (`check_file_opens`, `FILE_OPENERS` with a reason per file; none reads an original): the tree passes all 14 checks; on planted text (`fs::read`, a `use` of `read_to_string`, `File::open`) it fails all three | — |
+| A1 | Opener `open_read_keep_times`: -1 last-access where the file system honours it, fallback and memo, Linux `O_NOATIME` | Built, committed `78c95979` | `crates/platform/src/file.rs` (`open_read_keep_times`, `open_path_keep_times`, `read_keep_times`, `KeepTimes`); `Feed::volume` (`crates/jobs/src/pipeline.rs`) carries the item's volume to `FileSource::open` (`crates/jobs/src/source.rs`), set by the import, hashes, borders, thumbnails and placeholders feeds; workspace `windows-sys` gains `Win32_System_Registry`. Tests (`cargo test -p pg-platform`, 2026-12-13, Windows): the control (a plain read changed a time set 2 days back) passed, then the opener kept last-access and change time, with and without a volume; a volume learnt as plain got the plain open; an ACL denying `FILE_WRITE_ATTRIBUTES` (icacls) fell back and was not remembered; a missing file is the open's own error; the error classes. The Linux branch is not compiled here (no `check-linux` run) | Linux build and the `EPERM` test when Linux is checked; the elevated FAT/exFAT VHD and USN checks (Open items) |
+| A2 | Every read site of an original through the opener | Built, committed `78c95979` | `crates/render/src/{maker.rs,player.rs}`, `crates/video/src/ffi.rs`, `crates/thumbs/src/placeholders.rs`, `crates/analysis/src/analyze.rs`, `crates/app/src/yandex.rs`, `crates/writeback/src/{lib.rs,file.rs}` (temp reads too), `crates/crop/src/lib.rs` (temp reads), `player_handle`. `cargo check --workspace --all-targets` clean; tests of platform, jobs, spill, writeback, crop, thumbs, render, analysis, video and pg-library (unit and all 14 integration suites, ExifTool present) pass | Viewer check: Qt playing through `player_handle` keeps last-access (needs a windowed run) |
+| A3 | ExifTool reads a copy of the original, never the original | Built, committed `78c95979` | Route chosen by measurement: ExifTool from stdin gave byte-identical output (rating: JPEG, PNG, TIFF, DNG, CR2; orientation: JPEG; `-tagsfromfile -`), but each stdin read is its own process (~230 ms a start, ExifTool 13.64) against ~25 ms to copy 8 MB; a same-named copy also gives identical output (same formats, and the tag copy). `crates/writeback/src/input.rs` (`Inputs`, `ToolInput`): a copy under the catalog's scratch root (`Owner::ToolInputs`, `crates/spill/src/owner.rs`), the original's file name, made through the opener (ratings) or from the bytes already read (orientation; crop's cut and copy); the folder goes with the copy, a crash's is swept when the root opens. `writeback` now depends on `spill` (`tools/crate-layers.txt`). Tests: `input` (name, scratch location, removal; a catalog in memory), pg-library `writeback` (ratings read back through copies) | — |
+| A4 | `tools/boundaries.py` rule against reads that bypass the opener | Built, committed `78c95979` | Rule 9 (`check_file_opens`, `FILE_OPENERS` with a reason per file; none reads an original): the tree passes all 14 checks; on planted text (`fs::read`, a `use` of `read_to_string`, `File::open`) it fails all three | — |
+| A5 | Folder listings keep the folder's last-access time; FAT joins the file systems that keep it (the user's answers to the open items, 2026-12-13) | Built, committed | `KeepTimes::open_as` with `Target::{File, Folder}` (`crates/platform/src/file.rs`), `open_folder_keep_times`; Windows `Lister::open` (`crates/platform/src/dir.rs`) opens through it (`FILE_LIST_DIRECTORY` plus attribute writes, the -1 freeze); Linux lists with `readdir` on a folder opened with `O_DIRECTORY` and `O_NOATIME` (`Listing`); the folder dialog's `folders_in` is the user's own listing and left alone. `opening_of` keeps FAT32 and FAT; exFAT stays plain. VHD check (elevated, `fs_keep_check.py`): FAT32 control updates and the opener keeps; exFAT's plain read updates nothing; NTFS keeps and the freeze writes no USN record (a real change writes `0x8000`). Tests: `a_listing_keeps_the_folders_last_access_time` (passes with its control on Windows and in the Linux container) | — |
+| A6 | Part A's verification gaps | Done | Linux tests: `a_read_through_the_opener_keeps_the_last_access_time_on_linux`, `a_file_the_user_does_not_own_is_read_plainly` (skipped as root); both pass in the pg-dev container, which runs as the user `pg`, with no skip. Qt: `the_players_reads_through_the_c_runtime_keep_the_last_access_time` (the handle wrapped by `_open_osfhandle` and read by `_read`, as `video_source.cpp` and `QFile` do) passes; and a windowed run (scratch home, synthetic library): `pg-driver run` over every pass, then the gallery playing the video, left the video's, the photo's and both folders' last-access times as set, where a plain read then changed the video's. USN and FAT/exFAT: A5 | — |
+| A7 | Lint of `78c95979` and the Linux job's other failures (found by `check-linux`) | Lint, docs and cycles fixed, committed; three failures open | `HashMap`/`HashSet` → `BTreeMap`/`BTreeSet` in `KeepTimes`; `Opening::Kept` expected dead off Windows; `crates/writeback/src/input.rs`'s temp folder through `pg_platform::dirs::temp_folder` (as the scan's frame spill) and `io_of` above the tests; the tests' wall clock through `testing::two_days_back`; `measure.rs`'s `SweepReads`; `order_read_bench`'s maps; `open_read_keep_times`'s doc no longer links the private `KeepTimes`; the plan's Markdown (blank lines before lists, no pipe character inside a table cell's code). From before this work: the module cycle `collate` ↔ `collate::windows` (the child now offers `sorts` and `name_sort_key`, and the parent builds the key, so the edge is one way); the `eprintln!` of `catalog_order_probe` and `name_order_probe` off Windows. Open: `cargo deny` (every crate's licence rejected, our own unlicensed; yanked `serde`, `serde_core`, `serde_derive`), both from before this work; `pg-dbfile`'s `progress::tests::a_cached_statement_is_not_compiled_again_for_its_bound_values` (a plain connection compiled the statement 0 times, not 3); `pg-library`'s `runner::tests::only_a_walk_of_the_whole_library_folder_replaces_its_conditions` (no `SkippedReparse` note for a folder symlink on Linux) | Run both tests at HEAD and on the working tree in the container, then fix |
 | S0a | Scatter survey of E: (metadata only, unelevated) | Done | 2026-12-13, importer paused at 57.6M: 300 consecutive present records every 100k records (982 samples; `D:\PhotoGallery\traces\2026-12-13\scatter_survey_100k.tsv`). Samples with under half their record-order neighbours within 1 MiB hold 5.9% of present files (5.8M of 97.6M) and 5.9% of pending ones (2.37M of 40.4M); under a quarter, 4.7% and 4.6%. Scattered: 53.1–53.2M, 55.2–57.6M (one run), 61.0–63.8M (patchy), 64.5M, 66.7M, 81.2–81.4M, 83.0M; partly at 40.4M, 47.0M, 50.4–51.3M. A sample every 1M (99 samples) missed 53.1M and most of 55.2–57.6M, so the finer one is the figure. `IO.md` | The user's choice between S0b and a defragger that moves the scattered files into record order |
-| S0b | Gate: R against S against H, cold, at 1, 8 and 16 readers | Ran in part, then stopped; the user judged its data enough (2026-12-13), no rerun. Sweep: 97,607,005 files positioned (2,670 with none) from 100.55 GB of MFT in 460 s (219 MB/s); `positions.bin` kept in `D:\PhotoGallery\traces\2026-12-13\step0b\`. Cells (repeat 1, scattered population, files/s; `results.tsv`): 1 reader R 67.5, S 78.0, H 84.0 (lookup 7.9 s, then 94/s); 8 readers R 100.2, S 105.7, H 86.0 (lookup 34.8 s, then 101/s); 16 readers R 111.7, S 118.1, H not run. R matches the import's 50–120/s in these stretches. Limits: one repeat, no control range; S and H understated, since each cell sorted a sparse record-order slice of 6,000–20,000 files rather than reading a dense run of the whole population in disk order (production's S) or a 200k–2M chunk (production's H); the spread wasn't measured. Traces deleted at the user's request; WPR's FileIO traces (6–14 GB a cell) filled C: through its temp file, and the 16-reader R and S traces failed (`0x80070002`). The run was stopped before H at 16 readers. Tools: | `crates/bench/examples/order_read_bench.rs` (orders `record`, `sweep:`, `lookup:<chunk>:`, `check:`; reads through `pipeline::run` with `Readers::Fixed` and `OsFiles`, each file as `pg_import::image_read` says; a new example rather than a mode of `jpeg_read_bench`, whose inputs differ), smoke-tested on 5 files (all orders read 5/5; `check` finds real clusters, -1 for a resident file); `pg_import::image_read` (the import's read choice, factored out; `bench` now depends on `import`); `crates/volume/examples/measure.rs` `positions` (the whole-MFT sweep, B1's prototype; not yet run: it needs elevation); `tools/purge.ps1 -Full` (working set, modified list, standby list; parsed and its C# compiled, not run). Scratch (`C:\Users\Torres\AppData\Local\Temp\claude\s\019886547748\scratchpad\`): `build_lists.py` (lists made: scattered 62.7–63.0M, 63.6–63.9M, 81.2–81.5M, ~298k pending images and 77 GB an arm; control 59.0–59.3M, ~98k and 16 GB an arm; arms by record % 3; in `D:\PhotoGallery\traces\2026-12-13\step0b\`), `drive_flush.py`, `step0b.ps1` (the runner: sweep, then 45 cells, each with a full purge, the drive flush, WPR DiskIO/FileIO and a fresh slice; Latin square; the `check` on 5,000 unread S files at the end). One change from the text above: an H cell looks up and reads its own files as one chunk (6,000 files at 1 reader, 20,000 at 8 and 16), not 200k or 2M records | The user's decision: B, B′ or neither |
-| D2 | The user's decision: S (Part B), H (Part B′), or neither | Open | Decision rule in Step 0b | After S0b |
-| B1 | `Mft::positions` sweep | Not started | Part B1 | If D2 = S |
-| B2 | Helper `pg-volume.exe` with the `Positions` request | Not started | Part B2 | If D2 = S |
-| B3 | Migration v5: `files.lcn`, `volume_order`, `place` indexes, stale trigger, writer | Not started | Part B3 | If D2 = S |
-| B4 | Every pass ordered by `place`; thumbnail cache walk keys widened | Not started | Part B4 | If D2 = S, after B3 |
-| B5 | When the sweep runs | Not started | Part B5 | If D2 = S |
-| H1 | Lookup per chunk in the passes' feeds | Not started | Part B′ | If D2 = H; detail the design first |
-| X1 | Amendments to `NTFS_MFT_SCAN_PLAN.md` (five recorded decisions) | Open | Part B, Amendments | If D2 = S; each needs the user's approval |
-| X2 | Docs: `IO.md`, `PLAN.md:102-105`, other plans' cross-references | Not started | Part B, Docs | With each row |
+| S0b | Gate: R against S against H, cold, at 1, 8 and 16 readers | Ran in part, then stopped; the user judged its data enough (2026-12-13), no rerun. Sweep: 97,607,005 files positioned (2,670 with none) from 100.55 GB of MFT in 460 s (219 MB/s); `positions.bin` kept in `D:\PhotoGallery\traces\2026-12-13\step0b\`. Cells (repeat 1, scattered population, files/s; `results.tsv`): 1 reader R 67.5, S 78.0, H 84.0 (lookup 7.9 s, then 94/s); 8 readers R 100.2, S 105.7, H 86.0 (lookup 34.8 s, then 101/s); 16 readers R 111.7, S 118.1, H not run. R matches the import's 50–120/s in these stretches. Limits: one repeat, no control range; S and H understated, since each cell sorted a sparse record-order slice of 6,000–20,000 files rather than reading a dense run of the whole population in disk order (production's S) or a 200k–2M chunk (production's H); the spread wasn't measured. Traces deleted at the user's request; WPR's FileIO traces (6–14 GB a cell) filled C: through its temp file, and the 16-reader R and S traces failed (`0x80070002`). The run was stopped before H at 16 readers. Split test after it (why S read slowly; `split.tsv`; 3,000 unread pending images a run, serial, first 16 KiB, cold: full purge and drive flush; one run each): dense sets (a contiguous run in disk order of every pending image near the population's median, 1.4–1.7 GB, neighbour gap 0.27 MB) by path 87.0 and 113.0 files/s, by file ID 180.6 and 163.6; sparse sets (record-order slices sorted, as an S cell) at ~15 TB and 292 MB gaps by path 35.1, by ID 60.2, and sparse-2 (10.5 TB, 90 MB) by ID 107.8, sparse-4 (5 TB, 1.4 MB) by path 112.0. So the path's folder lookup costs ~1.7× (dense and sparse alike), the spread ~2.9× (both opens), and even dense, by ID and cold, reads at ~170/s against the 625/s of warm MFT records: cold metadata (the MFT record, the folder's index) sets the pace, not the data's seek. Tools: | `crates/bench/examples/order_read_bench.rs` (orders `record`, `sweep:`, `lookup:<chunk>:`, `check:`; reads through `pipeline::run` with `Readers::Fixed` and `OsFiles`, each file as `pg_import::image_read` says; a new example rather than a mode of `jpeg_read_bench`, whose inputs differ), smoke-tested on 5 files (all orders read 5/5; `check` finds real clusters, -1 for a resident file); `pg_import::image_read` (the import's read choice, factored out; `bench` now depends on `import`); `crates/volume/examples/measure.rs` `positions` (the whole-MFT sweep, B1's prototype; not yet run: it needs elevation); `tools/purge.ps1 -Full` (working set, modified list, standby list; parsed and its C# compiled, not run). Scratch (`C:\Users\Torres\AppData\Local\Temp\claude\s\019886547748\scratchpad\`): `build_lists.py` (lists made: scattered 62.7–63.0M, 63.6–63.9M, 81.2–81.5M, ~298k pending images and 77 GB an arm; control 59.0–59.3M, ~98k and 16 GB an arm; arms by record % 3; in `D:\PhotoGallery\traces\2026-12-13\step0b\`), `drive_flush.py`, `step0b.ps1` (the runner: sweep, then 45 cells, each with a full purge, the drive flush, WPR DiskIO/FileIO and a fresh slice; Latin square; the `check` on 5,000 unread S files at the end). One change from the text above: an H cell looks up and reads its own files as one chunk (6,000 files at 1 reader, 20,000 at 8 and 16), not 200k or 2M records | The user's decision: B, B′ or neither |
+| D2 | The user's decision: S (Part B), H (Part B′), or neither | Done: neither | The user, 2026-12-13, after S0b and its split test: no disk order (neither S nor H), and no open by file ID either (by ID gained ~1.7× in disk order but ~5% in record order, the import's: 100–103 against 92–99 files/s, the Context table) | — |
+| B1 | `Mft::positions` sweep | Dropped (D2) | The prototype stays as `measure positions` (`crates/volume/examples/measure.rs`) | — |
+| B2 | Helper `pg-volume.exe` with the `Positions` request | Dropped (D2) | — | — |
+| B3 | Migration v5: `files.lcn`, `volume_order`, `place` indexes, stale trigger, writer | Dropped (D2) | — | — |
+| B4 | Every pass ordered by `place`; thumbnail cache walk keys widened | Dropped (D2) | — | — |
+| B5 | When the sweep runs | Dropped (D2) | — | — |
+| H1 | Lookup per chunk in the passes' feeds | Dropped (D2) | — | — |
+| X1 | Amendments to `NTFS_MFT_SCAN_PLAN.md` (five recorded decisions) | Dropped (D2) | — | — |
+| X2 | Docs: `IO.md` | Written, committed | Entries for S0a, S0b, its split test and A5's file-system check (`docs/reference/IO.md`) | — |
 
 ## Context
 
 The import on E: fell from 1,000+ files/s to ~100 files/s. Every pass reads in MFT record order (`file_ref & 0xFFFFFFFFFFFF`).
+
 - **Scattered ranges** (53.1M, 55.2M–57.85M): neighbouring records lie far apart on disk (0 of 4,999 neighbours within 1 MiB),
   and the import ran at 50–120/s.
 - **Ordered ranges** (24M–50M, 54.5M, 57.9M–60M): it ran at 800–1,300/s.
@@ -45,6 +49,7 @@ Measured 2026-12-13, importer paused; 5,000 files per run, serial, one unbuffere
 | disk-position order | file ID | off | 625–642 |
 
 **What this does not show** (two rounds of adversarial review):
+
 - **Warm MFT records.** A by-ID lookup pass (7,230 files/s) had just opened every file, so the 625/s measures "look up per
   chunk, then read in disk order" (the lookup design). A sweep reads the raw volume and caches no records. With E:'s ~100 GB
   MFT, each open in disk order may cost a random MFT read, and that could cancel the gain.
@@ -56,6 +61,7 @@ Measured 2026-12-13, importer paused; 5,000 files per run, serial, one unbuffere
   that is scattered is unknown.
 
 **User decisions (2026-12-13):**
+
 1. No last-access update on every read of an original.
 2. Positions from an MFT sweep, not per-file lookups.
 
@@ -75,6 +81,7 @@ measures this, and the user decides between the sweep (B) and the lookup design 
 
 **A1. Opener** `pg_platform::file::open_read_keep_times(path: &NativePath, hint, volume: Option<u64>)` plus a `&Path` form,
 in `crates/platform/src/file.rs`. The name `open_original` is taken (`crates/writeback/src/inplace.rs:69`).
+
 - **Policy.** Read once at start which file systems honour "-1, don't update":
   - **NTFS and ReFS:** yes. FAT and exFAT: only after the VHD test. Everything else (SMB, third-party drivers such as
     WinFsp/Dokan): no. A driver that takes -1 literally would store a bogus time.
@@ -104,6 +111,7 @@ in `crates/platform/src/file.rs`. The name `open_original` is taken (`crates/wri
   - `read_bench` baselines change; noted in `IO.md`.
 
 **A2. Every read site goes through it** (checked complete twice):
+
 - **Through the shared openers:**
   - `crates/jobs/src/source.rs:93-94`;
   - `crates/platform/src/file.rs:391/404` (Qt plays through this handle).
@@ -118,6 +126,7 @@ in `crates/platform/src/file.rs`. The name `open_original` is taken (`crates/wri
 
 **A3. ExifTool.** It reads by path in its own process, and its stdin is taken in `-stay_open` mode
 (`crates/exiftool/src/lib.rs:149`).
+
 - **Considered first:** a one-shot ExifTool whose stdin is the opener's handle (`-o out -`). ExifTool 13.64 takes `-` as
   the source of `-o` and of `-tagsfromfile`, and its output was byte-identical to the path's. Not taken: each read is an
   ExifTool process of its own, ~230 ms to start, and a rating makes two (`rating_fields`, then the write).
@@ -132,6 +141,7 @@ in `crates/platform/src/file.rs`. The name `open_original` is taken (`crates/wri
   TIFF, DNG, CR2; the tag copy).
 
 **A4. Guard.** A workspace-wide `tools/boundaries.py` rule (rule 9), in the style of `STDIO_OWNERS`.
+
 - **Patterns:** `File::open`, `File::options`, `OpenOptions`, `fs::read`, `fs::read_to_string` and `fs::copy`, including
   their `use` imports.
 - **Allowlist (`FILE_OPENERS`, a reason per file):** catalog/dbfile, logs, spill, preferences (`crates/app/src/store.rs`),
@@ -140,12 +150,13 @@ in `crates/platform/src/file.rs`. The name `open_original` is taken (`crates/wri
   script. Tests are not production code, so the rule doesn't read them.
 
 **Out of scope, stated:** writes to an original (`open_for_copy`) update last-access, since a write is an access. Folder
-listings by the scanner also update the folders' last-access; that is an open item.
+listings by the scanner updated the folders' last-access too; they keep it since A5.
 
 ## Step 0a — scatter survey (before the gate)
 
 The question: how much of E: is scattered, both in what is still to import and in what the later passes re-read (hashes,
 thumbnails, placeholders and borders read every present file)?
+
 - **Method:** every 1M records across the volume, take 300 consecutive present records. Collect their extent lists
   (`FSCTL_GET_RETRIEVAL_POINTERS`, unelevated, metadata only) and their files-per-folder.
 - **Source:** the catalog's list, opened read-only.
@@ -156,18 +167,21 @@ thumbnails, placeholders and borders read every present file)?
 
 **Bench.** A pipeline mode in `crates/bench/examples/jpeg_read_bench` (rather than a new driver command;
 `FIRST_IMPORT_FOLLOWUPS_PLAN.md` L3's `bench listing` stays separate):
+
 - It runs `pipeline::run` with `Readers::Fixed(n)` and `OsFiles`, using the A1 opener.
 - The import's read choice is factored into a public function the bench calls: header read for JPEG/PNG, whole file
   otherwise. Videos are excluded.
 - The lists are built offline by one read-only catalog query: path, ref, size and kind.
 
 **Population.**
+
 - One scattered range from 0a (about 300k records), plus a control range in record order.
 - Each arm gets the records whose number mod 3 equals its index. So every arm has the same scatter and size mix, and none
   touches another's files.
 - MB/s is reported with files/s.
 
 **Arms** (by path, as the app opens):
+
 - **R:** record order.
 - **S:** disk order from a cold sweep.
   - The positions come from a Rust `positions` mode of `crates/volume/examples/measure.rs`, run elevated over the whole MFT
@@ -182,6 +196,7 @@ thumbnails, placeholders and borders read every present file)?
   The lookup's time counts.
 
 **Coldness:**
+
 - Before each cell, a full purge: the system cache working set, then the modified list, then the standby list, as the scan
   probe does (`scan-optimizations-validation.md:95-97`; `tools/purge.ps1` does standby only).
 - Then 4,000 random 128 KiB raw reads to flush the drive's cache (`IMPORT_READS_PLAN.md:34-35`).
@@ -189,12 +204,14 @@ thumbnails, placeholders and borders read every present file)?
   near production's (~1.26).
 
 **Design:**
+
 - Readers 1, 8 and 16; arms rotated as a Latin square.
 - At least 3 repeats.
 - A cell lasts at least 60 s, or 20k files at 8 and 16 readers.
 - A difference counts only when the medians lie outside both ranges (`IMPORT_READS_PLAN.md:36-37`).
 
 **Load control:**
+
 - The app closed; Defender and SysMain state logged (`readers_sweep.ps1:41-52`). Docker needs no stop: none of it is on
   E: (checked 2026-12-13: its WSL disk is `D:\Docker\wsl`, its containers bind folders on C:; the `E:\Plex\Docker`
   folders are an old setup's, last written January 2026).
@@ -202,6 +219,7 @@ thumbnails, placeholders and borders read every present file)?
 
 **Decision rule (fixed in advance).** The metric is the projected hours to read the scattered population at 8–16 readers,
 counting each design's one-off costs.
+
 - **S** only if it beats H by at least 20% under the medians rule. S also only helps where elevation is silent.
 - Otherwise **H**.
 - **Neither** if the best arm is under 1.3× R.
@@ -209,6 +227,7 @@ counting each design's one-off costs.
 The R−S (or R−H) saving per file at 8–16 readers, taken from the control range, is B5's figure.
 
 **Cost and risk:**
+
 - About 2–2.5 h. Reads only: raw reads use `GENERIC_READ` with sharing, with no lock or dismount (other programs may
   have files open on E:).
 - Elevated tools run with `python -I`, or the Rust example.
@@ -218,6 +237,7 @@ The R−S (or R−H) saving per file at 8–16 readers, taken from the control r
 
 **B1. Sweep** (`crates/volume/src/mft.rs`, no unsafe): `Mft::positions(dev, from_record, sink)`, promoted from Step 0's
 mode.
+
 - **Reading:** 4 MiB pieces in extent order, offsets rounded to 4 KiB. Records that straddle extents are handled on volumes
   with clusters under 4 KiB.
 - **What each in-use, non-directory record emits:**
@@ -232,6 +252,7 @@ mode.
 - **Bounded:** it streams, with no structure that grows with the volume.
 
 **B2. Helper** `pg-volume.exe`, request `Positions { volume_guid_path, serial, from_record }`:
+
 - **Refusals:** a serial that differs from `Boot::serial`.
 - **Stop and resume:** the helper stops between pieces. An end frame per run carries the records swept and the last record.
 - **Pipe and launch,** as `NTFS_MFT_SCAN_PLAN.md` §3:
@@ -254,6 +275,7 @@ mode.
 **B3. Catalog — migration v5**, a `Step::Rust`. It needs conditional DDL. The `Step` enum's
 `cfg_attr(..., expect(dead_code))` (`crates/catalog/src/schema.rs:38`) goes, and the step does nothing inside a rebuild's
 `copy:convert` (`rebuild.rs:1505-1511`).
+
 - **New column and table:**
   - `files.lcn INTEGER`: NULL means not swept since it last moved; -1 means swept, none.
   - A table `volume_order(volume PK, generation, swept_at, sweep_seq, rate_mb_s, resume_record)`.
@@ -286,6 +308,7 @@ mode.
 - **Rebuild:** `carry_columns` carries `lcn` and `volume_order`.
 
 **B4. Order every pass by `place`:**
+
 - **Catalog:** `cursors.rs` `index_select`/`index_seek` (640–654), its module doc, and `key_probe_text` (~796). `work.rs`
   lists (176–330, 815–827, 979) and the test at 1062. `sql.rs:152`.
 - **Thumbs:** `thumb_walk_page`/`WalkCandidate.place` (`work.rs:176-224`). `crates/thumbs/src/pending.rs`: the start key,
@@ -301,6 +324,7 @@ mode.
 - **Left in change-number order:** the placeholders' marked volumes (`cursors.rs:669-705`).
 
 **B5. When the sweep runs** (a lane step before the reading passes):
+
 - **Where:** a local NTFS volume, not spanned, Storage Spaces or a VHD, on a `Kind::Rotational` drive.
 - **When:** the volume was never swept, or the files changed since `sweep_seq` (a range count on the `files_seq` index)
   exceed sweep time ÷ Step 0's saving per file.
@@ -311,6 +335,7 @@ mode.
 - **Progress:** a new progress phase (`PassPhase::VolumeRead` doesn't exist yet) and a notice.
 
 **Amendments to `NTFS_MFT_SCAN_PLAN.md`** (X1; each reverses a recorded decision, so each needs the user's approval):
+
 - **Requests:** §3 "requests are closed" gains `Positions` as a third request.
 - **DLL loading:** the import-table rule allows std's run-time `dbghelp` load, given `SetDefaultDllDirectories`.
   `libloading` optional is moot under feature unification.
@@ -329,17 +354,16 @@ mode.
 
 ## Open items
 
-- **Decision (2) after Step 0:** S, H or neither (D2).
-- **Folders:** should the scanner's folder listings (`crates/platform/src/dir.rs:629-638`) also leave folders' last-access
-  alone?
-- **File systems that don't honour -1:** network and third-party ones get the plain open and may update last-access.
-  Alternatively test them, and include those that pass.
+- **Decision (2) after Step 0:** neither (D2).
+- **Folders:** yes, the scanner's listings leave folders' last-access alone (A5).
+- **File systems that don't honour -1:** FAT tested and included, exFAT tested and left plain (A5); network and
+  third-party ones keep the plain open and may update last-access.
 - **Staleness (B only):** re-sweep when Windows' HDD optimization ran after `swept_at` (Defrag event log)?
 - **Machines that prompt for elevation (B only):** an in-app "read disk positions" action?
 - **Tests this machine can't run as is:**
   - Controlled Folder Access needs Defender real-time protection, which is off here (`IO.md:21`).
   - Placeholders need a sync provider.
-  - FAT/exFAT and USN checks need elevation.
+  - FAT/exFAT and USN checks need elevation (run, A5).
 - **USB:** a running helper holds the volume and can block a safe eject until design row 9.2b's guard exists.
   `Kind::Unknown` (USB bridges) never sweeps.
 

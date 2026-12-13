@@ -7,10 +7,14 @@
 /// (an unpaired surrogate) is shown with U+FFFD in its place, so its key is that of the replaced text.
 pub type NameKey = Box<dyn Fn(&[u8]) -> Vec<u8>>;
 
-/// The user's name order, or `None` where Windows' collation is not there.
+/// The user's name order, or `None` where Windows' collation is not there (the user's locale doesn't sort).
 #[cfg(windows)]
 pub fn name_key() -> Option<NameKey> {
-    windows::name_key()
+    if !windows::sorts() {
+        return None;
+    }
+    let key: NameKey = Box::new(windows::name_sort_key);
+    Some(key)
 }
 
 /// The user's name order, or `None` where Windows' collation is not there.
@@ -22,7 +26,6 @@ pub fn name_key() -> Option<NameKey> {
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "LCMapStringEx is a Windows API with no safe wrapper in the windows-sys bindings")]
 mod windows {
-    use super::NameKey;
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Globalization::{LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS};
@@ -30,16 +33,16 @@ mod windows {
     /// The flags of a key: case ignored, and digit runs compared by value.
     const FLAGS: u32 = LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS;
 
-    /// The user's default locale (the null name `LCMapStringEx` takes for it), when it sorts. A probe of one letter tells
-    /// whether the call works here at all.
-    pub(super) fn name_key() -> Option<NameKey> {
-        if sort_key(&[u16::from(b'a')]).is_empty() {
-            return None;
-        }
-        Some(Box::new(|name: &[u8]| {
-            let text: Vec<u16> = String::from_utf8_lossy(name).encode_utf16().collect();
-            sort_key(&text)
-        }))
+    /// Whether the user's default locale (the null name `LCMapStringEx` takes for it) sorts here: a probe of one letter
+    /// tells whether the call works at all.
+    pub(super) fn sorts() -> bool {
+        !sort_key(&[u16::from(b'a')]).is_empty()
+    }
+
+    /// The sort key of a name's bytes (WTF-8, shown with U+FFFD for a part that is not UTF-8) in the user's locale.
+    pub(super) fn name_sort_key(name: &[u8]) -> Vec<u8> {
+        let text: Vec<u16> = String::from_utf8_lossy(name).encode_utf16().collect();
+        sort_key(&text)
     }
 
     /// The sort key of UTF-16 text: `LCMapStringEx` sizes it (in bytes), then fills it. An empty name is an empty key, and
@@ -70,12 +73,12 @@ mod windows {
 
     #[cfg(test)]
     mod tests {
-        use super::name_key;
+        use super::{name_sort_key, sorts};
 
         #[test]
         fn the_user_locale_sorts_punctuation_first_digits_by_value_and_ignores_case() {
-            let key = name_key().expect("Windows has a collation for the user's locale");
-            let k = |s: &str| key(s.as_bytes());
+            assert!(sorts(), "Windows has a collation for the user's locale");
+            let k = |s: &str| name_sort_key(s.as_bytes());
             assert!(k("_archive") < k("apple"), "underscore before letters");
             assert!(k("img9") < k("img10"), "digit runs by value");
             assert!(k("img2") < k("img10"));

@@ -68,9 +68,12 @@ impl Inputs {
             Some(root) => root
                 .claim(Owner::ToolInputs, size, Priority::Interactive)
                 .map_err(|e| Error::io("claiming a scratch folder", io_of(e)))?,
+            // As the scan's frame spill does for a catalog in memory (`pg_scan`'s `frames`).
             None => {
                 let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let folder = std::env::temp_dir().join(format!("pg-tool-input-{}-{n}", std::process::id()));
+                let folder = pg_platform::dirs::temp_folder().join(format!("pg-tool-input-{}-{n}", std::process::id()));
+                // A folder an earlier process left under this name is removed first.
+                let _ = std::fs::remove_dir_all(&folder);
                 SpillDir::create(&folder).map_err(|e| Error::io(format!("making {}", shown(&folder)), io_of(e)))?
             }
         };
@@ -95,6 +98,15 @@ impl ToolInput {
     /// The error of a write of the copy.
     fn writing(&self, error: io::Error) -> Error {
         Error::io(format!("writing {}", shown(&self.path)), error)
+    }
+}
+
+/// A spill's failure as the I/O error it is (its own, or one that carries it).
+fn io_of(error: pg_spill::Error) -> io::Error {
+    match error {
+        pg_spill::Error::Io(e) | pg_spill::Error::DiskFull(e) => e,
+        pg_spill::Error::OutOfSpace { .. } => io::Error::new(io::ErrorKind::StorageFull, error),
+        other => io::Error::other(other),
     }
 }
 
@@ -130,18 +142,9 @@ mod tests {
     fn a_catalog_in_memory_copies_to_the_temporary_folder() {
         let inputs = Inputs::for_catalog(None).unwrap();
         let input = inputs.with_bytes(Path::new("a.jpg"), b"jpeg").unwrap();
-        assert!(input.path().starts_with(std::env::temp_dir()));
+        assert!(input.path().starts_with(pg_platform::dirs::temp_folder()));
         let folder = input.path().parent().unwrap().to_path_buf();
         drop(input);
         assert!(!folder.exists());
-    }
-}
-
-/// A spill's failure as the I/O error it is (its own, or one that carries it).
-fn io_of(error: pg_spill::Error) -> io::Error {
-    match error {
-        pg_spill::Error::Io(e) | pg_spill::Error::DiskFull(e) => e,
-        pg_spill::Error::OutOfSpace { .. } => io::Error::new(io::ErrorKind::StorageFull, error),
-        other => io::Error::other(other),
     }
 }

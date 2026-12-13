@@ -2,7 +2,7 @@
 
 #![expect(unsafe_code, reason = "FFI: the Windows file handle, time and registry calls, and libc's calls on Unix")]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,12 +68,12 @@ pub enum ReadHint {
 /// open a file the same way.
 ///
 /// `volume` is the serial of the volume the caller knows the file is on (the catalog's `folder_volume`), or `None`.
-/// With it, what the volume's file system allows is learnt once ([`KeepTimes`]) and later opens there take one call;
-/// without it, each open finds out from its own handle.
+/// With it, what the volume's file system allows is learnt once (the process's `KeepTimes`) and later opens there take
+/// one call; without it, each open finds out from its own handle.
 ///
 /// On Windows the file is opened for reading and for writing its attributes, and its last-access time is then frozen
 /// for the handle (`SetFileTime` with -1, which per MS-FSA 2.1.5.15.2 records no change, leaves the change time alone
-/// and breaks no oplock), where the file system is NTFS or ReFS and NTFS's own updates aren't off system-wide; elsewhere
+/// and breaks no oplock), where the file system is NTFS (its own updates not off system-wide), ReFS or FAT; elsewhere
 /// it gets the plain open. An open refused for any reason but the file's absence, its name or another program's
 /// sharing is made again plainly, so a file that can be read is read; the plain open's error is the error when both
 /// fail. On Linux the open asks for `O_NOATIME`, and opens plainly when that is refused. Elsewhere the plain open.
@@ -109,13 +109,36 @@ pub fn read_keep_times(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The folder at `path` (NUL-terminated, a drive root with its trailing separator) opened for listing, its last-access
+/// time kept as [`open_read_keep_times`] keeps a file's: a scan's listing of a user's folders leaves their times as the
+/// user's own listings set them. On Windows the handle may list (`FILE_LIST_DIRECTORY`); on Linux it is a descriptor
+/// opened with `O_DIRECTORY` (and `O_NOATIME` where allowed).
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn open_folder_keep_times(path: &NativePath) -> io::Result<File> {
+    KEEP.open_as(path, Target::Folder, None)
+}
+
 /// The process's [`KeepTimes`]: what each volume allows, learnt once for every reader.
 static KEEP: LazyLock<KeepTimes> = LazyLock::new(KeepTimes::new);
+
+/// What an open is for: a file's bytes, read as the hint says, or a folder's listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// A file, read as its hint says.
+    File(Option<ReadHint>),
+    /// A folder, to be listed.
+    #[cfg(any(windows, target_os = "linux"))]
+    Folder,
+}
 
 /// How a volume's files are opened for reading, once it is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Opening {
     /// With their last-access time kept.
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only Windows learns a volume's file system; Linux learns only its refusals")
+    )]
     Kept,
     /// Plainly: the file system can't be asked to keep it (or refuses the open that asks).
     Plain,
@@ -125,8 +148,8 @@ enum Opening {
 /// its callers pass), and the refusals already said. Both grow with the volumes and the kinds of refusal met, never with
 /// the files. A test makes one of its own, so what one test teaches it doesn't reach another.
 pub(crate) struct KeepTimes {
-    volumes: RwLock<HashMap<u64, Opening>>,
-    said: Mutex<HashSet<(Option<u64>, i32, &'static str)>>,
+    volumes: RwLock<BTreeMap<u64, Opening>>,
+    said: Mutex<BTreeSet<(Option<u64>, i32, &'static str)>>,
     /// Whether NTFS's last-access updates are off system-wide (`NtfsDisableLastAccessUpdate`'s low bit), read once: an
     /// NTFS volume then needs nothing kept.
     #[cfg(windows)]
@@ -137,8 +160,8 @@ impl KeepTimes {
     /// Knowing nothing of any volume yet.
     pub(crate) fn new() -> KeepTimes {
         KeepTimes {
-            volumes: RwLock::new(HashMap::new()),
-            said: Mutex::new(HashSet::new()),
+            volumes: RwLock::new(BTreeMap::new()),
+            said: Mutex::new(BTreeSet::new()),
             #[cfg(windows)]
             ntfs_off: ntfs_updates_off(),
         }
@@ -168,22 +191,30 @@ impl KeepTimes {
     }
 
     /// The file at `path` opened as [`open_read_keep_times`] says.
-    #[cfg(windows)]
     pub(crate) fn open(&self, path: &NativePath, hint: Option<ReadHint>, volume: Option<u64>) -> io::Result<File> {
+        self.open_as(path, Target::File(hint), volume)
+    }
+
+    /// The file or folder at `path` opened for `target` as [`open_read_keep_times`] says.
+    #[cfg(windows)]
+    pub(crate) fn open_as(&self, path: &NativePath, target: Target, volume: Option<u64>) -> io::Result<File> {
         use windows_sys::Win32::Foundation::GENERIC_READ;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_RANDOM_ACCESS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_WRITE_ATTRIBUTES,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_RANDOM_ACCESS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_LIST_DIRECTORY,
+            FILE_WRITE_ATTRIBUTES,
         };
-        let flags = match hint {
-            None => 0,
-            Some(ReadHint::Random) => FILE_FLAG_RANDOM_ACCESS,
-            Some(ReadHint::Sequential) => FILE_FLAG_SEQUENTIAL_SCAN,
+        let (read, flags) = match target {
+            Target::File(None) => (GENERIC_READ, 0),
+            Target::File(Some(ReadHint::Random)) => (GENERIC_READ, FILE_FLAG_RANDOM_ACCESS),
+            Target::File(Some(ReadHint::Sequential)) => (GENERIC_READ, FILE_FLAG_SEQUENTIAL_SCAN),
+            // A folder opens only with the backup-semantics flag.
+            Target::Folder => (FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS),
         };
         let known = self.known(volume);
         if known == Some(Opening::Plain) {
-            return create(path, GENERIC_READ, flags);
+            return create(path, read, flags);
         }
-        match create(path, GENERIC_READ | FILE_WRITE_ATTRIBUTES, flags) {
+        match create(path, read | FILE_WRITE_ATTRIBUTES, flags) {
             Ok(file) => {
                 let opening = known.unwrap_or_else(|| {
                     let opening = self.opening_of(&file);
@@ -202,7 +233,7 @@ impl KeepTimes {
                 if ends_the_read(code) {
                     return Err(error);
                 }
-                let file = create(path, GENERIC_READ, flags)?;
+                let file = create(path, read, flags)?;
                 if is_volume_wide(code) {
                     self.learn(volume, Opening::Plain);
                 }
@@ -212,9 +243,11 @@ impl KeepTimes {
         }
     }
 
-    /// How the volume `file` is on is opened, from its file system's name: NTFS (unless its updates are off) and ReFS
-    /// keep the time; any other, or one whose name can't be read, is opened plainly (a file system that took the -1 as a
-    /// time would store it).
+    /// How the volume `file` is on is opened, from its file system's name: NTFS (unless its updates are off), ReFS and
+    /// FAT keep the time; any other, or one whose name can't be read, is opened plainly (a file system that took the -1
+    /// as a time would store it). FAT32 was checked on a VHD (2026-12-13): a plain read updates its last-access date, the
+    /// opener's read keeps it, and no time is stored wrong; FAT12/16 ("FAT") is the same driver. exFAT took the -1 without
+    /// harm, but a plain read there updated nothing either, so it gains nothing and is opened plainly.
     #[cfg(windows)]
     fn opening_of(&self, file: &File) -> Opening {
         use std::os::windows::io::AsRawHandle;
@@ -242,7 +275,7 @@ impl KeepTimes {
         let fs = name.get(..end).map(String::from_utf16_lossy).unwrap_or_default();
         match fs.as_str() {
             "NTFS" if !self.ntfs_off => Opening::Kept,
-            "ReFS" => Opening::Kept,
+            "ReFS" | "FAT32" | "FAT" => Opening::Kept,
             _ => Opening::Plain,
         }
     }
@@ -250,18 +283,24 @@ impl KeepTimes {
     /// The file at `path` opened as [`open_read_keep_times`] says: with `O_NOATIME`, or plainly where that is refused.
     /// The refusal (`EPERM`) is the file's owner's rule for a file the user doesn't own; for one the user owns it is the
     /// file system's (a network one), and the volume is then opened plainly from now on.
+    /// A folder is opened the same way, with `O_DIRECTORY`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn open(&self, path: &NativePath, hint: Option<ReadHint>, volume: Option<u64>) -> io::Result<File> {
+    pub(crate) fn open_as(&self, path: &NativePath, target: Target, volume: Option<u64>) -> io::Result<File> {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let name = std::ffi::OsStr::from_bytes(path.units());
+        let (kind, hint) = match target {
+            Target::File(hint) => (0, hint),
+            Target::Folder => (libc::O_DIRECTORY, None),
+        };
+        let plain = || std::fs::OpenOptions::new().read(true).custom_flags(kind).open(name);
         let file = if self.known(volume) == Some(Opening::Plain) {
-            File::open(name)?
+            plain()?
         } else {
-            match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOATIME).open(name) {
+            match std::fs::OpenOptions::new().read(true).custom_flags(kind | libc::O_NOATIME).open(name) {
                 Ok(file) => file,
                 Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
-                    let file = File::open(name)?;
+                    let file = plain()?;
                     // SAFETY: geteuid takes nothing and can't fail.
                     let me = unsafe { libc::geteuid() };
                     if file.metadata().is_ok_and(|meta| meta.uid() == me) {
@@ -290,9 +329,9 @@ impl KeepTimes {
 
     /// Elsewhere, the plain open by the path's bytes (no hint is given to the system).
     #[cfg(all(unix, not(target_os = "linux")))]
-    pub(crate) fn open(&self, path: &NativePath, hint: Option<ReadHint>, volume: Option<u64>) -> io::Result<File> {
+    pub(crate) fn open_as(&self, path: &NativePath, target: Target, volume: Option<u64>) -> io::Result<File> {
         use std::os::unix::ffi::OsStrExt;
-        let _ = (hint, volume);
+        let _ = (target, volume);
         File::open(std::ffi::OsStr::from_bytes(path.units()))
     }
 }
@@ -1050,7 +1089,7 @@ mod tests {
     fn set_access_back(path: &Path) {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
-        let back = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        let back = crate::testing::two_days_back();
         let file = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(path).unwrap();
         file.set_times(std::fs::FileTimes::new().set_accessed(back)).unwrap();
     }
@@ -1125,6 +1164,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // On Linux a read through the opener (O_NOATIME) leaves the file's last-access time as it was, once a plain read is
+    // seen to change it (the control: relatime updates a time over a day old).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_through_the_opener_keeps_the_last_access_time_on_linux() {
+        let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "keep-times").unwrap()).unwrap();
+        let path = dir.join("a.jpg");
+        std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+        let set_back = || {
+            let back = crate::testing::two_days_back();
+            File::open(&path).unwrap().set_times(std::fs::FileTimes::new().set_accessed(back)).unwrap();
+        };
+        let accessed = || std::fs::metadata(&path).unwrap().accessed().unwrap();
+        set_back();
+        let before = accessed();
+        std::fs::read(&path).unwrap();
+        if accessed() == before {
+            eprintln!("skipped: a plain read doesn't update last-access times on {} here", dir.display());
+            return;
+        }
+        set_back();
+        let before = accessed();
+        let keep = KeepTimes::new();
+        let mut native = NativePath::default();
+        crate::native::set_os_str(&mut native, path.as_os_str());
+        let mut bytes = Vec::new();
+        keep.open(&native, Some(ReadHint::Sequential), Some(6)).unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), 64 << 10);
+        assert_eq!(accessed(), before, "the last-access time is as it was");
+        assert_eq!(keep.known(Some(6)), None, "nothing is learnt from an open that kept it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // On Linux a file the user doesn't own refuses O_NOATIME (EPERM): it is read plainly, and that refusal, the file's
+    // owner's rule rather than its file system's, is not remembered for its volume. Skipped as root, who may ask for
+    // O_NOATIME on any file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_the_user_does_not_own_is_read_plainly() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // SAFETY: geteuid takes nothing and can't fail.
+        let me = unsafe { libc::geteuid() };
+        // A file every system has, owned by root and readable by all.
+        let path = Path::new("/etc/passwd");
+        if me == 0 || std::fs::metadata(path).unwrap().uid() == me {
+            eprintln!("skipped: the user (uid {me}) may open {} with O_NOATIME", path.display());
+            return;
+        }
+        let refused = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOATIME).open(path);
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EPERM), "the refusal is in force");
+        let keep = KeepTimes::new();
+        let mut native = NativePath::default();
+        crate::native::set_os_str(&mut native, path.as_os_str());
+        let mut bytes = Vec::new();
+        keep.open(&native, None, Some(5)).unwrap().read_to_end(&mut bytes).unwrap();
+        assert!(!bytes.is_empty(), "the file is read");
+        assert_eq!(keep.known(Some(5)), None, "a file's owner's refusal is not the volume's");
+    }
+
     // A missing file is the open's own error, with no retry.
     #[test]
     fn a_missing_file_is_the_opens_error() {
@@ -1134,6 +1232,53 @@ mod tests {
         let keep = KeepTimes::new();
         assert_eq!(keep.open(&native, None, Some(4)).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(keep.known(Some(4)), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The video player's reads keep the file's last-access time: the player's device (`desktop-media`'s
+    // `video_source.cpp`) wraps the handle in a C runtime descriptor (`_open_osfhandle`) and Qt's `QFile` reads that
+    // descriptor (`_read`), so the read here goes the same way. The control: a plain read changes the time.
+    #[cfg(windows)]
+    #[test]
+    fn the_players_reads_through_the_c_runtime_keep_the_last_access_time() {
+        unsafe extern "C" {
+            fn _open_osfhandle(handle: isize, flags: i32) -> i32;
+            fn _read(fd: i32, buf: *mut u8, count: u32) -> i32;
+            fn _close(fd: i32) -> i32;
+        }
+        // _O_RDONLY | _O_BINARY, as video_source.cpp passes.
+        const FLAGS: i32 = 0x8000;
+        let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "player-times").unwrap()).unwrap();
+        let path = dir.join("v.mp4");
+        std::fs::write(&path, vec![9u8; 256 << 10]).unwrap();
+        set_access_back(&path);
+        let before = times_of(&path);
+        std::fs::read(&path).unwrap();
+        if times_of(&path).0 == before.0 {
+            eprintln!("skipped: a plain read doesn't update last-access times on {} here", dir.display());
+            return;
+        }
+        set_access_back(&path);
+        let before = times_of(&path);
+        let handle = isize::try_from(player_handle(&path).unwrap()).unwrap();
+        // SAFETY: the handle is open and owned here; the descriptor takes it over, so only `_close` closes it.
+        let fd = unsafe { _open_osfhandle(handle, FLAGS) };
+        assert!(fd >= 0, "a descriptor over the handle");
+        let mut buf = vec![0u8; 64 << 10];
+        let mut total = 0usize;
+        loop {
+            // SAFETY: the descriptor is open, and `buf` is writable for its length.
+            let n = unsafe { _read(fd, buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap()) };
+            assert!(n >= 0, "the read");
+            if n == 0 {
+                break;
+            }
+            total += usize::try_from(n).unwrap();
+        }
+        // SAFETY: the descriptor is open, and closed only here (which closes the handle).
+        assert_eq!(unsafe { _close(fd) }, 0);
+        assert_eq!(total, 256 << 10, "the whole file is read through the descriptor");
+        assert_eq!(times_of(&path), before, "the last-access and change times are as they were");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

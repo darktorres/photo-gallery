@@ -1,7 +1,9 @@
 //! Directory listings: each entry's name, kind, identity, size and last write time, a block at a time. On Windows
 //! this is NTFS's `FileIdBothDirectoryInfo`, which gives each file's identity with the listing: no file is opened, and
-//! no administrator rights are needed. On Unix it is `std::fs::read_dir`, with the identity from the metadata. The
-//! library decides which entries it keeps.
+//! no administrator rights are needed. On Linux it is `readdir` on the folder opened with `O_NOATIME`, elsewhere on Unix
+//! `std::fs::read_dir`, with the identity from the metadata. The library decides which entries it keeps. A listing leaves
+//! the folder's last-access time alone where the file system lets the open ask (`file::open_folder_keep_times`), as a read
+//! of an original does; the folder dialog's listing ([`folders_in`]) is the user's own, and updates it.
 
 #![expect(unsafe_code, reason = "FFI: the Windows directory and handle calls, and libc's statfs and ioctl on Unix")]
 //!
@@ -535,11 +537,10 @@ mod windows {
     use crate::native::{NativePath, SEP, Unit};
     use std::io;
     use std::ops::ControlFlow;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileIdBothDirectoryInfo, FileIdInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO,
+        FileIdBothDirectoryInfo, FileIdInfo, GetFileInformationByHandleEx,
     };
 
     /// An open folder.
@@ -547,7 +548,8 @@ mod windows {
 
     impl Drop for Dir {
         fn drop(&mut self) {
-            // SAFETY: the handle came from a successful CreateFileW (`Lister::open`) and is closed only here.
+            // SAFETY: the handle came from a successful open (`Lister::open`), was released to this folder, and is
+            // closed only here.
             unsafe { CloseHandle(self.0) };
         }
     }
@@ -619,28 +621,16 @@ mod windows {
             Some(device)
         }
 
-        /// Open the folder `path` for listing. A drive root (`D:`) names the drive's current folder, so the path is
-        /// opened with its trailing backslash, and in its verbatim form (`native`), which reaches a folder whose name
-        /// ends in a dot and lifts the 260-character limit.
+        /// Open the folder `path` for listing, its last-access time kept (`file::open_folder_keep_times`: a listing
+        /// leaves the folder's time as the user's own listings set it). A drive root (`D:`) names the drive's current
+        /// folder, so the path is opened with its trailing backslash, and in its verbatim form (`native`), which reaches
+        /// a folder whose name ends in a dot and lifts the 260-character limit.
         pub fn open(&mut self, path: &[Unit]) -> io::Result<Dir> {
+            use std::os::windows::io::IntoRawHandle;
             self.counts.opens = self.counts.opens.saturating_add(1);
             self.wide.set(&[path, &[SEP]]);
-            // SAFETY: `wide` is NUL-terminated and outlives the call; the null pointers are optional arguments.
-            let h = unsafe {
-                CreateFileW(
-                    self.wide.units().as_ptr(),
-                    FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS,
-                    std::ptr::null_mut(),
-                )
-            };
-            if h == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Dir(h))
+            let folder = crate::file::open_folder_keep_times(&self.wide)?;
+            Ok(Dir(folder.into_raw_handle()))
         }
 
         /// Each entry of the folder, in the order the file system gives them, until the listing ends. `each` may break
@@ -817,24 +807,24 @@ mod unix {
             dir: &Dir,
             mut each: impl FnMut(Entry<'_>) -> ControlFlow<()>,
         ) -> io::Result<ControlFlow<()>> {
-            let listing = std::fs::read_dir(&dir.path)?;
+            let mut listing = Listing::open(&dir.path)?;
             self.counts.reads = self.counts.reads.saturating_add(1);
-            for entry in listing {
-                let entry = entry?;
-                let meta = match entry.metadata() {
+            while let Some(name) = listing.next_name()? {
+                let path = dir.path.join(OsStr::from_bytes(name));
+                // As `DirEntry::metadata`: the entry itself, a link not followed.
+                let meta = match std::fs::symlink_metadata(&path) {
                     Ok(meta) => meta,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         // Counted (`ListCounts::vanished`, the scan's `dir.vanished`); the path only at trace.
                         self.counts.vanished = self.counts.vanished.saturating_add(1);
-                        tracing::trace!(path = %entry.path().display(), "dir.entry_vanished");
+                        tracing::trace!(path = %path.display(), "dir.entry_vanished");
                         continue;
                     }
                     Err(e) => return Err(e),
                 };
-                let name = entry.file_name();
                 self.counts.entries = self.counts.entries.saturating_add(1);
                 let flow = each(Entry {
-                    name: name.as_bytes(),
+                    name,
                     folder: meta.is_dir(),
                     reparse: meta.file_type().is_symlink(),
                     file_id: meta.ino(),
@@ -850,6 +840,85 @@ mod unix {
                 }
             }
             Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    /// A folder's listing, entry by entry. On Linux the folder is opened as the library opens every original
+    /// (`file::open_folder_keep_times`, with `O_NOATIME` where allowed), so a listing leaves its last-access time alone,
+    /// and listed through that descriptor (`readdir`); `std::fs::read_dir` takes no open flags. Elsewhere `read_dir`.
+    #[cfg(target_os = "linux")]
+    struct Listing(std::ptr::NonNull<libc::DIR>);
+
+    #[cfg(target_os = "linux")]
+    impl Listing {
+        /// The listing of the folder at `path`.
+        fn open(path: &Path) -> io::Result<Listing> {
+            use std::os::fd::IntoRawFd;
+            let mut native = crate::native::NativePath::default();
+            crate::native::set_os_str(&mut native, path.as_os_str());
+            let fd = crate::file::open_folder_keep_times(&native)?.into_raw_fd();
+            // SAFETY: `fd` is an open folder descriptor this call takes over when it succeeds.
+            match std::ptr::NonNull::new(unsafe { libc::fdopendir(fd) }) {
+                Some(dir) => Ok(Listing(dir)),
+                None => {
+                    let error = io::Error::last_os_error();
+                    // SAFETY: fdopendir failed, so the descriptor is still this function's to close.
+                    unsafe { libc::close(fd) };
+                    Err(error)
+                }
+            }
+        }
+
+        /// The next entry's name (`.` and `..` skipped), `None` at the listing's end. The name lives until the next call.
+        fn next_name(&mut self) -> io::Result<Option<&[u8]>> {
+            loop {
+                // SAFETY: errno is this thread's; it is cleared so that readdir's null at the end is told from an error.
+                unsafe { *libc::__errno_location() = 0 };
+                // SAFETY: the stream is open until drop; readdir is called from one thread at a time (`&mut self`).
+                let entry = unsafe { libc::readdir(self.0.as_ptr()) };
+                if entry.is_null() {
+                    let error = io::Error::last_os_error();
+                    return if error.raw_os_error() == Some(0) { Ok(None) } else { Err(error) };
+                }
+                // SAFETY: a non-null entry from readdir, whose name is NUL-terminated and valid until the next readdir
+                // on this stream, which the borrow of `self` rules out while the name is held.
+                let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                if name != b"." && name != b".." {
+                    return Ok(Some(name));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Listing {
+        fn drop(&mut self) {
+            // SAFETY: the stream came from fdopendir and is closed only here (which closes its descriptor).
+            unsafe { libc::closedir(self.0.as_ptr()) };
+        }
+    }
+
+    /// Elsewhere, `std::fs::read_dir` (no open there can ask to keep the time).
+    #[cfg(not(target_os = "linux"))]
+    struct Listing {
+        entries: std::fs::ReadDir,
+        name: std::ffi::OsString,
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    impl Listing {
+        fn open(path: &Path) -> io::Result<Listing> {
+            Ok(Listing { entries: std::fs::read_dir(path)?, name: std::ffi::OsString::new() })
+        }
+
+        fn next_name(&mut self) -> io::Result<Option<&[u8]>> {
+            match self.entries.next() {
+                None => Ok(None),
+                Some(entry) => {
+                    self.name = entry?.file_name();
+                    Ok(Some(self.name.as_bytes()))
+                }
+            }
         }
     }
 
@@ -1055,6 +1124,68 @@ mod facts_tests {
 mod listing_tests {
     use super::*;
     use crate::names::units_of;
+
+    /// The folder at `path` given a last-access time two days back, through a handle that writes its times and reads
+    /// nothing: NTFS updates a time only when it is over an hour old, and Linux's relatime only when it is over a day.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn set_access_back(path: &std::path::Path) {
+        let back = crate::testing::two_days_back();
+        #[cfg(windows)]
+        let folder = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+            // A folder opens only with the backup-semantics flag.
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        };
+        #[cfg(target_os = "linux")]
+        let folder = std::fs::File::open(path).unwrap();
+        folder.set_times(std::fs::FileTimes::new().set_accessed(back)).unwrap();
+    }
+
+    // A scan's listing leaves its folder's last-access time as it was, once a plain listing is seen to change it (the
+    // control): the folder is opened as an original is (`file::open_folder_keep_times`).
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_listing_keeps_the_folders_last_access_time() {
+        let base =
+            std::path::absolute(crate::testing::run_folder("scratch_platform", "keep-listing").unwrap()).unwrap();
+        let folder = base.join("photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.jpg"), b"a").unwrap();
+        let accessed = || std::fs::metadata(&folder).unwrap().accessed().unwrap();
+        set_access_back(&folder);
+        let before = accessed();
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            entry.unwrap();
+        }
+        if accessed() == before {
+            eprintln!("skipped: a plain listing doesn't update last-access times on {} here", base.display());
+            return;
+        }
+        set_access_back(&folder);
+        let before = accessed();
+        let mut lister = Lister::new();
+        let dir = lister.open(&units_of(folder.to_str().unwrap().as_bytes())).unwrap();
+        let mut names = Vec::new();
+        // The callback never breaks, so the listing is never cut short.
+        let _ = lister
+            .each(&dir, |e| {
+                // Windows gives the folder's `.` and `..` too, which its callers skip.
+                if e.name != units_of(b".").as_slice() && e.name != units_of(b"..").as_slice() {
+                    names.push(e.name.to_vec());
+                }
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        drop(dir);
+        assert_eq!(names, vec![units_of(b"a.jpg")], "the folder is listed");
+        assert_eq!(accessed(), before, "and its last-access time is as it was");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_listing_gives_each_entry_its_identity_volume_and_creation_time() {

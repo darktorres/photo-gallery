@@ -52,6 +52,12 @@ fn system_temp() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// The time two days ago: a last-access time set back this far is one NTFS (over an hour old) and Linux's relatime (over
+/// a day old) both update on the next plain access, so a test can see whether an access updated it.
+pub fn two_days_back() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs((crate::clock::unix_now() - 2 * 86_400).unsigned_abs())
+}
+
 /// `text` followed by a unit that is no UTF-8, as a name the system can hold: a lone surrogate (`0xD800`) on Windows, a
 /// raw `0xFF` byte on Unix. For the tests that a name, a path or an argument is kept exactly.
 pub fn odd_name(text: &str) -> std::ffi::OsString {

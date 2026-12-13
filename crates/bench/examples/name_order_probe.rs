@@ -17,6 +17,7 @@
 //! Nothing here touches a real catalog or a volume: the file is `name_order_probe.db` in the run folder.
 
 #[cfg(not(windows))]
+#[expect(clippy::print_stderr, reason = "off Windows the example only says where to run it")]
 fn main() {
     eprintln!("name_order_probe measures Windows' collation: run it on Windows");
 }

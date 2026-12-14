@@ -22,8 +22,9 @@ ffmpeg_sha256 := "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3d
 rustup_init_sha256 := "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
 
 # The Python every recipe runs under: the repository's uv environment (pyproject.toml, uv.lock), synced with its default
-# groups before each run. `uv run --group eval python ...` runs with the GPU groups too. PG_PYTHON overrides it.
-py := env('PG_PYTHON', 'uv run python')
+# groups before each run. `uv run --group eval python ...` runs with the GPU groups too. There is no other: uv picks the
+# pinned Python (.python-version) and the locked packages, so every recipe runs as CI and the container do.
+py := "uv run python"
 
 # Qt's kit folder (PG_QT_DIR, Qt 6.12.1 msvc2022_64). Its bin goes on PATH for every recipe: cxx-qt-build finds qmake there,
 # and the tests of the desktop crate need Qt's DLLs. Recipes that link Qt depend on `_qt`, which fails when it is unset.

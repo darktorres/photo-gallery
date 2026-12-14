@@ -48,8 +48,8 @@ def fail(message: str, code: int = 1) -> NoReturn:
 
 if sys.version_info < (3, 13):  # noqa: UP036 (the target is the floor; this guard is for an older Python)
     fail(
-        f"these tools need Python 3.13 or later (this is {sys.version.split()[0]}): install it, and set PG_PYTHON in .env to "
-        "its path"
+        f"these tools need Python 3.13 or later (this is {sys.version.split()[0]}): run them with `uv run python`, which "
+        "uses the repository's pinned Python, as the Justfile does"
     )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -190,11 +190,6 @@ def venv_exe(name: str) -> Path:
     """A program of the repository's `.venv` (its `Scripts` folder on Windows, `bin` elsewhere)."""
     folder = "Scripts" if WINDOWS else "bin"
     return REPO / ".venv" / folder / (name + ".exe" if WINDOWS else name)
-
-
-def default_python() -> str:
-    """The Python the Justfile's `py` uses when PG_PYTHON is not set: `python` on Windows, `python3` elsewhere."""
-    return "python" if WINDOWS else "python3"
 
 
 LINT_DIR = REPO / "tools" / "lint"

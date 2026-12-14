@@ -5,9 +5,9 @@
 Every script here is Python (standard library, except where a row says otherwise), with two exceptions:
 `gen_player_media.sh` is the one POSIX sh script, run with Git Bash on Windows, and the sweeps in `profiling/pairing/`
 are PowerShell (`*.ps1`, listed under the profiling folder below). The Python scripts run the same way on Windows and
-Linux unless their row says Windows only. The Justfile calls most of them through `{{ py }}` (`PG_PYTHON` in `.env`, else
-`python` on Windows and `python3` elsewhere); `just --list` names the recipes. Run a script with `--help` to see its
-arguments, where it has any.
+Linux unless their row says Windows only. The Justfile calls most of them through `{{ py }}`, which is `uv run python`
+(the repository's uv environment: the pinned Python and the locked packages); run one by hand the same way. `just --list`
+names the recipes. Run a script with `--help` to see its arguments, where it has any.
 
 Exit codes, as the profiling tools use them (`docs/plans/DECODE_ONCE_PLAN.md` section 6 gives the plan's reasons): 0 ok;
 1 failed (a measured or compared result is bad); 2 usage or a missing argument; 3 an input is unreadable or has the wrong

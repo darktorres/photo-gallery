@@ -12,7 +12,7 @@
 //! | Bytes | Field |
 //! |---|---|
 //! | 0..8 | the magic `PGTRACE\0` |
-//! | 8..12 | the file format version, `u32` little-endian ([`VERSION`]) |
+//! | 8..12 | the file format version, `u32` little-endian ([`versions::TRACE_FORMAT_VERSION`]) |
 //! | 12..16 | the record width in bytes, `u32` (`pg_span::TRACE_RECORD_BYTES`, 32) |
 //!
 //! Each block is a kind byte, the uncompressed length (`u32`), the compressed length (`u32`), then the zstd frame:
@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use pg_model::versions;
 use pg_span::{TraceOp, Unit};
 
 use super::file;
@@ -44,9 +45,6 @@ use super::record::unit_text;
 
 /// The file's magic bytes.
 pub const MAGIC: &[u8; 8] = b"PGTRACE\0";
-
-/// The file format version this module writes and reads.
-pub const VERSION: u32 = 1;
 
 /// The kind byte of a names block.
 const NAMES: u8 = b'N';
@@ -159,7 +157,8 @@ impl<W: Write> TraceWriter<W> {
     /// Writes the header.
     pub(crate) fn header(&mut self) -> io::Result<()> {
         self.out.write_all(MAGIC)?;
-        self.out.write_all(&VERSION.to_le_bytes())?;
+        let version = u32::try_from(versions::TRACE_FORMAT_VERSION).unwrap_or(u32::MAX);
+        self.out.write_all(&version.to_le_bytes())?;
         let width = u32::try_from(pg_span::TRACE_RECORD_BYTES).unwrap_or(u32::MAX);
         self.out.write_all(&width.to_le_bytes())?;
         self.out.flush()
@@ -277,10 +276,11 @@ impl<R: Read> Blocks<R> {
         }
         let version = u32_at(rest, 0);
         let width = u32_at(rest, 4);
-        if version != VERSION || usize::try_from(width).ok() != Some(pg_span::TRACE_RECORD_BYTES) {
+        let reads = versions::TRACE_FORMAT_VERSION;
+        if i64::from(version) != reads || usize::try_from(width).ok() != Some(pg_span::TRACE_RECORD_BYTES) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("trace file version {version}, record width {width}: this reader reads version {VERSION}"),
+                format!("trace file version {version}, record width {width}: this reader reads version {reads}"),
             ));
         }
         Ok(Blocks { input })

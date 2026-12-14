@@ -26,7 +26,9 @@ pub struct ListCounts {
 pub struct Entry<'a> {
     /// The name as the file system stores it: UTF-16 units on Windows, bytes elsewhere (exact in both).
     pub name: &'a [Unit],
-    /// A folder rather than a file.
+    /// A folder rather than a file. For a link (`reparse`), whether it leads to a folder: Windows gives a junction or a
+    /// folder link the directory attribute, and on Unix the link is followed for this alone (one that leads nowhere is
+    /// not a folder).
     pub folder: bool,
     /// A reparse point (a junction or a symbolic link): a listing doesn't follow it.
     pub reparse: bool,

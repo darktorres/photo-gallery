@@ -823,10 +823,14 @@ mod unix {
                     Err(e) => return Err(e),
                 };
                 self.counts.entries = self.counts.entries.saturating_add(1);
+                let reparse = meta.file_type().is_symlink();
+                // A link is a folder when it leads to one, as Windows marks a junction or a folder link (its directory
+                // attribute): the link is followed for this alone, and one that leads nowhere is not a folder.
+                let folder = if reparse { std::fs::metadata(&path).is_ok_and(|to| to.is_dir()) } else { meta.is_dir() };
                 let flow = each(Entry {
                     name,
-                    folder: meta.is_dir(),
-                    reparse: meta.file_type().is_symlink(),
+                    folder,
+                    reparse,
                     file_id: meta.ino(),
                     size: meta.len(),
                     mtime: crate::file::last_write_time(&meta),
@@ -1220,6 +1224,39 @@ mod listing_tests {
         assert!(created.is_some(), "NTFS gives the creation time");
         #[cfg(not(windows))]
         let _ = created;
+    }
+
+    // A link is listed as a reparse point, not followed, and as a folder when it leads to one (as Windows lists a
+    // junction): the walk then skips it as a reparse folder rather than ignoring it as a file it doesn't hold.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_a_reparse_point_and_a_folder_when_it_leads_to_one() {
+        let base = std::path::absolute(crate::testing::run_folder("scratch_platform", "links").unwrap()).unwrap();
+        let listed = base.join("listed");
+        std::fs::create_dir_all(listed.join("sub")).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        std::fs::write(base.join("a.jpg"), b"a").unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), listed.join("to-folder")).unwrap();
+        std::os::unix::fs::symlink(base.join("a.jpg"), listed.join("to-file.jpg")).unwrap();
+        std::os::unix::fs::symlink(base.join("gone"), listed.join("to-nothing")).unwrap();
+        let mut lister = Lister::new();
+        let dir = lister.open(&units_of(listed.to_str().unwrap().as_bytes())).unwrap();
+        let mut found = std::collections::BTreeMap::new();
+        // The callback never breaks, so the listing is never cut short.
+        let _ = lister
+            .each(&dir, |e| {
+                found.insert(e.name.to_vec(), (e.folder, e.reparse));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        let expected = std::collections::BTreeMap::from([
+            (units_of(b"sub"), (true, false)),
+            (units_of(b"to-file.jpg"), (false, true)),
+            (units_of(b"to-folder"), (true, true)),
+            (units_of(b"to-nothing"), (false, true)),
+        ]);
+        assert_eq!(found, expected, "(folder, reparse) of each entry");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(target_os = "linux")]

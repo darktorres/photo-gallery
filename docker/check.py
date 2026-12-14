@@ -64,9 +64,14 @@ def python(script: str, *args: str) -> list[str]:
     return [sys.executable, str(REPO / script), *args]
 
 
+# What `just deny` checks: advisories, banned crates and sources. Licences are not checked (the Justfile's `deny` recipe
+# says why).
+DENY_CHECKS = ["advisories", "bans", "sources"]
+
+
 def deny_check(config: str, manifest: str) -> list[str]:
     """`cargo deny` of one of the repository's workspaces, with its own policy file (the Justfile's `deny` recipe)."""
-    return ["cargo", "deny", "--config", config, "--manifest-path", manifest, "check"]
+    return ["cargo", "deny", "--config", config, "--manifest-path", manifest, "check", *DENY_CHECKS]
 
 
 def retried(title: str, commands: list[list[str]], attempts: int = 3) -> None:
@@ -96,11 +101,12 @@ def main() -> None:
 
     # `just deny`: CI's own step, retried.
     deny = [
-        ["cargo", "deny", "check"],
+        ["cargo", "deny", "check", *DENY_CHECKS],
         deny_check("fuzz/deny.toml", "fuzz/Cargo.toml"),
         deny_check("eval/jpeg-decoders/deny.toml", "eval/jpeg-decoders/Cargo.toml"),
+        deny_check("eval/png-decoders/deny.toml", "eval/png-decoders/Cargo.toml"),
     ]
-    retried("Dependencies (cargo-deny: advisories, licences, sources)", deny)
+    retried("Dependencies (cargo-deny: advisories, bans, sources)", deny)
 
     # `just modgraph`, on the Linux target: the Unix-only modules (pg-platform's cfg(unix) halves) are in this graph only.
     run("Module cycles (the text scan)", python("tools/modgraph/module_graph.py"))

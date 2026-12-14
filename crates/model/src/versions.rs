@@ -56,6 +56,11 @@ pub const CACHE_VERSION: i64 = 1;
 /// The version of the replay format (`pg_model::versions::REPLAY_FORMAT_VERSION`): a dev recording's format.
 pub const REPLAY_FORMAT_VERSION: i64 = 1;
 
+/// The version of the trace file's format (`pg_model::versions::TRACE_FORMAT_VERSION`): the `<run>.trace` file the log's
+/// drain writes and `pg-driver log trace` reads (`pg_log`'s `pipeline::trace`), held in its header as a `u32`. A file at
+/// another version is refused. Bump it when the header, a block's layout or a record's meaning changes.
+pub const TRACE_FORMAT_VERSION: i64 = 1;
+
 /// The version of the catalog's schema this build makes (`pg_catalog`'s current version): the baseline, then each
 /// migration. The catalog checks it against its baseline and migrations (`schema.rs`). Raised by one with each migration,
 /// before the first release too (see the module docs).

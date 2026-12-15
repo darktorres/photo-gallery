@@ -958,7 +958,7 @@ mod tests {
         )
         .unwrap();
         for (id, drive) in [(1, 'D'), (2, 'D'), (3, 'E'), (4, 'E'), (5, 'G'), (6, 'G')] {
-            raw::set_volume(&c, FileId::new(id), Some(i64::from(drive as u8)));
+            raw::set_volume(&c, FileId::new(id), Some(i64::from(u32::from(drive))));
         }
         let all = every(&c);
         for id in [1, 3, 4] {
@@ -1024,7 +1024,8 @@ mod tests {
     #[test]
     fn no_roots_list_nothing() {
         let c = three_volumes();
-        assert_eq!(lists(&c, &[]), [vec![], vec![], vec![], vec![]]);
+        let no_roots: &[RootId] = &[];
+        assert_eq!(lists(&c, no_roots), [Vec::<i64>::new(), Vec::new(), Vec::new(), Vec::new()]);
     }
 
     #[test]

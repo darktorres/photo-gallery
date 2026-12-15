@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use pg_jobs::tuner::{Learned, Prior, Tuner, TunerConfig};
 use pg_model::profile::{DriveProfiles, ProfileEntry};
-use pg_platform::drive::{DiskId, Drive, DriveKey, Kind};
+use pg_platform::drive::{Drive, DriveKey, Kind};
 
 /// Told one line for each change of a lane's reader count (`RunnerConfig::on_tuning`).
 pub type TuningLog = Arc<dyn Fn(&str) + Send + Sync>;
@@ -201,6 +201,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use pg_jobs::tuner::Sample;
+    use pg_platform::drive::DiskId;
 
     use super::*;
 

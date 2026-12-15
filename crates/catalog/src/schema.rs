@@ -35,7 +35,6 @@ pub(crate) const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 /// One step of a migration: SQL that changes the layout, or a conversion of rows (`Source`: the old shape it reads from),
 /// which is idempotent. `PathRules`: the rules the catalog's paths are stored under.
 #[derive(Clone, Copy)]
-#[cfg_attr(not(test), expect(dead_code, reason = "no migration converts rows yet: every one so far is SQL alone"))]
 pub(crate) enum Step {
     Sql(&'static str),
     Rust(fn(&Transaction<'_>, Source, PathRules) -> Result<()>),

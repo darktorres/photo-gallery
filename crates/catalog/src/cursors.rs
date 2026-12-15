@@ -794,9 +794,15 @@ impl Cursor<PlaceholderWork> {
         // Only the volumes the set covers fully are checked by the list (a volume it lists in part is not): their marks.
         let (volumes, changes_only) = match &self.walk {
             Walk::Index(walk) => {
-                let covered: Vec<usize> = (0..walk.volumes.len()).filter(|&i| walk.covered[i]).collect();
-                let volumes: Vec<i64> = covered.iter().map(|&i| walk.volumes[i]).collect();
-                let changes_only = !covered.is_empty() && covered.iter().all(|&i| walk.marks[i].is_some());
+                let mut volumes = Vec::new();
+                let mut every_marked = true;
+                for (volume, (&covered, mark)) in walk.volumes.iter().zip(walk.covered.iter().zip(walk.marks.iter())) {
+                    if covered {
+                        volumes.push(*volume);
+                        every_marked &= mark.is_some();
+                    }
+                }
+                let changes_only = !volumes.is_empty() && every_marked;
                 (volumes, changes_only)
             }
             Walk::Owed(_) => (Vec::new(), false),
@@ -1114,7 +1120,7 @@ mod tests {
         )
         .unwrap();
         for (id, drive) in [(1, 'D'), (2, 'D'), (3, 'E'), (4, 'E'), (5, 'G'), (6, 'G')] {
-            raw::set_volume(&c, FileId::new(id), Some(i64::from(drive as u8)));
+            raw::set_volume(&c, FileId::new(id), Some(i64::from(u32::from(drive))));
         }
         let all = every_root(&c);
         for id in [1, 3, 4] {

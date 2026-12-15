@@ -120,6 +120,12 @@ pub fn is_volume_guid(text: &str) -> bool {
     text.starts_with(r"\\?\Volume{")
 }
 
+/// The braced GUID of a volume's GUID path, `\\?\Volume{GUID}\` (the trailing backslash is required): the `{GUID}` text
+/// between them. `None` for any other text.
+pub fn volume_guid_of(path: &str) -> Option<&str> {
+    path.strip_prefix(r"\\?\Volume")?.strip_suffix('\\')
+}
+
 /// A folder of a path whose name Win32 may change in the plain form of the path: it ends in a dot or a space, which
 /// the normalization drops (a dot always, a space at the path's end), so the plain path names another folder (or
 /// none). The shell normalizes every path it parses, the verbatim one too (it refuses that form), so a folder dialog

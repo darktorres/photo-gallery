@@ -119,17 +119,6 @@ pub(crate) fn set_volume(c: &Catalog, id: FileId, volume: Option<i64>) {
         .unwrap();
 }
 
-/// The serial of a file's volume, as the catalog stores it (`None` for a displaced row).
-pub(crate) fn volume_of(c: &Catalog, id: FileId) -> Option<i64> {
-    c.conn
-        .query_row(
-            "SELECT v.serial FROM files f LEFT JOIN volumes v ON v.id = f.volume WHERE f.id = ?1",
-            [id.get()],
-            |r| r.get(0),
-        )
-        .unwrap()
-}
-
 /// A file's size changed in the catalog alone, on its links (the triggers move it to the file and the thumbnail source).
 pub(crate) fn set_size(c: &Catalog, id: FileId, size: i64) {
     c.conn.execute("UPDATE links SET size = ?2 WHERE file_id = ?1", params![id.get(), size]).unwrap();

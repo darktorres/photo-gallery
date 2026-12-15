@@ -1,5 +1,6 @@
 # Lane progress totals: exact pending work per lane, and a pass's progress across restarts
 
+> Record: content as of commit `efcb1724`, 2026-12-15.
 > Written 2026-12-14, rewritten 2026-12-15 against `main` at `eb040a26`. Nothing here is built yet.
 
 ## Status
@@ -302,10 +303,10 @@ The table is bounded by the number of roots times the volumes they are on, which
 - **Can a Windows device request never return?** Open, not confirmed. Local disk requests normally fail after the storage stack's
   timeout: Storport times out a request whose device stops responding (Event 129) and resets the unit, and a reset fails the
   outstanding requests (Event 153 article). Sources:
-  https://learn.microsoft.com/en-us/archive/blogs/ntdebugging/understanding-storage-timeouts-and-event-129-errors and
-  https://learn.microsoft.com/nl-nl/archive/blogs/ntdebugging/interpreting-event-153-errors. The timeout is the `Disk\TimeOutValue`
+  [Understanding storage timeouts and Event 129](https://learn.microsoft.com/en-us/archive/blogs/ntdebugging/understanding-storage-timeouts-and-event-129-errors) and
+  [Interpreting Event 153 errors](https://learn.microsoft.com/nl-nl/archive/blogs/ntdebugging/interpreting-event-153-errors). The timeout is the `Disk\TimeOutValue`
   registry value, which Microsoft's Event 154 article says is global and recommends at 20 to 30 seconds or lower
-  (https://support.microsoft.com/en-us/help/2806730). This bounds the storage stack, not the layers above it. Filter drivers and
+  ([Event 154 article](https://support.microsoft.com/en-us/help/2806730)). This bounds the storage stack, not the layers above it. Filter drivers and
   file-system lock waits have no found bound. The probe's calls (`std::fs::metadata`, `CreateFile`/`GetFileAttributes`,
   `DeviceIoControl`) take no timeout. Test: a removable drive that stops responding, or a network share whose server goes silent,
   timed against the probe.

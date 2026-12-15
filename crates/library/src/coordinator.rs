@@ -1236,11 +1236,11 @@ impl Lanes {
         let mut taken_by: Vec<Option<usize>> = vec![None; old.len()];
         let mut matched: Vec<Option<usize>> = Vec::with_capacity(groups.len());
         for (gi, group) in groups.iter().enumerate() {
-            let found = old.iter().enumerate().position(|(index, lane)| {
-                taken_by[index].is_none() && lane.as_ref().is_some_and(|lane| lane.key.shares_disk(&group.key))
+            let found = old.iter().zip(&taken_by).position(|(lane, taken)| {
+                taken.is_none() && lane.as_ref().is_some_and(|lane| lane.key.shares_disk(&group.key))
             });
-            if let Some(index) = found {
-                taken_by[index] = Some(gi);
+            if let Some(slot) = found.and_then(|index| taken_by.get_mut(index)) {
+                *slot = Some(gi);
             }
             matched.push(found);
         }
@@ -1250,10 +1250,10 @@ impl Lanes {
         for ending in &reg.retiring {
             claim(&mut claimed, ending.inner.number, ending.claims(None));
         }
-        for (index, slot) in old.iter().enumerate() {
+        for (slot, taken) in old.iter().zip(&taken_by) {
             if let Some(lane) = slot {
-                let disks = match taken_by[index] {
-                    Some(gi) => lane.claims(Some(&groups[gi].key)),
+                let disks = match taken.and_then(|gi| groups.get(gi)) {
+                    Some(group) => lane.claims(Some(&group.key)),
                     None => lane.claims(None),
                 };
                 claim(&mut claimed, lane.inner.number, disks);
@@ -1262,10 +1262,10 @@ impl Lanes {
         // What each group does. A group that needs a disk another lane claims waits (D-L13, D-L26): a new lane waits for it, and a
         // matched lane that would grow onto it keeps its disks and roots for now.
         let mut plan: Vec<Step> = Vec::with_capacity(groups.len());
-        for (gi, group) in groups.iter().enumerate() {
+        for (group, matched_to) in groups.iter().zip(&matched) {
             let wanted = disks_of(&group.key);
-            let step = match matched[gi] {
-                Some(index) => match old[index].as_ref() {
+            let step = match *matched_to {
+                Some(index) => match old.get(index).and_then(Option::as_ref) {
                     Some(lane) => {
                         let had = disks_of(&lane.key);
                         let blocked = wanted.iter().any(|disk| {
@@ -1284,19 +1284,21 @@ impl Lanes {
         }
         // The new lanes are started first, since a start can fail. A failure changes nothing: the lanes are back as they were, the
         // started ones are ended, and the error is returned.
-        let mut started: Vec<Option<Lane>> = groups.iter().map(|_| None).collect();
-        for (gi, step) in plan.iter().enumerate() {
-            if matches!(step, Step::Start) {
-                match self.spawn_lane(reg, &groups[gi].key) {
-                    Ok(lane) => started[gi] = Some(lane),
-                    Err(e) => {
-                        for lane in started.iter().flatten() {
-                            lane.service.quit();
-                            lane.inner.ctl.request_stop();
-                        }
-                        reg.lanes = old.into_iter().flatten().collect();
-                        return Err(e);
+        let mut started: Vec<Option<Lane>> = Vec::with_capacity(groups.len());
+        for (group, step) in groups.iter().zip(&plan) {
+            if !matches!(step, Step::Start) {
+                started.push(None);
+                continue;
+            }
+            match self.spawn_lane(reg, &group.key) {
+                Ok(lane) => started.push(Some(lane)),
+                Err(e) => {
+                    for lane in started.iter().flatten() {
+                        lane.service.quit();
+                        lane.inner.ctl.request_stop();
                     }
+                    reg.lanes = old.into_iter().flatten().collect();
+                    return Err(e);
                 }
             }
         }
@@ -1304,11 +1306,11 @@ impl Lanes {
         let mut moved: Vec<Location> = Vec::new();
         let mut retiring: Vec<Lane> = Vec::new();
         let mut kept: Vec<Lane> = Vec::with_capacity(groups.len());
-        for (gi, group) in groups.iter().enumerate() {
-            match plan[gi] {
+        for ((group, step), started_lane) in groups.iter().zip(&plan).zip(started) {
+            match *step {
                 Step::Wait => {}
                 Step::Start => {
-                    if let Some(lane) = started[gi].take() {
+                    if let Some(lane) = started_lane {
                         let set = lanes::lane_volumes(group.roots.iter().filter_map(|root| volume_of(volumes, root)));
                         settle_pause(reg, &lane, &disks_of(&group.key));
                         self.shared.set_lane_volumes(lane.inner.number, set.clone());
@@ -1323,7 +1325,7 @@ impl Lanes {
                     }
                 }
                 Step::Keep { index, blocked } => {
-                    let Some(lane) = old[index].take() else { continue };
+                    let Some(lane) = old.get_mut(index).and_then(Option::take) else { continue };
                     let wanted = disks_of(&group.key);
                     let had = disks_of(&lane.key);
                     // A blocked lane keeps the disks it has that its group still has, and the roots of its group it had.

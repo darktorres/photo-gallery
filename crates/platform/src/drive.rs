@@ -238,7 +238,7 @@ mod facts {
         /// the GPT disk GUID for a `gpt` table, the MBR signature for a `dos` table (libblkid's PTUUID for DOS is eight hex
         /// digits). `None` for no table, for an all-zero identity, and for a table type this probe does not read. A GPT or
         /// DOS table whose identity is missing or malformed is an error.
-        pub(super) fn table_of(entry: &str) -> io::Result<Option<DiskId>> {
+        pub(in crate::drive) fn table_of(entry: &str) -> io::Result<Option<DiskId>> {
             let unreadable =
                 |kind: &str| io::Error::other(format!("a {kind} partition table with no readable identity"));
             match value(entry, "ID_PART_TABLE_TYPE") {
@@ -407,8 +407,7 @@ mod windows_facts {
     /// The GUID of a volume's GUID path (`\\?\Volume{GUID}\`, as `GetVolumeNameForVolumeMountPointW` and `FindFirstVolumeW`
     /// give it). `None` for any other text.
     pub(super) fn volume_of_path(path: &str) -> Option<u128> {
-        let inner = path.strip_prefix(r"\\?\Volume")?.strip_suffix('\\')?;
-        parse_guid(inner)
+        crate::native::volume_guid_of(path).and_then(parse_guid)
     }
 }
 
@@ -1322,7 +1321,7 @@ mod tests {
         let before = drive_of_dev_facts(&[gpt_disk(2, guid(1))]).unwrap();
         let after = drive_of_dev_facts(&[gpt_disk(5, guid(1))]).unwrap();
         assert_eq!(before.key, after.key, "the number is not in the key");
-        assert_eq!(same_drive(&[before.key, after.key]), vec![0, 0]);
+        assert_eq!(same_drive(&[before.key.clone(), after.key]), vec![0, 0]);
         // A different disk takes the old number: its own key, so no lane is joined to it.
         let other = drive_of_dev_facts(&[gpt_disk(2, guid(9))]).unwrap();
         assert_eq!(same_drive(&[before.key, other.key]), vec![0, 1]);
@@ -1509,8 +1508,8 @@ mod tests {
 
     /// The bytes of a GUID structure for `text`: `Data1`, `Data2` and `Data3` little-endian, then `Data4` in order.
     fn guid_structure(text: &str) -> Vec<u8> {
-        let hex: String = text.chars().filter(|&c| c != '-').collect();
-        let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+        let hex: Vec<u8> = text.bytes().filter(|&b| b != b'-').collect();
+        let byte = |at: usize| u8::from_str_radix(std::str::from_utf8(&hex[at..at + 2]).unwrap(), 16).unwrap();
         let mut out = Vec::new();
         out.extend([byte(6), byte(4), byte(2), byte(0)]);
         out.extend([byte(10), byte(8)]);

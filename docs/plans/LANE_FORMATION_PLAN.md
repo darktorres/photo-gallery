@@ -1,5 +1,6 @@
 # Lane formation: act only on known drives
 
+> Record: content as of commit `efcb1724`, 2026-12-15.
 > Written 2026-12-14, rewritten 2026-12-15 against `main` at `eb040a26`. Nothing here is built yet. Follows D7 and D9 of
 > `docs/plans/LANE_TOTALS_PLAN.md`. Extends `docs/plans/MULTI_DRIVE_LANES_PLAN.md`, whose fail-closed rule this replaces.
 

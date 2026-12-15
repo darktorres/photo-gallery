@@ -10,7 +10,7 @@
 //! What an owner learns of a run is read, not subscribed to: [`Control::snapshot`] gives the progress, and the hook of
 //! [`Control::on_change`] says when it changed. A pass's phases are in the log as spans (`phase.<name>`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::mem::{Discriminant, discriminant};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
@@ -173,8 +173,11 @@ struct Family {
     lanes: Mutex<Vec<Weak<Control>>>,
     /// What each (volume, pass) has settled and not yet cleared, for the resumed phases of the pass (D13). Kept per run, so it
     /// is cleared when the run ends (at quit); bounded by the volumes times the passes.
-    carried: Mutex<HashMap<(u64, Discriminant<PassPhase>), Carried>>,
+    carried: Mutex<Vec<(CarriedKey, Carried)>>,
 }
+
+/// A (volume, pass) entry's key: the volume, and the pass's phase kind (its discriminant, so a payload does not split it).
+type CarriedKey = (u64, Discriminant<PassPhase>);
 
 /// What one (volume, pass) has settled, carried to the pass's next phase on that volume (`Control::begin_resumed`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -197,20 +200,25 @@ impl Family {
             next_lane: AtomicU32::new(0),
             cpu: OnceLock::new(),
             lanes: Mutex::new(Vec::new()),
-            carried: Mutex::new(HashMap::new()),
+            carried: Mutex::new(Vec::new()),
         }
     }
 
-    fn carried(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, Discriminant<PassPhase>), Carried>> {
+    fn carried(&self) -> std::sync::MutexGuard<'_, Vec<(CarriedKey, Carried)>> {
         self.carried.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// One file of `phase` settled on `volume`: its entry counts it.
     fn credit(&self, volume: u64, phase: &PassPhase, failed: bool) {
         let mut carried = self.carried();
-        let entry = carried.entry((volume, discriminant(phase))).or_default();
-        entry.done += 1;
-        entry.failed += u64::from(failed);
+        let key = (volume, discriminant(phase));
+        if !carried.iter().any(|(k, _)| *k == key) {
+            carried.push((key, Carried::default()));
+        }
+        if let Some((_, entry)) = carried.iter_mut().find(|(k, _)| *k == key) {
+            entry.done += 1;
+            entry.failed += u64::from(failed);
+        }
     }
 
     /// What `phase` has settled on `volumes`, summed; `None` when none of them has an entry for it.
@@ -219,7 +227,7 @@ impl Family {
         let key = discriminant(phase);
         let mut sum: Option<Carried> = None;
         for volume in volumes {
-            if let Some(entry) = carried.get(&(*volume, key)) {
+            if let Some((_, entry)) = carried.iter().find(|(k, _)| *k == (*volume, key)) {
                 let total = sum.get_or_insert_with(Carried::default);
                 total.done = total.done.saturating_add(entry.done);
                 total.failed = total.failed.saturating_add(entry.failed);
@@ -232,9 +240,7 @@ impl Family {
     fn clear(&self, phase: &PassPhase, volumes: &[u64]) {
         let mut carried = self.carried();
         let key = discriminant(phase);
-        for volume in volumes {
-            carried.remove(&(*volume, key));
-        }
+        carried.retain(|((volume, pass), _)| !(*pass == key && volumes.contains(volume)));
     }
 }
 

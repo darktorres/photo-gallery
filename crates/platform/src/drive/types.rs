@@ -119,14 +119,21 @@ pub(crate) fn disk_identity(vendor: &str, product: &str, serial: &str) -> Option
 }
 
 /// A GUID's canonical text, lowercase `8-4-4-4-12`, of its 128-bit value (its 32 hex digits, most significant first).
-pub fn guid_text(guid: u128) -> String {
-    let hex = format!("{guid:032x}");
-    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+pub(super) fn guid_text(guid: u128) -> String {
+    // The 32 hex digits, with a dash before digits 8, 12, 16 and 20 (the 8-4-4-4-12 groups).
+    let mut text = String::with_capacity(36);
+    for (at, digit) in format!("{guid:032x}").chars().enumerate() {
+        if matches!(at, 8 | 12 | 16 | 20) {
+            text.push('-');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 /// A GUID's 128-bit value from its text: the `8-4-4-4-12` form, in either case, with or without braces. `None` for any
 /// other text. The inverse of [`guid_text`] for its output.
-pub fn parse_guid(text: &str) -> Option<u128> {
+pub(super) fn parse_guid(text: &str) -> Option<u128> {
     let text = text.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')).unwrap_or(text);
     if text.len() != 36 {
         return None;
@@ -182,13 +189,13 @@ impl FromStr for DiskId {
         let (tag, value) = text.split_once(':').ok_or(ParseDiskIdError("no tag"))?;
         match tag {
             "serial" => {
-                let identity = hex_of(value, 16).ok_or(ParseDiskIdError("serial is not 16 hex digits"))?;
-                Ok(DiskId::Identity(identity as u64))
+                let identity = hex_of(value, 16).and_then(|hex| u64::try_from(hex).ok());
+                Ok(DiskId::Identity(identity.ok_or(ParseDiskIdError("serial is not 16 hex digits"))?))
             }
             "disk" => guid_member(value).map(DiskId::Disk),
             "signature" => {
-                let signature = hex_of(value, 8).ok_or(ParseDiskIdError("signature is not 8 hex digits"))?;
-                Ok(DiskId::Signature(signature as u32))
+                let signature = hex_of(value, 8).and_then(|hex| u32::try_from(hex).ok());
+                Ok(DiskId::Signature(signature.ok_or(ParseDiskIdError("signature is not 8 hex digits"))?))
             }
             "volume" => guid_member(value).map(DiskId::Volume),
             _ => Err(ParseDiskIdError("unknown tag")),

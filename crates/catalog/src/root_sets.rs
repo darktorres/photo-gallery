@@ -95,7 +95,10 @@ fn key_of(ids: &[i64]) -> Option<String> {
 /// The root ids a key names.
 fn ids_of(key: &str) -> Result<Vec<i64>> {
     // A key the triggers and the remap wrote is always ids; a stored key that is not is a damaged catalog.
-    key.split(',').map(|part| part.parse::<i64>().map_err(|_| rusqlite::Error::InvalidQuery)).collect::<rusqlite::Result<_>>().map_err(Into::into)
+    key.split(',')
+        .map(|part| part.parse::<i64>().map_err(|_| rusqlite::Error::InvalidQuery))
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
 }
 
 /// Rewrites the sets that name a root of `from`: each such set loses those roots and gains `to` (when given). A set that

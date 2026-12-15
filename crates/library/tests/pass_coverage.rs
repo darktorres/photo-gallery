@@ -40,9 +40,8 @@ fn the_import_passes_steps_cover_their_time_and_their_flows_balance() -> Result<
     let roots = common::roots(&c);
     let mounts = common::mounts();
 
-    let (imported, records) = pg_testkit::capture_records(|| {
-        pg_import::import_while(&mut c, &mounts, &opts(), &roots, &|| true, &ctl)
-    });
+    let (imported, records) =
+        pg_testkit::capture_records(|| pg_import::import_while(&mut c, &mounts, &opts(), &roots, &|| true, &ctl));
     let imported = imported?;
     assert!(imported.complete && imported.files == 16, "{imported:?}");
     assert!(mention(&records, "import.run"), "the import's span is in the records");
@@ -51,9 +50,8 @@ fn the_import_passes_steps_cover_their_time_and_their_flows_balance() -> Result<
     assert!(!mention(&records, "flow imbalance"), "the import's flows balance");
     pg_testkit::assert_coverage(&records, "import.run", MIN_COVERAGE);
 
-    let (hashed, records) = pg_testkit::capture_records(|| {
-        pg_import::hashes::hash(&mut c, &mounts, &opts(), &roots, &|| true, &ctl)
-    });
+    let (hashed, records) =
+        pg_testkit::capture_records(|| pg_import::hashes::hash(&mut c, &mounts, &opts(), &roots, &|| true, &ctl));
     let hashed = hashed?;
     assert!(hashed.complete && hashed.stored == 16, "{hashed:?}");
     assert!(mention(&records, "pending.hashes"), "the owed count is said");

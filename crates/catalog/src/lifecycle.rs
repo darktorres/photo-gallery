@@ -989,8 +989,8 @@ mod tests {
         BASELINE, Hooks, MIGRATIONS, SchemaSet, bring_to, current_expected, current_version, mismatch,
     };
     use crate::test_support::*;
-    use crate::types::TAKEN_ZONE_QUERY;
     use crate::types::RootSet;
+    use crate::types::TAKEN_ZONE_QUERY;
     use crate::types::rules_name;
     use crate::work::pending_import_sql;
     use pg_model::notice::Carried;

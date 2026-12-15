@@ -932,7 +932,7 @@ fn a_rating_for_a_file_that_cant_hold_one_leaves_the_queue() {
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
     let roots = common::roots(&c);
     pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
-    let (bmp, jpg) =(state::file_id(&c, "f.bmp").unwrap(), state::file_id(&c, "g.jpg").unwrap());
+    let (bmp, jpg) = (state::file_id(&c, "f.bmp").unwrap(), state::file_id(&c, "g.jpg").unwrap());
     for id in [bmp, jpg] {
         state::queue_write(&c, id, "rating", 3).unwrap();
     }

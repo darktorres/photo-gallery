@@ -336,10 +336,7 @@ fn paused_load_refused(path: &std::path::Path) -> bool {
 
 /// The ids of the library roots among `roots`, in their order (a root the library does not list is left out).
 fn root_ids(library: &[(Location, RootId)], roots: &[Location]) -> Vec<RootId> {
-    roots
-        .iter()
-        .filter_map(|root| library.iter().find(|(location, _)| location == root).map(|(_, id)| *id))
-        .collect()
+    roots.iter().filter_map(|root| library.iter().find(|(location, _)| location == root).map(|(_, id)| *id)).collect()
 }
 
 /// What a plan does with a group (`assign_lanes`).
@@ -754,7 +751,9 @@ impl Lanes {
         #[cfg(not(test))]
         let refused = false;
         if refused {
-            tracing::warn!("coord.paused: the paused disks are not read (a test's refusal); they are read again on the next round");
+            tracing::warn!(
+                "coord.paused: the paused disks are not read (a test's refusal); they are read again on the next round"
+            );
             return false;
         }
         match conn.paused_disks() {
@@ -1032,7 +1031,8 @@ impl Lanes {
             // A pause whose disk no root is on is over (D-L27): the disks are those the roots' probes last saw mounted. A root that
             // was never seen mounted may be on any disk, so no pause is cleared while one such root remains.
             if reg.probes.values().all(|probe| probe.disks.is_some()) {
-                let on: BTreeSet<DiskId> = reg.probes.values().flat_map(|probe| probe.disks.iter().flatten().copied()).collect();
+                let on: BTreeSet<DiskId> =
+                    reg.probes.values().flat_map(|probe| probe.disks.iter().flatten().copied()).collect();
                 let over: Vec<DiskId> = reg.paused.iter().filter(|disk| !on.contains(*disk)).copied().collect();
                 for disk in over {
                     tracing::info!(disk = %disk, "coord.paused: no root is on the disk; its pause is over");
@@ -1124,7 +1124,8 @@ impl Lanes {
         }
         *catalog = Some(conn);
         // A round that could not finish a write or a join is tried again after the backoff, not left to a wake.
-        let next = if retry { Some(next.map_or(RETRY_AFTER_FAILURE, |due| due.min(RETRY_AFTER_FAILURE))) } else { next };
+        let next =
+            if retry { Some(next.map_or(RETRY_AFTER_FAILURE, |due| due.min(RETRY_AFTER_FAILURE))) } else { next };
         if let Some(next) = next {
             span.record("next_due_ms", ms(next));
         }
@@ -1367,7 +1368,10 @@ impl Lanes {
                         && lane.inner.ctl.is_own_paused()
                         && lane.inner.full_read().is_none()
                     {
-                        tracing::info!(lane = lane.inner.number, "coord.shrink: a paused lane gave disks up; its round stops");
+                        tracing::info!(
+                            lane = lane.inner.number,
+                            "coord.shrink: a paused lane gave disks up; its round stops"
+                        );
                         lane.inner.ctl.request_stop();
                         lane.service.wake_by("shrunk");
                     }
@@ -2820,7 +2824,11 @@ mod tests {
         let older = Probed { place: Place::Unknown, stamp: fp.clone() };
         assert_eq!(probe.answered(older, true, now - Duration::from_secs(1), now), Taken::Superseded);
         assert_eq!(probe.place(), None, "no answer kept");
-        assert_eq!((probe.running, probe.attempts, probe.retry_at), (Some(now), 0, None), "the probe that runs still runs");
+        assert_eq!(
+            (probe.running, probe.attempts, probe.retry_at),
+            (Some(now), 0, None),
+            "the probe that runs still runs"
+        );
         let current = Probed { place: Place::Unplugged, stamp: fp };
         assert_eq!(probe.answered(current, false, now, now), Taken::Current);
         assert_eq!(probe.place(), Some(Place::Unplugged));
@@ -2962,7 +2970,8 @@ mod tests {
     impl Job {
         /// A job over the folders `a` and `b` of a run folder `prefix`, their drives as `drives` says (folder, disk).
         fn new(prefix: &str, drives: &[(&'static str, u64)]) -> Job {
-            let keys: Vec<(&'static str, DriveKey)> = drives.iter().map(|(folder, disk)| (*folder, disks(&[*disk]))).collect();
+            let keys: Vec<(&'static str, DriveKey)> =
+                drives.iter().map(|(folder, disk)| (*folder, disks(&[*disk]))).collect();
             Job::with_keys(prefix, &keys)
         }
 
@@ -2973,7 +2982,12 @@ mod tests {
 
         /// The job's runner over `drives`, with the catalog's pause record holding `paused_rows` (their text, as the catalog
         /// stores them) before the run starts, and the first `failing_loads` reads of the record refused (`paused_load_refused`).
-        fn build(prefix: &str, drives: &[(&'static str, DriveKey)], paused_rows: &[String], failing_loads: usize) -> Job {
+        fn build(
+            prefix: &str,
+            drives: &[(&'static str, DriveKey)],
+            paused_rows: &[String],
+            failing_loads: usize,
+        ) -> Job {
             let dir = pg_testkit::run_folder("scratch_library", prefix).expect("a run folder");
             std::fs::create_dir_all(dir.join("a")).expect("folder a");
             std::fs::create_dir_all(dir.join("b")).expect("folder b");
@@ -3371,7 +3385,10 @@ mod tests {
 
     /// The disks the catalog records as paused, as their text (`set_disk_paused` writes them so).
     fn recorded_pauses(job: &Job) -> Vec<String> {
-        Catalog::open(&job.catalog_path, PATH_RULES, Role::Keeper).expect("a catalog").paused_disks().expect("the record")
+        Catalog::open(&job.catalog_path, PATH_RULES, Role::Keeper)
+            .expect("a catalog")
+            .paused_disks()
+            .expect("the record")
     }
 
     /// D-L26 (G1): a lane that gives a disk up keeps claiming it until its round ends, so a group that needs that disk waits
@@ -3579,7 +3596,11 @@ mod tests {
         job.drives.set_key("a", disks(&[1, 2]));
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
         let grown = lane_of(&lanes, &job.a).expect("a's lane");
-        assert_eq!(claims(&grown), BTreeSet::from([DiskId::Identity(1), DiskId::Identity(2)]), "the lane grew onto disk 2");
+        assert_eq!(
+            claims(&grown),
+            BTreeSet::from([DiskId::Identity(1), DiskId::Identity(2)]),
+            "the lane grew onto disk 2"
+        );
         assert!(grown.inner.ctl.is_own_paused(), "a lane on a recorded disk is paused");
         let recorded = recorded_pauses(&job);
         assert_eq!(recorded.len(), 2, "the paused lane's disks are recorded");
@@ -3617,7 +3638,11 @@ mod tests {
         assert_eq!(recorded_pauses(&job), vec![DiskId::Identity(1).to_string()], "the pause is recorded");
         remove_root(&job, &job.a);
         round(&lanes, |lanes| lanes.wake_coordinator("test"));
-        assert_eq!(recorded_pauses(&job), vec![DiskId::Identity(1).to_string()], "b's drive is unknown: the record stays");
+        assert_eq!(
+            recorded_pauses(&job),
+            vec![DiskId::Identity(1).to_string()],
+            "b's drive is unknown: the record stays"
+        );
         assert!(lanes.registry().paused.contains(&DiskId::Identity(1)), "and so does the registry's");
         job.stop();
     }
@@ -3709,7 +3734,10 @@ mod tests {
         drop(hold);
         // A new round the lane begins at once does not hold the disk again: the generation has moved past its give-up.
         let again = lane.inner.ctl.begin_round(&|| false, &|| false).expect("a new round");
-        assert!(!lane_of(&lanes, &job.a).expect("a's lane").claims(None).contains(&DiskId::Identity(2)), "the new round holds nothing");
+        assert!(
+            !lane_of(&lanes, &job.a).expect("a's lane").claims(None).contains(&DiskId::Identity(2)),
+            "the new round holds nothing"
+        );
         drop(again);
         round(&lanes, |lanes| lanes.wake_coordinator("test"));
         assert_eq!(lanes.all().len(), 2, "b's lane starts once the round it waited on has ended");

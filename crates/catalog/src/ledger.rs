@@ -763,8 +763,13 @@ mod tests {
         assert!((1..=4).all(|id| !pending(&c, id)), "every file is analysed as it is");
         c.retry_failures(FilePass::Import).unwrap();
         assert_eq!((1..=4).map(|id| pending(&c, id)).collect::<Vec<_>>(), [true, false, false, true]);
-        let mut listed: Vec<i64> =
-            c.pending_import(&crate::test_support::all_roots(&c)).unwrap().items.iter().map(|item| item.id.get()).collect();
+        let mut listed: Vec<i64> = c
+            .pending_import(&crate::test_support::all_roots(&c))
+            .unwrap()
+            .items
+            .iter()
+            .map(|item| item.id.get())
+            .collect();
         listed.sort_unstable();
         assert_eq!(listed, [1, 4], "the next import lists the present failed files");
         assert!(!state(&c, IMPORT).live, "their rows are hidden while they wait");

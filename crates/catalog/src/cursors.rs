@@ -455,7 +455,7 @@ fn owed_page<T>(walk: &mut OwedWalk, reads: &mut Reads<T>) -> Result<Option<Page
     for (_, _, id) in keys {
         if let Some(found) =
             probe_row(&tx, &reads.probe, &mut reads.folders, &mut reads.last_volume, reads.shape, reads.run, id)?
-            .filter(|found| found.seq <= reads.s0)
+                .filter(|found| found.seq <= reads.s0)
         {
             items.push((reads.make)(found.item, found.poster));
         }
@@ -931,8 +931,9 @@ impl Catalog {
     /// `Error::IndexesSetAside` while a first import's walk has the indexes it reads set aside (`deferred`).
     pub fn placeholders_cursor(&self, roots: &[RootId]) -> Result<Cursor<PlaceholderWork>> {
         crate::deferred_ddl::gate(&self.conn, crate::deferred_ddl::WALKS_NEED)?;
-        self.open_cursor(Shape::Placeholders, &RootSet::new(roots), PathBuf::new(), |item, poster_ms| {
-            PlaceholderWork { item, poster_ms }
+        self.open_cursor(Shape::Placeholders, &RootSet::new(roots), PathBuf::new(), |item, poster_ms| PlaceholderWork {
+            item,
+            poster_ms,
         })
     }
 
@@ -974,12 +975,8 @@ impl Catalog {
     /// The volumes `roots` are on, by serial, ascending: the volumes a pass's progress is carried on (D13). A root the
     /// catalog does not hold names no volume. The roots are read with their locations (`roots`), not the lists.
     pub fn root_volumes(&self, roots: &[RootId]) -> Result<Vec<u64>> {
-        let mut volumes: Vec<u64> = self
-            .roots()?
-            .iter()
-            .filter(|root| roots.contains(&root.id))
-            .map(|root| root.location.volume())
-            .collect();
+        let mut volumes: Vec<u64> =
+            self.roots()?.iter().filter(|root| roots.contains(&root.id)).map(|root| root.location.volume()).collect();
         volumes.sort_unstable();
         volumes.dedup();
         Ok(volumes)
@@ -1140,11 +1137,7 @@ mod tests {
 
     /// The root sets the drains are checked on: every root, the E root alone, and the D and G roots.
     fn lane_sets(c: &Catalog) -> Vec<Vec<RootId>> {
-        vec![
-            every_root(c),
-            vec![root_of(c, r"E:\y")],
-            vec![root_of(c, r"D:\x"), root_of(c, r"G:\z")],
-        ]
+        vec![every_root(c), vec![root_of(c, r"E:\y")], vec![root_of(c, r"D:\x"), root_of(c, r"G:\z")]]
     }
 
     /// The ids a cursor yields, drained `want` at a time.

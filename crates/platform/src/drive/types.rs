@@ -75,9 +75,7 @@ impl DriveKey {
     /// The key of the disks of both: the drive of a group of volumes. An unsupported key adds nothing.
     pub fn union(&self, other: &DriveKey) -> DriveKey {
         match (self, other) {
-            (DriveKey::Disks(mine), DriveKey::Disks(theirs)) => {
-                DriveKey::Disks(mine.union(theirs).copied().collect())
-            }
+            (DriveKey::Disks(mine), DriveKey::Disks(theirs)) => DriveKey::Disks(mine.union(theirs).copied().collect()),
             (DriveKey::Disks(mine), DriveKey::Unsupported(_)) => DriveKey::Disks(mine.clone()),
             (DriveKey::Unsupported(_), other) => other.clone(),
         }

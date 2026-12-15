@@ -1049,18 +1049,17 @@ mod tests {
             events,
         )
         .unwrap();
-        let first =
-            run(
-                &cache,
-                &catalog_path,
-                &test_mounts(),
-                ThumbHeight::of::<64>(),
-                &opts,
-                &roots_at(&catalog_path),
-                &ctl,
-                PassLevel::Info,
-            )
-            .unwrap();
+        let first = run(
+            &cache,
+            &catalog_path,
+            &test_mounts(),
+            ThumbHeight::of::<64>(),
+            &opts,
+            &roots_at(&catalog_path),
+            &ctl,
+            PassLevel::Info,
+        )
+        .unwrap();
         assert_eq!(
             (first.needed, first.made, first.failed, first.complete),
             (None, 1, 1, true),
@@ -1074,18 +1073,17 @@ mod tests {
         let [failed] = &c.failed_files(FilePass::Thumbs, 10).unwrap()[..] else { panic!("one failure") };
         assert_eq!((failed.file_id, failed.retry), (panicked, false));
         assert!(failed.error.contains("a fault"), "{}", failed.error);
-        let second =
-            run(
-                &cache,
-                &catalog_path,
-                &test_mounts(),
-                ThumbHeight::of::<64>(),
-                &opts,
-                &roots_at(&catalog_path),
-                &ctl,
-                PassLevel::Info,
-            )
-            .unwrap();
+        let second = run(
+            &cache,
+            &catalog_path,
+            &test_mounts(),
+            ThumbHeight::of::<64>(),
+            &opts,
+            &roots_at(&catalog_path),
+            &ctl,
+            PassLevel::Info,
+        )
+        .unwrap();
         assert_eq!(
             (second.needed, second.made, second.failed),
             (Some(0), 0, 0),
@@ -1095,18 +1093,17 @@ mod tests {
         // The user's Retry, the fault gone: the file is made, and leaves the ledger.
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = None;
         c.retry_failures(FilePass::Thumbs).unwrap();
-        let third =
-            run(
-                &cache,
-                &catalog_path,
-                &test_mounts(),
-                ThumbHeight::of::<64>(),
-                &opts,
-                &roots_at(&catalog_path),
-                &ctl,
-                PassLevel::Info,
-            )
-            .unwrap();
+        let third = run(
+            &cache,
+            &catalog_path,
+            &test_mounts(),
+            ThumbHeight::of::<64>(),
+            &opts,
+            &roots_at(&catalog_path),
+            &ctl,
+            PassLevel::Info,
+        )
+        .unwrap();
         assert_eq!((third.needed, third.made, third.failed), (Some(1), 1, 0));
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
         // The Retry deleted the row itself, so the made file clears nothing: nothing more is announced.
@@ -1465,53 +1462,50 @@ mod tests {
             events,
         )
         .unwrap();
-        let first =
-            run(
-                &cache,
-                &catalog_path,
-                &test_mounts(),
-                ThumbHeight::of::<64>(),
-                &opts,
-                &roots_at(&catalog_path),
-                &ctl,
-                PassLevel::Info,
-            )
-            .unwrap();
+        let first = run(
+            &cache,
+            &catalog_path,
+            &test_mounts(),
+            ThumbHeight::of::<64>(),
+            &opts,
+            &roots_at(&catalog_path),
+            &ctl,
+            PassLevel::Info,
+        )
+        .unwrap();
         assert_eq!((first.needed, first.made, first.failed, first.unreadable), (None, 1, 2, 1));
         let [failed] = &c.failed_files(FilePass::Thumbs, 10).unwrap()[..] else { panic!("one failure") };
         assert_eq!((failed.file_id, failed.retry), (state::file_id(&c, "a.png").unwrap(), false));
         // Not tried again (its row holds it); the file that could not be read is, and the recorded one is not news again.
         let summary = c.ledger_entries(false).unwrap();
-        let second =
-            run(
-                &cache,
-                &catalog_path,
-                &test_mounts(),
-                ThumbHeight::of::<64>(),
-                &opts,
-                &roots_at(&catalog_path),
-                &ctl,
-                PassLevel::Info,
-            )
-            .unwrap();
+        let second = run(
+            &cache,
+            &catalog_path,
+            &test_mounts(),
+            ThumbHeight::of::<64>(),
+            &opts,
+            &roots_at(&catalog_path),
+            &ctl,
+            PassLevel::Info,
+        )
+        .unwrap();
         assert_eq!((second.needed, second.failed), (Some(1), 1));
         assert_eq!(c.ledger_entries(false).unwrap(), summary);
         // Mended in place, and the user's Retry: it is made, and leaves the ledger.
         std::fs::write(&a, pg_codec::fixtures::png_rgb(8, 8, &[128; 192]).unwrap()).unwrap();
         std::fs::File::options().write(true).open(&a).unwrap().set_modified(mtime).unwrap();
         c.retry_failures(FilePass::Thumbs).unwrap();
-        let third =
-            run(
-                &cache,
-                &catalog_path,
-                &test_mounts(),
-                ThumbHeight::of::<64>(),
-                &opts,
-                &roots_at(&catalog_path),
-                &ctl,
-                PassLevel::Info,
-            )
-            .unwrap();
+        let third = run(
+            &cache,
+            &catalog_path,
+            &test_mounts(),
+            ThumbHeight::of::<64>(),
+            &opts,
+            &roots_at(&catalog_path),
+            &ctl,
+            PassLevel::Info,
+        )
+        .unwrap();
         assert_eq!((third.made, third.unreadable), (1, 1));
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
     }
@@ -1549,18 +1543,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.owed_placeholders().unwrap(), 2, "both are owed before the thumbnails");
-        let thumbs =
-            run(
-                &cache,
-                &catalog_path,
-                &test_mounts(),
-                ThumbHeight::of::<64>(),
-                &opts,
-                &roots_at(&catalog_path),
-                &ctl,
-                PassLevel::Info,
-            )
-            .unwrap();
+        let thumbs = run(
+            &cache,
+            &catalog_path,
+            &test_mounts(),
+            ThumbHeight::of::<64>(),
+            &opts,
+            &roots_at(&catalog_path),
+            &ctl,
+            PassLevel::Info,
+        )
+        .unwrap();
         assert_eq!((thumbs.made, thumbs.failed), (1, 1));
         assert_eq!(c.owed_placeholders().unwrap(), 1, "the undecodable file is held by its ledger row");
         let placed = crate::placeholders::run_while(

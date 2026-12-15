@@ -100,9 +100,8 @@ fn the_borders_pass_is_covered_by_its_steps_and_its_flows_balance() -> Result<()
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (_a, _png, mut c) = imported("borders-coverage")?;
     let roots = common::roots(&c);
-    let (found, records) = pg_testkit::capture_records(|| {
-        pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new())
-    });
+    let (found, records) =
+        pg_testkit::capture_records(|| pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new()));
     let stats = found.unwrap();
     assert_eq!((stats.files, stats.stored, stats.complete), (1, 1, true));
     pg_testkit::assert_coverage(&records, "borders.find", 0.8);
@@ -189,8 +188,7 @@ fn a_file_that_fails_again_keeps_its_row() -> Result<()> {
     let entries = c.ledger_entries(false).unwrap();
     assert_eq!(entries.len(), 1, "the borders' entry");
     state::make_borders_due(&c, "a.png").unwrap();
-    let stats =
-        pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new()).unwrap();
+    let stats = pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new()).unwrap();
     assert_eq!((stats.files, stats.failed), (1, 1));
     assert_eq!(c.recorded_failures(FilePass::Borders).unwrap().len(), 1);
     assert_eq!(c.ledger_entries(false).unwrap(), entries, "the row and its serial are as they were");

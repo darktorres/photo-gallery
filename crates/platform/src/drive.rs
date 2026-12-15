@@ -21,7 +21,7 @@ use std::path::Path;
 
 mod types;
 
-pub use types::{Drive, DiskId, DriveKey, Drives, Kind, ParseDiskIdError, stable_hash};
+pub use types::{DiskId, Drive, DriveKey, Drives, Kind, ParseDiskIdError, stable_hash};
 
 #[cfg(test)]
 use types::disk_identity;
@@ -133,7 +133,8 @@ mod facts {
     use std::io;
 
     /// The reason a disk whose backing can't be seen is unsupported (see [`DriveKey::Unsupported`]).
-    pub(super) const OPAQUE_REASON: &str = "a disk whose backing can't be seen (a virtual disk, Storage Spaces, RAID, iSCSI, or an unknown bus)";
+    pub(super) const OPAQUE_REASON: &str =
+        "a disk whose backing can't be seen (a virtual disk, Storage Spaces, RAID, iSCSI, or an unknown bus)";
 
     /// One physical disk, as its volume sees it.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,14 +239,17 @@ mod facts {
         /// digits). `None` for no table, for an all-zero identity, and for a table type this probe does not read. A GPT or
         /// DOS table whose identity is missing or malformed is an error.
         pub(super) fn table_of(entry: &str) -> io::Result<Option<DiskId>> {
-            let unreadable = |kind: &str| io::Error::other(format!("a {kind} partition table with no readable identity"));
+            let unreadable =
+                |kind: &str| io::Error::other(format!("a {kind} partition table with no readable identity"));
             match value(entry, "ID_PART_TABLE_TYPE") {
                 Some("gpt") => {
-                    let guid = value(entry, "ID_PART_TABLE_UUID").and_then(parse_guid).ok_or_else(|| unreadable("GPT"))?;
+                    let guid =
+                        value(entry, "ID_PART_TABLE_UUID").and_then(parse_guid).ok_or_else(|| unreadable("GPT"))?;
                     Ok((guid != 0).then_some(DiskId::Disk(guid)))
                 }
                 Some("dos") => {
-                    let signature = value(entry, "ID_PART_TABLE_UUID").and_then(hex_signature).ok_or_else(|| unreadable("DOS"))?;
+                    let signature =
+                        value(entry, "ID_PART_TABLE_UUID").and_then(hex_signature).ok_or_else(|| unreadable("DOS"))?;
                     Ok((signature != 0).then_some(DiskId::Signature(signature)))
                 }
                 _ => Ok(None),
@@ -302,7 +306,14 @@ mod windows_facts {
                 };
                 DiskFact { disk, opaque: false, kind, identity: None, table: None, volumes: BTreeSet::new() }
             }
-            _ => DiskFact { disk, opaque: true, kind: Kind::Unknown, identity: None, table: None, volumes: BTreeSet::new() },
+            _ => DiskFact {
+                disk,
+                opaque: true,
+                kind: Kind::Unknown,
+                identity: None,
+                table: None,
+                volumes: BTreeSet::new(),
+            },
         }
     }
 
@@ -446,8 +457,11 @@ mod windows {
         let root = crate::volume::volume_root(&units)?;
         let text = String::from_utf16_lossy(&root);
         let guid = volume_guid(&root)?;
-        let label =
-            if text.len() == 3 && text.ends_with(":\\") { text.trim_end_matches('\\').to_string() } else { guid.clone() };
+        let label = if text.len() == 3 && text.ends_with(":\\") {
+            text.trim_end_matches('\\').to_string()
+        } else {
+            guid.clone()
+        };
         // A network share has no local disk to join: its drive type is the answer, before any disk is asked.
         if drive_type(&root) == DRIVE_REMOTE {
             return Ok(Drive { key: DriveKey::Unsupported(REMOTE_REASON), kind: Kind::Unknown, label, identity: None });
@@ -465,7 +479,12 @@ mod windows {
             disks.push(fact);
         }
         if file_backed {
-            return Ok(Drive { key: DriveKey::Unsupported(FILE_BACKED_REASON), kind: Kind::Unknown, label, identity: None });
+            return Ok(Drive {
+                key: DriveKey::Unsupported(FILE_BACKED_REASON),
+                kind: Kind::Unknown,
+                label,
+                identity: None,
+            });
         }
         drive_of_disks(label, &disks)
     }
@@ -525,7 +544,8 @@ mod windows {
     /// (`ERROR_NOT_READY`, an empty card slot) holds no part of a disk and is skipped. Any other failure is an error answer
     /// (D-L16). The error carries no OS code, so `unplugged` does not read it as the disk being gone.
     fn volumes_on(number: u32, root_guid: &str) -> io::Result<BTreeSet<u128>> {
-        let own = wf::volume_of_path(root_guid).ok_or_else(|| io::Error::other(format!("{root_guid}: no volume GUID")))?;
+        let own =
+            wf::volume_of_path(root_guid).ok_or_else(|| io::Error::other(format!("{root_guid}: no volume GUID")))?;
         let mut found = BTreeSet::from([own]);
         for path in volume_paths()? {
             let guid = wf::volume_of_path(&path).ok_or_else(|| io::Error::other(format!("{path}: no volume GUID")))?;
@@ -632,10 +652,11 @@ mod windows {
         let disk = open(&format!(r"\\.\PhysicalDrive{number}"))?;
         let mut bus_buf = vec![0u8; 1024];
         let bus_query = query(StorageDeviceProperty);
-        let n = control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(bus_query.as_slice()), &mut bus_buf).map_err(|e| {
-            tracing::trace!(disk = number, error = %e, "drive.bus_query_failed");
-            e
-        })?;
+        let n =
+            control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(bus_query.as_slice()), &mut bus_buf).map_err(|e| {
+                tracing::trace!(disk = number, error = %e, "drive.bus_query_failed");
+                e
+            })?;
         let descriptor = bus_buf.get(..n).unwrap_or_default();
         let bus = wf::parse_bus(descriptor);
         let identity = wf::parse_identity(descriptor);
@@ -769,7 +790,14 @@ mod linux {
         let identity = identity_in(&real.join("device"));
         // D-L29: a disk with no serial number is named by its partition table, else by its partitions' UUIDs.
         let (table, volumes) = if identity.is_none() { table_in(udev, &real, dev)? } else { (None, BTreeSet::new()) };
-        out.push(DiskFact { disk: dev, opaque: false, kind: kind_of(rotational.as_deref(), usb), identity, table, volumes });
+        out.push(DiskFact {
+            disk: dev,
+            opaque: false,
+            kind: kind_of(rotational.as_deref(), usb),
+            identity,
+            table,
+            volumes,
+        });
         Ok(())
     }
 
@@ -805,9 +833,9 @@ mod linux {
             }
             let dev = read_dev(&part)?;
             let text = read_udev(udev, dev)?;
-            let uuid = value(&text, "ID_PART_ENTRY_UUID").and_then(parse_guid).ok_or_else(|| {
-                io::Error::other(format!("partition {} has no UUID in udev", part.display()))
-            })?;
+            let uuid = value(&text, "ID_PART_ENTRY_UUID")
+                .and_then(parse_guid)
+                .ok_or_else(|| io::Error::other(format!("partition {} has no UUID in udev", part.display())))?;
             out.insert(uuid);
         }
         Ok(out)
@@ -855,7 +883,7 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
-        use super::super::{Drive, DiskId, DriveKey, Drives, SystemDrives};
+        use super::super::{DiskId, Drive, DriveKey, Drives, SystemDrives};
         use super::*;
 
         /// The GPT disk GUID of the USB disk `sdb`, and of its replugged self `sdf` (a new number, the same table).
@@ -1127,11 +1155,26 @@ mod linux {
         fn a_partition_table_identity_is_read_for_gpt_and_dos_and_a_broken_one_is_an_error() {
             let gpt_entry = format!("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID={GPT_GUID}\n");
             assert_eq!(table_of(&gpt_entry).unwrap(), Some(gpt(GPT_GUID)));
-            assert_eq!(table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=2B5C3D1E\n").unwrap(), Some(DiskId::Signature(SIGNATURE)));
+            assert_eq!(
+                table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=2B5C3D1E\n").unwrap(),
+                Some(DiskId::Signature(SIGNATURE))
+            );
             assert_eq!(table_of("E:ID_FS_TYPE=vfat\n").unwrap(), None, "no table");
-            assert_eq!(table_of("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=zz\n").is_err(), true, "a GPT with no GUID");
-            assert_eq!(table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=12\n").is_err(), true, "a DOS with no signature");
-            assert_eq!(table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=00000000\n").unwrap(), None, "a zero signature names no disk");
+            assert_eq!(
+                table_of("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=zz\n").is_err(),
+                true,
+                "a GPT with no GUID"
+            );
+            assert_eq!(
+                table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=12\n").is_err(),
+                true,
+                "a DOS with no signature"
+            );
+            assert_eq!(
+                table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=00000000\n").unwrap(),
+                None,
+                "a zero signature names no disk"
+            );
         }
 
         #[test]
@@ -1231,13 +1274,25 @@ mod tests {
         assert!(!spanned.shares_disk(&serial_key(&[3])));
         assert!(!DriveKey::Unsupported("test").shares_disk(&spanned), "an unsupported key has no disk to share");
         assert_eq!(spanned.union(&serial_key(&[3])), serial_key(&[1, 2, 3]));
-        assert_eq!(DriveKey::Unsupported("test").union(&serial_key(&[3])), serial_key(&[3]), "an unsupported key adds nothing");
+        assert_eq!(
+            DriveKey::Unsupported("test").union(&serial_key(&[3])),
+            serial_key(&[3]),
+            "an unsupported key adds nothing"
+        );
     }
 
     #[test]
     fn volumes_that_share_a_disk_are_one_drive_and_an_unsupported_one_is_its_own() {
         let unsupported = || DriveKey::Unsupported("test");
-        let keys = [serial_key(&[1]), serial_key(&[1, 2]), serial_key(&[3]), unsupported(), unsupported(), serial_key(&[2]), serial_key(&[4])];
+        let keys = [
+            serial_key(&[1]),
+            serial_key(&[1, 2]),
+            serial_key(&[3]),
+            unsupported(),
+            unsupported(),
+            serial_key(&[2]),
+            serial_key(&[4]),
+        ];
         assert_eq!(same_drive(&keys), vec![0, 0, 2, 3, 4, 0, 6]);
     }
 
@@ -1276,7 +1331,10 @@ mod tests {
     #[test]
     fn a_disk_with_no_identity_and_no_table_is_keyed_by_all_its_volumes() {
         let drive = drive_of_dev_facts(&[volumes_disk(1, &[guid(1), guid(2)])]).unwrap();
-        assert_eq!(drive.key, DriveKey::Disks([DiskId::Volume(guid(1)), DiskId::Volume(guid(2))].into_iter().collect()));
+        assert_eq!(
+            drive.key,
+            DriveKey::Disks([DiskId::Volume(guid(1)), DiskId::Volume(guid(2))].into_iter().collect())
+        );
     }
 
     #[test]
@@ -1325,7 +1383,14 @@ mod tests {
 
     #[test]
     fn a_volume_with_a_hidden_disk_is_unsupported() {
-        let hidden = DiskFact { disk: 2, opaque: true, kind: Kind::Unknown, identity: None, table: None, volumes: BTreeSet::new() };
+        let hidden = DiskFact {
+            disk: 2,
+            opaque: true,
+            kind: Kind::Unknown,
+            identity: None,
+            table: None,
+            volumes: BTreeSet::new(),
+        };
         let drive = drive_of_dev_facts(&[disk(1, Kind::Solid), hidden]).unwrap();
         assert!(matches!(drive.key, DriveKey::Unsupported(_)));
         assert_eq!(drive.kind, Kind::Unknown);
@@ -1496,8 +1561,14 @@ mod tests {
     #[test]
     fn a_partition_table_udev_entry_gives_its_identity_and_a_broken_one_is_an_error() {
         let gpt = "E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=12345678-9abc-def0-1122-334455667788\n";
-        assert_eq!(facts::udev::table_of(gpt).unwrap(), parse_guid("12345678-9abc-def0-1122-334455667788").map(DiskId::Disk));
-        assert_eq!(facts::udev::table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=0003E1E5\n").unwrap(), Some(DiskId::Signature(0x0003_e1e5)));
+        assert_eq!(
+            facts::udev::table_of(gpt).unwrap(),
+            parse_guid("12345678-9abc-def0-1122-334455667788").map(DiskId::Disk)
+        );
+        assert_eq!(
+            facts::udev::table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=0003E1E5\n").unwrap(),
+            Some(DiskId::Signature(0x0003_e1e5))
+        );
         assert_eq!(facts::udev::table_of("E:ID_FS_TYPE=ext4\n").unwrap(), None);
         assert!(facts::udev::table_of("E:ID_PART_TABLE_TYPE=gpt\n").is_err(), "a GPT with no GUID");
     }

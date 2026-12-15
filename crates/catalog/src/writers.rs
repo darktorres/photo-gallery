@@ -979,7 +979,8 @@ const SET_BORDERS_DUE: &str = concat!(
 const CLEAR_BORDERS_DUE: &str = "UPDATE files SET borders_due = 0 WHERE id = ?1";
 /// The run a file could not be read in (D11, D21): the mark counts in that run (`root_sets`), and a change of the file's
 /// content clears it (D20). The file keeps its pending state and its stamps: a mark is not a change of the file.
-const SET_UNREADABLE: &str = "UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = ?1";
+const SET_UNREADABLE: &str =
+    "UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = ?1";
 const SET_HASHES_UNREADABLE: &str =
     "UPDATE files SET hashes_unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = ?1";
 const SET_BORDERS_UNREADABLE: &str =

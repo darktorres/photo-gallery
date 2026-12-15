@@ -284,7 +284,11 @@ fn a_pause_is_read_back_by_a_new_run() -> Result<()> {
     pg_testkit::wait_until(
         WAIT,
         || "the pause to be recorded",
-        || Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).and_then(|c| c.paused_disks()).is_ok_and(|rows| rows.len() == 1),
+        || {
+            Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)
+                .and_then(|c| c.paused_disks())
+                .is_ok_and(|rows| rows.len() == 1)
+        },
     );
     assert!(runner.stop(WAIT));
     drop(first_quiet);

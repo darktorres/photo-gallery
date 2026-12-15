@@ -8,7 +8,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::{Result, opts, scanned};
-use pg_catalog::{Catalog, VolumeSet};
+use pg_catalog::Catalog;
 use pg_jobs::control::Control;
 
 /// The share of a pass's active thread time its exclusive steps must cover.
@@ -37,10 +37,11 @@ fn mention(records: &[serde_json::Value], text: &str) -> bool {
 #[test]
 fn the_import_passes_steps_cover_their_time_and_their_flows_balance() -> Result<()> {
     let (mut c, ctl, _dir) = pictures("pass-coverage")?;
+    let roots = common::roots(&c);
     let mounts = common::mounts();
 
     let (imported, records) = pg_testkit::capture_records(|| {
-        pg_import::import_while(&mut c, &mounts, &opts(), &VolumeSet::All, &|| true, &ctl)
+        pg_import::import_while(&mut c, &mounts, &opts(), &roots, &|| true, &ctl)
     });
     let imported = imported?;
     assert!(imported.complete && imported.files == 16, "{imported:?}");
@@ -51,7 +52,7 @@ fn the_import_passes_steps_cover_their_time_and_their_flows_balance() -> Result<
     pg_testkit::assert_coverage(&records, "import.run", MIN_COVERAGE);
 
     let (hashed, records) = pg_testkit::capture_records(|| {
-        pg_import::hashes::hash(&mut c, &mounts, &opts(), &VolumeSet::All, &|| true, &ctl)
+        pg_import::hashes::hash(&mut c, &mounts, &opts(), &roots, &|| true, &ctl)
     });
     let hashed = hashed?;
     assert!(hashed.complete && hashed.stored == 16, "{hashed:?}");
@@ -76,6 +77,7 @@ fn the_import_passes_steps_cover_their_time_and_their_flows_balance() -> Result<
 #[test]
 fn a_stopped_pass_still_balances_its_flows() -> Result<()> {
     let (mut c, ctl, _dir) = pictures("pass-stopped")?;
+    let roots = common::roots(&c);
     let mounts = common::mounts();
     let wanted = std::sync::atomic::AtomicBool::new(true);
     // The import stores its first batch, then is told it is no longer wanted.
@@ -84,7 +86,7 @@ fn a_stopped_pass_still_balances_its_flows() -> Result<()> {
             &mut c,
             &mounts,
             &opts(),
-            &VolumeSet::All,
+            &roots,
             &|| wanted.swap(false, std::sync::atomic::Ordering::SeqCst),
             &ctl,
         )

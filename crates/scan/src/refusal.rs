@@ -8,7 +8,7 @@ use std::path::Path;
 
 use pg_model::refusal::{Fact, RefusedReason};
 use pg_platform::dir::{
-    DriveType, FsKind, ROOT_CHECK, RootCheck, RootFacts, SystemFacts, fs_kind, fs_name, is_local_fs,
+    DriveType, FsKind, ROOT_CHECK, RootCheck, RootFacts, SystemFacts, fs_kind, fs_name, is_local_fs, is_no_disk_fs,
 };
 use pg_platform::drive::{DriveKey, Drives, SystemDrives};
 use pg_platform::native::{SEP, Unit, plain_of};
@@ -18,7 +18,10 @@ use pg_platform::native::{SEP, Unit, plain_of};
 pub(crate) fn check_root(path: &[Unit], folder: &Path) -> Result<(), RefusedReason> {
     match ROOT_CHECK {
         RootCheck::Ntfs => check_ntfs(&SystemFacts, &SystemDrives, path, folder),
-        RootCheck::FsType => check_fs(path),
+        // D-L25: the file system's type first (it names the network and pseudo kinds, which are not probed), then the drive.
+        RootCheck::FsType => {
+            check_fs(path).and_then(|()| check_drive_key(&SystemDrives, folder, RefusedReason::UnsupportedDrive))
+        }
         RootCheck::Unsupported => Err(RefusedReason::UnsupportedSystem),
     }
 }
@@ -70,9 +73,17 @@ fn check_ntfs<F: RootFacts>(facts: &F, drives: &dyn Drives, path: &[Unit], folde
     // 7: the volume is on plain physical disks. A disk whose backing can't be seen (virtual or file-backed, Storage
     // Spaces, RAID, iSCSI, an unknown bus) makes it opaque, the probe's one rule (`pg_platform::drive`); a USB disk is
     // not opaque, and is taken. A probe that can't be read refuses.
+    check_drive_key(drives, folder, RefusedReason::OpaqueDisk)
+}
+
+/// The drive check both systems take (step 7 of [`check_ntfs`] on Windows, the last check of [`check_root`] on Linux): the
+/// probe (`pg_platform::drive`) must name a drive the scanner reads. An unsupported drive is refused with `unsupported`,
+/// which is the reason its system gives it: `OpaqueDisk` on Windows, `UnsupportedDrive` on Linux (D-L25). A probe that
+/// can't be read refuses with the drive as its fact: the checks fail closed.
+fn check_drive_key(drives: &dyn Drives, folder: &Path, unsupported: RefusedReason) -> Result<(), RefusedReason> {
     let drive = drives.of(folder).map_err(|e| unreadable(Fact::Drive, &e))?;
-    if drive.key == DriveKey::Opaque {
-        return Err(RefusedReason::OpaqueDisk);
+    if matches!(drive.key, DriveKey::Unsupported(_)) {
+        return Err(unsupported);
     }
     Ok(())
 }
@@ -106,19 +117,25 @@ fn same_path(a: &[Unit], b: &[Unit]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| fold(*x) == fold(*y))
 }
 
-/// The Linux check: the file system's type, refused by [`fs_kind`].
+/// The Linux file-system check, for a root and for each mount under one: the file system's type, by [`check_fs_type`].
 fn check_fs(path: &[Unit]) -> Result<(), RefusedReason> {
     let f_type = pg_platform::dir::fs_type(path).map_err(|e| unreadable(Fact::FileSystem, &e))?;
     check_fs_type(f_type)
 }
 
 /// Refuses by `f_type` (the numbers are `pg_platform::dir`'s): the network, FAT and pseudo file systems by their kind
-/// ([`fs_kind`]), then every type not on the allow list of local file systems ([`is_local_fs`]), by its name. The check
-/// fails closed: a type neither list names is refused, so `9p` (WSL's drvfs) and the other local types are accepted by
-/// name, and FUSE's shares are not read by accident (RV-0870).
+/// ([`fs_kind`]), then the file systems with no disk the scanner reads ([`is_no_disk_fs`]), as an unsupported drive, then
+/// every type not on the allow list of local file systems ([`is_local_fs`]), by its name. The check fails closed: a type
+/// neither list names is refused, so FUSE's shares are not read by accident (RV-0870). A local file system with no block
+/// device of its own (btrfs, ZFS, overlay) passes here: the drive key refuses it when the probe finds no disk (D-L18).
 fn check_fs_type(f_type: i64) -> Result<(), RefusedReason> {
     if let Some(kind) = fs_kind(f_type) {
         return Err(refusal(kind));
+    }
+    // D-L28 (b, c): tmpfs is memory, not a disk, and 9p is WSL's drvfs (a Windows drive) whose disk identity is not
+    // verified; both are refused as an unsupported drive until that is proven otherwise. This is the one place 9p is decided.
+    if is_no_disk_fs(f_type) {
+        return Err(RefusedReason::UnsupportedDrive);
     }
     if is_local_fs(f_type) {
         return Ok(());
@@ -168,24 +185,118 @@ mod fs_type_tests {
         );
     }
 
-    /// The allowed local types are accepted, ext4 and 9p among them; the network kinds keep their own reasons.
+    /// The allowed local types are accepted, ext4, btrfs and overlay among them (the drive key refuses the last two when the
+    /// probe finds no disk, D-L18); the network kinds keep their own reasons.
     #[test]
     fn the_local_file_systems_are_accepted_and_the_network_ones_keep_their_reasons() {
         assert_eq!(check_fs_type(0xEF53), Ok(()));
-        assert_eq!(check_fs_type(0x0102_1997), Ok(()));
+        assert_eq!(check_fs_type(0x9123_683E), Ok(()), "btrfs");
+        assert_eq!(check_fs_type(0x794C_7630), Ok(()), "overlayfs");
         assert_eq!(check_fs_type(0x6969), Err(RefusedReason::Nfs));
     }
 
-    // Real calls, where the system checks the file system's type: `/` is a local file system; `/proc` is procfs.
+    /// tmpfs (memory) and 9p (WSL's drvfs, D-L28) have no disk the scanner reads: refused as an unsupported drive, by their
+    /// type alone, whatever the probe would say.
     #[test]
-    fn this_systems_root_is_accepted_and_proc_is_refused() {
+    fn tmpfs_and_9p_are_refused_as_an_unsupported_drive() {
+        assert_eq!(check_fs_type(0x0102_1994), Err(RefusedReason::UnsupportedDrive), "tmpfs");
+        assert_eq!(check_fs_type(0x0102_1997), Err(RefusedReason::UnsupportedDrive), "9p");
+    }
+
+    // Real calls, where the system checks the file system's type. `/` is a local file system, or, when it has no disk under
+    // it (overlay in a container, D-L25), an unsupported drive; `/proc` is procfs.
+    #[test]
+    fn this_systems_root_is_accepted_or_refused_as_a_drive_and_proc_is_refused() {
         if ROOT_CHECK != RootCheck::FsType {
             return;
         }
-        assert_eq!(check_root(&units_of(b"/"), Path::new("/")), Ok(()));
+        match check_root(&units_of(b"/"), Path::new("/")) {
+            Ok(()) | Err(RefusedReason::UnsupportedDrive) => {}
+            other => panic!("/ refused as {other:?}"),
+        }
         let proc = check_root(&units_of(b"/proc"), Path::new("/proc"));
         assert_eq!(proc, Err(RefusedReason::Pseudo { file_system: "proc".into() }));
         assert_eq!(check_mount(&units_of(b"/proc")), Err(RefusedReason::Pseudo { file_system: "proc".into() }));
+    }
+
+    /// `/dev/shm` is tmpfs where the system mounts it so: refused as an unsupported drive (D-L28 c), by the real `statfs`.
+    /// Skipped where it is not tmpfs.
+    #[test]
+    fn a_tmpfs_folder_is_refused_as_an_unsupported_drive() {
+        if ROOT_CHECK != RootCheck::FsType {
+            return;
+        }
+        if !matches!(pg_platform::dir::fs_type(&units_of(b"/dev/shm")), Ok(0x0102_1994)) {
+            pg_platform::testing::skip("/dev/shm is not a tmpfs");
+            return;
+        }
+        assert_eq!(check_root(&units_of(b"/dev/shm"), Path::new("/dev/shm")), Err(RefusedReason::UnsupportedDrive));
+    }
+}
+
+/// The drive probe as a fake, for the checks on every system (they take `&dyn Drives`): the key it answers, or an error. A
+/// physical disk is named by an identity here, not a disk number, as the probe joins a disk by its identity when it has one.
+#[cfg(test)]
+mod fakes {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::path::Path;
+
+    use pg_platform::drive::{DiskId, Drive, DriveKey, Drives, Kind};
+
+    /// The drive probe the checks see: the key it answers, or an error.
+    pub(super) struct FakeDrives(pub(super) Result<DriveKey, &'static str>);
+
+    impl Drives for FakeDrives {
+        fn of(&self, _path: &Path) -> io::Result<Drive> {
+            let key = self.0.clone().map_err(io::Error::other)?;
+            Ok(Drive { key, kind: Kind::Unknown, label: "D:".into(), identity: None })
+        }
+    }
+
+    /// A plain physical disk, as the probe answers for one.
+    pub(super) fn physical() -> FakeDrives {
+        FakeDrives(Ok(DriveKey::Disks(BTreeSet::from([DiskId::Identity(0)]))))
+    }
+}
+
+/// The decision on the drive probe's answer, on every system: an unsupported drive takes the reason its system gives it
+/// (`OpaqueDisk` on Windows, `UnsupportedDrive` on Linux), a drive the scanner reads is taken, and a probe that fails refuses.
+#[cfg(test)]
+mod drive_key_tests {
+    use std::collections::BTreeSet;
+
+    use pg_platform::drive::{DiskId, DriveKey};
+
+    use super::fakes::{FakeDrives, physical};
+    use super::*;
+
+    #[test]
+    fn a_drive_the_scanner_reads_is_taken() {
+        let folder = Path::new("/photos");
+        assert_eq!(check_drive_key(&physical(), folder, RefusedReason::UnsupportedDrive), Ok(()));
+        let spanned = FakeDrives(Ok(DriveKey::Disks(BTreeSet::from([DiskId::Identity(0), DiskId::Identity(1)]))));
+        assert_eq!(check_drive_key(&spanned, folder, RefusedReason::UnsupportedDrive), Ok(()));
+    }
+
+    #[test]
+    fn an_unsupported_drive_is_refused_with_the_reason_its_system_gives() {
+        let folder = Path::new("/photos");
+        let unsupported = FakeDrives(Ok(DriveKey::Unsupported("test")));
+        assert_eq!(
+            check_drive_key(&unsupported, folder, RefusedReason::UnsupportedDrive),
+            Err(RefusedReason::UnsupportedDrive)
+        );
+        assert_eq!(check_drive_key(&unsupported, folder, RefusedReason::OpaqueDisk), Err(RefusedReason::OpaqueDisk));
+    }
+
+    #[test]
+    fn a_probe_that_fails_refuses_with_the_drive_as_its_fact() {
+        let failed = FakeDrives(Err("injected"));
+        assert_eq!(
+            check_drive_key(&failed, Path::new("/photos"), RefusedReason::UnsupportedDrive),
+            Err(RefusedReason::Unreadable { fact: Fact::Drive, error: "injected".into() })
+        );
     }
 }
 
@@ -195,9 +306,10 @@ mod ntfs_tests {
     use std::cell::Cell;
     use std::collections::BTreeSet;
 
-    use pg_platform::drive::{Drive, Kind};
+    use pg_platform::drive::DiskId;
     use pg_platform::names::units_of;
 
+    use super::fakes::{FakeDrives, physical};
     use super::*;
 
     fn u(s: &str) -> Vec<Unit> {
@@ -278,21 +390,6 @@ mod ntfs_tests {
         }
     }
 
-    /// The drive probe the checks see: the drive it answers, or an error.
-    struct FakeDrives(Result<DriveKey, &'static str>);
-
-    impl Drives for FakeDrives {
-        fn of(&self, _path: &Path) -> io::Result<Drive> {
-            let key = self.0.clone().map_err(io::Error::other)?;
-            Ok(Drive { key, kind: Kind::Unknown, label: "D:".into(), identity: None })
-        }
-    }
-
-    /// A plain physical disk, as the probe answers for one.
-    fn physical() -> FakeDrives {
-        FakeDrives(Ok(DriveKey::Disks(BTreeSet::from([0]))))
-    }
-
     fn check(f: &Fake) -> Result<(), RefusedReason> {
         check_on(f, &physical())
     }
@@ -311,9 +408,10 @@ mod ntfs_tests {
     // physical disks (USB, SATA, NVMe, SCSI, SAS), one or spanned, is taken.
     #[test]
     fn a_folder_on_an_opaque_disk_is_refused_and_one_on_physical_disks_is_taken() {
-        assert_eq!(check_on(&Fake::local(), &FakeDrives(Ok(DriveKey::Opaque))), Err(RefusedReason::OpaqueDisk));
+        let opaque = DriveKey::Unsupported("test");
+        assert_eq!(check_on(&Fake::local(), &FakeDrives(Ok(opaque))), Err(RefusedReason::OpaqueDisk));
         assert_eq!(check_on(&Fake::local(), &physical()), Ok(()));
-        let spanned = FakeDrives(Ok(DriveKey::Disks(BTreeSet::from([0, 1]))));
+        let spanned = FakeDrives(Ok(DriveKey::Disks(BTreeSet::from([DiskId::Identity(0), DiskId::Identity(1)]))));
         assert_eq!(check_on(&Fake::local(), &spanned), Ok(()));
     }
 
@@ -325,7 +423,7 @@ mod ntfs_tests {
 
     #[test]
     fn the_earlier_checks_refuse_before_the_drive_is_asked() {
-        let refused = check_on(&Fake { fs: "FAT32", ..Fake::local() }, &FakeDrives(Ok(DriveKey::Opaque)));
+        let refused = check_on(&Fake { fs: "FAT32", ..Fake::local() }, &FakeDrives(Ok(DriveKey::Unsupported("test"))));
         assert_eq!(refused, Err(RefusedReason::NotNtfs { file_system: "FAT32".into() }));
     }
 

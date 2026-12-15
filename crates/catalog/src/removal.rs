@@ -154,6 +154,9 @@ impl Catalog {
         }
         let volumes = volumes_under(&tx, rules, &location)?;
         tx.execute("DELETE FROM roots WHERE id = ?1", [root.get()])?;
+        // The root's sets lose it (`root_sets::remap`): a set left with no root has its files counted in no row. Its links
+        // are removed later, and their triggers see no root for them, so they change no count.
+        crate::root_sets::remap(&tx, &[root.get()], None)?;
         release_leases(&tx, rules, &location)?;
         tx.execute("INSERT INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
         tx.commit()?;

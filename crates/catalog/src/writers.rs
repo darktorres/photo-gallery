@@ -977,6 +977,13 @@ const SET_BORDERS_DUE: &str = concat!(
 );
 /// The borders of file `?1` are not due: they were looked for, or its analysis is a failure (none are looked for in one).
 const CLEAR_BORDERS_DUE: &str = "UPDATE files SET borders_due = 0 WHERE id = ?1";
+/// The run a file could not be read in (D11, D21): the mark counts in that run (`root_sets`), and a change of the file's
+/// content clears it (D20). The file keeps its pending state and its stamps: a mark is not a change of the file.
+const SET_UNREADABLE: &str = "UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = ?1";
+const SET_HASHES_UNREADABLE: &str =
+    "UPDATE files SET hashes_unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = ?1";
+const SET_BORDERS_UNREADABLE: &str =
+    "UPDATE files SET borders_unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = ?1";
 
 /// Make file `file`'s state what its new analysis row makes it: pending unless the analysis is current, and changed at
 /// the next change number. Every write of an analysis row calls this after the row's insert, the writers and the
@@ -1011,6 +1018,8 @@ pub struct AnalysisWriter<'tx> {
     owe_hashes: CachedStatement<'tx>,
     set_image_hashes: CachedStatement<'tx>,
     set_video_hash: CachedStatement<'tx>,
+    set_unreadable: CachedStatement<'tx>,
+    set_hashes_unreadable: CachedStatement<'tx>,
     clear_owed_hashes: CachedStatement<'tx>,
     known_rating: CachedStatement<'tx>,
     queued_rating: CachedStatement<'tx>,
@@ -1044,6 +1053,8 @@ impl<'tx> AnalysisWriter<'tx> {
                  WHERE file_id = ?1",
             )?,
             set_video_hash: tx.prepare_cached("UPDATE analysis SET file_hash = ?2 WHERE file_id = ?1")?,
+            set_unreadable: tx.prepare_cached(SET_UNREADABLE)?,
+            set_hashes_unreadable: tx.prepare_cached(SET_HASHES_UNREADABLE)?,
             clear_owed_hashes: tx.prepare_cached("DELETE FROM hashes_owed WHERE file_id = ?1")?,
             failure: tx.prepare_cached(
                 "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error,
@@ -1187,6 +1198,27 @@ impl<'tx> AnalysisWriter<'tx> {
         self.clear_borders_due.execute([item.id.get()])?;
         self.touch_file(item.id)?;
         self.delete_sides.execute([item.id.get()])?;
+        Ok(true)
+    }
+
+    /// Record that the file could not be read in this run (`unreadable_run`, D11): it is marked until the run advances or
+    /// its content changes (D20). The file stays pending and moves no stamp. Whether it was stored: `false` for a file that
+    /// changed since it was listed (see `current`).
+    pub fn store_unreadable(&mut self, item: &WorkItem) -> Result<bool> {
+        if !self.current(item)? {
+            return Ok(false);
+        }
+        self.set_unreadable.execute([item.id.get()])?;
+        Ok(true)
+    }
+
+    /// Record that the file's hashes could not be read in this run (`hashes_unreadable_run`, D21). The file keeps owing its
+    /// hashes (`hashes_owed`). Whether it was stored, as [`Self::store_unreadable`].
+    pub fn store_hashes_unreadable(&mut self, item: &WorkItem) -> Result<bool> {
+        if !self.current(item)? {
+            return Ok(false);
+        }
+        self.set_hashes_unreadable.execute([item.id.get()])?;
         Ok(true)
     }
 
@@ -1404,6 +1436,7 @@ pub struct BordersWriter<'tx> {
     clear_borders_due: CachedStatement<'tx>,
     delete_sides: CachedStatement<'tx>,
     side: CachedStatement<'tx>,
+    set_unreadable: CachedStatement<'tx>,
     /// The catalog's `borders_version` mark, read at each store.
     mark: CachedStatement<'tx>,
 }
@@ -1425,7 +1458,23 @@ impl<'tx> BordersWriter<'tx> {
                     rejected)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?,
+            set_unreadable: tx.prepare_cached(SET_BORDERS_UNREADABLE)?,
         })
+    }
+
+    /// Record that the file's borders could not be looked for in this run (`borders_unreadable_run`, D15). The borders stay
+    /// due. Returns whether it was stored: `false` for a stale file, or a catalog whose `borders_version` another build has
+    /// taken (as [`Self::store_borders`]).
+    pub fn store_unreadable(&mut self, item: &WorkItem) -> Result<bool> {
+        let mark: i64 = self.mark.query_row(["borders_version"], |r| r.get(0))?;
+        if mark != pg_model::versions::BORDERS_VERSION {
+            return Ok(false);
+        }
+        if !crate::current::query_current(&mut self.current, item.id, &item.listed())? {
+            return Ok(false);
+        }
+        self.set_unreadable.execute([item.id.get()])?;
+        Ok(true)
     }
 
     /// Record borders looked for (`Catalog::pending_borders`; `None`: not looked for), replacing what was there. `size`
@@ -2527,7 +2576,7 @@ mod tests {
         tx.commit().unwrap();
         // The import leaves them to the borders pass.
         assert_eq!(raw::cut_sides(&c), [None; 4]);
-        let due = c.pending_borders(&crate::types::VolumeSet::All).unwrap();
+        let due = c.pending_borders(&crate::test_support::all_roots(&c)).unwrap();
         assert_eq!(due.items.iter().map(|d| d.id).collect::<Vec<_>>(), [item.id]);
         let (_, since) = changed_files_since(&c, 0);
         let tx = c.tx().unwrap();
@@ -2538,7 +2587,7 @@ mod tests {
         // its list.
         assert_eq!(changed_files_since(&c, since).0, [item.id], "the borders name their file");
         assert_eq!(c.border_sides(item.id).unwrap(), found.sides);
-        assert!(c.pending_borders(&crate::types::VolumeSet::All).unwrap().is_empty());
+        assert!(c.pending_borders(&crate::test_support::all_roots(&c)).unwrap().is_empty());
 
         // The grid's entry, the filters and the sort.
         let list = |c: &Catalog, q: Query| -> Vec<pg_model::grid::Entry> {
@@ -2565,8 +2614,8 @@ mod tests {
         // A new detector: due again, without a new import; the mark stays.
         raw::older_borders_version(&c);
         raw::start_borders_version(&c);
-        assert!(c.pending_import(&crate::types::VolumeSet::All).unwrap().is_empty());
-        let due = c.pending_borders(&crate::types::VolumeSet::All).unwrap();
+        assert!(c.pending_import(&crate::test_support::all_roots(&c)).unwrap().is_empty());
+        let due = c.pending_borders(&crate::test_support::all_roots(&c)).unwrap();
         assert_eq!(due.len(), 1);
         let tx = c.tx().unwrap();
         tx.borders_writer()
@@ -2576,7 +2625,7 @@ mod tests {
         tx.commit().unwrap();
         assert_eq!(raw::cut_sides(&c), [Some(0); 4]);
         assert!(c.border_sides(item.id).unwrap().is_empty());
-        assert!(c.pending_borders(&crate::types::VolumeSet::All).unwrap().is_empty());
+        assert!(c.pending_borders(&crate::test_support::all_roots(&c)).unwrap().is_empty());
         assert_eq!(list(&c, Query::default())[0].borders, pg_model::grid::Borders::None);
         assert_eq!(raw::border_marks(&c), 1);
 
@@ -2587,7 +2636,7 @@ mod tests {
         tx.commit().unwrap();
         assert_eq!(raw::cut_sides(&c), [None; 4]);
         assert!(c.border_sides(item.id).unwrap().is_empty());
-        assert_eq!(c.pending_borders(&crate::types::VolumeSet::All).unwrap().len(), 1);
+        assert_eq!(c.pending_borders(&crate::test_support::all_roots(&c)).unwrap().len(), 1);
     }
 
     under_both_rules!(
@@ -2616,7 +2665,7 @@ mod tests {
         tx.commit().unwrap();
         assert!(!stored, "a later build's mark refuses the store");
         assert_eq!(raw::cut_sides(&c), [None; 4], "nothing was written");
-        let due = c.pending_borders(&crate::types::VolumeSet::All).unwrap();
+        let due = c.pending_borders(&crate::test_support::all_roots(&c)).unwrap();
         assert_eq!(due.items.iter().map(|d| d.id).collect::<Vec<_>>(), [item.id], "the file stays due");
     }
 
@@ -2731,7 +2780,7 @@ mod tests {
             writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
             drop(writer);
             tx.commit().unwrap();
-            let item = c.pending_import(&crate::types::VolumeSet::All).unwrap().items.remove(0);
+            let item = c.pending_import(&crate::test_support::all_roots(&c)).unwrap().items.remove(0);
             let [l, t, r, b] = cut.unwrap_or([0; 4]);
             let mut borders = Detection::none(400, 300);
             borders.content = [l, t, 400 - r, 300 - b];

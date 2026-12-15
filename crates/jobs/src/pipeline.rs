@@ -2461,7 +2461,8 @@ where
                     Settled::Stopped => Settled::Stopped,
                 };
                 if let Settled::Ran(result) = &settled {
-                    ctl.add(len, result.is_err());
+                    // The file's volume, when the feed knows it, is the volume entry its progress is carried by (D13).
+                    ctl.add_on(F::volume(&item), len, result.is_err());
                 }
                 kept.push((item, settled));
                 timing.kept.set(kept.len());

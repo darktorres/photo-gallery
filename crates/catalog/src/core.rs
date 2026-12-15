@@ -400,6 +400,8 @@ mod tests {
 
     fn pending_follows_what_the_analysis_was_made_from(rules: PathRules) {
         let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
+        // The import lists the roots' files: this walk's folder is one.
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let scan = begin(&mut c, &p(rules, r"D:\x"));
         // New: pending.
         scanned(&mut c, scan, "a.jpg", 10, 100);
@@ -409,7 +411,7 @@ mod tests {
         // Analyzed as it is: done. A failure counts as done; only the user's Retry redoes it.
         analyzed(&mut c, &first);
         assert!(!due(&c, id));
-        assert!(c.pending_import(&crate::types::VolumeSet::All).unwrap().is_empty());
+        assert!(c.pending_import(&all_roots(&c)).unwrap().is_empty());
         // A rescan that changes nothing changes nothing, for the import or the thumbnails.
         let seq = raw::file_seq(&c, id);
         scanned(&mut c, scan, "a.jpg", 10, 100);
@@ -465,7 +467,7 @@ mod tests {
         let gone = raw::file_seq(&c, id);
         let back = begin(&mut c, &p(rules, r"D:\x"));
         scanned(&mut c, back, "a.mp4", 13, 103);
-        assert_eq!(c.pending_import(&crate::types::VolumeSet::All).unwrap().len(), 0);
+        assert_eq!(c.pending_import(&all_roots(&c)).unwrap().len(), 0);
         assert!(seq < gone && gone < raw::file_seq(&c, id));
     }
 
@@ -522,16 +524,19 @@ mod tests {
         crate::fixture::state::add_folder(&c, 2, &spelled(rules, r"D:\x\y")).unwrap();
         crate::fixture::state::add_folder(&c, 3, &spelled(rules, r"D:\xy")).unwrap();
         crate::fixture::state::add_folder(&c, 4, &spelled(rules, r"D:\x\y\z")).unwrap();
+        // The files are in the two roots: D:\x and its subfolders, and D:\xy (not under D:\x).
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
+        assert!(c.add_root(&p(rules, r"D:\xy")).unwrap());
         let files = [(1, 1, "a.jpg"), (2, 2, "b.jpg"), (3, 3, "c.jpg"), (4, 4, "d.jpg"), (5, 4, "e.jpg")];
         let files =
             files.map(|(id, folder, name)| fixture::File::new(FileId::new(id), FolderId::new(folder), name, 10, 100));
         fixture::insert(&c, &files).unwrap();
-        for item in c.pending_import(&crate::types::VolumeSet::All).unwrap().items {
+        for item in c.pending_import(&all_roots(&c)).unwrap().items {
             analyzed(&mut c, &item);
         }
         // Analyzed, then gone.
         raw::set_missing(&c, FileId::new(5));
-        assert!(c.pending_import(&crate::types::VolumeSet::All).unwrap().is_empty());
+        assert!(c.pending_import(&all_roots(&c)).unwrap().is_empty());
 
         // A folder holds the files of its subfolders, not those of a folder named like it; missing ones aren't there.
         let mut under = c.files_under(&p(rules, r"D:\x\y")).unwrap();
@@ -547,13 +552,13 @@ mod tests {
         let (pending, stamped) = state(&c, FileId::new(2));
         assert!(pending && stamped > seq, "due at a new change number: {stamped} after {seq}");
         assert!(due(&c, FileId::new(4)) && !due(&c, FileId::new(5)) && !due(&c, FileId::new(1)));
-        let work = c.pending_import(&crate::types::VolumeSet::All).unwrap();
+        let work = c.pending_import(&all_roots(&c)).unwrap();
         assert_eq!(work.items.iter().map(|i| i.id).collect::<Vec<_>>(), [FileId::new(2), FileId::new(4)]);
         // Analyzed again, as they are: done.
         for item in work.items {
             analyzed(&mut c, &item);
         }
-        assert!(c.pending_import(&crate::types::VolumeSet::All).unwrap().is_empty());
+        assert!(c.pending_import(&all_roots(&c)).unwrap().is_empty());
     }
 
     under_both_rules!(

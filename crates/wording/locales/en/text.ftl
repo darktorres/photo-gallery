@@ -131,6 +131,7 @@ msg-refused-reason = { $code ->
     [not-ntfs] its file system is { $file_system }, not NTFS
     [unlisted-file-system] its file system is { $file_system }, which the scanner does not read (it reads local file systems only)
     [opaque-disk] its disk is virtual, part of Storage Spaces or a RAID, an iSCSI disk, or on a bus that can't be told: only plain physical disks are supported
+    [unsupported-drive] its drive isn't one the scanner reads: it is memory (tmpfs), a WSL drive (9p), a file system with no disk of its own (btrfs, ZFS, overlay), or a virtual disk
     [nfs] it is on an NFS mount
     [smb] it is on an SMB or CIFS share
     [fat] its file system is FAT, whose file numbers change when it is mounted again

@@ -10,7 +10,8 @@
 //! What an owner learns of a run is read, not subscribed to: [`Control::snapshot`] gives the progress, and the hook of
 //! [`Control::on_change`] says when it changed. A pass's phases are in the log as spans (`phase.<name>`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::mem::{Discriminant, discriminant};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -170,6 +171,16 @@ struct Family {
     cpu: OnceLock<Arc<CpuGate>>,
     /// The lanes made by [`Control::lane`], held weakly: a lane lasts while its owner holds it.
     lanes: Mutex<Vec<Weak<Control>>>,
+    /// What each (volume, pass) has settled and not yet cleared, for the resumed phases of the pass (D13). Kept per run, so it
+    /// is cleared when the run ends (at quit); bounded by the volumes times the passes.
+    carried: Mutex<HashMap<(u64, Discriminant<PassPhase>), Carried>>,
+}
+
+/// What one (volume, pass) has settled, carried to the pass's next phase on that volume (`Control::begin_resumed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Carried {
+    done: u64,
+    failed: u64,
 }
 
 impl Family {
@@ -186,6 +197,43 @@ impl Family {
             next_lane: AtomicU32::new(0),
             cpu: OnceLock::new(),
             lanes: Mutex::new(Vec::new()),
+            carried: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn carried(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, Discriminant<PassPhase>), Carried>> {
+        self.carried.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One file of `phase` settled on `volume`: its entry counts it.
+    fn credit(&self, volume: u64, phase: &PassPhase, failed: bool) {
+        let mut carried = self.carried();
+        let entry = carried.entry((volume, discriminant(phase))).or_default();
+        entry.done += 1;
+        entry.failed += u64::from(failed);
+    }
+
+    /// What `phase` has settled on `volumes`, summed; `None` when none of them has an entry for it.
+    fn carried_of(&self, phase: &PassPhase, volumes: &[u64]) -> Option<Carried> {
+        let carried = self.carried();
+        let key = discriminant(phase);
+        let mut sum: Option<Carried> = None;
+        for volume in volumes {
+            if let Some(entry) = carried.get(&(*volume, key)) {
+                let total = sum.get_or_insert_with(Carried::default);
+                total.done = total.done.saturating_add(entry.done);
+                total.failed = total.failed.saturating_add(entry.failed);
+            }
+        }
+        sum
+    }
+
+    /// Clears what `phase` has settled on `volumes` (a pass that completed on them).
+    fn clear(&self, phase: &PassPhase, volumes: &[u64]) {
+        let mut carried = self.carried();
+        let key = discriminant(phase);
+        for volume in volumes {
+            carried.remove(&(*volume, key));
         }
     }
 }
@@ -637,13 +685,45 @@ impl Control {
     /// A phase starts: its progress from 0 of `total`. It ends when the guard is dropped, however the pass leaves (a
     /// return, an error, a panic): the phase is idle then, and its span in the log carries the progress it ended with.
     pub fn begin(&self, phase: PassPhase, total: u64) -> PhaseGuard<'_> {
+        self.start(Progress { phase, total, ..Progress::idle() })
+    }
+
+    /// A phase of a pass that can be resumed (D13) starts on `volumes` with what the pass has already settled there: its
+    /// `done` and `failed` are the carried ones, its total is that `done` plus `remaining` (the work the pass has left), and
+    /// the rate's window starts at the carried `done`, so the rate counts only the new work. With no entries for `volumes`
+    /// it is [`Control::begin`] with `remaining`. The caller ends the carry with [`Control::phase_ends`].
+    pub fn begin_resumed(&self, phase: PassPhase, remaining: u64, volumes: &[u64]) -> PhaseGuard<'_> {
+        match self.family.carried_of(&phase, volumes) {
+            None => self.begin(phase, remaining),
+            Some(carried) => self.start(Progress {
+                phase,
+                total: carried.done.saturating_add(remaining),
+                done: carried.done,
+                failed: carried.failed,
+                ..Progress::idle()
+            }),
+        }
+    }
+
+    /// The phase's carry on `volumes` ends (D13): when `complete`, its entries are cleared, so the next phase of the pass on
+    /// them starts from 0; when not (the pass was stopped, or a round failed), they are kept for the next phase. Called
+    /// before the phase's guard drops.
+    pub fn phase_ends(&self, phase: &PassPhase, volumes: &[u64], complete: bool) {
+        if complete {
+            self.family.clear(phase, volumes);
+        }
+    }
+
+    /// Starts a phase from `progress` (its `done` is what the pass carried, 0 for a fresh one).
+    fn start(&self, progress: Progress) -> PhaseGuard<'_> {
         let now = Instant::now();
         // The phase's span: entered here, and held until the guard drops.
-        let span = phase_span(&phase, self.family.run);
+        let span = phase_span(&progress.phase, self.family.run);
         let entered = span.clone().entered();
-        let progress = Progress { phase, total, ..Progress::idle() };
         // The pauses and holds outlive phases: a phase that begins while paused starts with its clock stopped.
         let mut running = Running::begun(progress, now);
+        // The rate's window starts at what was already done, so only the work after it is rated.
+        running.marks = VecDeque::from([(Duration::ZERO, running.progress.done)]);
         {
             let own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
             running.set_paused(self.waits(&own), now);
@@ -653,12 +733,21 @@ impl Control {
         PhaseGuard { ctl: self, span, _entered: entered }
     }
 
-    /// One file done.
+    /// One file done, with no volume of its own (the pass's progress only).
     pub fn add(&self, bytes: usize, failed: bool) {
+        self.add_on(None, bytes, failed);
+    }
+
+    /// One file done, on `volume` (`None` when the file's volume is not known): the phase counts it, and so does the volume's
+    /// entry for the pass, which a resumed phase on that volume carries (D13).
+    pub fn add_on(&self, volume: Option<u64>, bytes: usize, failed: bool) {
         self.update(|p| {
             p.done += 1;
             p.failed += u64::from(failed);
             p.bytes += count_u64(bytes);
+            if let Some(volume) = volume {
+                self.family.credit(volume, &p.phase, failed);
+            }
         });
     }
 
@@ -1315,5 +1404,98 @@ mod tests {
         assert_eq!(lanes, vec![LaneId::ROOT, first.lane_id(), second.lane_id()]);
         drop(second);
         assert_eq!(root.snapshots().len(), 2, "a lane nothing holds is forgotten");
+    }
+
+    /// A pass that settled three files on volume 1 and two on volume 2, then stopped not complete on volume 1 (D13).
+    fn stopped_pass(ctl: &Control) {
+        let guard = ctl.begin(PassPhase::Import, 10);
+        for _ in 0..3 {
+            ctl.add_on(Some(1), 0, false);
+        }
+        for _ in 0..2 {
+            ctl.add_on(Some(2), 0, false);
+        }
+        ctl.phase_ends(&PassPhase::Import, &[1], false);
+        drop(guard);
+    }
+
+    #[test]
+    fn a_resumed_phase_starts_at_what_its_volume_settled() {
+        let ctl = Control::new();
+        stopped_pass(&ctl);
+        let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
+        let now = ctl.snapshot();
+        assert_eq!((now.done, now.total), (3, 10), "the carried three, and the seven left");
+        drop(guard);
+    }
+
+    #[test]
+    fn a_resumed_phase_rates_only_the_work_after_its_start() {
+        let ctl = Control::new();
+        stopped_pass(&ctl);
+        let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
+        let start = ctl.snapshot();
+        assert_eq!(start.since.done, start.done, "the window starts at the carried count");
+        ctl.add_on(Some(1), 0, false);
+        ctl.add_on(Some(1), 0, false);
+        let later = ctl.snapshot();
+        assert_eq!(later.done - later.since.done, 2, "two new files are the window's work, not the carried five");
+        drop(guard);
+    }
+
+    #[test]
+    fn a_phase_that_ends_not_complete_is_carried_into_the_next() {
+        let ctl = Control::new();
+        stopped_pass(&ctl);
+        let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
+        ctl.add_on(Some(1), 0, false);
+        ctl.phase_ends(&PassPhase::Import, &[1], false);
+        drop(guard);
+        let guard = ctl.begin_resumed(PassPhase::Import, 6, &[1]);
+        assert_eq!(ctl.snapshot().done, 4, "the three carried and the one settled since");
+        drop(guard);
+    }
+
+    #[test]
+    fn a_complete_end_clears_the_volume_entries_and_the_next_phase_starts_from_zero() {
+        let ctl = Control::new();
+        stopped_pass(&ctl);
+        let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
+        ctl.phase_ends(&PassPhase::Import, &[1], true);
+        drop(guard);
+        let guard = ctl.begin_resumed(PassPhase::Import, 4, &[1]);
+        assert_eq!((ctl.snapshot().done, ctl.snapshot().total), (0, 4), "volume 1's entry was cleared");
+        drop(guard);
+        let guard = ctl.begin_resumed(PassPhase::Import, 3, &[2]);
+        assert_eq!(ctl.snapshot().done, 2, "volume 2 was not complete: its entry is kept");
+        drop(guard);
+    }
+
+    #[test]
+    fn a_lane_over_two_volumes_sums_their_entries() {
+        let ctl = Control::new();
+        stopped_pass(&ctl);
+        let guard = ctl.begin_resumed(PassPhase::Import, 1, &[1, 2]);
+        let sum = ctl.snapshot();
+        assert_eq!((sum.done, sum.total), (5, 6), "three on volume 1 and two on volume 2");
+        drop(guard);
+    }
+
+    #[test]
+    fn a_resumed_phase_begun_while_paused_keeps_its_carry() {
+        let ctl = Control::new();
+        stopped_pass(&ctl);
+        ctl.set_paused(true);
+        let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
+        assert_eq!((ctl.snapshot().done, ctl.snapshot().total), (3, 10), "paused does not drop the carry");
+        drop(guard);
+    }
+
+    #[test]
+    fn a_volume_with_no_entries_begins_as_a_fresh_phase() {
+        let ctl = Control::new();
+        let guard = ctl.begin_resumed(PassPhase::Import, 4, &[9]);
+        assert_eq!((ctl.snapshot().done, ctl.snapshot().total), (0, 4));
+        drop(guard);
     }
 }

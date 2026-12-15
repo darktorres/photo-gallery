@@ -993,6 +993,8 @@ pub(crate) const CARRIED: &[&str] = &[
     "write_parked_folders",
     // A removal in progress is finished by the copy's catalog, as the old one would have finished it.
     "root_removals",
+    // The disks whose lanes the user paused (D-L27): the user's choice, carried as the roots are.
+    "paused_disks",
     "folder_failures",
     "views",
     "session",
@@ -1016,7 +1018,7 @@ pub(crate) const TRANSIENT: &[&str] = &["scan_leases", "deferred_ddl"];
 /// `placeholder_marks` is derived from the placeholders pass, not from rows: the rebuilt catalog starts without marks, and
 /// the next pass walks each volume once more and marks it again (D-6).
 #[cfg(test)]
-pub(crate) const NOT_CARRIED: &[&str] = &["hash_runs", "counts", "placeholder_marks"];
+pub(crate) const NOT_CARRIED: &[&str] = &["hash_runs", "counts", "placeholder_marks", "root_sets"];
 
 /// The state of one rebuild: the catalog at `path` and what it is brought to, the batch size of the copy, the injected
 /// failure of a test, and the points the rebuild has reached.
@@ -1841,6 +1843,13 @@ impl<'a> Run<'a> {
             note_step(&tx, step, 0, false)?;
             tx.commit()?;
             self.point(step)?;
+        }
+        if !is_done(conn, "derive:root_sets")? {
+            // The same backfill the migration runs (`root_sets::backfill`): one definition for both.
+            let tx = conn.transaction()?;
+            crate::root_sets::backfill(&tx)?;
+            note_step(&tx, "derive:root_sets", 0, true)?;
+            tx.commit()?;
         }
         if !is_done(conn, "derive:counts")? {
             counts::derive(conn)?;

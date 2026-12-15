@@ -1,0 +1,365 @@
+# Lane formation: act only on known drives
+
+> Written 2026-12-14, rewritten 2026-12-15 against `main` at `eb040a26`. Nothing here is built yet. Follows D7 and D9 of
+> `docs/plans/LANE_TOTALS_PLAN.md`. Extends `docs/plans/MULTI_DRIVE_LANES_PLAN.md`, whose fail-closed rule this replaces.
+
+## Status
+
+| Phase | Scope                                                                                                   | Status      |
+|-------|---------------------------------------------------------------------------------------------------------|-------------|
+| 1     | Lane formation without a collapse: `Unknown`, `Unsupported` and the other non-lane states form no group | implemented (not compiled) |
+| 2     | Lane reads: folder-scoped lists, per-disk admission, identity matching, the keep-or-retire rule         | partial: volume sets, admission, drive matching and keep-or-retire implemented; folder-scoped list (D-L14) blocked on root membership |
+| 3     | No probe deadline; panic recovery; stale answers dropped                                                | implemented (not compiled) |
+| 4     | Error answers retried on a capped backoff; only errors are retried                                      | implemented (not compiled) |
+| 5     | Visible states (waiting, folder missing, unsupported), and refusal at add for unsupported roots        | partial: refusal at add holds on Windows (`folders::add_folder` → `check_root` → `check_ntfs` with the system drives refuses `OpaqueDisk` and a network drive); the Linux no-block-device case is not refused at add; the rows and wording are not built (they need review) |
+| 6     | Tests of the rules                                                                                      | partial: unit tests for the rules, the group key, the `DriveKey` helpers, the carried-store probe states and the blocked-probe Job tests written; the admission-wait and replug tests not yet written |
+| 7     | Docs and code comments that describe the old rules                                                      | partial: code comments in the changed files; `MULTI_DRIVE_LANES_PLAN.md` and `LOGGING.md` not yet |
+
+Phase 2's folder-scoped list is unblocked on membership (D-L21: a root's folders are its subtree, found from the root folder,
+and a file carries no root). It still needs `LANE_TOTALS_PLAN.md` Phases 1 and 2, whose per-root counts must be settled first
+(the open conflict in that plan's Checks). Status is kept here only; there is no separate ledger. A phase is `done` when its tests pass, with
+the commit that closed it. Validation (cargo build, tests, adversarial review) is deferred to the end of the work by request.
+
+## Context
+
+The lanes design (`MULTI_DRIVE_LANES_PLAN.md`) runs one lane per physical drive, so two readers never share a disk. Four things in
+the current code break the rule "act only when certain":
+
+1. **Unknown roots collapse every other root into one lane** (`crates/library/src/lanes.rs:42-49`). The merged lane is labelled
+   with one drive (`drive_label`, `lanes.rs:77-88`), so it shows work from drives it does not name. A test pins this
+   (`an_unknown_root_collapses_every_root_that_is_not_unplugged_into_one_lane`, `lanes.rs:276`).
+2. **A single lane reads every volume.** `lane_volumes(single, ..)` (`lanes.rs:71-73`, used at `coordinator.rs:1125`) gives
+   `VolumeSet::All`, which covers the volumes of roots that have not been probed. A lane can read files nobody has verified.
+3. **Probes have a 5-second deadline** (`PROBE_DEADLINE`, `coordinator.rs:51`). A probe past it becomes an `Unknown` answer
+   (`Probe::place`, `coordinator.rs:133-140`), which triggers rule 1. The probe thread is not cancelled (`overdue_at`,
+   `coordinator.rs:146-160`), so a retry starts another blocked thread.
+4. **The escape hatch is documented but not built.** `MULTI_DRIVE_LANES_PLAN.md` describes a `FeatureCell` option that forces one
+   lane. `Features` (`crates/model/src/features.rs:8-18`) has only `borders` and `duplicates`.
+
+The rule: act only when certain. A lane starts only on a drive that has been identified, and it reads only the folders whose roots
+are certain.
+
+## Goals
+
+- No lane, and so no read, for a root whose drive is not identified: not probed, unknown, unplugged, unsupported, or folder
+  missing.
+- A lane reads only the folders of its own roots, on the volumes those roots are on. A folder whose state is unknown is not read,
+  and it does not stop the other folders on its volume.
+- Two lanes never read one disk. Admission is per disk: a new lane starts on a disk only after every lane on it has ended.
+- No deadline on a probe. A probe waits for the OS's answer or error.
+- Every root that has no lane shows its state and its reason.
+
+## Non-goals
+
+- Network shares, virtual disks, and opaque disks: no lane (D-L9, D-L10). They are refused at add time (D-L20).
+- Linux volumes with no block device, such as btrfs, ZFS and overlay: no lane (D-L18).
+- Matching opaque disks against visible drives.
+- Lane totals and sessions. Those are `LANE_TOTALS_PLAN.md`.
+- Building the escape hatch (D-L5).
+- Any change to how a disk is identified beyond surfacing a failed identity query as an error (D-L16).
+
+## Design
+
+### The state of a root
+
+A root is in exactly one state, as `Probe::place` reports it.
+
+| State                    | Lane             | Reads          | Source                                                                      |
+|--------------------------|------------------|----------------|-----------------------------------------------------------------------------|
+| not probed               | none             | none           | no answer yet                                                               |
+| probe running            | none, or its held answer's lane (D-L8) | the held answer's folders | a probe is out; a held answer is kept while its stamp matches |
+| `Mounted { volume, drive }` | its drive's lane | its folder on its volume | an answer that identified the drive                                 |
+| `Unplugged`              | none             | none           | the volume is not mounted (`NotFound` or not ready, `platform/src/drive.rs:54`) |
+| `FolderMissing`          | none             | none           | the volume is mounted but the folder is absent (D-L19)                      |
+| `Unknown`                | none             | none           | an error other than the above, retried on backoff (D-L4)                    |
+| `Unsupported { reason }` | none             | none           | network share, virtual or opaque disk, or a volume with no block device (D-L9, D-L10, D-L18) |
+
+There is no time-based state. The only ways out of `not probed` and `probe running` are an answer or an error.
+
+### The drive of a volume
+
+- A volume's drive is its disks. Each disk has a key: its identity when it has one, else its disk number (D-L11).
+- A volume joins a lane when any of its disks is among the lane's disks (D-L16). The join is by drive, not by shared root.
+- A failed identity query is an error answer, retried. It is never read as "no identity", so the two readings are never compared (D-L16).
+- A disk with no identity is uncertain across a replug: it is matched by number, and its volume GUID is a second key (D-L17). The
+  replug test decides whether that is enough; until then the case is open (see Open checks).
+- Remote, virtual, opaque and no-block-device volumes return `Unsupported`, with the reason. Nothing follows a virtual disk to its
+  host volume.
+
+### Lane formation
+
+- `lanes::plan` groups the `Mounted` roots by drive, and nothing else. `Unknown`, `Unsupported`, `Unplugged`, `FolderMissing` and
+  not-probed roots form no group, and merge nothing (D-L1). The branch at `lanes.rs:42-49` goes.
+- A group joins the lane whose disks it shares. Only when it shares none does it get a new lane. This replaces `assign_lanes`'s
+  match by shared roots (`coordinator.rs:1079-1087`).
+- **Keep or retire on a change of place (D-L8).** When a root's place changes:
+  - if its new drive is the lane's drive, the lane keeps the root, re-keys to the new answer, and keeps its membership;
+  - if its new drive is another drive, the root leaves the lane. A lane with no roots left retires.
+- The held answer is used while the root's new probe runs, so the lane is not dropped in between. The new answer then applies
+  under the rule above.
+
+### Admission: one reader per disk (D-L13)
+
+- A lane starts on a group only when no lane holding any of the group's disks is still running or retiring. Otherwise the group
+  waits, and the waiting root shows that it waits on the lane on that disk (D-L12).
+- Retiring a lane asks it to stop (`retire`, `coordinator.rs:1151`). There is no timeout. The registry keeps a retiring lane until
+  it has ended.
+- Cost: a read that never returns holds its disk until it returns or the app restarts. The waiting root shows it.
+- Other disks are not affected: admission is per disk.
+
+### A lane's read set (D-L3, D-L14)
+
+- A lane's list is its roots' folders, on their volumes. The volume set is `Only(volumes)` always. There is no `All` in a lane
+  (`lane_volumes` loses its `single` parameter).
+- The list filters by folder as well as by volume: the cursor's filter takes the lane's roots (`cursors.rs:657-664`, the
+  partial index `files_to_import` at `baseline.sql:503`). A folder that is not in the lane's roots is not listed, even on a
+  volume the lane reads.
+- The total uses the same predicate (`LANE_TOTALS_PLAN.md` D12), so the list and the total always agree.
+- A new lane starts with an empty set. Its first round reads nothing until its set is set in the same routing pass.
+- A lane whose set changes restarts its round (`coordinator.rs:1127-1137`).
+
+### Probe (D-L2, D-L15)
+
+- No deadline. `PROBE_DEADLINE` and the time-based `Unknown` go.
+- One probe per root at a time: `wanted` refuses while a probe runs.
+- A panic in the probe becomes an error answer (catch around the probe body in `spawn_probe`), retried on the backoff (D-L4).
+- An answer whose start is not the probe's current `running` is dropped.
+- The reading guard in `route` (`coordinator.rs:889-903`) is removed, since its only effect was on the time-based `Unknown`.
+- Non-resumable reads: `set_full_read` is called only by tests (`coordinator.rs:2977-3006`), so `change_keeps_full_read` is kept for
+  the path it protects, and the plan does not rely on it in production.
+
+### Waiting, missing and unsupported roots shown (D-L6, D-L12, D-L19, D-L20)
+
+- A root with no lane has a row in the lane list (`lane_model.rs`) with its state and reason:
+  - waiting for its drive (not probed, or probe running), with the time since its probe started (D-L12);
+  - waiting on the lane on its disk (admission, D-L13), naming that lane;
+  - drive not known (`Unknown`), with the error;
+  - folder missing (D-L19);
+  - unsupported, with the reason (D-L9, D-L10, D-L18).
+- Nothing is cancelled and nothing times out (D-L12).
+- A root on an unsupported drive is refused at add time through the existing refusal path (D-L20). A root that becomes unsupported
+  later, for example by a drive change, shows its reason.
+
+### Escape hatch (removed)
+
+- The "process drives one at a time" option is not built and has no code. Its description is deleted from
+  `MULTI_DRIVE_LANES_PLAN.md` (D-L5).
+
+## Phases
+
+### Phase 1: no collapse, and the unsupported states
+
+- `crates/library/src/lanes.rs`: remove the `Unknown` branch of `plan` (lines 42-49). Non-lane states form no group.
+- `lanes.rs:110-111`: `assign` returns all-zero lanes when any drive is `None`. Remove that branch, so the group rule is the only rule.
+- `probe_place` (`lanes.rs:133-158`): a root on a network share (drive type `Remote`), a file-backed or opaque disk, or a Linux device
+  with no block device returns `Unsupported { reason }`. The Remote check is `RootFacts::drive_type` (`crates/platform/src/dir.rs`,
+  Windows), which `probe_place` cannot reach today. It must be called from the probe through its own function (a design step in this phase).
+- `crates/platform/src/drive.rs`: the host-following for file-backed disks (`disks_of_volume`, `drive.rs:325-347`) is removed. A
+  file-backed disk returns `Unsupported`. The opaque-bus list (`drive.rs:217-219`) decides opaque disks. The Linux `drive_of_dev`
+  mapping for major 0 (`drive.rs:546-548`) returns `Unsupported` (D-L18).
+- `drive.rs` identity query (`drive.rs:492-500`): a failed identity query returns an error, not `None` (D-L16). This is the one change
+  to disk identification the plan allows.
+- Tests: rewrite `an_unknown_drive_puts_every_root_in_one_lane` (`lanes.rs:230`) and
+  `an_unknown_root_collapses_every_root_that_is_not_unplugged_into_one_lane` (`lanes.rs:276`) to the rule: an unknown root forms no
+  lane and merges nothing, and a known root keeps its lane. Replace `opaque_roots_share_one_lane_and_are_apart_from_physical_disks`
+  (`lanes.rs:235-237`) with one that asserts no lane for an opaque root.
+- `drive_label` (`lanes.rs:77-88`) is unchanged: a lane always names the one drive it has.
+
+### Phase 2: lane reads and formation
+
+- `lanes.rs:71-73`: `lane_volumes` returns `VolumeSet::Only` always. Drop its `single` parameter, and the `let single` at
+  `coordinator.rs:1123`.
+- `crates/library/src/inner.rs:81`: the default volume set is an empty `Only`, not `All`.
+- `assign_lanes` (`coordinator.rs:1068-1141`): match old lanes by drive (the disk keys of D-L16), not by shared root
+  (`coordinator.rs:1079-1087`). Apply the keep-or-retire rule (D-L8).
+- Admission (D-L13): `assign_lanes` spawns a lane for a group only when no live or retiring lane holds one of its disks. The spawn
+  sites are `coordinator.rs:1084-1092` and `:1251`. Remove `RETIRE_WAIT` (`coordinator.rs:53`) and the unconditional removal in
+  `finish_retired` (`:1618-1654`). A retiring lane stays in the registry until it has ended. How the coordinator learns that from the
+  lane's service state is decided in this phase and tested.
+- The folder filter (D-L14): the cursor's list takes the lane's roots, and its index plan is checked on a populated catalog
+  (`cursors.rs:657-664`, `:941-972`). The filter must not defeat `files_to_import`.
+- Tests:
+  - a group waits while a blocked lane holds its disk, and starts when that lane ends;
+  - a root whose drive changes leaves its lane, and the lane with no roots retires;
+  - a root whose drive is the same keeps the lane, and its held answer is used during its new probe;
+  - a volume with one readable root and one unknown root is listed for the readable root only;
+  - a lane's set does not include an unprobed root's volume (the case in the Context, item 2);
+  - a new lane's set is empty until assigned.
+
+### Phase 3: no deadline
+
+- Remove `PROBE_DEADLINE` (`coordinator.rs:51`) and every use of it: `Probe::overdue_at` (`:146-160`), `Probe::hung`, `Taken::Late`,
+  the overdue loop in `route` (`:853-870`), the `coord.probe_overdue` record, the `probe_deadline_ms` config entry
+  (`runner.rs:419`), the `overdue` field and span field (`coordinator.rs:98`, `:134`, `:283-287`), and `Asked.hung`.
+- The reading guard in `route` (`:889-903`) goes with it (see Design).
+- Tests to remove, by name: `a_running_probe_past_its_retry_is_no_wait_of_zero` (`coordinator.rs:2381-2397`), the overdue and
+  retry-after-overdue tests (`:2509-2555`, including `a_late_answer_is_kept_only_when_it_is_good`), and the routed-at-the-deadline
+  tests in `:2936-2995`. `a_probe_past_its_deadline_does_not_collapse_a_lane_that_reads_non_resumably` (`:2968-2995`) is reworked
+  to test `change_keeps_full_read` without a deadline.
+- Panic: wrap the probe body in `spawn_probe` (`coordinator.rs:1280-1340`) so a panic becomes an error answer (D-L15).
+- Stale answers: drop an answer whose start is not the probe's `running`. No variant for it remains.
+- Tests to add: a probe past any old deadline gives no place and no lane, and the other roots keep theirs; `probes_asked` stays at
+  one for a blocked root; a panicking probe gives an error answer, retried; a stale answer is dropped.
+
+### Phase 4: error answers
+
+- The broken-answer path keeps its backoff (`crates/platform/src/backoff.rs`, 5 s base, 60 s cap), but only for errors (D-L4).
+- The `Unplugged` retry on a mounted volume (`coordinator.rs:1304-1308`) is replaced by `FolderMissing` (D-L19): it is retried on the
+  same backoff and shown with its reason.
+- Tests: an error answer is retried after the backoff; the delay grows and is capped; a later good answer forms the lane; a
+  folder-missing root is retried and shows its state.
+
+### Phase 5: visible states and refusal at add
+
+- Find the desktop's row for unplugged roots, if any, and use the same pattern for the new states (`LaneRow.qml`, `lane_model.rs`).
+  A search of the desktop found no such row; this phase confirms it.
+- Wording for each state goes in `crates/wording` and is reviewed before it ships.
+- Refusal at add (D-L20): a root on a network share, a virtual or an opaque disk, or a no-block-device volume is refused through the
+  existing refusal path (`crates/model/src/refusal.rs`, `crates/scan/src/refusal.rs`). A mapped share is today only a caution
+  (`crates/app/src/app.rs:139-140`, `crates/platform/src/dir.rs:216`); it becomes a refusal.
+- Tests for the model: a root with no lane produces its row with its state and reason; the row goes when its place is known; a
+  refused root is not added.
+
+### Phase 6: tests of the rules
+
+- Two roots, one drive: the second root's probe answers after the first lane runs, and it joins that lane. One lane, the round
+  restarts, no second lane on the disk.
+- Two lanes on one disk never run at once: a group waits for the lane on its disk, on the fake `Drives` that
+  `crates/library/tests/lanes.rs` uses.
+- A disk renumbered between probes keeps its lane when it has an identity; a disk with no identity uses its number, and the
+  volume GUID as a second key (D-L17).
+- An unprobed root: a lane runs on a known root while another root's probe is blocked; the blocked root's files are never listed.
+- An unknown root forms no lane, and merges with nothing.
+- A folder missing on a mounted volume: retried, shown, and its volume's other folders keep their lane.
+- A first plan that lists a root as unprobed while another lane runs on the same volume: the lane reads only its own roots' folders.
+- A root whose stamp moves during a held answer keeps its lane when its drive is the same (D-L8), and is retired when it differs.
+- A blocked probe that never returns: the root stays unlaned, is never re-probed, and the other roots run.
+- A blocked lane round: the replacement on its disk waits, and its waiting row names the lane.
+- Sessions through a stamp move and a drive change: see `LANE_TOTALS_PLAN.md` Phase 3.
+
+### Phase 7: docs and comments
+
+- `MULTI_DRIVE_LANES_PLAN.md`: the fail-closed line (lines 81-83), the escape-hatch lines (87-88, and the ledger items at 233, 300,
+  329), the deadline-probes line in the component table (line 24), the "network drives (already refused)" line (line 338), the
+  "opaque drives share one lane" line, and the lines at 141, 146 and 231 are corrected to this plan.
+- The doc comments on `PROBE_DEADLINE`, `Probe`, `overdue_at`, the lane collapse, and the `lanes.rs` header (lines 20, 32, 38-40,
+  130-132) go with their code.
+- The `coord.plan` reasons `unknown_root` and `root_known`, and `PlanShape.unknown` (`coordinator.rs:243, 258-263, 1030`), are
+  renamed to the new states.
+- `docs/reference/LOGGING.md:275` (`coord.probe_overdue`, `coord.probe_late`) is removed.
+- Other docs that cite the deadline or the collapse: `IMPORT_FAILURES_PLAN.md:41`, `IMPORT_TRACING_PLAN.md:242, 268`,
+  `VOLUME_OFFLINE_PLAN.md:356, 700, 725, 745`. These are records of the steps that built the old rules, so they are not
+  rewritten; the rule now is this plan's, and `MULTI_DRIVE_LANES_PLAN.md`'s superseded lines point here. `IMPORT_TRACING_PLAN.md:268`
+  (the log table) is the one reference row, and it names the removed records (`coord.probe_overdue`, `coord.probe_late`).
+- `LANE_TOTALS_PLAN.md`: its D7 points here.
+
+## Decisions
+
+- D-L1. A root whose drive is unknown forms no lane, and the lanes of known roots keep running. Confirmed by the user (2026-12-14).
+- D-L2. Probe timeouts are removed; a probe waits for the answer or error. Confirmed by the user (2026-12-14). Its cost is in Risks.
+- D-L3. A lane's volume set is always `Only`, and it lists only its roots' folders (D-L14). Confirmed by the user (2026-12-14).
+- D-L4. Error answers are retried on the existing capped backoff; only errors are retried. Confirmed by the user (2026-12-14).
+- D-L5. The escape hatch is not built; its description is removed from the lanes plan. Confirmed by the user (2026-12-14).
+- D-L6. A waiting root shows its state in the lane list. Confirmed by the user (2026-12-14).
+- D-L7. Per folder, not per volume. A folder whose readability or drive is unknown is excluded from its lane's list; its volume's
+  other folders keep their lane. Confirmed by the user (2026-12-14, option C). Its mechanism is D-L14.
+- D-L8. On a change of a root's place: if the new drive is the lane's drive, the lane keeps the root, its session and its membership,
+  and re-keys; if the drive differs, the root leaves the lane, and a lane with no roots retires. Confirmed by the user (2026-12-14,
+  option C). The admission rule of D-L13 applies to any new lane.
+- D-L9. Network shares get no lane. A mapped share, a UNC path, and a volume whose drive type is remote are not read by a lane.
+  Confirmed by the user (2026-12-14).
+- D-L10. Opaque and virtual disks get no lane: Storage Spaces, RAID, iSCSI, unknown buses, and file-backed virtual disks. The
+  host-following rule is removed. Confirmed by the user (2026-12-14).
+- D-L11. A disk is matched by its identity when it has one, and by its disk number when it has none. Confirmed by the user
+  (2026-12-14). Its replug test is open.
+- D-L12. A waiting root shows what it waits for and for how long, from its probe's start. It acts on nothing: no cancel, no timeout.
+  Confirmed by the user (2026-12-14).
+- D-L13. Admission is deferred and per disk. A new lane starts on a disk only when no live or retiring lane holds that disk. It waits
+  with no timeout and no cancel. A synchronous wait in `route` is rejected (D-L1). Cost: a read that never returns holds its disk
+  until it returns or the app restarts. Confirmed by the user (2026-12-15).
+- D-L14. A lane's list is filtered by folder: it reads only the folders of its roots, and the total uses the same predicate
+  (`LANE_TOTALS_PLAN.md` D12). Confirmed by the user (2026-12-15). This is the mechanism of D-L7.
+- D-L15. A probe's panic becomes an error answer, retried on D-L4's backoff. An answer whose start is not the probe's `running` is
+  dropped. Confirmed by the user (2026-12-15).
+- D-L16. Identity is matched per disk. A volume joins a lane when any of its disks is among the lane's disks. A failed identity query
+  is an error answer, retried, not an identity-less disk. `drive.rs` may change for this, and only for this. Confirmed by the user
+  (2026-12-15).
+- D-L17. Superseded by D-L22. It matched a disk with no identity by its number or its volume GUID, which could merge two disks.
+  Confirmed by the user (2026-12-15); replaced on the user's agreement (2026-12-15).
+- D-L21. A root's files are the files with a link in its subtree. The subtree is found by descending the folder tree from the root's
+  folder (`folders.parent_id`, served by the unique index `folders(parent_id, name_key)`). Nothing stores a root on a file, a link
+  or a folder for this. Agreed by the user (2026-12-15). Its consequence for the totals' per-root counts is open: see
+  `LANE_TOTALS_PLAN.md` Checks.
+- D-L22. [Amended by D-L29: the disk's own identity, with volume GUIDs as the fallback.] A disk with no identity is identified by
+  its volumes' GUIDs, not by its disk number. The lane's key is the set of those
+  GUIDs; the number is only how the disk is read. A renumbered disk with the same volume matches; a reformatted volume is a new
+  drive. The replug test (Open checks) verifies that a GUID survives a replug. Agreed by the user (2026-12-15).
+- D-L23. [Amended by D-L27: persisted across restarts.] A pause follows the disk. The registry records that a disk is paused, and a replacement lane on that disk starts paused;
+  the record clears when the user resumes it or the disk leaves the library. Agreed by the user (2026-12-15).
+- D-L24. A retirement whose thread cannot be spawned leaves its lanes in `reg.retiring` and joins them on a later round. The
+  coordinator never waits on a lane's stop, which replaces the current wait on the coordinator (`coordinator.rs:1052-1055`).
+  Agreed by the user (2026-12-15).
+- D-L25. A root on a Linux volume with no block device (D-L18) is refused at add, as D-L20 says for unsupported drives. The
+  refusal uses the drive key on Linux as the Windows check does, not only the file-system type. Agreed by the user (2026-12-15).
+  [Extended by D-L28.]
+- D-L26. Admission is decided from the disks each lane claims (holds, or is about to take), not only from new groups. A shrinking
+  lane holds the disks it gives up until its round ends. A growing lane waits while a retiring lane holds a disk it is taking.
+  This fixes the gaps G1 and G2 found in the pause and retirement review. Tests are written first and fail before the fix.
+  Approved by the user (2026-12-15).
+- D-L27. A pause is persisted, keyed by the disk's identity (D-L29), and survives a restart. It is cleared when the user resumes
+  the lane or when no root remains on the disk. A paused disk that is unplugged shows a row, so the paused state is visible.
+  Amends D-L23. Approved by the user (2026-12-15).
+- D-L28. Refusal for unsupported drives on Linux (D-L25) is extended: (a) a root on an unsupported drive is refused at its next
+  scan as well as at add, with a notice that says why, and nothing is deleted; (b) WSL drive roots (the 9p file system, `/mnt/c`)
+  are refused until their disk identity is verified, following the fail-closed rule of D-L9 and D-L10; (c) tmpfs is refused, since
+  it is memory and not a disk. Approved by the user (2026-12-15).
+- D-L29. The disk's own identity identifies a disk with no serial (amends D-L22): its GPT disk GUID, or its MBR disk signature
+  where there is no GPT. A reformat does not change it, so no lane is left on a spindle by a new volume GUID. Volume GUIDs are the
+  fallback only where the disk identity cannot be read, and then D-L26's admission rule applies. The read is verified on this machine
+  before it is trusted. Approved by the user (2026-12-15).
+- D-L18. A volume with no block device on Linux (btrfs, ZFS, overlay) is `Unsupported` with a reason, not `Unknown`. Local btrfs and
+  ZFS libraries are not read on Linux. Confirmed by the user (2026-12-15).
+- D-L19. An unplugged folder on a mounted volume is a state of its own, `FolderMissing`: retried on D-L4's backoff, shown with its
+  reason, and not `Unknown`. Confirmed by the user (2026-12-15).
+- D-L20. Roots on an unsupported drive are refused at add time through the existing refusal path. A root that becomes unsupported
+  later shows its reason in the lane list. Confirmed by the user (2026-12-15).
+
+## Risks
+
+- **A hung probe stops that root, not the library.** Its root gets no lane and no reads; the other roots keep their lanes (D-L1).
+  Quitting does not wait for it: probe threads are not joined (no `join` in `crates/library/src`), so the process exits with the call
+  still blocked.
+- **A hung probe is never re-probed.** One probe per root, and `wanted` refuses while it runs (D-L2). If the OS call returns, the
+  root is re-probed and recovers. If it never returns, the root stays unlaned until the app restarts. The waiting row shows it.
+- **A hung read holds its disk.** Under D-L13, a replacement lane on that disk waits until the read returns or the app restarts. The
+  waiting row names the lane. Other disks are not affected.
+- **Unsupported drives are not read at all.** A library on a network share, a virtual disk, Storage Spaces, or a Linux volume with no
+  block device gets no lane (D-L9, D-L10, D-L18), and such roots are refused at add (D-L20).
+- **Local btrfs and ZFS libraries are not read on Linux (D-L18).**
+- **Replug without identity.** A serial-less disk is matched by its volumes' GUIDs (D-L22). The replug test is not yet run, so the
+  case is not verified on hardware.
+- **Filter drivers and file-system lock waits have no found bound.** Probes and reads can block in those layers. The watchdog logs a
+  stalled thread as a warning (`crates/log/src/pipeline/watch.rs:883-910`) and nothing is cancelled. This is visibility only.
+
+## Open checks
+
+- **Files carry their root: checked, they do not** (`baseline.sql:356-404`). A file reaches its folders through `links`. Membership is
+  settled by D-L21, and the totals' per-root counts are the open conflict in `LANE_TOTALS_PLAN.md` Checks.
+- **Replug test (D-L22).** Two volumes on a serial-less disk, unplugged and replugged, with the disk number and volume GUID compared
+  before and after. It checks that the GUID survives the replug, which D-L22 relies on. It needs the hardware and an explicit request.
+- **Query plans with the folder filter.** The root filter and the marks filter must keep the partial index `files_to_import`
+  (`baseline.sql:503`) in use. Check on a populated scratch catalog in Phase 2.
+- **Remote drive detection.** The probe needs a drive-type call that does not depend on the folder. Design it in Phase 1 and check
+  it on a mapped share, which this machine does not have.
+- **Removed roots and re-add.** `route` drops a removed root's probe entry (`coordinator.rs:850`), so a re-added root can start a second
+  probe thread while the first is still blocked. Proposed, not decided: keep the entry until its thread answers.
+- **Linux classification.** The exact set of devices that have no block device (D-L18) is checked against `drive_of_dev` in Phase 1.
+
+## Verification
+
+- Build and test once, after Phase 6 (`feedback_defer_validation`): natively on Windows from PowerShell,
+  `cargo test -p pg-catalog -p pg-jobs -p pg-library -p pg-platform -p pg-wording -p pg-desktop-library`. No `QT_DIR` or
+  `PG_QT_DIR` overrides.
+- `just lint` and `just check-linux` only when asked (`feedback_no_unrequested_validation`).
+- The run-based check (a real two-drive run, `V5` in `MULTI_DRIVE_LANES_PLAN.md`) is not done here: it needs the user's drives and an
+  explicit request.

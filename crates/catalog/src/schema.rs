@@ -99,6 +99,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration { steps: &[Step::Sql(include_str!("migrations/v3_deferred_ddl.sql"))], rebuilds_tables: false },
     // 4: the link triggers with no sort and the unparking ones guarded (FAST_FIRST_IMPORT_PLAN step T), triggers only.
     Migration { steps: &[Step::Sql(include_str!("migrations/v4_link_triggers_unsorted.sql"))], rebuilds_tables: false },
+    // 5: the lane totals' counts (`root_sets`), the unreadable marks of the passes, and the paused disks (LANE_TOTALS_PLAN).
+    Migration {
+        steps: &[
+            Step::Sql(include_str!("migrations/v5_scope_counts.sql")),
+            Step::Rust(crate::root_sets::backfill_step),
+        ],
+        rebuilds_tables: false,
+    },
 ];
 
 /// What a caller watches while a catalog is brought to a version: the progress its steps are reported to. The fault

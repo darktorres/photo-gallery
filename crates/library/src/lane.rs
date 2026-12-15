@@ -1,5 +1,5 @@
 //! One lane of the background job: a thread that runs the round of passes over its volumes, one lane per drive (`lanes`).
-//! The coordinator (`coordinator`) makes the lanes, gives each its volumes and its scans, and retires them; a lane only
+//! The coordinator (`coordinator`) makes the lanes, gives each its roots and its scans, and retires them; a lane only
 //! does its round. The round is the passes in order (`passes`): the folders asked for are walked first, then the files are
 //! imported, thumbnailed, placed, hashed, paired, and their borders looked for.
 //!
@@ -191,7 +191,7 @@ impl Inner {
             // the lane. The park that blocked it first is kept for the admission's record.
             let park_key: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
             let blocked = || {
-                let key = self.shared.parks.blocker(&self.volume_set());
+                let key = self.shared.parks.blocker(&self.shared.lane_volumes(self.number));
                 let blocked = key.is_some();
                 if blocked && park_key.borrow().is_none() {
                     *park_key.borrow_mut() = key;
@@ -212,7 +212,7 @@ impl Inner {
                 );
             }
             self.requeue_busy();
-            let state = (self.volume_set(), self.shared.passes.get());
+            let state = (self.shared.lane_volumes(self.number), self.shared.passes.get());
             let streak = streak_of(failures, failed_in.as_ref(), &state);
             n = n.saturating_add(1);
             let trigger = Trigger { n, by, again: by == "again", scans: self.scans().len() };
@@ -229,7 +229,7 @@ impl Inner {
                 // A preempted round is not a failure, and clears none: the next round runs at once.
                 Ok(Step::Preempted) => {
                     again = true;
-                    self.shared.round_ended();
+                    self.shared.round_ended(self.number);
                     continue;
                 }
                 Err(fault) => {
@@ -244,7 +244,7 @@ impl Inner {
                 }
             };
             self.shared.tally.round(self.number, end);
-            self.shared.round_ended();
+            self.shared.round_ended(self.number);
         }
     }
 
@@ -289,7 +289,7 @@ impl Inner {
     /// One round: the passes in order, on the connection the lane keeps between rounds. A pass that fails does not stop
     /// the others (`schedule::round`); the round returns the first error. `trigger` says what started it, for its span.
     pub(crate) fn round_with(&self, conn: &mut Option<Catalog>, streak: Streak, trigger: Trigger) -> Result<Ran> {
-        let volumes = self.volume_set();
+        let volumes = self.shared.lane_volumes(self.number);
         // The passes this round runs: the set the job holds now (`Runner::set_passes`), in round order. A pass left out is
         // not run, and what it owes stays owed for the next round that runs it.
         let mask = self.shared.passes.get();

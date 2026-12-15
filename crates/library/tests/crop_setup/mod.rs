@@ -26,7 +26,8 @@ pub(crate) fn with_borders(dir: &Path, roots: &[PathBuf]) -> Result<Catalog> {
         c.add_root(&root)?;
         pg_scan::scan(&mut c, &root, &mounts, &ctl)?;
     }
-    pg_import::import(&mut c, &mounts, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
-    pg_borders::find(&mut c, &mounts, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
+    let root_ids: Vec<pg_model::ids::RootId> = c.roots()?.iter().map(|root| root.id).collect();
+    pg_import::import(&mut c, &mounts, &opts, &root_ids, &ctl)?;
+    pg_borders::find(&mut c, &mounts, &opts, &root_ids, &ctl)?;
     Ok(c)
 }

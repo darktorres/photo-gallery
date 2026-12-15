@@ -7,7 +7,7 @@ use crate::seen_count::Settling;
 use crate::{Catalog, Prior, Recorded, ScanLease, ScannedFile, Versions, WorkItem, queue};
 use pg_model::analysis::{Analysis, ImageFacts, Media, Taken};
 use pg_model::format::Format;
-use pg_model::ids::{FileId, FileIdentity, FolderId, LinkId, ScanId};
+use pg_model::ids::{FileId, FileIdentity, FolderId, LinkId, RootId, ScanId};
 use pg_model::location::Location;
 use pg_model::media::Ext;
 use pg_model::name::Name;
@@ -95,9 +95,15 @@ pub(crate) fn turn_kept(c: &Catalog, id: FileId, turns: i64) {
     c.write_done(&job, queue::WriteEffect::KeptInCatalog(turns)).unwrap();
 }
 
+/// Every root the catalog holds: the roots a test's work lists read (D18: the lists take roots, not volumes). A test that
+/// wants a file imported adds its root first.
+pub(crate) fn all_roots(c: &Catalog) -> Vec<RootId> {
+    c.roots().unwrap().into_iter().map(|r| r.id).collect()
+}
+
 /// Whether the import would analyze file `id` now.
 pub(crate) fn due(c: &Catalog, id: FileId) -> bool {
-    c.pending_import(&crate::types::VolumeSet::All).unwrap().items.iter().any(|i| i.id == id)
+    c.pending_import(&all_roots(c)).unwrap().items.iter().any(|i| i.id == id)
 }
 
 /// Whether file `id` is due for the import, and its change number (`files.seq`).
@@ -193,7 +199,7 @@ pub(crate) fn analyzed(c: &mut Catalog, item: &WorkItem) {
 }
 
 pub(crate) fn next_work(c: &Catalog) -> WorkItem {
-    let mut work = c.pending_import(&crate::types::VolumeSet::All).unwrap();
+    let mut work = c.pending_import(&all_roots(c)).unwrap();
     assert_eq!(work.len(), 1);
     work.items.remove(0)
 }

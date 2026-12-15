@@ -14,7 +14,7 @@ use pg_catalog::{Cursor, PAGE_ROWS, WorkItem};
 use pg_jobs::control::Control;
 use pg_jobs::failure::{Class, Failed};
 use pg_jobs::pipeline::{self, Batch, Feed, FeedError, Halt, ItemError, Kept, Options, Order, Read, Settled};
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, RootId};
 use pg_model::notice::FilePass;
 use pg_model::num::count_u64;
 use pg_model::progress::PassPhase;
@@ -308,19 +308,20 @@ pub fn find(
     catalog: &mut Catalog,
     mounts: &MountTable,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     ctl: &Control,
 ) -> Result<Stats> {
-    find_while(catalog, mounts, opts, volumes, &|| true, ctl)
+    find_while(catalog, mounts, opts, roots, &|| true, ctl)
 }
 
 /// [`find`], which ends after the batch in which `still_wanted` turns false: the files it had not looked at stay due.
-/// `volumes` limits the pass to those volumes' files.
+/// `roots` limits the pass to the files in those roots (a file is in a root when a present link of it is in the root or
+/// below it).
 pub fn find_while(
     catalog: &mut Catalog,
     mounts: &MountTable,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
 ) -> Result<Stats> {
@@ -349,11 +350,11 @@ pub fn find_while(
         file_outlier_ms = FILE_OUTLIER_MS,
         "borders.config"
     );
-    // The list is a cursor: its total is the counts' borders due when every volume is listed (else unknown, and the items
-    // it finds make it). Its span ends with the open: the pages are read by the feed, in the pipeline.
+    // The list is a cursor: its total is the root sets' borders due in the roots, less this run's marks. Its span ends with
+    // the open: the pages are read by the feed, in the pipeline.
     // Gated on the Upgrade's import and borders steps (D32): while they wait, nothing is looked for, and it is not complete.
     let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.borders");
-    let opened = pending_span.in_scope(|| pg_catalog::skip_while_upgrading(catalog.borders_cursor(volumes)));
+    let opened = pending_span.in_scope(|| pg_catalog::skip_while_upgrading(catalog.borders_cursor(roots)));
     drop(pending_span);
     let Some(cursor) = opened? else {
         tracing::debug!(pass = "borders", reason = "upgrade_pending", "pass.skipped");
@@ -372,13 +373,22 @@ pub fn find_while(
         tracing::debug!("pending.borders.unknown");
     }
     let stats = Stats::empty(true);
+    // The volumes the pass reads: its progress is carried per volume (D13), the volumes of its roots.
+    let carried_on = catalog.root_volumes(roots)?;
     if cursor.total_known() && total == 0 {
         tracing::debug!(pass = "borders", reason = "nothing_due", "pass.skipped");
+        // Nothing is due: what the volumes settled before is done.
+        ctl.phase_ends(&PassPhase::Borders, &carried_on, true);
         return Ok(stats);
     }
     drop(setup_step);
-    // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(PassPhase::Borders, total);
+    // The phase ends when this is dropped, however the pass leaves. It resumes what the pass has settled on its volumes when
+    // its total is known: an unknown total stays unknown (a carried count would make it a known one).
+    let _phase = if cursor.total_known() {
+        ctl.begin_resumed(PassPhase::Borders, total, &carried_on)
+    } else {
+        ctl.begin(PassPhase::Borders, total)
+    };
     let completion = Options { order: Order::Completion, ..opts.clone() };
     let feed = BordersFeed { cursor, ctl, tallies: &tallies };
     // The pass's failed files by class, for its one warn per class at the end; a batch's count joins it once the batch
@@ -434,7 +444,9 @@ pub fn find_while(
                     // Couldn't be read (a locked file, an offline drive): nothing is stored, so the file stays due and
                     // the next pass tries it again. Storing "no borders" here would hide it until BORDERS_VERSION
                     // changed. A panic in the read is the detector's own (below).
+                    // Marked unreadable for this run, in the borders' own mark (D15): the list skips it until the next run (D11).
                     Err(e) if e.is_read() => {
+                        writer.store_unreadable(&item)?;
                         done.failed += 1;
                         done.unreadable += 1;
                         outcomes.unreadable += 1;
@@ -542,6 +554,7 @@ pub fn find_while(
     };
     // Every due file ended as one of the outcomes counted, or was skipped by its cursor; a stopped pass is not complete.
     let complete = matches!(ended, pipeline::Ended::Exhausted);
+    ctl.phase_ends(&PassPhase::Borders, &carried_on, complete);
     if let pipeline::Ended::FeedFailed(failed) = ended {
         return Err(Halt::<Error>::Pipeline(failed).into_pass());
     }

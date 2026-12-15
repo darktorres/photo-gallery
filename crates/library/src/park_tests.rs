@@ -4,8 +4,8 @@
 //! volume is checked by the registry's own tests (`shared::parks_tests`), and, with a second real volume, by
 //! `a_park_on_one_volume_leaves_a_lane_on_another_running`.
 //!
-//! Two facts shape these tests. A lane retires when its drive's last folder is removed, and a lone lane is given every
-//! volume; so a test that removes a folder keeps a second folder on the same drive. And a wake with no work starts no round,
+//! Two facts shape these tests. A lane retires when its drive's last folder is removed, and a lane reads only its own
+//! volumes; so a test that removes a folder keeps a second folder on the same drive. And a wake with no work starts no round,
 //! so a test that needs a round asks for one with a scan.
 //!
 //! A test that checks that something does NOT happen waits `SETTLE` first: a lane that could start its round has had that
@@ -24,7 +24,7 @@ use pg_model::features::Features;
 use pg_model::location::Location;
 use pg_model::removal::{Begun, Volumes};
 use pg_model::size::ThumbHeight;
-use pg_platform::drive::{Drive, DriveKey, Drives, Kind};
+use pg_platform::drive::{DiskId, Drive, DriveKey, Drives, Kind};
 use pg_platform::native::PATH_RULES;
 use pg_thumbcache::ThumbCache;
 
@@ -59,9 +59,9 @@ fn location(path: &Path) -> Result<Location> {
     Ok(pg_platform::testing::located(path)?.1)
 }
 
-/// The drive of one physical disk, by its number.
+/// The drive of one physical disk, by a test identity (the number is the disk's identity in the fake).
 fn disk(number: u64) -> DriveKey {
-    DriveKey::Disks(BTreeSet::from([number]))
+    DriveKey::Disks(BTreeSet::from([DiskId::Identity(number)]))
 }
 
 /// A run folder with two empty library folders `a` and `b`, their catalog with both added as roots.
@@ -571,8 +571,7 @@ fn a_park_on_one_volume_leaves_a_lane_on_another_running() -> Result<()> {
         std::fs::write(b_dir.join(format!("{i:05}.png")), &png)?;
     }
     let b = location(&b_dir)?;
-    // A third folder on `a`'s drive: removing `a` must not retire its lane. A lone lane is given every volume, and then a
-    // park of `a`'s volume would park the other lane too; the test is about two lanes on two volumes.
+    // A third folder on `a`'s drive: removing `a` must not retire its lane. The test is about two lanes on two volumes.
     add_folder(&dir, &catalog_path, "c")?;
     assert!(Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?.add_root(&b)?);
     scan_into(&catalog_path, &a)?;

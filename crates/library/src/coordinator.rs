@@ -1,16 +1,17 @@
 //! The job's coordinator: what the lanes share, and the threads that sit beside them.
 //!
-//! The coordinator thread asks each library root's drive and volume (`probe`, on a probe thread of its own, with a deadline:
-//! a dead drive can't be cancelled, so a probe that runs past its deadline makes its root unknown, and it is left running).
-//! It plans the lanes from the answers (`lanes::plan`), starts and retires lanes to match, gives each its volumes, and routes
-//! the folders asked for to the lane of their root. Nothing it does waits for a lane's round: a lane is asked to stop only
-//! when it has work routed to it, or its volumes changed.
+//! The coordinator thread asks each library root's drive and volume (`probe`, on a probe thread of its own). A probe waits for
+//! the OS's answer or error, with no deadline (D-L2): a root whose probe never returns has no lane and is not asked again.
+//! It plans the lanes from the answers (`lanes::plan`), starts and retires lanes to match, gives each its roots, and routes
+//! the folders asked for to the lane of their root. A lane is started on a drive only when no lane still holds that drive
+//! (admission, D-L13, D-L26: a lane holds the disks it gives up until its round ends). Nothing it does waits for a lane's
+//! round: a lane is asked to stop only when it has work routed to it, or its volumes changed. The pauses the user set on a
+//! disk are kept in the catalog and applied to the lanes of that disk (D-L27).
 //!
 //! The crop thread saves cropped copies and cuts borders (`pg_crop`). It works on the files' volumes, so it holds the lanes
 //! of those volumes first: each is asked to stop, and the crop waits until its round has ended, so no lane reads a file
 //! while it is cut.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use pg_jobs::control::{Control, Hold};
 use pg_jobs::panics;
 use pg_jobs::pipeline::Options;
 use pg_jobs::service::{Service, Waker, Woke};
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, RootId};
 use pg_model::job::Change;
 use pg_model::location::Location;
 use pg_model::notice::{ERROR_CAP, Notice, Op, Trigger, error_text, tidy};
@@ -35,33 +36,39 @@ use pg_model::progress::{PassPhase, Progress};
 use pg_model::removal::Volumes;
 use pg_model::rules::PathRules;
 use pg_platform::backoff::Backoff;
-use pg_platform::drive::Drives;
+use pg_platform::drive::{DiskId, DriveKey, Drives};
 use pg_platform::mounts::{Fingerprint, MountTable};
 use pg_platform::native::PATH_RULES;
 use pg_platform::priority::Priority;
 
 use crate::inner::{Hand, Handed, Inner};
-use crate::lanes::{self, Place, probe_place};
+use crate::lanes::{self, Group, Place, probe_place};
 use crate::passes::{cap_error, cut_done};
 use crate::removals;
 use crate::shared::Shared;
 use crate::tally::RoundEnd;
 
-/// How long a root's probe may run before its root is taken as unknown: the lanes collapse to one until it answers.
-pub(crate) const PROBE_DEADLINE: Duration = Duration::from_secs(5);
-/// How long a retired lane gets to end its round.
-pub(crate) const RETIRE_WAIT: Duration = Duration::from_secs(10);
 /// How long the coordinator waits before it routes again after a round that failed.
 pub(crate) const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(15);
 /// The tally's key for the coordinator's own failures (a lane's number is never this).
 const COORDINATOR: usize = usize::MAX;
 
-/// A lane, as the coordinator keeps it: its state and its thread, and the library roots it walks.
+/// A lane, as the coordinator keeps it: its state and its thread, the library roots it walks, and the disks of its drive
+/// (the key its roots' drives make together; empty until the lane is given its roots).
+///
+/// `volumes` is the volume set of its roots (D18), which the parks key on. `vacated` is the disks the lane gave up in a round
+/// that has not ended: the lane holds them until that round ends, so no other lane starts on them (D-L26).
 #[derive(Clone)]
 pub(crate) struct Lane {
     pub(crate) inner: Arc<Inner>,
     service: Arc<Service>,
     roots: Vec<Location>,
+    key: DriveKey,
+    volumes: VolumeSet,
+    /// The disks the lane gave up in a round, each with the lane's round generation at the give-up (`Shared::lane_round`). A
+    /// disk is held while that generation stands: the round it was given up in has not ended. Once a round has ended the
+    /// generation has moved on, and the disk is free, even if the lane is in a new round (`Lane::held_vacated`).
+    vacated: BTreeMap<DiskId, u64>,
 }
 
 /// A root's answer: its place, and the table's fingerprint of the root that the probe read (its stamp). It holds while the
@@ -74,34 +81,29 @@ struct Probed {
 /// A root's probe: its answer, a mark that makes the answer stale, when the probe running now began, and, after a broken
 /// answer, when the next probe is due and how many broken answers came in a row.
 ///
-/// A probe that runs past its deadline is overdue (D-3): its root is unknown from then on, and the probe counts as a broken
-/// answer, so it is asked again after the backoff, on a new thread, while the overdue one is left to end on its own (a dead
-/// drive's call can't be cancelled). Each retry is a `drive.probe` record, so a drive that never answers is retried and
-/// logged with a growing wait, not left collapsing the lanes for good with nothing said. The overdue probes still out are
-/// counted (`hung`): a late answer of the overdue probe is taken when it is a good one, so a slow drive that does answer
-/// splits the lanes again at once, without waiting for the retry.
+/// A probe has no deadline (D-L2): it holds its root until its OS answer or error comes. A probe that never returns keeps its
+/// root unlaned, and it is not asked again while it runs. A broken answer (an error, or a folder missing on a mounted volume,
+/// D-L4, D-L19) is asked again after the backoff, on a new thread.
 #[derive(Default)]
 struct Probe {
     answer: Option<Probed>,
     /// When a hook marked the answer stale (a failed walk, a change the answer does not cover). A probe that started no earlier
     /// than the mark clears it; one that started before keeps it, since it may have read the table before the change.
     stale: Option<Instant>,
+    /// When the probe running now began. `None` while none runs. An answer whose start is not this one is dropped.
     running: Option<Instant>,
-    /// When a broken answer's next probe is due (`Backoff` of `attempts`). Only while no probe runs: a running probe's own
-    /// deadline is what the coordinator waits for (`due`).
+    /// When a broken answer's next probe is due (`Backoff` of `attempts`). Only while no probe runs.
     retry_at: Option<Instant>,
-    /// The broken answers in a row (unknown, or unplugged on a mounted volume, or a probe past its deadline). A good answer
-    /// resets it.
+    /// The broken answers in a row (an error, or a folder missing on a mounted volume). A good answer resets it.
     attempts: u32,
-    /// When the last probe that ran past its deadline began, while no answer has come since: the root is unknown until one
-    /// does. A good late answer of that probe, or any answer of a later one, clears it.
-    overdue: Option<Instant>,
-    /// The probes of this root past their deadline whose threads have not returned yet: each is a thread blocked in the
-    /// drive's call. Bounded by the retries' backoff (one a minute at most once it is capped).
-    hung: u32,
     /// The fingerprint of the root when a scan under it was refused because its volume was offline (`Handed::Refused`): the scan
     /// is held while the root still holds it (`refusal_holds`), so it is not walked again at CPU speed while the volume is away.
     refused: Option<Fingerprint>,
+    /// The disks the root was last seen on, from the last answer that found it mounted, and that drive's label. Kept through an
+    /// unplug, so a paused disk stays paused while its root is away (D-L27). `None` until a mounted answer: a root whose disks
+    /// are not known may be on any disk, so no pause on a disk is cleared for it.
+    disks: Option<BTreeSet<DiskId>>,
+    label: String,
 }
 
 /// How a probe's answer was taken (`Probe::answered`), for its record.
@@ -109,8 +111,6 @@ struct Probe {
 enum Taken {
     /// The answer of the probe that runs now.
     Current,
-    /// The late answer of the overdue probe: taken when it is a good one (`kept`), else the root stays unknown.
-    Late { kept: bool },
     /// The answer of an older probe, which a later one has replaced: dropped.
     Superseded,
 }
@@ -120,41 +120,15 @@ impl Taken {
     fn name(self) -> &'static str {
         match self {
             Taken::Current => "current",
-            Taken::Late { kept: true } => "late_kept",
-            Taken::Late { kept: false } => "late_dropped",
             Taken::Superseded => "superseded",
         }
     }
 }
 
 impl Probe {
-    /// The root's place now: its answer, or unknown once a probe has run past its deadline (and until an answer comes).
-    /// `None` before any answer.
-    fn place(&self, now: Instant) -> Option<Place> {
-        if self.overdue.is_some()
-            || self.running.is_some_and(|since| now.saturating_duration_since(since) >= PROBE_DEADLINE)
-        {
-            return Some(Place::Unknown);
-        }
+    /// The root's place: its answer. `None` before any answer.
+    fn place(&self) -> Option<Place> {
         self.answer.as_ref().map(|answer| answer.place.clone())
-    }
-
-    /// Takes a probe that has run past its deadline at `now` as a broken answer: the root is unknown (`overdue`), the
-    /// probe is counted as hung until its thread returns, and the next probe is due after the backoff of the broken answers
-    /// in a row. Returns how long the overdue probe has run, the first time it is seen past its deadline; `None` when no
-    /// probe is overdue.
-    fn overdue_at(&mut self, now: Instant) -> Option<Duration> {
-        let since = self.running?;
-        let age = now.saturating_duration_since(since);
-        if age < PROBE_DEADLINE {
-            return None;
-        }
-        self.running = None;
-        self.overdue = Some(since);
-        self.hung = self.hung.saturating_add(1);
-        self.attempts = self.attempts.saturating_add(1);
-        self.retry_at = Some(now + Backoff::default().delay(self.attempts));
-        Some(age)
     }
 
     /// Whether a probe is due now, and none runs: there is no answer yet, the answer is stale, or it was given against a table
@@ -163,8 +137,7 @@ impl Probe {
     ///
     /// While a broken answer's retry is ahead (`retry_at`), only a table the root's fingerprint no longer holds asks
     /// early (the drive was plugged in again, or another volume took the letter): no answer yet, a stale mark and a fresh
-    /// scan wait for the retry. A probe past its deadline is such a broken answer (D-3), and leaves no answer when it was
-    /// the root's first: asked again at once, a hung drive would take a new blocked thread at every deadline.
+    /// scan wait for the retry.
     fn wanted(&self, cur: &Fingerprint, now: Instant, fresh: bool) -> bool {
         let moved = self.answer.as_ref().is_some_and(|answer| !answer.stamp.still(cur));
         if self.running.is_some() {
@@ -176,77 +149,46 @@ impl Probe {
         fresh || self.stale.is_some() || self.retry_at.is_some() || self.answer.is_none() || moved
     }
 
-    /// Keeps the answer of a probe that ended at `now`: a broken one backs off by `Backoff` of the broken answers in a row, and
-    /// a good one resets them. An answer clears a stale mark only when its probe began no earlier than the mark (`started`): a
-    /// probe that began before the change may have read the table before it. A round marks and asks against the same table and
-    /// instant, so a probe the round itself began after marking it clears the mark (`>=`).
-    ///
-    /// A probe is told apart by when it began (`started`): the answer of the probe that runs now is taken as above; the late
-    /// answer of the overdue probe (`overdue_at`) is taken only when it is a good one (the drive did answer: the root is
-    /// known again, at once), and a broken one changes nothing, since its overdue already counted as that broken answer; an
-    /// answer older than either is dropped. A probe's thread that returns after its deadline is no longer hung.
+    /// Keeps the answer of the probe that began at `started` and ended at `now`, unless a later probe has begun since: that
+    /// answer is dropped (`Superseded`), and the later probe's answer is the one kept. A broken answer backs off by `Backoff`
+    /// of the broken answers in a row, and a good one resets them. An answer clears a stale mark only when its probe began no
+    /// earlier than the mark: a probe that began before the change may have read the table before it. A round marks and asks
+    /// against the same table and instant, so a probe the round itself began after marking it clears the mark (`>=`).
     fn answered(&mut self, answer: Probed, broken: bool, started: Instant, now: Instant) -> Taken {
-        let taken = if self.running == Some(started) {
-            Taken::Current
-        } else if self.overdue == Some(started) {
-            Taken::Late { kept: !broken }
-        } else {
-            Taken::Superseded
-        };
-        if taken != Taken::Current {
-            self.hung = self.hung.saturating_sub(1);
+        if self.running != Some(started) {
+            return Taken::Superseded;
         }
-        match taken {
-            Taken::Current => {
-                self.running = None;
-                self.overdue = None;
-                self.attempts = if broken { self.attempts.saturating_add(1) } else { 0 };
-                self.retry_at = broken.then(|| now + Backoff::default().delay(self.attempts));
-            }
-            Taken::Late { kept: true } => {
-                self.overdue = None;
-                self.attempts = 0;
-                // A retry that runs now answers too, and is taken as the current answer then.
-                if self.running.is_none() {
-                    self.retry_at = None;
-                }
-            }
-            Taken::Late { kept: false } | Taken::Superseded => return taken,
-        }
+        self.running = None;
+        self.attempts = if broken { self.attempts.saturating_add(1) } else { 0 };
+        self.retry_at = broken.then(|| now + Backoff::default().delay(self.attempts));
         if self.stale.is_some_and(|mark| started >= mark) {
             self.stale = None;
         }
+        if let Place::Mounted { drive, .. } = &answer.place {
+            self.disks = Some(disks_of(&drive.key));
+            self.label = drive.label.clone();
+        }
         self.answer = Some(answer);
-        taken
+        Taken::Current
     }
 
-    /// When the coordinator must look at this probe again without a wake: a running probe's deadline, while it is still ahead;
-    /// otherwise a broken answer's retry. A good answer has no time to wake for: it holds until the table changes or a drive
-    /// notifies. A deadline already past is not a time to wake for (the probe's end wakes the coordinator), and a retry is not
-    /// one while a probe runs.
-    fn due(&self, now: Instant) -> Option<Instant> {
-        match self.running {
-            Some(since) => {
-                let deadline = since + PROBE_DEADLINE;
-                (deadline > now).then_some(deadline)
-            }
-            None => self.retry_at,
-        }
+    /// When the coordinator must look at this probe again without a wake: a broken answer's retry, while no probe runs. A
+    /// running probe has no time to wake for (its end wakes the coordinator), and a good answer holds until the table changes
+    /// or a drive notifies.
+    fn due(&self) -> Option<Instant> {
+        if self.running.is_some() { None } else { self.retry_at }
     }
 }
 
 /// The shape of a lane plan, as `coord.plan` compares two: each lane's roots (by their display keys) and its volume set, in
-/// the lanes' order, and whether a root was unknown (which collapses the plan into one lane).
+/// the lanes' order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PlanShape {
     lanes: Vec<(Vec<String>, String)>,
-    unknown: bool,
 }
 
 /// Why the plan changed from `before` to `after`, or `None` when it did not (`coord.plan`'s `reason`):
 ///
-/// - `unknown_root`: a root's place became unknown (a probe past its deadline, an unknown drive), so the lanes collapsed;
-/// - `root_known`: no root is unknown any more, so the lanes split by drive again;
 /// - `roots_joined`, `roots_left`, `roots_changed`: roots came into the lanes (a probe answered, a folder was added), went
 ///   (unplugged, removed), or both;
 /// - `drives_changed`: the same roots, grouped otherwise (a root's drive changed);
@@ -254,12 +196,6 @@ struct PlanShape {
 fn plan_change(before: &PlanShape, after: &PlanShape) -> Option<&'static str> {
     if before == after {
         return None;
-    }
-    if after.unknown && !before.unknown {
-        return Some("unknown_root");
-    }
-    if before.unknown && !after.unknown {
-        return Some("root_known");
     }
     let roots = |shape: &PlanShape| -> BTreeSet<String> { shape.lanes.iter().flat_map(|(r, _)| r.clone()).collect() };
     let (was, now) = (roots(before), roots(after));
@@ -283,7 +219,6 @@ fn plan_change(before: &PlanShape, after: &PlanShape) -> Option<&'static str> {
 #[derive(Default)]
 struct Routed {
     probes_started: u64,
-    overdue: u64,
     unknown: u64,
     unplugged: u64,
     scans_routed: u64,
@@ -321,6 +256,128 @@ struct Registry {
     turned: Vec<FileId>,
     /// The plan the last round left, compared with the next round's (`coord.plan` on a change).
     plan: PlanShape,
+    /// The disks the user paused (D-L27), as the registry holds them. Loaded from the catalog at the first round that has it, and
+    /// kept in step with it by `paused_writes`. A lane on one of these disks starts paused.
+    paused: BTreeSet<DiskId>,
+    /// Whether `paused` has been read from the catalog (`load_paused`).
+    paused_loaded: bool,
+    /// The pause changes not yet written to the catalog: the latest for each disk (`true`: paused). Written by the coordinator
+    /// (`flush_paused`), so only its thread writes the catalog for them.
+    paused_writes: BTreeMap<DiskId, bool>,
+    /// The row number each paused disk with no lane shows under (`progress_lines`), so the row can be resumed by its number.
+    paused_rows: BTreeMap<DiskId, usize>,
+    /// The retired lanes no thread ends yet, by number (D-L24): their thread could not be spawned. They stay in `retiring`, so
+    /// admission still counts them, and they are joined on a later round (`join_unjoined`).
+    unjoined: BTreeSet<usize>,
+    /// Whether the last plan left a group waiting for the disks a lane holds (D-L26): then a lane's round that ends wakes the
+    /// coordinator (`lane_round_ended`), so the group is planned again without a timer.
+    waiting: bool,
+}
+
+/// The disks of a drive key: none for a drive no lane reads (`Unsupported`).
+fn disks_of(key: &DriveKey) -> BTreeSet<DiskId> {
+    match key {
+        DriveKey::Disks(disks) => disks.clone(),
+        DriveKey::Unsupported(_) => BTreeSet::new(),
+    }
+}
+
+/// Records `disk` in the claims a plan works from, for the lane `owner` (the first claim wins: a disk has one owner).
+fn claim(claimed: &mut BTreeMap<DiskId, usize>, owner: usize, disks: BTreeSet<DiskId>) {
+    for disk in disks {
+        claimed.entry(disk).or_insert(owner);
+    }
+}
+
+/// Records (or clears) the user's pause of `disk` (D-L27): in the registry at once, and in the catalog by the coordinator's next
+/// round (`paused_writes`). Clearing it also drops the disk's row, so its number is free again.
+fn record_pause(reg: &mut Registry, disk: DiskId, paused: bool) {
+    if paused {
+        reg.paused.insert(disk);
+    } else {
+        reg.paused.remove(&disk);
+        reg.paused_rows.remove(&disk);
+    }
+    reg.paused_writes.insert(disk, paused);
+}
+
+/// Makes a lane's pause agree with the record of its disks (D-L27), for the disks `key` it has now. A lane on a recorded disk is
+/// paused; a paused lane records each of its disks, so its pause follows its disks: the record and the lane's pause agree.
+fn settle_pause(reg: &mut Registry, lane: &Lane, key: &BTreeSet<DiskId>) {
+    if key.iter().any(|disk| reg.paused.contains(disk)) && !lane.inner.ctl.is_own_paused() {
+        lane.inner.ctl.set_paused(true);
+    }
+    if lane.inner.ctl.is_own_paused() {
+        for disk in key {
+            if !reg.paused.contains(disk) {
+                record_pause(reg, *disk, true);
+            }
+        }
+    }
+}
+
+/// The pause-record loads the tests refuse, by catalog path: each refusal takes one count (`paused_load_refused`).
+#[cfg(test)]
+static PAUSED_LOAD_REFUSALS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+/// Whether a load of the pause record is refused now for the catalog at `path` (the tests' seam, D-L27). A refusal takes one of
+/// the count; a catalog's count is its own, so tests running together do not refuse each other's loads.
+#[cfg(test)]
+fn paused_load_refused(path: &std::path::Path) -> bool {
+    let mut refusals = PAUSED_LOAD_REFUSALS.lock().unwrap_or_else(PoisonError::into_inner);
+    match refusals.get_mut(path) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The ids of the library roots among `roots`, in their order (a root the library does not list is left out).
+fn root_ids(library: &[(Location, RootId)], roots: &[Location]) -> Vec<RootId> {
+    roots
+        .iter()
+        .filter_map(|root| library.iter().find(|(location, _)| location == root).map(|(_, id)| *id))
+        .collect()
+}
+
+/// What a plan does with a group (`assign_lanes`).
+#[derive(Clone, Copy)]
+enum Step {
+    /// The group keeps its matched lane (`index` into the lanes before the plan). `blocked`: the lane would grow onto a disk
+    /// another lane claims, so it keeps the disks and roots it has until that lane is gone.
+    Keep { index: usize, blocked: bool },
+    /// The group gets a new lane.
+    Start,
+    /// The group waits: a disk it needs is claimed by another lane (D-L13, D-L26).
+    Wait,
+}
+
+impl Lane {
+    /// The disks this lane claims, against the start of a lane on them (D-L26). It always claims its key's disks, and the disks
+    /// it gave up in a round that has not ended (`held_vacated`). A lane kept for a group (`kept_for`) that is not in a round
+    /// claims only the disks it keeps: a disk it gives up is free, since no round is left to end.
+    fn claims(&self, kept_for: Option<&DriveKey>) -> BTreeSet<DiskId> {
+        let in_round = self.inner.ctl.in_round();
+        let mut disks = match kept_for {
+            Some(key) if !in_round => {
+                let keeps = disks_of(key);
+                disks_of(&self.key).into_iter().filter(|disk| keeps.contains(disk)).collect()
+            }
+            _ => disks_of(&self.key),
+        };
+        disks.extend(self.held_vacated());
+        disks
+    }
+
+    /// The disks this lane gave up in a round that has not ended: an entry is held while the lane's round generation is the one
+    /// it was given up in (`Shared::lane_round`). A new round the lane begins after that round ended does not hold it: the
+    /// generation has moved on, and the lane no longer reads the disk.
+    fn held_vacated(&self) -> BTreeSet<DiskId> {
+        let round = self.inner.shared.lane_round(self.inner.number);
+        self.vacated.iter().filter(|(_, given)| **given == round).map(|(disk, _)| *disk).collect()
+    }
 }
 
 /// The indexes of the lanes whose volumes include one of `volumes`: the lanes that read the files on those volumes.
@@ -468,6 +525,10 @@ pub(crate) struct Lanes {
     probes_asked: AtomicUsize,
     #[cfg(test)]
     rounds_done: AtomicUsize,
+    /// The retirements whose thread the tests refuse (D-L24): while above zero, a thread is refused and the decrement is
+    /// taken; `usize::MAX` refuses every one. Read by `retire_spawn_refused`.
+    #[cfg(test)]
+    retire_spawn_failures: AtomicUsize,
 }
 
 /// How often the removals are looked at without a wake: a removal kept for an unfinished write is tried again then.
@@ -489,14 +550,13 @@ enum Done {
     Stopped(Job),
 }
 
-/// A probe the round begins (`Lanes::spawn_probe`): the root and its key, when the round began it, the broken answers in a
-/// row before it, and the overdue probes of the root still out.
+/// A probe the round begins (`Lanes::spawn_probe`): the root and its key, when the round began it, and the broken answers in
+/// a row before it.
 struct Asked {
     root: Location,
     key: String,
     started: Instant,
     attempts: u32,
-    hung: u32,
 }
 
 impl Lanes {
@@ -538,7 +598,16 @@ impl Lanes {
             probes_asked: AtomicUsize::new(0),
             #[cfg(test)]
             rounds_done: AtomicUsize::new(0),
+            #[cfg(test)]
+            retire_spawn_failures: AtomicUsize::new(0),
         });
+        // A lane's round that ends wakes the coordinator when a group waits for the disks it held (D-L26).
+        let weak = Arc::downgrade(&lanes);
+        let _ = lanes.shared.on_lane_round_end.set(Arc::new(move || {
+            if let Some(lanes) = weak.upgrade() {
+                lanes.lane_round_ended();
+            }
+        }));
         // The removals an earlier run left are parked before any lane starts (D5), and released by the hide job once hidden.
         {
             let _parks = pg_span::pg_span!(tracing::Level::INFO, "library.start.parks").entered();
@@ -599,9 +668,11 @@ impl Lanes {
         self.registry().retiring.clone()
     }
 
-    /// Each lane's progress, with its drive's label: the probe's answer for the lane's first root.
+    /// Each lane's progress, with its drive's label: the probe's answer for the lane's first root. A paused disk with no lane
+    /// shows a row of its own (D-L27): paused, with no progress, under the number it was given (`paused_rows`).
     pub(crate) fn progress_lines(&self) -> Vec<LaneProgress> {
-        self.all()
+        let lanes = self.all();
+        let mut lines: Vec<LaneProgress> = lanes
             .iter()
             .map(|lane| {
                 // One snapshot for both, so a row's phase and its time since work agree.
@@ -615,17 +686,105 @@ impl Lanes {
                     readers: lane.inner.readers_now(),
                 }
             })
-            .collect()
+            .collect();
+        let covered: BTreeSet<DiskId> = lanes.iter().flat_map(|lane| disks_of(&lane.key)).collect();
+        let mut guard = self.registry();
+        let Registry { paused, paused_rows, next_number, probes, .. } = &mut *guard;
+        // A row whose disk has a lane, or is no longer paused, is not shown; its number is free again.
+        paused_rows.retain(|disk, _| paused.contains(disk) && !covered.contains(disk));
+        for disk in paused.iter().filter(|disk| !covered.contains(*disk)) {
+            let number = *paused_rows.entry(*disk).or_insert_with(|| {
+                let number = *next_number;
+                *next_number += 1;
+                number
+            });
+            let label = probes
+                .values()
+                .find(|probe| probe.disks.as_ref().is_some_and(|disks| disks.contains(disk)))
+                .map_or_else(|| disk.to_string(), |probe| probe.label.clone());
+            lines.push(LaneProgress {
+                number,
+                label,
+                progress: Progress::idle(),
+                since_work: None,
+                paused: true,
+                readers: None,
+            });
+        }
+        lines
     }
 
-    /// Pauses or resumes the lane numbered `number` alone. `false` when no lane has that number (it has retired).
+    /// Pauses or resumes the lane numbered `number` alone, and records the pause by its disks (D-L27). A paused row (a paused
+    /// disk with no lane) is resumed by its number too. `false` when no lane or row has that number (it has retired).
     pub(crate) fn set_lane_paused(&self, number: usize, paused: bool) -> bool {
-        match self.all().iter().find(|lane| lane.inner.number == number) {
-            Some(lane) => {
+        let found = {
+            let mut reg = self.registry();
+            if let Some(lane) = reg.lanes.iter().find(|lane| lane.inner.number == number).cloned() {
                 lane.inner.ctl.set_paused(paused);
+                for disk in disks_of(&lane.key) {
+                    record_pause(&mut reg, disk, paused);
+                }
+                true
+            } else if let Some(disk) = reg.paused_rows.iter().find(|(_, row)| **row == number).map(|(disk, _)| *disk) {
+                record_pause(&mut reg, disk, paused);
+                true
+            } else {
+                false
+            }
+        };
+        if found {
+            self.wake_coordinator("paused");
+        }
+        found
+    }
+
+    /// Reads the disks the user paused from the catalog, once (D-L27). A change the registry made since (not yet written) wins
+    /// over the catalog's row. `false` when the read failed: no lane starts on a disk until the read succeeds (`assign_lanes`),
+    /// and the next round reads again on the retry delay.
+    ///
+    /// A row that is not a disk's canonical text is kept in the catalog and not loaded: it is warned about on every load, and
+    /// never deleted, since the coordinator writes only canonical texts and so could not clear it.
+    fn load_paused(&self, conn: &Catalog) -> bool {
+        let mut reg = self.registry();
+        if reg.paused_loaded {
+            return true;
+        }
+        #[cfg(test)]
+        let refused = paused_load_refused(&self.shared.catalog_path);
+        #[cfg(not(test))]
+        let refused = false;
+        if refused {
+            tracing::warn!("coord.paused: the paused disks are not read (a test's refusal); they are read again on the next round");
+            return false;
+        }
+        match conn.paused_disks() {
+            Ok(rows) => {
+                for row in rows {
+                    match row.parse::<DiskId>() {
+                        Ok(disk) if disk.to_string() == row => {
+                            if !reg.paused_writes.contains_key(&disk) {
+                                reg.paused.insert(disk);
+                            }
+                        }
+                        Ok(disk) => tracing::warn!(
+                            row = %row,
+                            disk = %disk,
+                            "coord.paused: a pause row is not a disk's canonical text; it is kept in the catalog and not applied"
+                        ),
+                        Err(e) => tracing::warn!(
+                            row = %row,
+                            error = %e,
+                            "coord.paused: a pause row that is not a disk is kept in the catalog and not applied"
+                        ),
+                    }
+                }
+                reg.paused_loaded = true;
                 true
             }
-            None => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "coord.paused: the paused disks are not read; they are read again on the next round");
+                false
+            }
         }
     }
 
@@ -794,8 +953,7 @@ impl Lanes {
     ///
     /// The round is a `coord.route` span (it owns its transactions' tallies), with what woke it (`trigger`) and what it did:
     /// the roots, the probes it started, the roots unknown and unplugged, the lanes before and after, the scans routed and
-    /// held, the turned files, and when it must look again. A probe found past its deadline is a `coord.probe_overdue` warn,
-    /// and a plan that changed is a `coord.plan` record with its reason.
+    /// held, the turned files, and when it must look again. A plan that changed is a `coord.plan` record with its reason.
     fn route(self: &Arc<Self>, catalog: &mut Option<Catalog>, trigger: &'static str) -> Result<Option<Duration>> {
         let span = pg_span::pg_span!(
             tracing::Level::INFO,
@@ -803,7 +961,6 @@ impl Lanes {
             trigger,
             roots = tracing::field::Empty,
             probes_started = tracing::field::Empty,
-            overdue = tracing::field::Empty,
             unknown = tracing::field::Empty,
             unplugged = tracing::field::Empty,
             lanes_before = tracing::field::Empty,
@@ -815,7 +972,7 @@ impl Lanes {
             tally_scope = true
         );
         let _route = span.enter();
-        let conn = match catalog.take() {
+        let mut conn = match catalog.take() {
             Some(c) => c,
             None => Catalog::open_for(&self.shared.catalog_path, PATH_RULES, Role::Coordinator, "coordinator.route")?,
         };
@@ -823,13 +980,16 @@ impl Lanes {
         // The requests are taken before the roots are read (section 2): the app adds a root before it asks for its scan, so
         // every request taken here is for a root the read below includes. A failure before they are routed puts them back.
         let pending = std::mem::take(&mut self.registry().scans);
-        let roots: Vec<Location> = match conn.roots() {
-            Ok(roots) => roots.into_iter().map(|r| r.location).collect(),
+        let library: Vec<(Location, RootId)> = match conn.roots() {
+            Ok(roots) => roots.into_iter().map(|r| (r.location, r.id)).collect(),
             Err(e) => {
                 self.unroute(pending);
                 return Err(e.into());
             }
         };
+        let roots: Vec<Location> = library.iter().map(|(location, _)| location.clone()).collect();
+        // The pauses the user set are read once, from the catalog, before any lane starts on a disk they hold (D-L27).
+        let mut retry = !self.load_paused(&conn);
         span.record("roots", count_u64(roots.len()));
         let now = Instant::now();
         // The table this round reads, once: every answer's stamp is this table's fingerprint of its root, and the stamps are
@@ -849,23 +1009,6 @@ impl Lanes {
             let keys: Vec<String> = roots.iter().map(|root| rules.display_location(root)).collect();
             reg.probes.retain(|key, _| keys.contains(key));
             reg.fresh.retain(|path| roots.iter().any(|root| rules.location_under(path, root)));
-            // A probe past its deadline is a broken answer from now on (D-3): its root is unknown, and it is asked again on a
-            // new thread after the backoff. Said once per overdue probe, here, where the deadline is seen.
-            for (key, probe) in &mut reg.probes {
-                let hung = probe.hung;
-                if let Some(age) = probe.overdue_at(now) {
-                    routed.overdue += 1;
-                    tracing::warn!(
-                        root = %key,
-                        ran_ms = ms(age),
-                        deadline_ms = ms(PROBE_DEADLINE),
-                        attempts = probe.attempts,
-                        hung = hung.saturating_add(1),
-                        retry_in_ms = probe.retry_at.map(|at| ms(at.saturating_duration_since(now))),
-                        "coord.probe_overdue: the drive's probe ran past its deadline; the root is unknown until it answers"
-                    );
-                }
-            }
             for (root, key) in roots.iter().zip(&keys) {
                 let fresh = reg.fresh.iter().any(|path| rules.location_under(path, root));
                 let cur = table.fingerprint(root);
@@ -873,36 +1016,33 @@ impl Lanes {
                 if probe.wanted(&cur, now, fresh) {
                     probe.running = Some(now);
                     probe.retry_at = None;
-                    let (attempts, hung) = (probe.attempts, probe.hung);
+                    let attempts = probe.attempts;
                     reg.fresh.retain(|path| !rules.location_under(path, root));
                     routed.probes_started += 1;
-                    let asked = Asked { root: root.clone(), key: key.clone(), started: now, attempts, hung };
+                    let asked = Asked { root: root.clone(), key: key.clone(), started: now, attempts };
                     if self.spawn_probe(asked, rules, table.clone()).is_err() {
-                        // No thread to ask with: the root is unknown, and broken, until a probe can run (one lane, the fail-closed
-                        // answer), and it is asked again after a backoff.
+                        // No thread to ask with: the root is unknown, and broken, until a probe can run, and it is asked again
+                        // after a backoff.
                         tracing::warn!(root = %key, "drive.probe: no thread to probe the root's drive on");
                         let probe = reg.probes.entry(key.clone()).or_default();
                         probe.answered(Probed { place: Place::Unknown, stamp: cur }, true, now, now);
                     }
                 }
             }
-            // While any lane is in a non-resumable read, a probe past its deadline keeps its root's last answer: the deadline's
-            // unknown of any root would collapse the lanes, and the collapse would retire the reading lane (`guards_full_read`).
-            let reading = reg.lanes.iter().any(|lane| lane.inner.full_read().is_some());
+            // A pause whose disk no root is on is over (D-L27): the disks are those the roots' probes last saw mounted. A root that
+            // was never seen mounted may be on any disk, so no pause is cleared while one such root remains.
+            if reg.probes.values().all(|probe| probe.disks.is_some()) {
+                let on: BTreeSet<DiskId> = reg.probes.values().flat_map(|probe| probe.disks.iter().flatten().copied()).collect();
+                let over: Vec<DiskId> = reg.paused.iter().filter(|disk| !on.contains(*disk)).copied().collect();
+                for disk in over {
+                    tracing::info!(disk = %disk, "coord.paused: no root is on the disk; its pause is over");
+                    record_pause(reg, disk, false);
+                }
+            }
             let places: Vec<(Location, Option<Place>)> = roots
                 .iter()
                 .zip(&keys)
-                .map(|(root, key)| {
-                    let place = reg.probes.get(key).and_then(|probe| probe.place(now));
-                    let place = match place {
-                        Some(Place::Unknown) if reading => reg
-                            .probes
-                            .get(key)
-                            .and_then(|probe| probe.answer.as_ref().map(|answer| answer.place.clone())),
-                        other => other,
-                    };
-                    (root.clone(), place)
-                })
+                .map(|(root, key)| (root.clone(), reg.probes.get(key).and_then(Probe::place)))
                 .collect();
             let volumes: Vec<(Location, u64)> = places
                 .iter()
@@ -917,14 +1057,14 @@ impl Lanes {
                 count_u64(places.iter().filter(|(_, place)| matches!(place, Some(Place::Unplugged))).count());
             let groups = lanes::plan(&places);
             let before = lane_names(&reg.lanes);
-            let (retiring, moved) = match self.assign_lanes(reg, &groups, &volumes) {
+            let (retiring, moved) = match self.assign_lanes(reg, &groups, &volumes, &library) {
                 Ok(assigned) => assigned,
                 Err(e) => {
                     requeue(&mut reg.scans, pending);
                     return Err(e);
                 }
             };
-            self.note_plan(reg, &rules, &places, routed.unknown > 0);
+            self.note_plan(reg, &rules, &places);
             // The scans a shrunk lane gave up join this round's, so they are routed below, not left for a wake that may not come.
             let mut pending = pending;
             pending.extend(moved);
@@ -961,20 +1101,33 @@ impl Lanes {
             routed.scans_routed = to_lanes;
             routed.scans_held = routed.scans_held.saturating_add(waiting);
             span.record("lanes_after", count_u64(reg.lanes.len()));
-            let next = reg.probes.values().filter_map(|probe| probe.due(now)).min();
+            let next = reg.probes.values().filter_map(Probe::due).min();
             (retiring, next.map(|due| due.saturating_duration_since(Instant::now())))
         };
         span.record("probes_started", routed.probes_started);
-        span.record("overdue", routed.overdue);
         span.record("unknown", routed.unknown);
         span.record("unplugged", routed.unplugged);
         span.record("scans_routed", routed.scans_routed);
         span.record("scans_held", routed.scans_held);
+        // The retirements and their joins run outside the registry's lock: nothing here waits for a lane's stop (D-L24).
+        if !self.retire(retiring) {
+            retry = true;
+        }
+        // The pauses the user set are written now, outside the lock. A write that fails is kept for the next round.
+        let writes = std::mem::take(&mut self.registry().paused_writes);
+        for (disk, paused) in writes {
+            if let Err(e) = conn.set_disk_paused(&disk.to_string(), paused) {
+                tracing::warn!(disk = %disk, paused, error = %e, "coord.paused: the pause is not written; it is written again");
+                self.registry().paused_writes.entry(disk).or_insert(paused);
+                retry = true;
+            }
+        }
+        *catalog = Some(conn);
+        // A round that could not finish a write or a join is tried again after the backoff, not left to a wake.
+        let next = if retry { Some(next.map_or(RETRY_AFTER_FAILURE, |due| due.min(RETRY_AFTER_FAILURE))) } else { next };
         if let Some(next) = next {
             span.record("next_due_ms", ms(next));
         }
-        self.retire(retiring);
-        *catalog = Some(conn);
         Ok(next)
     }
 
@@ -1001,7 +1154,7 @@ impl Lanes {
             pg_span::tick();
         }
         let reg = self.registry();
-        let sets: Vec<VolumeSet> = reg.lanes.iter().map(|lane| lane.inner.volume_set()).collect();
+        let sets: Vec<VolumeSet> = reg.lanes.iter().map(|lane| lane.volumes.clone()).collect();
         let wake = if unknown { (0..sets.len()).collect() } else { lanes_with(&sets, &volumes) };
         for (index, lane) in reg.lanes.iter().enumerate() {
             if wake.contains(&index) {
@@ -1017,17 +1170,16 @@ impl Lanes {
     /// Compares the plan this round made with the last one, and says a change (`coord.plan`, info): the reason
     /// (`plan_change`), each lane's number, roots, volume set and drive, and each root's place. Under the registry lock: it
     /// only formats and emits.
-    fn note_plan(&self, reg: &mut Registry, rules: &PathRules, places: &[(Location, Option<Place>)], unknown: bool) {
+    fn note_plan(&self, reg: &mut Registry, rules: &PathRules, places: &[(Location, Option<Place>)]) {
         let shape = PlanShape {
             lanes: reg
                 .lanes
                 .iter()
                 .map(|lane| {
                     let roots = lane.roots.iter().map(|root| rules.display_location(root)).collect();
-                    (roots, format!("{:?}", lane.inner.volume_set()))
+                    (roots, format!("{:?}", lane.volumes))
                 })
                 .collect(),
-            unknown,
         };
         let Some(reason) = plan_change(&reg.plan, &shape) else { return };
         let lanes: Vec<String> = reg
@@ -1059,83 +1211,195 @@ impl Lanes {
         reg.plan = shape;
     }
 
-    /// Matches the lanes to the groups of roots the plan made: a group keeps the lane that holds most of its roots, and
-    /// gets a new lane when none does. The lanes no group keeps are returned to be retired; a kept lane whose volumes changed
-    /// is asked to stop, so its round starts again with them.
+    /// Matches the lanes to the groups of roots the plan made, by drive (D-L8, D-L16): a group keeps the lane whose disks it
+    /// shares, and a lane whose drive no group has is retired. Each lane is given its group's roots (D18) and its volumes.
+    ///
+    /// Admission (D-L13, D-L26) works from the disks each lane claims (`Lane::claims`): a lane that is retiring claims its
+    /// disks; a lane that gave a disk up claims it until its round ends. A new lane starts only on disks no lane claims. A
+    /// matched lane whose group adds a disk another lane claims waits: it keeps the disks and roots it has, less the roots its
+    /// group no longer has, until that lane is gone (`Step::Keep` with `blocked`). A group that waits is planned again when a
+    /// round ends (`lane_round_ended`) or a retiring lane ends (`finish_retired`), which both wake the coordinator. A kept lane
+    /// whose volumes changed is asked to stop, so its round starts again with them.
     ///
     /// The scans a lane gives up when it shrinks (its roots' walks queued or begun there) are returned too: the round routes
     /// them, since no wake is issued for them later.
     fn assign_lanes(
         self: &Arc<Self>,
         reg: &mut Registry,
-        groups: &[Vec<Location>],
+        groups: &[Group<Location>],
         volumes: &[(Location, u64)],
+        library: &[(Location, RootId)],
     ) -> Result<(Vec<Lane>, Vec<Location>)> {
         let mut old: Vec<Option<Lane>> = std::mem::take(&mut reg.lanes).into_iter().map(Some).collect();
-        let mut kept: Vec<Lane> = Vec::with_capacity(groups.len());
-        let mut moved: Vec<Location> = Vec::new();
-        let mut failure = None;
-        for group in groups {
-            let best = old
-                .iter()
-                .enumerate()
-                .filter_map(|(index, lane)| {
-                    let lane = lane.as_ref()?;
-                    let shared = group.iter().filter(|root| lane.roots.contains(root)).count();
-                    (shared > 0).then_some((index, shared))
-                })
-                .max_by_key(|&(index, shared)| (shared, Reverse(index)));
-            let lane = match best.and_then(|(index, _)| old.get_mut(index).and_then(Option::take)) {
-                Some(lane) => lane,
-                None => match self.spawn_lane(reg) {
-                    Ok(lane) => {
-                        // A pause the lanes this group takes over from held is the user's: the new lane keeps it.
-                        let paused = old.iter().flatten().any(|previous| {
-                            let shares = group.iter().any(|root| previous.roots.contains(root));
-                            shares && previous.inner.ctl.is_own_paused()
+        // Each group takes the first lane whose disks it shares. The groups share no disk, so a lane is taken by one group at most.
+        let mut taken_by: Vec<Option<usize>> = vec![None; old.len()];
+        let mut matched: Vec<Option<usize>> = Vec::with_capacity(groups.len());
+        for (gi, group) in groups.iter().enumerate() {
+            let found = old.iter().enumerate().position(|(index, lane)| {
+                taken_by[index].is_none() && lane.as_ref().is_some_and(|lane| lane.key.shares_disk(&group.key))
+            });
+            if let Some(index) = found {
+                taken_by[index] = Some(gi);
+            }
+            matched.push(found);
+        }
+        // The disks each lane claims now, by the lane that claims them: a retiring lane its own, a lane kept for a group what it
+        // keeps when no round runs (`Lane::claims`).
+        let mut claimed: BTreeMap<DiskId, usize> = BTreeMap::new();
+        for ending in &reg.retiring {
+            claim(&mut claimed, ending.inner.number, ending.claims(None));
+        }
+        for (index, slot) in old.iter().enumerate() {
+            if let Some(lane) = slot {
+                let disks = match taken_by[index] {
+                    Some(gi) => lane.claims(Some(&groups[gi].key)),
+                    None => lane.claims(None),
+                };
+                claim(&mut claimed, lane.inner.number, disks);
+            }
+        }
+        // What each group does. A group that needs a disk another lane claims waits (D-L13, D-L26): a new lane waits for it, and a
+        // matched lane that would grow onto it keeps its disks and roots for now.
+        let mut plan: Vec<Step> = Vec::with_capacity(groups.len());
+        for (gi, group) in groups.iter().enumerate() {
+            let wanted = disks_of(&group.key);
+            let step = match matched[gi] {
+                Some(index) => match old[index].as_ref() {
+                    Some(lane) => {
+                        let had = disks_of(&lane.key);
+                        let blocked = wanted.iter().any(|disk| {
+                            !had.contains(disk) && claimed.get(disk).is_some_and(|owner| *owner != lane.inner.number)
                         });
-                        if paused {
-                            lane.inner.ctl.set_paused(true);
-                        }
-                        lane
+                        Step::Keep { index, blocked }
                     }
-                    Err(e) => {
-                        failure = Some(e);
-                        break;
-                    }
+                    None => Step::Wait,
                 },
+                // Fail closed (D-L27): with the record unread, any disk may be a paused one, so no lane starts.
+                None if !reg.paused_loaded => Step::Wait,
+                None if wanted.iter().any(|disk| claimed.contains_key(disk)) => Step::Wait,
+                None => Step::Start,
             };
-            // The roots the lane held and the group does not keep: their walks go back to this round, to the lanes that hold them now.
-            let gone: Vec<Location> = lane.roots.iter().filter(|root| !group.contains(root)).cloned().collect();
-            if !gone.is_empty() {
-                moved.extend(take_scans_under(&lane.inner, &gone));
+            plan.push(step);
+        }
+        // The new lanes are started first, since a start can fail. A failure changes nothing: the lanes are back as they were, the
+        // started ones are ended, and the error is returned.
+        let mut started: Vec<Option<Lane>> = groups.iter().map(|_| None).collect();
+        for (gi, step) in plan.iter().enumerate() {
+            if matches!(step, Step::Start) {
+                match self.spawn_lane(reg, &groups[gi].key) {
+                    Ok(lane) => started[gi] = Some(lane),
+                    Err(e) => {
+                        for lane in started.iter().flatten() {
+                            lane.service.quit();
+                            lane.inner.ctl.request_stop();
+                        }
+                        reg.lanes = old.into_iter().flatten().collect();
+                        return Err(e);
+                    }
+                }
             }
-            kept.push(Lane { roots: group.clone(), ..lane });
         }
-        // Whatever the spawn failure left unplanned keeps running, as before: the lanes are returned to the registry.
-        let mut retiring: Vec<Lane> = old.into_iter().flatten().collect();
-        if let Some(e) = failure {
-            requeue(&mut reg.scans, moved.into_iter().collect());
-            reg.lanes.append(&mut retiring);
-            reg.lanes.append(&mut kept);
-            return Err(e);
-        }
-        let single = kept.len() == 1;
-        for lane in &kept {
-            let set = crate::lanes::lane_volumes(single, lane.roots.iter().filter_map(|root| volume_of(volumes, root)));
-            // A change of the lane's volumes stops its round, unless the lane is in a non-resumable read that the change leaves alone.
-            if lane.inner.volume_set() != set && !guards_full_read(lane.inner.full_read(), &set) {
-                tracing::info!(
-                    lane = lane.inner.number,
-                    before = ?lane.inner.volume_set(),
-                    after = ?set,
-                    "coord.volumes: the lane's volumes changed; its round stops"
-                );
-                lane.inner.ctl.request_stop();
-                lane.service.wake_by("volumes");
+        let mut waiting = plan.iter().any(|step| matches!(step, Step::Wait));
+        let mut moved: Vec<Location> = Vec::new();
+        let mut retiring: Vec<Lane> = Vec::new();
+        let mut kept: Vec<Lane> = Vec::with_capacity(groups.len());
+        for (gi, group) in groups.iter().enumerate() {
+            match plan[gi] {
+                Step::Wait => {}
+                Step::Start => {
+                    if let Some(lane) = started[gi].take() {
+                        let set = lanes::lane_volumes(group.roots.iter().filter_map(|root| volume_of(volumes, root)));
+                        settle_pause(reg, &lane, &disks_of(&group.key));
+                        self.shared.set_lane_volumes(lane.inner.number, set.clone());
+                        lane.inner.set_roots(root_ids(library, &group.roots));
+                        kept.push(Lane {
+                            roots: group.roots.clone(),
+                            key: group.key.clone(),
+                            volumes: set,
+                            vacated: BTreeMap::new(),
+                            ..lane
+                        });
+                    }
+                }
+                Step::Keep { index, blocked } => {
+                    let Some(lane) = old[index].take() else { continue };
+                    let wanted = disks_of(&group.key);
+                    let had = disks_of(&lane.key);
+                    // A blocked lane keeps the disks it has that its group still has, and the roots of its group it had.
+                    let (keeps, roots) = if blocked {
+                        let keeps: BTreeSet<DiskId> = had.intersection(&wanted).copied().collect();
+                        let roots: Vec<Location> =
+                            lane.roots.iter().filter(|root| group.roots.contains(root)).cloned().collect();
+                        (keeps, roots)
+                    } else {
+                        (wanted.clone(), group.roots.clone())
+                    };
+                    // The roots the lane held and does not keep: their walks go back to this round, to the lanes that hold them now.
+                    let gone: Vec<Location> = lane.roots.iter().filter(|root| !roots.contains(root)).cloned().collect();
+                    if !gone.is_empty() {
+                        moved.extend(take_scans_under(&lane.inner, &gone));
+                    }
+                    if roots.is_empty() {
+                        // Blocked, with none of the lane's roots in its group: the lane ends, and the group waits for it.
+                        waiting = true;
+                        retiring.push(lane);
+                        continue;
+                    }
+                    let set = lanes::lane_volumes(roots.iter().filter_map(|root| volume_of(volumes, root)));
+                    // A change of the lane's volumes stops its round, unless the lane is in a non-resumable read that the change leaves alone.
+                    if lane.volumes != set && !guards_full_read(lane.inner.full_read(), &set) {
+                        tracing::info!(
+                            lane = lane.inner.number,
+                            before = ?lane.volumes,
+                            after = ?set,
+                            "coord.volumes: the lane's volumes changed; its round stops"
+                        );
+                        lane.inner.ctl.request_stop();
+                        lane.service.wake_by("volumes");
+                    }
+                    // A paused lane that gives disks up is stopped: its round waits at the checkpoints while the pause lasts, and would
+                    // hold the disks for that long. A stop ends the round at its next checkpoint (`checkpoint_until`), and begins no
+                    // round of its own (the next one holds nothing it gave up). A full read is not stopped: it quits after its read,
+                    // as for a change of volumes (`guards_full_read`).
+                    let gives_up = had.difference(&keeps).next().is_some();
+                    if gives_up
+                        && lane.inner.ctl.in_round()
+                        && lane.inner.ctl.is_own_paused()
+                        && lane.inner.full_read().is_none()
+                    {
+                        tracing::info!(lane = lane.inner.number, "coord.shrink: a paused lane gave disks up; its round stops");
+                        lane.inner.ctl.request_stop();
+                        lane.service.wake_by("shrunk");
+                    }
+                    // The disks given up are held while the round they were given up in has not ended (D-L26): the lane's round
+                    // generation (`Shared::lane_round`) says whether it has. The round is read before the state, so a round that ends
+                    // between the two is taken as ended, which releases the disks: the safe direction is not a hold.
+                    let round = lane.inner.shared.lane_round(lane.inner.number);
+                    let in_round = lane.inner.ctl.in_round();
+                    let mut vacated: BTreeMap<DiskId, u64> = lane
+                        .vacated
+                        .iter()
+                        .filter(|(_, given)| **given == round)
+                        .map(|(disk, given)| (*disk, *given))
+                        .collect();
+                    if in_round {
+                        for disk in had.difference(&keeps) {
+                            vacated.entry(*disk).or_insert(round);
+                        }
+                    }
+                    vacated.retain(|disk, _| !keeps.contains(disk));
+                    // A grown lane on a recorded disk is paused, and a paused lane records the disks it now has (D-L27).
+                    settle_pause(reg, &lane, &keeps);
+                    let key = if blocked { DriveKey::Disks(keeps) } else { group.key.clone() };
+                    self.shared.set_lane_volumes(lane.inner.number, set.clone());
+                    lane.inner.set_roots(root_ids(library, &roots));
+                    kept.push(Lane { roots, key, volumes: set, vacated, ..lane });
+                }
             }
-            lane.inner.set_volumes(set);
         }
+        // The old lanes no group took are retiring.
+        retiring.extend(old.into_iter().flatten());
+        reg.waiting = waiting;
         reg.lanes = kept;
         Ok((retiring, moved))
     }
@@ -1145,41 +1409,96 @@ impl Lanes {
         requeue(&mut self.registry().scans, pending);
     }
 
-    /// Stops the retired lanes, and ends them on a thread of their own: the coordinator does not wait for a lane's round.
+    /// Retires the lanes: they leave the lanes, are asked to stop, and join the retiring list, unjoined until a thread ends them.
     /// Their queued and refused scans go back to the coordinator once they have ended, to be routed to the lanes that hold
-    /// their roots now. Until then they are in the registry's retiring list.
-    fn retire(self: &Arc<Self>, retiring: Vec<Lane>) {
-        if retiring.is_empty() {
-            return;
-        }
-        {
-            let mut reg = self.registry();
+    /// their roots now. The coordinator never waits for a lane's stop (D-L24): the joins are `join_unjoined`, which says
+    /// whether every retiring lane has a thread. `false` means some lane is still unjoined, and is joined on a later round.
+    fn retire(self: &Arc<Self>, retiring: Vec<Lane>) -> bool {
+        if !retiring.is_empty() {
+            {
+                let mut reg = self.registry();
+                for lane in &retiring {
+                    reg.lanes.retain(|kept| kept.inner.number != lane.inner.number);
+                    reg.unjoined.insert(lane.inner.number);
+                }
+                reg.retiring.extend(retiring.iter().cloned());
+            }
             for lane in &retiring {
-                reg.lanes.retain(|kept| kept.inner.number != lane.inner.number);
+                // A lane in a non-resumable read is not asked to stop: the read is not restarted (`guards_full_read`). It quits, so
+                // it ends after its read.
+                if lane.inner.full_read().is_none() {
+                    lane.inner.ctl.request_stop();
+                }
+                lane.service.quit();
+                lane.inner.ctl.wake();
             }
-            reg.retiring.extend(retiring.iter().cloned());
         }
-        for lane in &retiring {
-            // A lane in a non-resumable read is not asked to stop: the read is not restarted (`guards_full_read`). It quits, so
-            // it ends after its read.
-            if lane.inner.full_read().is_none() {
-                lane.inner.ctl.request_stop();
-            }
-            lane.service.quit();
-            lane.inner.ctl.wake();
+        self.join_unjoined()
+    }
+
+    /// Gives the unjoined retiring lanes a thread that ends them (`finish_retired`), spawned outside the registry's lock. A lane
+    /// whose thread cannot be spawned stays unjoined and in the retiring list, so admission still counts it, and the next round
+    /// tries again. `true` when no retiring lane is unjoined afterwards.
+    fn join_unjoined(self: &Arc<Self>) -> bool {
+        let ending: Vec<Lane> = {
+            let reg = self.registry();
+            reg.retiring.iter().filter(|lane| reg.unjoined.contains(&lane.inner.number)).cloned().collect()
+        };
+        if ending.is_empty() {
+            return true;
         }
-        let weak = Arc::downgrade(self);
-        let ending = retiring.clone();
         // Named by the lanes it ends (`lane-retire-3`, `lane-retire-3-4`), so two retirements at once are told apart.
-        let numbers: Vec<String> = retiring.iter().map(|lane| lane.inner.number.to_string()).collect();
-        let spawned = std::thread::Builder::new().name(format!("lane-retire-{}", numbers.join("-"))).spawn(move || {
-            // Registered with the watchdog at once: its waits are marked, so a lane that does not end shows here.
-            pg_span::tick();
-            finish_retired(&weak, ending);
-        });
-        // No thread to end them on: they are ended here, which waits as the coordinator's own round would.
-        if spawned.is_err() {
-            finish_retired(&Arc::downgrade(self), retiring);
+        let numbers: Vec<usize> = ending.iter().map(|lane| lane.inner.number).collect();
+        let names: Vec<String> = numbers.iter().map(usize::to_string).collect();
+        let weak = Arc::downgrade(self);
+        #[cfg(test)]
+        let refused = self.retire_spawn_refused();
+        #[cfg(not(test))]
+        let refused = false;
+        let spawned = if refused {
+            Err(std::io::Error::other("no thread for the retirement (a test's refusal)"))
+        } else {
+            std::thread::Builder::new().name(format!("lane-retire-{}", names.join("-"))).spawn(move || {
+                // Registered with the watchdog at once: its waits are marked, so a lane that does not end shows here.
+                pg_span::tick();
+                finish_retired(&weak, ending);
+            })
+        };
+        match spawned {
+            Ok(_) => {
+                // The thread ends them, and takes them out of the unjoined set when it has (`finish_retired`); until then they
+                // are marked as joined here, so no second thread is started for them.
+                let mut reg = self.registry();
+                reg.unjoined.retain(|number| !numbers.contains(number));
+                true
+            }
+            Err(e) => {
+                tracing::warn!(lanes = ?names, error = %e, "coord.retire: no thread to end the retired lanes on; they are joined on a later round");
+                false
+            }
+        }
+    }
+
+    /// Whether the retirement's thread is refused now (the tests' seam, D-L24): each refusal takes one of the count, and
+    /// `usize::MAX` refuses every one.
+    #[cfg(test)]
+    fn retire_spawn_refused(&self) -> bool {
+        let failures = self.retire_spawn_failures.load(Ordering::SeqCst);
+        if failures == 0 {
+            return false;
+        }
+        if failures != usize::MAX {
+            self.retire_spawn_failures.fetch_sub(1, Ordering::SeqCst);
+        }
+        true
+    }
+
+    /// A lane's round ended: when a group waits for the disks it held (`Registry::waiting`), the coordinator is woken to plan
+    /// again. Checked under the registry's lock, after the round's end, so a wait set by a plan is never missed.
+    fn lane_round_ended(&self) {
+        let waiting = self.registry().waiting;
+        if waiting {
+            self.wake_coordinator("lane round ended");
         }
     }
 
@@ -1248,7 +1567,7 @@ impl Lanes {
 
     /// A new lane: its state (a child of the root's control), and its thread, which waits for its first round. Its news goes
     /// to the coordinator through a hook that holds the coordinator weakly.
-    fn spawn_lane(self: &Arc<Self>, reg: &mut Registry) -> Result<Lane> {
+    fn spawn_lane(self: &Arc<Self>, reg: &mut Registry, key: &DriveKey) -> Result<Lane> {
         let number = reg.next_number;
         reg.next_number += 1;
         let weak = Arc::downgrade(self);
@@ -1258,25 +1577,37 @@ impl Lanes {
             }
         });
         let inner = Arc::new(Inner::new(self.shared.clone(), number, self.root.lane(), hand));
+        // A lane on a disk the user paused starts paused, before its thread runs (D-L27): the pause is the disk's, not the lane's.
+        if disks_of(key).iter().any(|disk| reg.paused.contains(disk)) {
+            inner.ctl.set_paused(true);
+        }
         let job = inner.clone();
         // The lane's thread runs its rounds in a span of its own, not in the coordinator's routing span it is started in.
         let span = pg_span::resident!("service.lane", lane = number);
         let service = Service::start(&format!("lane-{number}-round"), span, move |waker| job.run(waker))
             .map_err(|e| Error::step("start a background job lane", e))?;
         tracing::info!(lane = number, "lane created");
-        Ok(Lane { inner, service: Arc::new(service), roots: Vec::new() })
+        Ok(Lane {
+            inner,
+            service: Arc::new(service),
+            roots: Vec::new(),
+            key: DriveKey::Disks(BTreeSet::new()),
+            volumes: VolumeSet::Only(Vec::new()),
+            vacated: BTreeMap::new(),
+        })
     }
 
     /// Asks a root's drive on a thread of its own, against `table` (the table this round read, so the answer's stamp is the
-    /// table the probe used). The answer is kept on the root's probe, and wakes the coordinator. A broken answer (unknown, or
-    /// unplugged on a volume that is mounted) backs off by `Backoff` from the broken answers in a row. `asked.started` is when
+    /// table the probe used). The answer is kept on the root's probe, and wakes the coordinator. A broken answer (an error, or
+    /// a folder missing on a mounted volume) backs off by `Backoff` from the broken answers in a row. `asked.started` is when
     /// the round began the probe, which decides whether a stale mark is cleared by its answer, and tells its answer from a
     /// later probe's.
     ///
-    /// The thread is registered with the watchdog and runs in a `drive.probe` span of its own (a root span: it outlives the
-    /// round that began it): the root, the attempt (the broken answers before it), the overdue probes of the root still out,
-    /// and at its end the place, whether it was broken, how it was taken (`Taken`), and the retry it set. Its children
-    /// (`probe_place`) say which call a slow probe is in. An answer after the deadline is a `coord.probe_late` record.
+    /// The probe has no deadline (D-L2). A panic in it becomes an error answer (D-L15), so the root is asked again after the
+    /// backoff like any other error. The thread is registered with the watchdog and runs in a `drive.probe` span of its own
+    /// (a root span: it outlives the round that began it): the root, the attempt (the broken answers before it), and at its
+    /// end the place, whether it was broken, how it was taken (`Taken`), and the retry it set. Its children (`probe_place`)
+    /// say which call a slow probe is in.
     fn spawn_probe(self: &Arc<Self>, asked: Asked, rules: PathRules, table: Arc<MountTable>) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
         let drives = self.drives.clone();
@@ -1284,28 +1615,29 @@ impl Lanes {
         self.probes_asked.fetch_add(1, Ordering::SeqCst);
         std::thread::Builder::new().name("drive-probe".into()).spawn(move || {
             pg_span::tick();
-            let Asked { root, key, started, attempts, hung } = asked;
+            let Asked { root, key, started, attempts } = asked;
             pg_span::note(&format!("drive probe of {key}"));
             let span = pg_span::pg_span!(
                 tracing::Level::INFO,
                 "drive.probe",
                 root = %key,
                 attempts,
-                hung,
                 place = tracing::field::Empty,
                 broken = tracing::field::Empty,
                 taken = tracing::field::Empty,
                 retry_in_ms = tracing::field::Empty
             );
             let _probe = span.enter();
-            let place = probe_place(rules, &root, &table, drives.as_ref());
-            let stamp = table.fingerprint(&root);
-            // Unplugged on a volume that is mounted is a folder gone or renamed: that is retried, not seen by an event.
-            let broken = match &place {
-                Place::Unknown => true,
-                Place::Unplugged => table.full(&root).is_some(),
-                Place::Mounted { .. } => false,
+            let place = match panics::catch(AssertUnwindSafe(|| probe_place(rules, &root, &table, drives.as_ref()))) {
+                Ok(place) => place,
+                Err(payload) => {
+                    tracing::warn!(root = %key, panic = %panics::message(&*payload), "drive.probe: the probe panicked; the root is unknown until it is asked again");
+                    Place::Unknown
+                }
             };
+            let stamp = table.fingerprint(&root);
+            // A folder gone from a mounted volume is retried too (D-L19); an unplugged volume is not (its event brings it back).
+            let broken = matches!(place, Place::Unknown | Place::FolderMissing);
             span.record("place", crate::lanes::place_name(Some(&place)));
             span.record("broken", broken);
             let Some(lanes) = weak.upgrade() else { return };
@@ -1324,16 +1656,6 @@ impl Lanes {
             if let Some(retry_in) = retry_in {
                 span.record("retry_in_ms", ms(retry_in));
             }
-            let ran = now.saturating_duration_since(started);
-            if ran >= PROBE_DEADLINE {
-                tracing::info!(
-                    root = %key,
-                    ms = ms(ran),
-                    broken,
-                    taken = taken.map_or("root_gone", Taken::name),
-                    "coord.probe_late: a probe past its deadline answered"
-                );
-            }
             lanes.wake_coordinator("probe");
         })?;
         Ok(())
@@ -1351,7 +1673,7 @@ impl Lanes {
         if parked.all {
             return all;
         }
-        let sets: Vec<VolumeSet> = all.iter().map(|lane| lane.inner.volume_set()).collect();
+        let sets: Vec<VolumeSet> = all.iter().map(|lane| lane.volumes.clone()).collect();
         lanes_with(&sets, &parked.volumes).into_iter().filter_map(|index| all.get(index).cloned()).collect()
     }
 
@@ -1609,46 +1931,38 @@ fn route_scans(reg: &mut Registry, rules: &PathRules, roots: &[Location], pendin
     (routed, waiting)
 }
 
-/// Ends the retired lanes, in turn: each is waited for up to [`RETIRE_WAIT`], then what it learned of its drive is kept, and
-/// its queued and refused scans go back to the coordinator. A lane that doesn't end in time is left to its own end: its walk
-/// stops by its lease (`Busy`) if another lane takes its folder meanwhile.
+/// Ends the retired lanes, in turn: each is waited for until it has ended (no timeout, D-L13), then what it learned of its drive
+/// is kept, and its queued and refused scans go back to the coordinator. A retiring lane stays in the registry until it has
+/// ended, so a group on its drive waits for it (admission, `assign_lanes`).
 ///
-/// Each lane's end is a `lane.retire` span: how long it was waited for, and whether its thread stopped; a lane still running
-/// when the wait is spent is a `warn`. The wait is parked (it waits on the lane by design), so it is not taken for a stall.
+/// Each lane's end is a `lane.retire` span: how long it was waited for, and the scans it gave back. The wait is parked (it
+/// waits on the lane by design), so it is not taken for a stall.
 fn finish_retired(weak: &Weak<Lanes>, retiring: Vec<Lane>) {
-    let deadline = Instant::now() + RETIRE_WAIT;
     for lane in retiring {
         let span = pg_span::pg_span!(
             tracing::Level::INFO,
             "lane.retire",
             lane = lane.inner.number,
             waited_ms = tracing::field::Empty,
-            stopped = tracing::field::Empty,
             moved = tracing::field::Empty
         );
         let _retire = span.enter();
         let began = Instant::now();
-        let stopped = {
+        {
             let _parked = pg_span::parked_for("lane_retire");
-            lane.service.stop_within(deadline.saturating_duration_since(Instant::now()))
-        };
-        span.record("waited_ms", ms(began.elapsed()));
-        span.record("stopped", stopped);
-        if !stopped {
-            tracing::warn!(
-                lane = lane.inner.number,
-                waited_ms = ms(began.elapsed()),
-                "lane.retire: the retired lane is still running; it is left to end on its own"
-            );
+            lane.service.stop();
         }
+        span.record("waited_ms", ms(began.elapsed()));
         // What the lane learned of its drive is kept for the next lane on it.
         lane.inner.save_profiles();
         let moved = lane.inner.take_scans();
         span.record("moved", count_u64(moved.len()));
         lane.inner.shared.tally.lane_retired(lane.inner.number);
+        lane.inner.shared.forget_lane(lane.inner.number);
         tracing::info!(lane = lane.inner.number, "lane retired");
         if let Some(lanes) = weak.upgrade() {
             let mut reg = lanes.registry();
+            reg.unjoined.remove(&lane.inner.number);
             reg.retiring.retain(|kept| kept.inner.number != lane.inner.number);
             for path in moved {
                 if !reg.scans.contains(&path) {
@@ -2272,7 +2586,7 @@ mod tests {
     use pg_model::features::Features;
     use pg_model::name::Name;
     use pg_model::size::ThumbHeight;
-    use pg_platform::drive::{Drive, DriveKey, Kind};
+    use pg_platform::drive::{DiskId, Drive, DriveKey, Kind};
     use pg_platform::mounts::{Mount, MountPoint, MountTable, Mounts, MountsWriter};
     use pg_thumbcache::ThumbCache;
 
@@ -2288,14 +2602,11 @@ mod tests {
     /// parks only those (L5), and every other lane keeps its round.
     #[test]
     fn a_volume_belongs_to_the_lanes_that_read_it() {
-        let sets = [VolumeSet::Only(vec![1, 3]), VolumeSet::Only(vec![7]), VolumeSet::All];
-        assert_eq!(
-            lanes_with(&sets, &volumes(&[7])),
-            vec![1, 2],
-            "the lane of 7, and the lane that reads every volume"
-        );
-        assert_eq!(lanes_with(&sets, &volumes(&[3])), vec![0, 2]);
-        assert_eq!(lanes_with(&sets, &volumes(&[9])), vec![2], "only the lane that reads every volume reads 9");
+        // A lane's set is the volumes of its roots (D18): no lane reads every volume.
+        let sets = [VolumeSet::Only(vec![1, 3]), VolumeSet::Only(vec![7]), VolumeSet::Only(vec![7, 9])];
+        assert_eq!(lanes_with(&sets, &volumes(&[7])), vec![1, 2], "the lanes whose roots are on 7");
+        assert_eq!(lanes_with(&sets, &volumes(&[3])), vec![0]);
+        assert_eq!(lanes_with(&sets, &volumes(&[9])), vec![2], "only the lane with a root on 9 reads 9");
     }
 
     #[test]
@@ -2368,32 +2679,24 @@ mod tests {
         let before = table(&["E:"], "g1");
         let probe = answered(&before, Place::Unplugged);
         let much_later = now + Duration::from_secs(24 * 3600);
-        assert_eq!(probe.due(now), None, "a good answer has no time to wake for");
-        assert_eq!(probe.due(much_later), None, "not a day later either");
+        assert_eq!(probe.due(), None, "a good answer has no time to wake for");
         assert!(
             !probe.wanted(&before.fingerprint(&photos()), much_later, false),
-            "and the answer is not asked again by time"
+            "and the answer is not asked again by time, not a day later either"
         );
-        assert_eq!(Probe::default().due(now), None, "a root with nothing to probe has no time either");
+        assert_eq!(Probe::default().due(), None, "a root with nothing to probe has no time either");
     }
 
+    /// A probe has no deadline (D-L2): one that runs for any time has no time to wake for, and the root is not asked again
+    /// while it runs, however long it has been running. Only its end (an answer or an error) wakes the coordinator.
     #[test]
-    fn a_running_probe_past_its_retry_is_no_wait_of_zero() {
+    fn a_running_probe_has_no_deadline_and_no_time_to_wake_for() {
         let now = Instant::now();
         let before = table(&["E:"], "g1");
         let probe = Probe { running: Some(now), retry_at: Some(now - Duration::from_secs(1)), ..Probe::default() };
-        assert!(!probe.wanted(&before.fingerprint(&photos()), now, false), "a probe that runs is not asked again");
-        assert_eq!(probe.due(now), Some(now + PROBE_DEADLINE), "the wait is the probe's deadline, not the past retry");
-        let hung = Probe {
-            running: Some(now - PROBE_DEADLINE),
-            retry_at: Some(now - Duration::from_secs(1)),
-            ..Probe::default()
-        };
-        assert_eq!(
-            hung.due(now),
-            None,
-            "a deadline past is not a time to wake for: the probe's end wakes the coordinator"
-        );
+        let forever = now + Duration::from_secs(24 * 3600);
+        assert!(!probe.wanted(&before.fingerprint(&photos()), forever, false), "a probe that runs is not asked again");
+        assert_eq!(probe.due(), None, "no deadline to wait for, and a retry is not due while a probe runs");
     }
 
     #[test]
@@ -2406,7 +2709,7 @@ mod tests {
         probe.answered(broken, true, now, now);
         assert_eq!(probe.attempts, 1);
         assert_eq!(probe.retry_at, Some(now + Duration::from_secs(5)), "the first broken answer waits the base");
-        assert_eq!(probe.due(now), Some(now + Duration::from_secs(5)), "and the coordinator wakes for the retry");
+        assert_eq!(probe.due(), Some(now + Duration::from_secs(5)), "and the coordinator wakes for the retry");
         assert!(!probe.wanted(&mounted.fingerprint(&root), now, false), "not before the retry is due");
         assert!(probe.wanted(&mounted.fingerprint(&root), now + Duration::from_secs(5), false), "due: asked again");
 
@@ -2506,87 +2809,58 @@ mod tests {
         assert!(!refusal_holds(&mut None, &offline), "no refusal, nothing holds");
     }
 
-    /// A probe past its deadline is a broken answer (D-3): its root is unknown, it is counted as hung, and it is retried after
-    /// the backoff rather than left collapsing the lanes for good. Each overdue retry backs off further.
+    /// A probe whose start is not the one running now is dropped: a later probe has begun, and its answer is the one kept. A
+    /// dropped answer counts for nothing, and the probe that runs is still running.
     #[test]
-    fn an_overdue_probe_is_retried_after_the_backoff() {
-        let now = Instant::now();
-        let mounted = table(&["E:"], "g1");
-        let fp = mounted.fingerprint(&photos());
-        let mut probe = answered(&mounted, Place::Unplugged);
-        probe.running = Some(now);
-        assert_eq!(probe.overdue_at(now + Duration::from_secs(1)), None, "before the deadline it is not overdue");
-        let late = now + PROBE_DEADLINE;
-        assert_eq!(probe.overdue_at(late), Some(PROBE_DEADLINE), "at the deadline it is");
-        assert_eq!(probe.overdue_at(late), None, "and it is said once");
-        assert_eq!(probe.place(late), Some(Place::Unknown), "its root is unknown");
-        assert_eq!((probe.attempts, probe.hung), (1, 1), "a broken answer, and a thread still out");
-        assert_eq!(probe.due(late), Some(late + Duration::from_secs(5)), "the coordinator wakes for the retry");
-        assert!(!probe.wanted(&fp, late, false), "not before the retry is due");
-        let retry = late + Duration::from_secs(5);
-        assert!(probe.wanted(&fp, retry, false), "due: a new probe is asked, on a new thread");
-        // The retry hangs too: it is overdue in turn, with a longer wait.
-        probe.running = Some(retry);
-        probe.retry_at = None;
-        let again = retry + PROBE_DEADLINE;
-        assert!(probe.overdue_at(again).is_some());
-        assert_eq!((probe.attempts, probe.hung), (2, 2));
-        assert_eq!(probe.retry_at, Some(again + Duration::from_secs(10)), "each overdue in a row doubles the wait");
-    }
-
-    /// The late answer of an overdue probe is taken when it is good (the root is known again at once), and changes nothing when
-    /// it is broken (its overdue already counted); an answer older than the overdue one is dropped. Each returned thread is no
-    /// longer hung.
-    #[test]
-    fn a_late_answer_is_kept_only_when_it_is_good() {
+    fn an_answer_of_a_probe_no_longer_running_is_dropped() {
         let now = Instant::now();
         let mounted = table(&["E:"], "g1");
         let fp = mounted.fingerprint(&photos());
         let mut probe = Probe { running: Some(now), ..Probe::default() };
-        let late = now + PROBE_DEADLINE;
-        assert!(probe.overdue_at(late).is_some());
-        let broken = Probed { place: Place::Unknown, stamp: fp.clone() };
-        assert_eq!(probe.answered(broken, true, now, late), Taken::Late { kept: false });
-        assert_eq!((probe.attempts, probe.hung), (1, 0), "the broken late answer is not counted twice");
-        assert_eq!(probe.place(late), Some(Place::Unknown), "the root stays unknown");
-        let good = Probed { place: Place::Unplugged, stamp: fp.clone() };
-        assert_eq!(probe.answered(good, false, now, late), Taken::Late { kept: true });
-        assert_eq!(probe.place(late), Some(Place::Unplugged), "a good late answer makes the root known at once");
-        assert_eq!((probe.attempts, probe.retry_at), (0, None), "and ends the retries");
-        let older = Probed { place: Place::Unknown, stamp: fp };
-        assert_eq!(
-            probe.answered(older, true, now - Duration::from_secs(1), late),
-            Taken::Superseded,
-            "an older probe's answer is dropped"
-        );
-        assert_eq!(probe.place(late), Some(Place::Unplugged));
+        let older = Probed { place: Place::Unknown, stamp: fp.clone() };
+        assert_eq!(probe.answered(older, true, now - Duration::from_secs(1), now), Taken::Superseded);
+        assert_eq!(probe.place(), None, "no answer kept");
+        assert_eq!((probe.running, probe.attempts, probe.retry_at), (Some(now), 0, None), "the probe that runs still runs");
+        let current = Probed { place: Place::Unplugged, stamp: fp };
+        assert_eq!(probe.answered(current, false, now, now), Taken::Current);
+        assert_eq!(probe.place(), Some(Place::Unplugged));
     }
 
-    fn shape(lanes: &[&[&str]], unknown: bool) -> PlanShape {
+    /// A folder gone from a mounted volume is a broken answer (D-L19): it is shown with its reason and retried after the
+    /// backoff, as an error is (D-L4). An unplugged volume is not retried by time: its event brings it back.
+    #[test]
+    fn a_folder_missing_answer_is_retried_and_an_unplugged_one_is_not() {
+        let now = Instant::now();
+        let mounted = table(&["E:"], "g1");
+        let fp = mounted.fingerprint(&photos());
+        let mut probe = Probe { running: Some(now), ..Probe::default() };
+        probe.answered(Probed { place: Place::FolderMissing, stamp: fp.clone() }, true, now, now);
+        assert_eq!(probe.retry_at, Some(now + Duration::from_secs(5)), "retried after the base backoff");
+        assert_eq!(probe.place(), Some(Place::FolderMissing), "and shown with its reason");
+        probe.running = Some(now);
+        probe.answered(Probed { place: Place::Unplugged, stamp: fp }, false, now, now);
+        assert_eq!(probe.retry_at, None, "an unplugged volume is not retried by time");
+    }
+
+    fn shape(lanes: &[&[&str]]) -> PlanShape {
         PlanShape {
             lanes: lanes
                 .iter()
                 .map(|roots| (roots.iter().map(|root| (*root).to_string()).collect(), "All".to_string()))
                 .collect(),
-            unknown,
         }
     }
 
-    /// The plan's change is named: a collapse by an unknown root, a split when none is unknown any more, roots that came or
-    /// went, the same roots grouped otherwise, and the same lanes with other volumes; no change, no record.
+    /// The plan's change is named: roots that came or went, the same roots grouped otherwise, and the same lanes with other
+    /// volumes; no change, no record. An unknown root is no change of lanes at all (D-L1).
     #[test]
     fn a_plan_change_is_named_by_what_changed() {
-        let one = shape(&[&["a", "b"]], false);
+        let one = shape(&[&["a", "b"]]);
         assert_eq!(plan_change(&one, &one), None);
-        assert_eq!(plan_change(&shape(&[&["a"], &["b"]], false), &shape(&[&["a", "b"]], true)), Some("unknown_root"));
-        assert_eq!(plan_change(&shape(&[&["a", "b"]], true), &shape(&[&["a"], &["b"]], false)), Some("root_known"));
-        assert_eq!(plan_change(&shape(&[&["a"]], false), &shape(&[&["a"], &["b"]], false)), Some("roots_joined"));
-        assert_eq!(plan_change(&shape(&[&["a"], &["b"]], false), &shape(&[&["a"]], false)), Some("roots_left"));
-        assert_eq!(plan_change(&shape(&[&["a"]], false), &shape(&[&["b"]], false)), Some("roots_changed"));
-        assert_eq!(
-            plan_change(&shape(&[&["a", "b"]], false), &shape(&[&["a"], &["b"]], false)),
-            Some("drives_changed")
-        );
+        assert_eq!(plan_change(&shape(&[&["a"]]), &shape(&[&["a"], &["b"]])), Some("roots_joined"));
+        assert_eq!(plan_change(&shape(&[&["a"], &["b"]]), &shape(&[&["a"]])), Some("roots_left"));
+        assert_eq!(plan_change(&shape(&[&["a"]]), &shape(&[&["b"]])), Some("roots_changed"));
+        assert_eq!(plan_change(&shape(&[&["a", "b"]]), &shape(&[&["a"], &["b"]])), Some("drives_changed"));
         let mut other = one.clone();
         other.lanes[0].1 = "Only([1])".to_string();
         assert_eq!(plan_change(&one, &other), Some("volumes_changed"));
@@ -2621,20 +2895,28 @@ mod tests {
         slow: Mutex<Option<(&'static str, Duration, bool)>>,
     }
 
+    /// The drive key of the given disks (`DiskId::Identity`), as the fake drives report it.
+    fn disks(of: &[u64]) -> DriveKey {
+        DriveKey::Disks(of.iter().map(|disk| DiskId::Identity(*disk)).collect())
+    }
+
     impl Fake {
-        fn new(drives: &[(&'static str, u64)]) -> Fake {
-            let drives =
-                drives.iter().map(|(folder, disk)| (*folder, DriveKey::Disks(BTreeSet::from([*disk])))).collect();
-            Fake { drives: Mutex::new(drives), slow: Mutex::new(None) }
+        fn new(drives: &[(&'static str, DriveKey)]) -> Fake {
+            Fake { drives: Mutex::new(drives.to_vec()), slow: Mutex::new(None) }
+        }
+
+        /// Puts `folder` on the drive of `key` from now on.
+        fn set_key(&self, folder: &str, key: DriveKey) {
+            for (name, current) in self.drives.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
+                if *name == folder {
+                    *current = key.clone();
+                }
+            }
         }
 
         /// Puts `folder` on drive `disk` from now on.
         fn move_to(&self, folder: &str, disk: u64) {
-            for (name, key) in self.drives.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
-                if *name == folder {
-                    *key = DriveKey::Disks(BTreeSet::from([disk]));
-                }
-            }
+            self.set_key(folder, disks(&[disk]));
         }
 
         /// The next ask of `folder`'s drive waits `delay`, then answers healthily (`answers`) or fails.
@@ -2671,6 +2953,7 @@ mod tests {
         drives: Arc<Fake>,
         writer: MountsWriter,
         base: MountTable,
+        catalog_path: PathBuf,
         a: Location,
         b: Location,
         _quiet: Quiet<pg_thumbcache::Event>,
@@ -2679,11 +2962,23 @@ mod tests {
     impl Job {
         /// A job over the folders `a` and `b` of a run folder `prefix`, their drives as `drives` says (folder, disk).
         fn new(prefix: &str, drives: &[(&'static str, u64)]) -> Job {
+            let keys: Vec<(&'static str, DriveKey)> = drives.iter().map(|(folder, disk)| (*folder, disks(&[*disk]))).collect();
+            Job::with_keys(prefix, &keys)
+        }
+
+        /// A job like [`Job::new`], with each folder's drive key (a folder on two disks, or on none) given whole.
+        fn with_keys(prefix: &str, drives: &[(&'static str, DriveKey)]) -> Job {
+            Job::build(prefix, drives, &[], 0)
+        }
+
+        /// The job's runner over `drives`, with the catalog's pause record holding `paused_rows` (their text, as the catalog
+        /// stores them) before the run starts, and the first `failing_loads` reads of the record refused (`paused_load_refused`).
+        fn build(prefix: &str, drives: &[(&'static str, DriveKey)], paused_rows: &[String], failing_loads: usize) -> Job {
             let dir = pg_testkit::run_folder("scratch_library", prefix).expect("a run folder");
             std::fs::create_dir_all(dir.join("a")).expect("folder a");
             std::fs::create_dir_all(dir.join("b")).expect("folder b");
             let catalog_path = dir.join("catalog.sqlite");
-            let catalog = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES).expect("a catalog");
+            let mut catalog = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES).expect("a catalog");
             // The folders are on a volume this test makes (number 1, mounted at the run folder), not on the host's: the host's
             // mounts need not list the run folder (a Linux container's /tmp is on none they list).
             let at = pg_platform::names::normalize_path(&dir).expect("the run folder as a path");
@@ -2704,6 +2999,13 @@ mod tests {
                     assert!(catalog.add_root(location).expect("a root"));
                 }
             }
+            for row in paused_rows {
+                catalog.set_disk_paused(row, true).expect("a pause row");
+            }
+            PAUSED_LOAD_REFUSALS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(catalog_path.clone(), failing_loads);
             let id =
                 Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).expect("a catalog").catalog_id().expect("an id");
             let (events, quiet) = Quiet::bus();
@@ -2717,7 +3019,7 @@ mod tests {
             let fake = Arc::new(Fake::new(drives));
             let drives: Arc<dyn Drives + Send + Sync> = fake.clone();
             let runner = Runner::start_with_drives(
-                catalog_path,
+                catalog_path.clone(),
                 Arc::new(cache),
                 heights,
                 FeatureCell::new(Features::ALL),
@@ -2727,7 +3029,7 @@ mod tests {
                 RunnerConfig::default(),
             )
             .expect("a runner");
-            Job { runner, drives: fake, writer, base, a, b, _quiet: quiet }
+            Job { runner, drives: fake, writer, base, catalog_path, a, b, _quiet: quiet }
         }
 
         fn lanes(&self) -> Arc<Lanes> {
@@ -2932,28 +3234,44 @@ mod tests {
         job.stop();
     }
 
+    /// A probe has no deadline (D-L2): a slow answer holds its root unlaned until it comes, and the root is not asked again
+    /// while its probe runs. The answer then forms the lane.
     #[test]
-    fn a_scan_held_by_a_hung_probe_is_routed_at_its_deadline_and_backed_off() {
-        let job = Job::new("coord-hung", &[("a", 1)]);
+    fn a_slow_probe_holds_its_root_until_it_answers_and_is_not_asked_again() {
+        let job = Job::new("coord-slow", &[("a", 1)]);
         let lanes = job.lanes();
-        // The probe takes longer than its deadline, then fails: a broken answer.
-        job.drives.slow_once("a", PROBE_DEADLINE + Duration::from_secs(1), false);
-        let asked = Instant::now();
+        job.drives.slow_once("a", Duration::from_millis(1500), true);
         lanes.request_scans(vec![job.a.clone()]);
         pg_testkit::wait_until(WAIT, || "the probe to start", || probing(&lanes));
+        let asked = probes_asked(&lanes);
         std::thread::sleep(Duration::from_millis(500));
-        assert!(lanes.all().is_empty(), "before the deadline the scan waits for its probe, with no lane");
-        assert!(!lanes.unrouted(true), "and is held");
-        pg_testkit::wait_until(WAIT, || "the scan to be routed at the deadline", || !lanes.all().is_empty());
-        assert!(asked.elapsed() >= PROBE_DEADLINE - Duration::from_millis(500), "routed at the deadline, not before");
+        assert!(lanes.all().is_empty(), "while the probe runs its root has no lane");
+        assert!(!lanes.unrouted(true), "and its scan is held");
+        assert_eq!(probes_asked(&lanes), asked, "and it is not asked again while it runs");
         pg_testkit::wait_until(WAIT, || "the probe's answer", || !probing(&lanes));
+        settle(&lanes);
+        assert_eq!(lanes.all().len(), 1, "the answer forms the lane");
+        job.stop();
+    }
+
+    /// An error answer is a broken answer (D-L4): the root is retried after the backoff, and a later good answer forms the lane.
+    #[test]
+    fn a_failed_probe_is_retried_after_the_backoff_and_a_good_answer_forms_the_lane() {
+        let job = Job::new("coord-failed", &[("a", 1)]);
+        let lanes = job.lanes();
+        job.drives.slow_once("a", Duration::from_millis(200), false);
+        lanes.request_scans(vec![job.a.clone()]);
+        pg_testkit::wait_until(
+            WAIT,
+            || "the failed answer",
+            || lanes.registry().probes.values().any(|p| p.attempts == 1 && p.running.is_none()),
+        );
         {
             let reg = lanes.registry();
             let probe = probe_of(&reg, &job.a);
-            assert_eq!(probe.attempts, 1, "the broken answer counts");
-            assert!(probe.retry_at.is_some(), "and backs off");
+            assert!(probe.retry_at.is_some(), "the broken answer backs off");
         }
-        pg_testkit::wait_until(WAIT, || "the scan walked", || lanes.unrouted(true));
+        assert!(lanes.all().is_empty(), "and its root has no lane meanwhile");
         // The backed-off retry asks again, and the drive answers now.
         pg_testkit::wait_until(
             WAIT,
@@ -2961,30 +3279,45 @@ mod tests {
             || lanes.registry().probes.values().all(|p| p.attempts == 0 && p.running.is_none()),
         );
         settle(&lanes);
-        assert_eq!(lanes.all().len(), 1, "the root keeps its lane");
+        assert_eq!(lanes.all().len(), 1, "the good answer forms the lane");
+        job.stop();
+    }
+
+    /// A probe that never returns (a dead drive's call) holds only its own root: that root has no lane, is never asked again
+    /// while its probe runs, and the other roots run.
+    #[test]
+    fn a_probe_that_never_returns_holds_only_its_root() {
+        let job = Job::new("coord-blocked", &[("a", 1), ("b", 2)]);
+        let lanes = job.lanes();
+        job.drives.slow_once("a", Duration::from_secs(3600), true);
+        lanes.request_scans(vec![job.a.clone(), job.b.clone()]);
+        pg_testkit::wait_until(WAIT, || "b's lane", || lanes.all().len() == 1);
+        let asked = probes_asked(&lanes);
+        lanes.mounts_changed();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(probes_asked(&lanes), asked, "the blocked root is not asked again");
+        let all = lanes.all();
+        assert_eq!(all.len(), 1, "only b has a lane");
+        assert_eq!(all[0].roots, vec![job.b.clone()]);
         job.stop();
     }
 
     #[test]
-    fn a_probe_past_its_deadline_does_not_collapse_a_lane_that_reads_non_resumably() {
+    fn a_slow_probe_does_not_collapse_a_lane_that_reads_non_resumably() {
         let job = Job::new("coord-full-read", &[("a", 1), ("b", 2)]);
         let lanes = job.lanes();
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
         let all = lanes.all();
         assert_eq!(all.len(), 2, "two drives: two lanes");
-        // The first lane's root hangs; the second lane reads its volume non-resumably.
-        let (hanging, reading) = (all[0].clone(), all[1].clone());
+        // The first lane's root is slow to answer; the second lane reads its volume non-resumably.
+        let (slow, reading) = (all[0].clone(), all[1].clone());
         reading.inner.set_full_read(Some(reading.roots[0].volume()));
-        let folder: &'static str = if hanging.roots[0] == job.a { "a" } else { "b" };
-        job.drives.slow_once(folder, PROBE_DEADLINE + Duration::from_secs(1), true);
-        let asked = Instant::now();
-        lanes.request_scans(vec![hanging.roots[0].clone()]);
-        pg_testkit::wait_until(
-            WAIT,
-            || "the deadline to pass",
-            || asked.elapsed() > PROBE_DEADLINE + Duration::from_millis(500),
-        );
-        assert_eq!(lanes.all().len(), 2, "past the deadline nothing collapsed");
+        let folder: &'static str = if slow.roots[0] == job.a { "a" } else { "b" };
+        job.drives.slow_once(folder, Duration::from_millis(1500), true);
+        lanes.request_scans(vec![slow.roots[0].clone()]);
+        pg_testkit::wait_until(WAIT, || "the probe to start", || probing(&lanes));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(lanes.all().len(), 2, "while the probe runs nothing collapsed");
         assert!(!reading.inner.ctl.stop_requested(), "and the reading lane was not stopped");
         settle(&lanes);
         assert_eq!(lanes.all().len(), 2, "the probe's healthy answer keeps both lanes");
@@ -3004,6 +3337,382 @@ mod tests {
         lanes.retire(vec![lane.clone()]);
         assert!(!lane.inner.ctl.stop_requested(), "a read is not restarted by its retirement");
         lane.inner.set_full_read(None);
+        job.stop();
+    }
+
+    /// The disks a lane claims, as a set.
+    fn claims(lane: &Lane) -> BTreeSet<DiskId> {
+        disks_of(&lane.key)
+    }
+
+    /// The lane that has `root`, if one does.
+    fn lane_of(lanes: &Lanes, root: &Location) -> Option<Lane> {
+        lanes.all().into_iter().find(|lane| lane.roots.contains(root))
+    }
+
+    /// Adds `root` to the catalog the job's runner reads (a folder the user adds again).
+    fn add_root(job: &Job, root: &Location) {
+        let catalog = Catalog::open(&job.catalog_path, PATH_RULES, Role::Keeper).expect("a catalog");
+        assert!(catalog.add_root(root).expect("the root is added"), "the root was not there");
+    }
+
+    /// Removes `root` from the catalog the job's runner reads (a folder the user removes).
+    fn remove_root(job: &Job, root: &Location) {
+        let catalog = Catalog::open(&job.catalog_path, PATH_RULES, Role::Keeper).expect("a catalog");
+        let id = catalog
+            .roots()
+            .expect("the roots")
+            .into_iter()
+            .find(|found| &found.location == root)
+            .expect("the root is in the catalog")
+            .id;
+        catalog.remove_root(id).expect("the root is removed");
+    }
+
+    /// The disks the catalog records as paused, as their text (`set_disk_paused` writes them so).
+    fn recorded_pauses(job: &Job) -> Vec<String> {
+        Catalog::open(&job.catalog_path, PATH_RULES, Role::Keeper).expect("a catalog").paused_disks().expect("the record")
+    }
+
+    /// D-L26 (G1): a lane that gives a disk up keeps claiming it until its round ends, so a group that needs that disk waits
+    /// for the round. On the code before this change the group `b` (disk 2) got its lane at once, while the old round still
+    /// ran: the lane `a` kept had shrunk to disk 1, and `assign_lanes` spawned for `b` with no check of the lanes' claims.
+    #[test]
+    fn a_group_waits_for_the_disk_a_shrinking_lane_gave_up_until_its_round_ends() {
+        let job = Job::with_keys("coord-vacate", &[("a", disks(&[1, 2])), ("b", disks(&[2]))]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        assert_eq!(lanes.all().len(), 1, "a and b share disk 2: one lane");
+        let lane = lanes.all().remove(0);
+        // The test holds the lane's round: it is in a round until `round_held` drops, and no round of its own starts meanwhile.
+        let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
+        let hold = lane.inner.ctl.hold();
+        // a moves to disk 1 alone: the lane keeps a and gives disk 2 up, while b's group still needs disk 2.
+        job.drives.set_key("a", disks(&[1]));
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert_eq!(lanes.all().len(), 1, "no lane starts on disk 2 while the lane that gave it up is in its round");
+        assert_eq!(claims(&lanes.all()[0]), BTreeSet::from([DiskId::Identity(1)]), "the lane claims the disk it keeps");
+        assert!(lane_of(&lanes, &job.b).is_none(), "b waits");
+        drop(hold);
+        drop(round_held);
+        // The round's end, as `lane.rs` reports it after the round is dropped: the disk it gave up is free from here.
+        lanes.shared.round_ended(lane.inner.number);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert_eq!(lanes.all().len(), 2, "the round ended: b's group gets its lane");
+        let b = lane_of(&lanes, &job.b).expect("b's lane");
+        assert_eq!(claims(&b), BTreeSet::from([DiskId::Identity(2)]), "on disk 2");
+        job.stop();
+    }
+
+    /// D-L26 (G2): a growing lane waits while a retiring lane holds a disk it would take. The retiring lane's thread cannot be
+    /// spawned here (D-L24's seam), so it stays in the retiring list and holds disk 2. On the code before this change the
+    /// match of `a` took disk 2 at once: `assign_lanes` checked the retiring lanes only for the groups with no lane.
+    #[test]
+    fn a_growing_lane_waits_while_a_retiring_lane_holds_the_disk_it_takes() {
+        let job = Job::with_keys("coord-grow", &[("a", disks(&[1])), ("b", disks(&[2]))]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        assert_eq!(lanes.all().len(), 2, "two drives: two lanes");
+        lanes.retire_spawn_failures.store(usize::MAX, Ordering::SeqCst);
+        remove_root(&job, &job.b);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert_eq!(lanes.retiring().len(), 1, "b's lane is retiring, and no thread ends it");
+        // a moves onto disk 2, which the retiring lane holds: a's lane keeps disk 1 and its own root until that lane has ended.
+        job.drives.set_key("a", disks(&[1, 2]));
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let grown = lane_of(&lanes, &job.a).expect("a's lane");
+        assert_eq!(claims(&grown), BTreeSet::from([DiskId::Identity(1)]), "the lane does not take disk 2 yet");
+        assert_eq!(grown.roots, vec![job.a.clone()], "its roots are a's");
+        // The retiring lane ends: the lane grows onto the disk.
+        lanes.retire_spawn_failures.store(0, Ordering::SeqCst);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        pg_testkit::wait_until(
+            WAIT,
+            || "a's lane to take disk 2",
+            || lane_of(&lanes, &job.a).is_some_and(|lane| claims(&lane).len() == 2),
+        );
+        assert!(lanes.retiring().is_empty(), "the retiring lane was joined and ended");
+        job.stop();
+    }
+
+    /// D-L24: a retiring lane whose thread cannot be spawned stays in the retiring list, unjoined. The coordinator keeps routing:
+    /// a folder on another disk gets its lane. A later round, with a thread available, joins the lane.
+    #[test]
+    fn a_retiring_lane_whose_thread_cannot_start_is_joined_on_a_later_round() {
+        let job = Job::new("coord-unjoined", &[("a", 1), ("b", 2)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        assert_eq!(lanes.all().len(), 2, "two drives: two lanes");
+        let gone = lane_of(&lanes, &job.b).expect("b's lane").inner.number;
+        lanes.retire_spawn_failures.store(usize::MAX, Ordering::SeqCst);
+        remove_root(&job, &job.b);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert_eq!(lanes.retiring().len(), 1, "b's lane stays in the retiring list");
+        assert!(lanes.registry().unjoined.contains(&gone), "and is unjoined: no thread ends it");
+        // b comes back on disk 3: it gets its lane there, while the unjoined lane still holds disk 2.
+        job.drives.set_key("b", disks(&[3]));
+        add_root(&job, &job.b);
+        round(&lanes, |lanes| lanes.request_scans(vec![job.b.clone()]));
+        let b = lane_of(&lanes, &job.b).expect("b's lane");
+        assert_eq!(claims(&b), BTreeSet::from([DiskId::Identity(3)]), "b's lane is on disk 3");
+        assert_eq!(lanes.retiring().len(), 1, "the unjoined lane still waits to be joined");
+        // A thread can start now: a later round joins the lane.
+        lanes.retire_spawn_failures.store(0, Ordering::SeqCst);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        pg_testkit::wait_until(WAIT, || "the unjoined lane to be joined", || lanes.retiring().is_empty());
+        assert!(lanes.registry().unjoined.is_empty(), "nothing is left unjoined");
+        job.stop();
+    }
+
+    /// D-L27: a pause is recorded by the lane's disk, and survives the unplug: the replacement lane starts paused, and while
+    /// the disk is away its row shows as paused, with no progress.
+    #[test]
+    fn a_pause_survives_an_unplug_and_the_replacement_lane_starts_paused() {
+        let job = Job::new("coord-pause", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let number = lanes.all()[0].inner.number;
+        round(&lanes, |lanes| assert!(lanes.set_lane_paused(number, true), "the lane is there to pause"));
+        assert_eq!(recorded_pauses(&job), vec![DiskId::Identity(1).to_string()], "the pause is written to the catalog");
+        job.away();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert!(lanes.all().is_empty(), "the unplugged root has no lane");
+        let rows = lanes.progress_lines();
+        assert!(
+            rows.iter().any(|row| row.paused && row.since_work.is_none()),
+            "the paused disk shows a row while it is away"
+        );
+        job.back();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        let replacement = lanes.all().remove(0);
+        assert!(replacement.inner.ctl.is_own_paused(), "the replacement lane starts paused");
+        job.stop();
+    }
+
+    /// D-L27: a resumed disk is not paused on its replug: the resume clears the record.
+    #[test]
+    fn a_resumed_disk_is_not_paused_on_its_replug() {
+        let job = Job::new("coord-resume", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let number = lanes.all()[0].inner.number;
+        round(&lanes, |lanes| {
+            lanes.set_lane_paused(number, true);
+        });
+        job.away();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        let row = lanes.progress_lines().into_iter().find(|row| row.paused).expect("the paused row");
+        round(&lanes, |lanes| assert!(lanes.set_lane_paused(row.number, false), "the row resumes"));
+        assert!(recorded_pauses(&job).is_empty(), "the resume clears the record");
+        job.back();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert!(!lanes.all()[0].inner.ctl.is_own_paused(), "the replacement lane is not paused");
+        job.stop();
+    }
+
+    /// D-L27: a pause clears when no root remains on its disk.
+    #[test]
+    fn a_pause_is_cleared_when_no_root_remains_on_its_disk() {
+        let job = Job::new("coord-unroot", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        lanes.set_lane_paused(lanes.all()[0].inner.number, true);
+        remove_root(&job, &job.a);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert!(recorded_pauses(&job).is_empty(), "the record is gone with the root");
+        assert!(lanes.registry().paused.is_empty(), "and in the registry");
+        assert!(lanes.progress_lines().is_empty(), "no row remains for it");
+        job.stop();
+    }
+
+    /// D-L27: repeated pauses and replugs keep one record for the disk, not one per cycle.
+    #[test]
+    fn repeated_pauses_and_replugs_keep_one_record_per_disk() {
+        let job = Job::new("coord-pause-cycles", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        for _ in 0..5 {
+            let number = lanes.all()[0].inner.number;
+            round(&lanes, |lanes| {
+                lanes.set_lane_paused(number, true);
+            });
+            job.away();
+            round(&lanes, |lanes| lanes.mounts_changed());
+            job.back();
+            round(&lanes, |lanes| lanes.mounts_changed());
+            assert!(lanes.registry().paused.len() <= 1, "one disk, one entry");
+            assert!(recorded_pauses(&job).len() <= 1, "one row in the catalog");
+        }
+        let number = lanes.all()[0].inner.number;
+        round(&lanes, |lanes| {
+            lanes.set_lane_paused(number, false);
+        });
+        assert!(recorded_pauses(&job).is_empty(), "the last resume clears the record");
+        job.stop();
+    }
+
+    /// D-L27 (item 1): while the pause record is unread, no lane starts, since any disk may be a paused one. A refused read
+    /// delays the lane by the retry delay; the next read succeeds, and the lane starts paused on its recorded disk.
+    #[test]
+    fn a_lane_waits_for_the_pause_record_and_a_failed_read_delays_it() {
+        let job = Job::build("coord-paused-load", &[("a", disks(&[1]))], &[DiskId::Identity(1).to_string()], 1);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert!(lanes.all().is_empty(), "the first read was refused: no lane starts on disk 1");
+        assert!(!lanes.registry().paused_loaded, "the record is not read yet");
+        pg_testkit::wait_until(WAIT, || "the record to be read, and the lane to start", || !lanes.all().is_empty());
+        assert!(lanes.registry().paused_loaded, "the record was read");
+        assert!(lanes.all()[0].inner.ctl.is_own_paused(), "the lane starts paused: the record holds its disk");
+        job.stop();
+    }
+
+    /// D-L27 (item 2): a lane that grows onto a recorded disk is paused, and a paused lane records its disks, so the pause and
+    /// the record agree. The record of disk 2 is kept while `b`'s drive is unknown (item 5), so it is still there to apply.
+    #[test]
+    fn a_lane_that_grows_onto_a_recorded_disk_is_paused() {
+        let job = Job::build("coord-grow-paused", &[("a", disks(&[1]))], &[DiskId::Identity(2).to_string()], 0);
+        add_root(&job, &job.b);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert!(!lane_of(&lanes, &job.a).expect("a's lane").inner.ctl.is_own_paused(), "disk 1 is not recorded");
+        assert_eq!(recorded_pauses(&job), vec![DiskId::Identity(2).to_string()], "disk 2's record is kept");
+        job.drives.set_key("a", disks(&[1, 2]));
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let grown = lane_of(&lanes, &job.a).expect("a's lane");
+        assert_eq!(claims(&grown), BTreeSet::from([DiskId::Identity(1), DiskId::Identity(2)]), "the lane grew onto disk 2");
+        assert!(grown.inner.ctl.is_own_paused(), "a lane on a recorded disk is paused");
+        let recorded = recorded_pauses(&job);
+        assert_eq!(recorded.len(), 2, "the paused lane's disks are recorded");
+        assert!(recorded.contains(&DiskId::Identity(1).to_string()), "disk 1 too");
+        job.stop();
+    }
+
+    /// D-L27 (item 3): a pause row that is not a disk is kept in the catalog, not applied to any disk, and not deleted by later
+    /// rounds. (Its warning is a log line: the library has no notice for a row.)
+    #[test]
+    fn an_unparseable_pause_row_is_kept_and_not_applied() {
+        let job = Job::build("coord-bad-row", &[("a", disks(&[1]))], &["not-a-disk".to_string()], 0);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert!(lanes.registry().paused_loaded, "the record was read");
+        assert!(lanes.registry().paused.is_empty(), "the row is no disk, so no disk is paused");
+        assert!(!lanes.all()[0].inner.ctl.is_own_paused(), "and no lane is paused by it");
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert_eq!(recorded_pauses(&job), vec!["not-a-disk".to_string()], "the row is kept, in later rounds too");
+        job.stop();
+    }
+
+    /// D-L27 (item 5): while a root whose drive was never seen mounted remains, no pause is cleared, since that root may be on
+    /// any disk. Removing the root that held the pause does not clear it.
+    #[test]
+    fn no_pause_is_cleared_while_a_root_was_never_seen_mounted() {
+        let job = Job::with_keys("coord-unknown-root", &[("a", disks(&[1]))]);
+        add_root(&job, &job.b);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let number = lanes.all()[0].inner.number;
+        round(&lanes, |lanes| {
+            lanes.set_lane_paused(number, true);
+        });
+        assert_eq!(recorded_pauses(&job), vec![DiskId::Identity(1).to_string()], "the pause is recorded");
+        remove_root(&job, &job.a);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert_eq!(recorded_pauses(&job), vec![DiskId::Identity(1).to_string()], "b's drive is unknown: the record stays");
+        assert!(lanes.registry().paused.contains(&DiskId::Identity(1)), "and so does the registry's");
+        job.stop();
+    }
+
+    /// A paused shrinking lane gives disk 2 up in a round the test holds (standing for the lane's pass, which waits at its
+    /// checkpoints while paused). The lane is stopped, so its round ends at its next checkpoint; the round's end moves the lane's
+    /// generation and releases disk 2, and the other root on it gets its lane (item 4).
+    #[test]
+    fn a_paused_shrinking_lane_is_stopped_and_releases_its_disk_when_its_round_ends() {
+        let job = Job::with_keys("coord-paused-shrink", &[("a", disks(&[1, 2])), ("b", disks(&[2]))]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        assert_eq!(lanes.all().len(), 1, "a and b share disk 2: one lane");
+        let lane = lanes.all().remove(0);
+        let number = lane.inner.number;
+        // The round is the test's, and the lane's own thread waits behind the hold, so no other round starts.
+        let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
+        let hold = lane.inner.ctl.hold();
+        round(&lanes, |lanes| {
+            lanes.set_lane_paused(number, true);
+        });
+        assert!(lane.inner.ctl.is_own_paused(), "the lane is paused");
+        job.drives.set_key("a", disks(&[1]));
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert!(lane.inner.ctl.stop_requested(), "the paused lane that gave disk 2 up is stopped");
+        assert_eq!(lanes.all().len(), 1, "b waits while the round that gave disk 2 up runs");
+        // The round ends as `lane.rs` ends it: dropped, then reported. Then b's group starts on disk 2.
+        drop(round_held);
+        lanes.shared.round_ended(number);
+        drop(hold);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert_eq!(lanes.all().len(), 2, "the round ended: b's lane starts on disk 2");
+        let b = lane_of(&lanes, &job.b).expect("b's lane");
+        assert_eq!(claims(&b), BTreeSet::from([DiskId::Identity(2)]), "on disk 2");
+        job.stop();
+    }
+
+    /// An unpaused shrinking lane is not stopped by its shrink: it holds disk 2 until its round ends, as before (D-L26).
+    #[test]
+    fn an_unpaused_shrinking_lane_holds_its_disk_until_its_round_ends_and_is_not_stopped() {
+        let job = Job::with_keys("coord-unpaused-shrink", &[("a", disks(&[1, 2])), ("b", disks(&[2]))]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        assert_eq!(lanes.all().len(), 1, "one lane");
+        let lane = lanes.all().remove(0);
+        let number = lane.inner.number;
+        let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
+        let hold = lane.inner.ctl.hold();
+        job.drives.set_key("a", disks(&[1]));
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert!(!lane.inner.ctl.stop_requested(), "an unpaused lane is not stopped by its shrink");
+        for _ in 0..3 {
+            round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        }
+        assert_eq!(lanes.all().len(), 1, "b waits while the round runs");
+        drop(round_held);
+        lanes.shared.round_ended(number);
+        drop(hold);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert_eq!(lanes.all().len(), 2, "the round ended: b's lane starts");
+        job.stop();
+    }
+
+    /// A vacated disk is held while the generation of the round it was given up in stands: the coordinator's wakes do not
+    /// release it. When the round ends, the disk is free even if the lane begins a new round at once, since the new round is
+    /// not the one that held it.
+    #[test]
+    fn a_vacated_disk_is_not_released_while_the_generation_has_not_advanced() {
+        let job = Job::with_keys("coord-generation", &[("a", disks(&[1, 2])), ("b", disks(&[2]))]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        let lane = lanes.all().remove(0);
+        let number = lane.inner.number;
+        let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
+        let hold = lane.inner.ctl.hold();
+        job.drives.set_key("a", disks(&[1]));
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let given = lanes.shared.lane_round(number);
+        let held = lane_of(&lanes, &job.a).expect("a's lane");
+        assert_eq!(held.vacated.get(&DiskId::Identity(2)), Some(&given), "disk 2 is held in the round that runs");
+        for _ in 0..3 {
+            round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        }
+        assert_eq!(lanes.shared.lane_round(number), given, "the generation has not moved");
+        assert!(held.claims(None).contains(&DiskId::Identity(2)), "the disk is still claimed");
+        assert_eq!(lanes.all().len(), 1, "b waits");
+        drop(round_held);
+        lanes.shared.round_ended(number);
+        drop(hold);
+        // A new round the lane begins at once does not hold the disk again: the generation has moved past its give-up.
+        let again = lane.inner.ctl.begin_round(&|| false, &|| false).expect("a new round");
+        assert!(!lane_of(&lanes, &job.a).expect("a's lane").claims(None).contains(&DiskId::Identity(2)), "the new round holds nothing");
+        drop(again);
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert_eq!(lanes.all().len(), 2, "b's lane starts once the round it waited on has ended");
         job.stop();
     }
 }

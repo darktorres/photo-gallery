@@ -964,6 +964,7 @@ mod tests {
             RefusedReason::RealOnOtherVolume,
             RefusedReason::NotNtfs { file_system: "FAT32".into() },
             RefusedReason::OpaqueDisk,
+            RefusedReason::UnsupportedDrive,
             RefusedReason::Nfs,
             RefusedReason::Smb,
             RefusedReason::Fat,
@@ -981,6 +982,11 @@ mod tests {
             assert_ne!(words, &fallback, "{reason:?} falls to the default");
         }
         assert_eq!(message::refused_reason(&RefusedReason::RemovableDrive), "its drive is removable");
+        assert_eq!(
+            message::refused_reason(&RefusedReason::UnsupportedDrive),
+            "its drive isn't one the scanner reads: it is memory (tmpfs), a WSL drive (9p), a file system with no disk of its \
+             own (btrfs, ZFS, overlay), or a virtual disk"
+        );
         assert_eq!(
             message::refused_reason(&RefusedReason::NotNtfs { file_system: "FAT32".into() }),
             "its file system is FAT32, not NTFS"

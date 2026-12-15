@@ -64,7 +64,7 @@ pub const TRACE_FORMAT_VERSION: i64 = 1;
 /// The version of the catalog's schema this build makes (`pg_catalog`'s current version): the baseline, then each
 /// migration. The catalog checks it against its baseline and migrations (`schema.rs`). Raised by one with each migration,
 /// before the first release too (see the module docs).
-pub const CATALOG_SCHEMA_VERSION: i64 = 4;
+pub const CATALOG_SCHEMA_VERSION: i64 = 5;
 
 /// The version of the thumbnail pixels this build makes: the resize, the JPEG and
 /// WebP settings, the chroma. A cache whose `meta.thumb_output_version` is another starts over; a newer one is left

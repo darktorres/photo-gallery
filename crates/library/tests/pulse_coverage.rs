@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use common::{Result, opts, scanned};
-use pg_catalog::{Catalog, PASS_BATCH, VolumeSet};
+use pg_catalog::{Catalog, PASS_BATCH};
 use pg_import::pairs::{CACHE_KIB, Settings};
 use pg_jobs::control::Control;
 use pg_jobs::service::Service;
@@ -244,8 +244,9 @@ fn hashed_pictures(prefix: &str) -> Result<(Catalog, Control, PathBuf)> {
         std::fs::write(images.join("b.png"), &same)?;
         Ok(std::fs::write(images.join("c.png"), &other)?)
     })?;
-    pg_import::import(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &ctl)?;
-    pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &|| true, &ctl)?;
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
+    pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
     Ok((c, ctl, dir))
 }
 
@@ -278,7 +279,8 @@ fn the_import_store_moves_the_writers_pulse_once_per_batch() {
         }
         true
     };
-    let stats = pg_import::import_while(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &sample, &ctl)
+    let roots = common::roots(&c);
+    let stats = pg_import::import_while(&mut c, &common::mounts(), &opts(), &roots, &sample, &ctl)
         .expect("the import");
     assert_eq!(stats.files, files, "every file was stored");
     let samples = lock(&samples).clone();
@@ -318,7 +320,8 @@ fn the_import_pipeline_threads_resolve_to_the_import_pass() {
     })
     .expect("the folder");
     let window = open();
-    pg_import::import_while(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &|| true, &ctl).expect("the import");
+    let roots = common::roots(&c);
+    pg_import::import_while(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl).expect("the import");
     assert!(!window.movers().is_empty(), "the pipeline's threads moved");
     let lost = window.unattributed("import.run");
     assert!(lost.is_empty(), "threads that moved outside import.run: (serial, progress) {lost:?}");

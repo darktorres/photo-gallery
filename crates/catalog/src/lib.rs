@@ -53,6 +53,7 @@ mod progress;
 pub use progress::{FreeSpace, NoProgress, PrepareProgress};
 mod rebuild;
 mod role;
+mod root_sets;
 mod roots;
 mod scan_lease;
 mod seen;

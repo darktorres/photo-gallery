@@ -25,11 +25,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, PoisonError};
 
-use pg_catalog::{Catalog, Role, ThumbCandidate, VolumeSet};
+use pg_catalog::{Catalog, Role, ThumbCandidate};
 use pg_jobs::control::Control;
 use pg_jobs::failure::Failed as JobFailed;
 use pg_jobs::pipeline::{Feed, FeedError};
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, RootId};
 use pg_model::num::count_u64;
 use pg_model::size::ThumbHeight;
 use pg_model::turns::Turns;
@@ -133,38 +133,39 @@ pub(crate) struct Shared {
     pub(crate) memo_full: AtomicBool,
 }
 
-/// The pass's work at `height` over `volumes`, as the cache's marks say it starts: the changes since the checkpoints when
-/// every volume has one, else a walk of every volume (resuming the walks that stopped). `shared` is the feed's link to the
-/// pass, and `ctl` gets a walk's totals. `rows` is the page size (`PAGE` for a pass; a test's smaller).
+/// The pass's work at `height` over the caller's `roots` (D18), as the cache's marks say it starts: the changes since the
+/// checkpoints when every volume the roots are on has one, else a walk of those volumes (resuming the walks that stopped).
+/// The candidates are root-exact: a file is listed when a present link of it is under one of `roots` (`thumb_candidates`,
+/// `thumb_walk_page`, the import list's membership). The checkpoints and resume points are per volume, so a volume that
+/// the roots only partly cover is not yet kept apart by root set. `shared` is the feed's link to the pass, and `ctl`
+/// gets a walk's totals. `rows` is the page size (`PAGE` for a pass; a test's smaller).
 pub(crate) fn work<'a>(
     cache: &'a ThumbCache,
     catalog: &Catalog,
     height: ThumbHeight,
-    volumes: &VolumeSet,
+    roots: &[RootId],
     shared: &'a Shared,
     ctl: &'a Control,
     rows: usize,
 ) -> Result<Pending<'a>> {
-    let volumes: Vec<i64> = match volumes {
-        VolumeSet::All => catalog.thumb_volumes()?,
-        // A volume id is stored as the SQL integer of its bits (the catalog's identity edge).
-        VolumeSet::Only(volumes) => volumes.iter().map(|&v| v.cast_signed()).collect(),
-    };
+    // A volume id is stored as the SQL integer of its bits (the catalog's identity edge).
+    let volumes: Vec<i64> = catalog.root_volumes(roots)?.into_iter().map(|v| v.cast_signed()).collect();
     let marks = cache.pending_marks(height, &volumes).map_err(Error::CacheRead)?;
     let since = marks.since;
     match since {
-        Some(since) => changes(cache, catalog, height, &volumes, since, marks.evictions, shared, ctl, rows),
-        None => walk(cache, catalog, height, volumes, marks, shared, ctl, rows),
+        Some(since) => changes(cache, catalog, height, &volumes, roots, since, marks.evictions, shared, ctl, rows),
+        None => walk(cache, catalog, height, volumes, roots, marks, shared, ctl, rows),
     }
 }
 
-/// A walk of `volumes` at `height`, resuming the walks that stopped (`marks.walks`).
+/// A walk of `volumes` over `roots` at `height`, resuming the walks that stopped (`marks.walks`).
 #[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
 fn walk<'a>(
     cache: &'a ThumbCache,
     catalog: &Catalog,
     height: ThumbHeight,
     volumes: Vec<i64>,
+    roots: &[RootId],
     marks: Marks,
     shared: &'a Shared,
     ctl: &'a Control,
@@ -186,20 +187,22 @@ fn walk<'a>(
         at: 0,
         resume,
         volumes,
+        roots: roots.to_vec(),
         examined: 0,
     };
     let feed = Owed::new(cache, height, ctl, shared, Reading::Walk(Box::new(walker)), rows);
     Ok(Pending { feed, snapshot, needed: None })
 }
 
-/// The changes at `height` since `since` over `volumes`: the candidates merged with the cache's entries, the owed ones kept
-/// in order (in RAM, or in an external sort beyond a page).
+/// The changes at `height` since `since` over `roots` (`volumes` are their volumes, the checkpoints' keys): the candidates
+/// merged with the cache's entries, the owed ones kept in order (in RAM, or in an external sort beyond a page).
 #[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
 fn changes<'a>(
     cache: &'a ThumbCache,
     catalog: &Catalog,
     height: ThumbHeight,
     volumes: &[i64],
+    roots: &[RootId],
     since: i64,
     evictions: i64,
     shared: &'a Shared,
@@ -217,7 +220,7 @@ fn changes<'a>(
     let read = cache
         .with_entries(height, |next| {
             let mut entry = pull(next, &mut entry_error);
-            catalog.thumb_candidates(volumes, Some(since), &mut |candidate| {
+            catalog.thumb_candidates(roots, Some(since), &mut |candidate| {
                 // A pulse per candidate, and per cache entry the merge steps over: the query is one loop over both streams.
                 pg_span::tick();
                 while let Some(e) = entry
@@ -592,6 +595,8 @@ impl<'a> Fields<'a> {
 struct Walker {
     catalog: Catalog,
     volumes: Vec<i64>,
+    /// The roots the walk lists (D18): a page of a volume lists only the files under them.
+    roots: Vec<RootId>,
     /// The index of the volume being read.
     at: usize,
     /// The last row read on the volume being read (`None`: from its start).
@@ -621,7 +626,7 @@ impl Walker {
             let read = {
                 let mut step = tallies.walk_page.timer();
                 let _named = pg_span::in_statement("thumbs.feed.walk_page");
-                let read = self.catalog.thumb_walk_page(volume, self.after, rows)?;
+                let read = self.catalog.thumb_walk_page(&self.roots, volume, self.after, rows)?;
                 step.items(count_u64(read.len()));
                 read
             };
@@ -919,6 +924,8 @@ mod tests {
         .unwrap();
         state::add_scan(&c, 1, "D:\\p").unwrap();
         state::add_folder(&c, 1, "D:\\p").unwrap();
+        // The library folder the files are in (the folder row above is its own): the roots the work lists read (D18).
+        c.add_root(&pg_catalog::fixture::location(pg_platform::native::PATH_RULES, "D:\\p").unwrap()).unwrap();
         insert(
             &c,
             &[
@@ -976,11 +983,16 @@ mod tests {
         }
     }
 
-    /// The pass's work at `height` over every volume, read at `rows` a page, drained: its items in order, and its snapshot.
+    /// Every root of `c`: the roots the tests' work lists are given, as the caller would pass them.
+    fn every_root(c: &Catalog) -> Vec<RootId> {
+        c.roots().unwrap().iter().map(|root| root.id).collect()
+    }
+
+    /// The pass's work at `height` over every root, read at `rows` a page, drained: its items in order, and its snapshot.
     fn listed_at(cache: &ThumbCache, c: &Catalog, height: ThumbHeight, rows: usize) -> (Vec<Item>, Snapshot) {
         let shared = Shared::default();
         let ctl = Control::new();
-        let mut pending = work(cache, c, height, &VolumeSet::All, &shared, &ctl, rows).unwrap();
+        let mut pending = work(cache, c, height, &every_root(c), &shared, &ctl, rows).unwrap();
         let items = drain(&mut pending.feed);
         (items, pending.snapshot)
     }
@@ -1122,7 +1134,7 @@ mod tests {
         // Evicted while a pass ran: that pass's watermark isn't stored.
         let shared = Shared::default();
         let ctl = Control::new();
-        let during = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All, &shared, &ctl, PAGE).unwrap();
+        let during = work(&cache, &c, ThumbHeight::of::<100>(), &every_root(&c), &shared, &ctl, PAGE).unwrap();
         cache.put(thumb(9, 300, 5, 290));
         cache.flush();
         cache.checked(&during.snapshot, None).unwrap();
@@ -1132,12 +1144,12 @@ mod tests {
     /// Today's merge, as the oracle of the feed's order and membership: the candidates (since `since`, or all of them) in id
     /// order, merged with the cache's entries at `height` in id order, the owed ones sorted by (volume, place, id).
     fn merge_oracle(cache: &ThumbCache, c: &Catalog, height: ThumbHeight, since: Option<i64>) -> Vec<i64> {
-        let volumes = c.thumb_volumes().unwrap();
+        let roots = every_root(c);
         let mut owed: Vec<(i64, i64, i64)> = Vec::new();
         cache
             .with_entries(height, |next| {
                 let mut entry = next().unwrap();
-                c.thumb_candidates(&volumes, since, &mut |candidate| {
+                c.thumb_candidates(&roots, since, &mut |candidate| {
                     while let Some(e) = entry
                         && e.file_id() < candidate.id
                     {
@@ -1204,7 +1216,7 @@ mod tests {
         let height = ThumbHeight::of::<100>();
         let shared = Shared::default();
         let ctl = Control::new();
-        let mut pass = work(&cache, &c, height, &VolumeSet::All, &shared, &ctl, 1).unwrap();
+        let mut pass = work(&cache, &c, height, &every_root(&c), &shared, &ctl, 1).unwrap();
         // One page of one row: file 2 (the first in place order), made; then the pass stops.
         let first = pass.feed.next_page(1).unwrap().unwrap();
         assert_eq!(ids(&first), vec![2]);
@@ -1236,7 +1248,7 @@ mod tests {
         assert!(cache.put_batch(&mut vec![thumb(1, 200, 5, 95)], Some(ThumbHeight::of::<200>())).unwrap());
         let shared = Shared::default();
         let ctl = Control::new();
-        let mut once = work(&cache, &c, height, &VolumeSet::All, &shared, &ctl, PAGE).unwrap();
+        let mut once = work(&cache, &c, height, &every_root(&c), &shared, &ctl, PAGE).unwrap();
         assert!(!once.snapshot.since_checked, "the height is looked at whole");
         drain(&mut once.feed);
         assert_eq!(once.feed.examined(), 3, "each present file is read once, from the start");
@@ -1256,7 +1268,7 @@ mod tests {
             assert!(rounds <= 10, "the walk does not end");
             let shared = Shared::default();
             let ctl = Control::new();
-            let mut pass = work(&cache, &c, height, &VolumeSet::All, &shared, &ctl, 1).unwrap();
+            let mut pass = work(&cache, &c, height, &every_root(&c), &shared, &ctl, 1).unwrap();
             let page = pass.feed.next_page(1).unwrap();
             let Some(page) = page else { break };
             seen.extend(ids(&page));

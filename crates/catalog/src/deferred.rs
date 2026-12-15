@@ -148,8 +148,8 @@ mod tests {
     use super::*;
     use crate::deferred_ddl::missing;
     use crate::error::Error;
-    use crate::test_support::{begin, lease, left, one_file, p, versions};
-    use crate::types::{SCAN_LEASE_SECS, VolumeSet};
+    use crate::test_support::{all_roots, begin, lease, left, one_file, p, versions};
+    use crate::types::SCAN_LEASE_SECS;
     use crate::{Role, ScannedFile, skip_while_upgrading};
 
     const RULES: PathRules = pg_platform::native::PATH_RULES;
@@ -221,6 +221,9 @@ mod tests {
     fn a_first_imports_indexes_are_set_aside_owed_gated_and_made_again() {
         let (path, mut c) = file_catalog("deferred-set-aside");
         let root = p(RULES, r"D:\x");
+        // The import's lists read the roots: the walk's folder is one, as `stopped_first_walk` makes it.
+        assert!(c.add_root(&root).unwrap());
+        let roots = all_roots(&c);
         let scan = begin(&mut c, &root);
         let set_aside = lease(&mut c, scan, &root).set_aside_indexes().unwrap();
         assert_eq!(set_aside, all());
@@ -228,15 +231,15 @@ mod tests {
         assert_eq!(missing(&c.conn).unwrap().len(), DEFERRABLE.len());
         let other = Catalog::open(&path, RULES, Role::Lane).expect("set aside, not drift: the catalog opens");
 
-        let import = other.import_cursor(&VolumeSet::All).err().unwrap();
+        let import = other.import_cursor(&roots).err().unwrap();
         assert!(
             matches!(&import, Error::IndexesSetAside { names } if names == &["files_to_import".to_string()]),
             "{import:?}"
         );
-        assert!(skip_while_upgrading(other.import_cursor(&VolumeSet::All)).unwrap().is_none(), "the pass is skipped");
-        assert!(skip_while_upgrading(other.placeholders_cursor(&VolumeSet::All)).unwrap().is_none());
+        assert!(skip_while_upgrading(other.import_cursor(&roots)).unwrap().is_none(), "the pass is skipped");
+        assert!(skip_while_upgrading(other.placeholders_cursor(&roots)).unwrap().is_none());
         assert!(skip_while_upgrading(other.walks_ready()).unwrap().is_none());
-        assert!(skip_while_upgrading(other.thumb_walk_page(1, None, 10)).unwrap().is_none());
+        assert!(skip_while_upgrading(other.thumb_walk_page(&roots, 1, None, 10)).unwrap().is_none());
 
         assert_eq!(c.build_set_aside(scan, NEVER).unwrap(), all());
         assert_eq!(present(&c), all());
@@ -244,7 +247,7 @@ mod tests {
         let rows: i64 = c.conn.query_row("SELECT count(*) FROM deferred_ddl", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
         assert_eq!(crate::schema::mismatch(&c.conn, crate::schema::current_expected().unwrap()).unwrap(), None);
-        assert!(other.import_cursor(&VolumeSet::All).is_ok() && other.walks_ready().is_ok(), "the gates open");
+        assert!(other.import_cursor(&roots).is_ok() && other.walks_ready().is_ok(), "the gates open");
         assert!(c.build_set_aside(scan, NEVER).unwrap().is_empty(), "made once");
     }
 

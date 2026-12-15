@@ -2,14 +2,16 @@
 //! different drives can be read at once; two on one drive are read one after the other. The multi-drive lanes
 //! key on [`DriveKey`]; this module answers, for one path, what drive it is on.
 //!
-//! Windows: the volume's disk extents (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`), then each disk's bus type and its
-//! seek-penalty answer (`IOCTL_STORAGE_QUERY_PROPERTY`). The handles are opened with no access rights, so no
-//! administrator is needed. Linux: the device's sysfs entry, followed through partitions and device-mapper or md
-//! slaves to the whole disks, with each disk's `queue/rotational`. Anywhere else the answer is an error.
+//! Windows: the volume's disk extents (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`), then each disk's bus type, its
+//! seek-penalty answer and, for a disk with no serial number, its partition table's identity (`IOCTL_DISK_GET_DRIVE_LAYOUT_EX`).
+//! A disk with no table is keyed by the GUIDs of all the volumes on it (D-L29, D-L22). The handles are opened with no
+//! access rights, so no administrator is needed. Linux: the device's sysfs entry, followed through partitions and
+//! device-mapper or md slaves to the whole disks, with each disk's `queue/rotational`; a disk with no serial number is
+//! named by its udev partition-table identity, else by its partitions' UUIDs. Anywhere else the answer is an error.
 //!
 //! A fact that can't be had is never guessed: a disk whose bus is unknown or hidden makes its volume
-//! [`DriveKey::Opaque`], and a disk whose kind can't be told is [`Kind::Unknown`]. The reader tuner starts an unknown
-//! kind at one reader, the conservative assumption.
+//! [`DriveKey::Unsupported`], and a disk whose kind can't be told is [`Kind::Unknown`]. A disk whose identity can't be read
+//! is an error answer, retried (D-L16). The reader tuner starts an unknown kind at one reader, the conservative assumption.
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows volume and handle calls"))]
 
@@ -19,7 +21,7 @@ use std::path::Path;
 
 mod types;
 
-pub use types::{Drive, DriveKey, Drives, Kind, stable_hash};
+pub use types::{Drive, DiskId, DriveKey, Drives, Kind, ParseDiskIdError, stable_hash};
 
 #[cfg(test)]
 use types::disk_identity;
@@ -73,10 +75,10 @@ fn unplugged_code(_code: Option<i32>) -> bool {
 }
 
 /// Which keys are the same drive: for each key, the index of the first key of its drive. Two keys are one drive when
-/// their disks overlap, transitively (a volume spanning disks 1 and 2 and one on disk 2 are one drive). Every opaque key
-/// is one drive with the others.
+/// they share a disk, transitively (a volume spanning disks 1 and 2 and one on disk 2 are one drive). A key with no disk
+/// (an unsupported one, which no lane reads) is a drive of its own.
 pub fn same_drive(keys: &[DriveKey]) -> Vec<usize> {
-    let mut parent = BTreeMap::new();
+    let mut parent: BTreeMap<DiskId, DiskId> = BTreeMap::new();
     for key in keys {
         let disks = key_disks(key);
         if let Some((&first, rest)) = disks.split_first() {
@@ -85,7 +87,7 @@ pub fn same_drive(keys: &[DriveKey]) -> Vec<usize> {
             }
         }
     }
-    let mut first_of_root: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut first_of_root: BTreeMap<DiskId, usize> = BTreeMap::new();
     keys.iter()
         .enumerate()
         .map(|(i, key)| match key_disks(key).first() {
@@ -98,18 +100,15 @@ pub fn same_drive(keys: &[DriveKey]) -> Vec<usize> {
         .collect()
 }
 
-/// The disk identities a key stands for. Every opaque key stands for the same one, so they are one drive.
-fn key_disks(key: &DriveKey) -> Vec<u64> {
+/// The disks a key stands for. A key with no disks stands for none.
+fn key_disks(key: &DriveKey) -> Vec<DiskId> {
     match key {
         DriveKey::Disks(disks) => disks.iter().copied().collect(),
-        DriveKey::Opaque => vec![OPAQUE_DISK],
+        DriveKey::Unsupported(_) => Vec::new(),
     }
 }
 
-/// The disk identity of every opaque volume.
-const OPAQUE_DISK: u64 = u64::MAX;
-
-fn find(parent: &mut BTreeMap<u64, u64>, x: u64) -> u64 {
+fn find<T: Ord + Copy>(parent: &mut BTreeMap<T, T>, x: T) -> T {
     let p = *parent.entry(x).or_insert(x);
     if p == x {
         return x;
@@ -119,7 +118,7 @@ fn find(parent: &mut BTreeMap<u64, u64>, x: u64) -> u64 {
     root
 }
 
-fn union(parent: &mut BTreeMap<u64, u64>, a: u64, b: u64) {
+fn union<T: Ord + Copy>(parent: &mut BTreeMap<T, T>, a: T, b: T) {
     let (ra, rb) = (find(parent, a), find(parent, b));
     if ra != rb {
         parent.insert(rb, ra);
@@ -129,20 +128,29 @@ fn union(parent: &mut BTreeMap<u64, u64>, a: u64, b: u64) {
 /// What a platform's probe says about one physical disk, and how its volume is put together from them.
 #[cfg(any(windows, target_os = "linux", test))]
 mod facts {
-    use super::types::{Drive, DriveKey, Kind};
+    use super::types::{DiskId, Drive, DriveKey, Kind};
     use std::collections::BTreeSet;
     use std::io;
 
+    /// The reason a disk whose backing can't be seen is unsupported (see [`DriveKey::Unsupported`]).
+    pub(super) const OPAQUE_REASON: &str = "a disk whose backing can't be seen (a virtual disk, Storage Spaces, RAID, iSCSI, or an unknown bus)";
+
     /// One physical disk, as its volume sees it.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct DiskFact {
-        /// The disk's identity (see [`DriveKey::Disks`]).
+        /// The disk's number, as the probe reads it. It names the disk for an error message only; it is never a key member.
         pub(super) disk: u64,
-        /// Its backing can't be seen (see [`DriveKey::Opaque`]).
+        /// Its backing can't be seen (see [`DriveKey::Unsupported`]).
         pub(super) opaque: bool,
         pub(super) kind: Kind,
-        /// Its identity across restarts (`super::disk_identity`), when it has a serial number.
+        /// Its serial-based identity (`super::types::disk_identity`), when it has a serial number.
         pub(super) identity: Option<u64>,
+        /// Its partition table's own identity, for a disk with no serial number: the GPT disk GUID or the MBR signature
+        /// (D-L29). `None` for a disk with no table, or whose table names nothing.
+        pub(super) table: Option<DiskId>,
+        /// The GUIDs of the volumes on the disk (D-L29, D-L22). Filled only for a disk with neither an identity nor a table
+        /// identity, the fallback; empty otherwise.
+        pub(super) volumes: BTreeSet<u128>,
     }
 
     /// The identity of a drive of these disks: the one disk's, or a hash of the disks' sorted identities; `None` when
@@ -157,6 +165,25 @@ mod facts {
         Some(super::types::stable_hash(&bytes))
     }
 
+    /// The members a disk is keyed by (D-L29): its serial-based identity when it has one; else its partition table's
+    /// identity; else the disk's volumes, every one of them (D-L22). A disk with none of these is an error answer, never
+    /// `Unsupported` and never a guessed key.
+    fn members_of(disk: &DiskFact, label: &str) -> io::Result<Vec<DiskId>> {
+        if let Some(identity) = disk.identity {
+            return Ok(vec![DiskId::Identity(identity)]);
+        }
+        if let Some(table) = disk.table {
+            return Ok(vec![table]);
+        }
+        if disk.volumes.is_empty() {
+            return Err(io::Error::other(format!(
+                "{label}: disk {} has no serial number, no partition-table identity and no volume it can be joined by",
+                disk.disk
+            )));
+        }
+        Ok(disk.volumes.iter().map(|&guid| DiskId::Volume(guid)).collect())
+    }
+
     /// The drive a volume is on, from the disks it is on. A disk that can't be seen makes the volume opaque. Otherwise
     /// the kind is the spinningest of its disks, so a volume with one spinning disk is read as one.
     pub(super) fn drive_of_disks(label: String, disks: &[DiskFact]) -> io::Result<Drive> {
@@ -164,7 +191,7 @@ mod facts {
             return Err(io::Error::other(format!("{label}: no disk is behind the volume")));
         }
         if disks.iter().any(|disk| disk.opaque) {
-            return Ok(Drive { key: DriveKey::Opaque, kind: Kind::Unknown, label, identity: None });
+            return Ok(Drive { key: DriveKey::Unsupported(OPAQUE_REASON), kind: Kind::Unknown, label, identity: None });
         }
         let kind = if disks.iter().any(|disk| disk.kind == Kind::Rotational) {
             Kind::Rotational
@@ -173,8 +200,11 @@ mod facts {
         } else {
             Kind::Solid
         };
-        let key = DriveKey::Disks(disks.iter().map(|disk| disk.disk).collect::<BTreeSet<u64>>());
-        Ok(Drive { key, kind, label, identity: identity_of(disks) })
+        let mut members = BTreeSet::new();
+        for disk in disks {
+            members.extend(members_of(disk, &label)?);
+        }
+        Ok(Drive { key: DriveKey::Disks(members), kind, label, identity: identity_of(disks) })
     }
 
     /// Where a sysfs block device leads, from the answer of its `partition` check: `Some(disk)`, the disk it is a partition
@@ -191,6 +221,46 @@ mod facts {
         let parent = parent.ok_or_else(|| io::Error::other("a partition with no disk"))?;
         Ok(Some(parent))
     }
+
+    /// udev's database entries, as the Linux probe reads a disk's partition table and its partitions' UUIDs (D-L29).
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) mod udev {
+        use super::super::types::{DiskId, parse_guid};
+        use std::io;
+
+        /// The value of `key` in a udev database entry (its `E:KEY=value` lines), trimmed.
+        pub(super) fn value<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
+            entry.lines().find_map(|line| line.strip_prefix("E:")?.strip_prefix(key)?.strip_prefix('=')).map(str::trim)
+        }
+
+        /// The partition table's identity of a whole disk, from its udev entry (`ID_PART_TABLE_TYPE`, `ID_PART_TABLE_UUID`):
+        /// the GPT disk GUID for a `gpt` table, the MBR signature for a `dos` table (libblkid's PTUUID for DOS is eight hex
+        /// digits). `None` for no table, for an all-zero identity, and for a table type this probe does not read. A GPT or
+        /// DOS table whose identity is missing or malformed is an error.
+        pub(super) fn table_of(entry: &str) -> io::Result<Option<DiskId>> {
+            let unreadable = |kind: &str| io::Error::other(format!("a {kind} partition table with no readable identity"));
+            match value(entry, "ID_PART_TABLE_TYPE") {
+                Some("gpt") => {
+                    let guid = value(entry, "ID_PART_TABLE_UUID").and_then(parse_guid).ok_or_else(|| unreadable("GPT"))?;
+                    Ok((guid != 0).then_some(DiskId::Disk(guid)))
+                }
+                Some("dos") => {
+                    let signature = value(entry, "ID_PART_TABLE_UUID").and_then(hex_signature).ok_or_else(|| unreadable("DOS"))?;
+                    Ok((signature != 0).then_some(DiskId::Signature(signature)))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        /// A DOS disk signature from its eight hex digits (`0003e1e5`), in either case.
+        fn hex_signature(text: &str) -> Option<u32> {
+            if text.len() == 8 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                u32::from_str_radix(text, 16).ok()
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Windows' facts as the bytes its calls return: the disk extents, a device descriptor's bus type and a seek-penalty
@@ -198,7 +268,8 @@ mod facts {
 #[cfg(any(windows, test))]
 mod windows_facts {
     use super::facts::DiskFact;
-    use super::types::Kind;
+    use super::types::{DiskId, Kind, parse_guid};
+    use std::collections::BTreeSet;
     use std::io;
 
     // `STORAGE_BUS_TYPE` values (`windows-sys`'s `BusType*`; a test checks them against it).
@@ -219,6 +290,7 @@ mod windows_facts {
     const OPAQUE_BUSES: [i32; 6] = [BUS_UNKNOWN, BUS_RAID, BUS_ISCSI, BUS_VIRTUAL, BUS_FILE_BACKED_VIRTUAL, BUS_SPACES];
 
     /// The fact about disk `disk`, from its bus type and its seek-penalty answer (each `None` when the query failed).
+    /// The table and the volumes are not known here: the probe reads them for a disk with no serial number.
     pub(super) fn disk_fact(disk: u64, bus: Option<i32>, seek_penalty: Option<bool>) -> DiskFact {
         match bus {
             Some(bus) if !OPAQUE_BUSES.contains(&bus) => {
@@ -228,9 +300,9 @@ mod windows_facts {
                     Some(false) if bus != BUS_USB => Kind::Solid,
                     _ => Kind::Unknown,
                 };
-                DiskFact { disk, opaque: false, kind, identity: None }
+                DiskFact { disk, opaque: false, kind, identity: None, table: None, volumes: BTreeSet::new() }
             }
-            _ => DiskFact { disk, opaque: true, kind: Kind::Unknown, identity: None },
+            _ => DiskFact { disk, opaque: true, kind: Kind::Unknown, identity: None, table: None, volumes: BTreeSet::new() },
         }
     }
 
@@ -272,136 +344,138 @@ mod windows_facts {
     pub(super) fn parse_seek_penalty(buf: &[u8]) -> Option<bool> {
         buf.get(8).map(|&byte| byte != 0)
     }
+
+    /// A disk's partition table, as `IOCTL_DISK_GET_DRIVE_LAYOUT_EX` gives it (`DRIVE_LAYOUT_INFORMATION_EX`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Layout {
+        /// A GPT table, with the disk's GUID (its 128-bit value, `super::types::guid_text`).
+        Gpt(u128),
+        /// An MBR table, with the disk signature.
+        Mbr(u32),
+        /// No table (`PARTITION_STYLE_RAW`).
+        Raw,
+    }
+
+    /// The layout from the answer's bytes: `PartitionStyle` at offset 0 (0 is MBR, 1 is GPT, 2 is RAW), then the union
+    /// at offset 8, which is eight-byte aligned. A GPT disk's `DiskId` is the GUID structure there, and an MBR disk's
+    /// `Signature` a `u32`. A style this probe does not know, or a buffer cut short, is an error.
+    pub(super) fn parse_layout(buf: &[u8]) -> io::Result<Layout> {
+        let short = || io::Error::other("the disk's partition layout is cut short");
+        let style = le_u32(buf, 0).ok_or_else(short)?;
+        match style {
+            0 => Ok(Layout::Mbr(le_u32(buf, 8).ok_or_else(short)?)),
+            1 => {
+                let guid: [u8; 16] = buf.get(8..24).and_then(|bytes| bytes.try_into().ok()).ok_or_else(short)?;
+                Ok(Layout::Gpt(guid_of_structure(&guid)))
+            }
+            2 => Ok(Layout::Raw),
+            other => Err(io::Error::other(format!("the disk's partition style {other} is not one this probe knows"))),
+        }
+    }
+
+    /// A GUID structure's 128-bit value: `Data1` (a `u32`), `Data2` and `Data3` (`u16`s) as they are stored, little-endian,
+    /// then the eight bytes of `Data4` in order. That is the value the GUID's canonical text (`8-4-4-4-12`) reads.
+    fn guid_of_structure(g: &[u8; 16]) -> u128 {
+        let data1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+        let data2 = u16::from_le_bytes([g[4], g[5]]);
+        let data3 = u16::from_le_bytes([g[6], g[7]]);
+        let data4 = u64::from_be_bytes([g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]]);
+        (u128::from(data1) << 96) | (u128::from(data2) << 80) | (u128::from(data3) << 64) | u128::from(data4)
+    }
+
+    /// The table identity of a disk from its layout (D-L29): the GPT GUID or the MBR signature. `None` for a RAW disk (no
+    /// table to name it) and for an all-zero GUID or signature, which names no disk.
+    pub(super) fn table_of(layout: Layout) -> Option<DiskId> {
+        match layout {
+            Layout::Gpt(guid) => (guid != 0).then_some(DiskId::Disk(guid)),
+            Layout::Mbr(signature) => (signature != 0).then_some(DiskId::Signature(signature)),
+            Layout::Raw => None,
+        }
+    }
+
+    /// The GUID of a volume's GUID path (`\\?\Volume{GUID}\`, as `GetVolumeNameForVolumeMountPointW` and `FindFirstVolumeW`
+    /// give it). `None` for any other text.
+    pub(super) fn volume_of_path(path: &str) -> Option<u128> {
+        let inner = path.strip_prefix(r"\\?\Volume")?.strip_suffix('\\')?;
+        parse_guid(inner)
+    }
 }
 
 #[cfg(windows)]
 mod windows {
     use super::facts::{DiskFact, drive_of_disks};
-    use super::types::Drive;
+    use super::types::{DiskId, Drive, DriveKey, Kind};
     use super::windows_facts as wf;
     use crate::native::Unit;
+    use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::io;
-    use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::ptr;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW,
-        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
-    };
-    use windows_sys::Win32::Storage::Vhd::{
-        GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, GetStorageDependencyInformation, STORAGE_DEPENDENCY_INFO,
-        STORAGE_DEPENDENCY_INFO_TYPE_2, STORAGE_DEPENDENCY_INFO_VERSION_2,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
+        GetDriveTypeW, GetVolumeNameForVolumeMountPointW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
-        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+        IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, StorageDeviceProperty,
+        StorageDeviceSeekPenaltyProperty,
     };
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
     /// `ERROR_MORE_DATA`: the output buffer was too small for the answer.
     const ERROR_MORE_DATA: i32 = 234;
+    /// `ERROR_NOT_READY`: a volume with no medium, such as an empty card slot.
+    const ERROR_NOT_READY: i32 = 21;
+    /// `ERROR_NO_MORE_FILES`: the volume enumeration has no more volumes.
+    const ERROR_NO_MORE_FILES: i32 = 18;
 
-    /// How many host volumes a virtual disk may sit on, one below the other, before its disk is taken as opaque.
-    const MAX_HOST_DEPTH: u8 = 8;
+    /// The reason a network share is unsupported (see [`DriveKey::Unsupported`]).
+    const REMOTE_REASON: &str = "a network share";
 
-    /// The size of the buffer `GetStorageDependencyInformation` answers in: a header and a few entries.
-    const HOST_BUF: usize = 16 * 1024;
+    /// The reason a file-backed virtual disk is unsupported: its reads land on the volume its backing file is on, which is
+    /// not a disk this probe can join (D-L10).
+    const FILE_BACKED_REASON: &str = "a file-backed virtual disk";
 
     pub(super) fn of(path: &Path) -> io::Result<Drive> {
         let units: Vec<Unit> = path.as_os_str().encode_wide().collect();
         // The volume root with its separator, as `GetVolumePathNameW` gives it (`E:\`).
         let root = crate::volume::volume_root(&units)?;
-        let guid = volume_guid(&root)?;
-        let disks = disks_of_volume(guid.trim_end_matches('\\'), 0)?;
         let text = String::from_utf16_lossy(&root);
+        let guid = volume_guid(&root)?;
         let label =
-            if text.len() == 3 && text.ends_with(":\\") { text.trim_end_matches('\\').to_string() } else { guid };
-        drive_of_disks(label, &disks)
-    }
-
-    /// The facts of the disks the volume at `guid` (a volume GUID path, without its separator) is on. A file-backed
-    /// virtual disk is not a disk of its own: its reads land on the volume its backing file is on, so that host volume's
-    /// disks stand for it, recursively. A host that is itself opaque leaves the disk opaque.
-    fn disks_of_volume(guid: &str, depth: u8) -> io::Result<Vec<DiskFact>> {
-        // The volume by its GUID path, which the drive letter and a folder mount both resolve to.
-        let volume = open(guid)?;
+            if text.len() == 3 && text.ends_with(":\\") { text.trim_end_matches('\\').to_string() } else { guid.clone() };
+        // A network share has no local disk to join: its drive type is the answer, before any disk is asked.
+        if drive_type(&root) == DRIVE_REMOTE {
+            return Ok(Drive { key: DriveKey::Unsupported(REMOTE_REASON), kind: Kind::Unknown, label, identity: None });
+        }
+        let volume = open(guid.trim_end_matches('\\'))?;
         let mut disks = Vec::new();
+        let mut file_backed = false;
         for number in disk_numbers(&volume)? {
-            let (fact, file_backed) = fact_of_disk(number)?;
-            if file_backed
-                && depth < MAX_HOST_DEPTH
-                && let Some(host) = host_volume(&volume)?
-            {
-                disks.extend(disks_of_volume(&host, depth + 1)?);
-                continue;
+            let (mut fact, backed) = fact_of_disk(number)?;
+            file_backed |= backed;
+            // D-L29: a disk with neither a serial number nor a partition-table identity is keyed by all its volumes (D-L22).
+            if fact.identity.is_none() && fact.table.is_none() && !fact.opaque {
+                fact.volumes = volumes_on(number, &guid)?;
             }
             disks.push(fact);
         }
-        Ok(disks)
+        if file_backed {
+            return Ok(Drive { key: DriveKey::Unsupported(FILE_BACKED_REASON), kind: Kind::Unknown, label, identity: None });
+        }
+        drive_of_disks(label, &disks)
     }
 
-    /// The volume GUID path of the host the virtual disk on `volume` is backed by, or `None` when the call names no host
-    /// (`GetStorageDependencyInformation` from the volume's handle, with `HOST_VOLUMES`: one entry per ancestor, the first
-    /// naming the host volume). A failed call is `None` too, so the disk stays opaque, as a failed query does elsewhere.
-    fn host_volume(volume: &OwnedHandle) -> io::Result<Option<String>> {
-        // `u64` storage, so the structure is 8-byte aligned; the call writes its strings into the same buffer.
-        let mut buf = vec![0u64; HOST_BUF / size_of::<u64>()];
-        let info = buf.as_mut_ptr().cast::<STORAGE_DEPENDENCY_INFO>();
-        // SAFETY: `info` points to `HOST_BUF` writable bytes, aligned for the structure's `u64` fields; setting its version
-        // is the request the call reads.
-        unsafe { (*info).Version = STORAGE_DEPENDENCY_INFO_VERSION_2 };
-        let mut used = 0u32;
-        let size = u32::try_from(HOST_BUF).map_err(io::Error::other)?;
-        // SAFETY: the handle is open for the volume; `info` and `used` are valid for the sizes given.
-        let code = unsafe {
-            GetStorageDependencyInformation(
-                volume.as_raw_handle(),
-                GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES,
-                size,
-                info,
-                &mut used,
-            )
-        };
-        if code != 0 {
-            tracing::trace!(error = code, "drive.host_volume_failed");
-            return Ok(None);
-        }
-        // SAFETY: the call succeeded, so `info` holds its header and `NumberEntries` version-2 entries, within `HOST_BUF`
-        // (checked below), and each entry's strings are in the buffer.
-        let count = usize::try_from(unsafe { (*info).NumberEntries }).map_err(io::Error::other)?;
-        let entry_size = size_of::<STORAGE_DEPENDENCY_INFO_TYPE_2>();
-        let header = size_of::<STORAGE_DEPENDENCY_INFO>();
-        if count.checked_mul(entry_size).and_then(|n| n.checked_add(header)).is_none_or(|n| n > HOST_BUF) {
-            return Err(io::Error::other("the storage dependency answer does not fit its buffer"));
-        }
-        // SAFETY: as above; the entries follow the header in the union's storage.
-        let first = unsafe { ptr::addr_of!((*info).Anonymous).cast::<STORAGE_DEPENDENCY_INFO_TYPE_2>() };
-        for i in 0..count {
-            // SAFETY: `i` is below `count`, and the bound above keeps the entry inside the buffer.
-            let host = unsafe { (*first.add(i)).HostVolumeName };
-            if !host.is_null() {
-                // SAFETY: `host` points at a NUL-terminated string in the buffer, which lives until this function returns.
-                return Ok(Some(unsafe { wide_string(host) }));
-            }
-        }
-        Ok(None)
-    }
-
-    /// The NUL-terminated UTF-16 string at `text`.
-    ///
-    /// # Safety
-    /// `text` points at a NUL-terminated UTF-16 string that stays valid for the call.
-    unsafe fn wide_string(text: *const u16) -> String {
-        let mut len = 0;
-        // SAFETY: the caller's string is NUL-terminated, so the scan stops within it.
-        while unsafe { *text.add(len) } != 0 {
-            len += 1;
-        }
-        // SAFETY: `len` units from `text` are valid, as the scan read them.
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
+    /// The drive type of the volume root `root` (`GetDriveTypeW`), or `0` (unknown) when the call names none.
+    fn drive_type(root: &[Unit]) -> u32 {
+        let mut wide: Vec<u16> = root.to_vec();
+        wide.push(0);
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        unsafe { GetDriveTypeW(wide.as_ptr()) }
     }
 
     /// The volume GUID path of the volume `root` is the root of (`\\?\Volume{…}\`).
@@ -414,8 +488,66 @@ mod windows {
         if unsafe { GetVolumeNameForVolumeMountPointW(wide.as_ptr(), name.as_mut_ptr(), len) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        Ok(String::from_utf16_lossy(name.get(..end).unwrap_or_default()))
+        Ok(wide_text(&name))
+    }
+
+    /// The GUID path of every volume the system lists (`FindFirstVolumeW`, `FindNextVolumeW`), mounted or not.
+    fn volume_paths() -> io::Result<Vec<String>> {
+        let mut name = vec![0u16; 64];
+        let len = u32::try_from(name.len()).map_err(io::Error::other)?;
+        // SAFETY: `name` is writable for `len` units.
+        let find = unsafe { FindFirstVolumeW(name.as_mut_ptr(), len) };
+        if find == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut out = Vec::new();
+        let result = loop {
+            out.push(wide_text(&name));
+            // SAFETY: `find` is the open search; `name` is writable for `len` units.
+            if unsafe { FindNextVolumeW(find, name.as_mut_ptr(), len) } == 0 {
+                let e = io::Error::last_os_error();
+                break if e.raw_os_error() == Some(ERROR_NO_MORE_FILES) { Ok(out) } else { Err(e) };
+            }
+        };
+        // SAFETY: `find` came from FindFirstVolumeW and is closed only here.
+        unsafe { FindVolumeClose(find) };
+        result
+    }
+
+    /// The text of a NUL-terminated UTF-16 buffer, up to its first NUL.
+    fn wide_text(units: &[u16]) -> String {
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        String::from_utf16_lossy(units.get(..end).unwrap_or_default())
+    }
+
+    /// The volumes whose extents name disk `number` (D-L29's fallback, D-L22): the root's own volume, which is named by
+    /// `root_guid`, and every other volume the system lists whose extents name the disk. A volume with no medium
+    /// (`ERROR_NOT_READY`, an empty card slot) holds no part of a disk and is skipped. Any other failure is an error answer
+    /// (D-L16). The error carries no OS code, so `unplugged` does not read it as the disk being gone.
+    fn volumes_on(number: u32, root_guid: &str) -> io::Result<BTreeSet<u128>> {
+        let own = wf::volume_of_path(root_guid).ok_or_else(|| io::Error::other(format!("{root_guid}: no volume GUID")))?;
+        let mut found = BTreeSet::from([own]);
+        for path in volume_paths()? {
+            let guid = wf::volume_of_path(&path).ok_or_else(|| io::Error::other(format!("{path}: no volume GUID")))?;
+            if guid == own {
+                continue;
+            }
+            match extents_of(&path) {
+                Ok(disks) if disks.contains(&number) => {
+                    found.insert(guid);
+                }
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(ERROR_NOT_READY) => {}
+                Err(e) => return Err(io::Error::other(format!("volume {path}: {e}"))),
+            }
+        }
+        Ok(found)
+    }
+
+    /// The disk numbers of the volume at the GUID path `path`, opened with no access rights.
+    fn extents_of(path: &str) -> io::Result<Vec<u32>> {
+        let handle = open(path.trim_end_matches('\\'))?;
+        disk_numbers(&handle)
     }
 
     /// `path` opened with no access rights: enough for the queries below, and no administrator right is needed.
@@ -482,22 +614,31 @@ mod windows {
         Err(io::Error::other("the volume has more disks than the probe's buffer holds"))
     }
 
-    /// The fact about physical disk `number`, and whether the disk is a file-backed virtual disk. The disk can't be opened:
-    /// an error, so the volume is unknown. A failed bus or seek-penalty query is not an error: the disk's kind is unknown,
-    /// or the disk is opaque.
+    /// The partition table's identity of the disk behind `disk` (D-L29): `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`. Its control code
+    /// is `FILE_ANY_ACCESS` (0x0007_0050, a test checks it), so the zero-access handle may send it. `None` for a RAW disk,
+    /// which has no table. A failed query is an error answer (D-L16), never a disk with no identity.
+    fn table_of_disk(disk: &OwnedHandle) -> io::Result<Option<DiskId>> {
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = control(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, None, &mut buf)?;
+        Ok(wf::table_of(wf::parse_layout(buf.get(..n).unwrap_or_default())?))
+    }
+
+    /// The fact about physical disk `number`, and whether the disk is a file-backed virtual disk. The disk can't be opened,
+    /// or its device descriptor (its bus and its serial number) can't be read: an error, so the volume is unknown and is
+    /// asked again, and the disk is never taken as one with no identity (D-L16). A failed seek-penalty query is not an
+    /// error: the disk's kind is unknown. A disk with no serial number asks its partition table (D-L29); a failed table
+    /// query is an error too.
     fn fact_of_disk(number: u32) -> io::Result<(DiskFact, bool)> {
         let disk = open(&format!(r"\\.\PhysicalDrive{number}"))?;
         let mut bus_buf = vec![0u8; 1024];
         let bus_query = query(StorageDeviceProperty);
-        let descriptor = match control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(bus_query.as_slice()), &mut bus_buf) {
-            Ok(n) => Some(bus_buf.get(..n).unwrap_or_default()),
-            Err(e) => {
-                tracing::trace!(disk = number, error = %e, "drive.bus_query_failed");
-                None
-            }
-        };
-        let bus = descriptor.and_then(wf::parse_bus);
-        let identity = descriptor.and_then(wf::parse_identity);
+        let n = control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(bus_query.as_slice()), &mut bus_buf).map_err(|e| {
+            tracing::trace!(disk = number, error = %e, "drive.bus_query_failed");
+            e
+        })?;
+        let descriptor = bus_buf.get(..n).unwrap_or_default();
+        let bus = wf::parse_bus(descriptor);
+        let identity = wf::parse_identity(descriptor);
         let mut penalty_buf = vec![0u8; 64];
         let penalty_query = query(StorageDeviceSeekPenaltyProperty);
         let answer = control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(penalty_query.as_slice()), &mut penalty_buf);
@@ -510,7 +651,16 @@ mod windows {
         };
         let fact = wf::disk_fact(u64::from(number), bus, penalty);
         let file_backed = bus == Some(wf::BUS_FILE_BACKED_VIRTUAL);
-        Ok((DiskFact { identity: if fact.opaque { None } else { identity }, ..fact }, file_backed))
+        let identity = if fact.opaque { None } else { identity };
+        let table = if identity.is_none() && !fact.opaque {
+            table_of_disk(&disk).map_err(|e| {
+                tracing::trace!(disk = number, error = %e, "drive.layout_query_failed");
+                e
+            })?
+        } else {
+            None
+        };
+        Ok((DiskFact { identity, table, ..fact }, file_backed))
     }
 
     /// A `STORAGE_PROPERTY_QUERY` for `property`, as a standard query: the property id, the query type, and one byte.
@@ -523,8 +673,10 @@ mod windows {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::facts::udev::{table_of, value};
     use super::facts::{DiskFact, drive_of_disks, partition_parent};
-    use super::types::{Drive, Kind};
+    use super::types::{DiskId, Drive, DriveKey, Kind, parse_guid};
+    use std::collections::BTreeSet;
     use std::fs;
     use std::io;
     use std::os::unix::fs::MetadataExt;
@@ -533,23 +685,32 @@ mod linux {
     /// The sysfs root the system's devices are looked up under.
     const SYSFS: &str = "/sys";
 
+    /// udev's database of devices: one file per device, named by its `major:minor`.
+    const UDEV: &str = "/run/udev/data";
+
     /// How deep the device stack may nest (a dm device over a dm device over a disk, and so on).
     const MAX_DEPTH: u8 = 8;
 
     pub(super) fn of(path: &Path) -> io::Result<Drive> {
         let dev = fs::metadata(path)?.dev();
-        drive_of_dev(Path::new(SYSFS), dev)
+        drive_of_dev(Path::new(SYSFS), Path::new(UDEV), dev)
     }
 
-    /// The drive of the block device `dev` (a `dev_t`), found under `sysfs`.
-    pub(super) fn drive_of_dev(sysfs: &Path, dev: u64) -> io::Result<Drive> {
+    /// The drive of the block device `dev` (a `dev_t`), found under `sysfs`, with udev's database under `udev`.
+    pub(super) fn drive_of_dev(sysfs: &Path, udev: &Path, dev: u64) -> io::Result<Drive> {
         if major(dev) == 0 {
-            // Btrfs, overlayfs, ZFS and the like report no block device of their own.
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "the file system has no block device"));
+            // Btrfs, overlayfs, ZFS and the like report no block device of their own: no lane reads them (D-L18).
+            let label = format!("{}:{}", major(dev), minor(dev));
+            return Ok(Drive {
+                key: DriveKey::Unsupported("a file system with no block device"),
+                kind: Kind::Unknown,
+                label,
+                identity: None,
+            });
         }
         let top = sysfs.join("dev").join("block").join(format!("{}:{}", major(dev), minor(dev)));
         let mut disks = Vec::new();
-        facts_in(&top, 0, &mut disks)?;
+        facts_in(&top, 0, udev, &mut disks)?;
         let label = match fs::canonicalize(&top) {
             Ok(real) => real.file_name().map(|name| name.to_string_lossy().into_owned()),
             Err(e) => {
@@ -563,7 +724,7 @@ mod linux {
 
     /// The whole disks under the block device at `dir`: a partition's disk, each slave of a device-mapper or md device,
     /// or the device itself, when it is a disk. A virtual device with no slaves is opaque.
-    fn facts_in(dir: &Path, depth: u8, out: &mut Vec<DiskFact>) -> io::Result<()> {
+    fn facts_in(dir: &Path, depth: u8, udev: &Path, out: &mut Vec<DiskFact>) -> io::Result<()> {
         if depth > MAX_DEPTH {
             return Err(io::Error::other("the device stack is too deep"));
         }
@@ -573,7 +734,7 @@ mod linux {
             let mut any = false;
             for entry in fs::read_dir(&slaves)? {
                 any = true;
-                facts_in(&entry?.path(), depth + 1, out)?;
+                facts_in(&entry?.path(), depth + 1, udev, out)?;
             }
             if any {
                 return Ok(());
@@ -582,12 +743,19 @@ mod linux {
         let dev = read_dev(&real)?;
         let text = real.to_string_lossy();
         if text.contains("/devices/virtual/") {
-            out.push(DiskFact { disk: dev, opaque: true, kind: Kind::Unknown, identity: None });
+            out.push(DiskFact {
+                disk: dev,
+                opaque: true,
+                kind: Kind::Unknown,
+                identity: None,
+                table: None,
+                volumes: BTreeSet::new(),
+            });
             return Ok(());
         }
         // A partition is told from a disk by its sysfs entry; a check that fails is an error, as `read_dev` above is.
         if let Some(parent) = partition_parent(real.join("partition").try_exists(), real.parent())? {
-            return facts_in(parent, depth + 1, out);
+            return facts_in(parent, depth + 1, udev, out);
         }
         let rotational = match fs::read_to_string(real.join("queue").join("rotational")) {
             Ok(text) => Some(text),
@@ -599,7 +767,9 @@ mod linux {
         // A USB bridge reports no rotation for a spinning disk, so only "rotational" is trusted behind one.
         let usb = text.contains("/usb");
         let identity = identity_in(&real.join("device"));
-        out.push(DiskFact { disk: dev, opaque: false, kind: kind_of(rotational.as_deref(), usb), identity });
+        // D-L29: a disk with no serial number is named by its partition table, else by its partitions' UUIDs.
+        let (table, volumes) = if identity.is_none() { table_in(udev, &real, dev)? } else { (None, BTreeSet::new()) };
+        out.push(DiskFact { disk: dev, opaque: false, kind: kind_of(rotational.as_deref(), usb), identity, table, volumes });
         Ok(())
     }
 
@@ -610,6 +780,44 @@ mod linux {
         let serial = read("serial");
         let serial = if serial.trim().is_empty() { read("wwid") } else { serial };
         super::types::disk_identity(&read("vendor"), &read("model"), &serial)
+    }
+
+    /// The identity of a whole disk with no serial number, from udev's entry for it: its partition table's identity
+    /// (`facts::udev::table_of`), or, for a disk with no table identity, the UUIDs of its partitions (D-L29). A udev entry
+    /// that can't be read is an error: the disk is not taken as one with no identity.
+    fn table_in(udev: &Path, real: &Path, dev: u64) -> io::Result<(Option<DiskId>, BTreeSet<u128>)> {
+        let entry = read_udev(udev, dev)?;
+        match table_of(&entry)? {
+            Some(table) => Ok((Some(table), BTreeSet::new())),
+            None => Ok((None, partition_uuids(udev, real)?)),
+        }
+    }
+
+    /// The partition UUIDs (`ID_PART_ENTRY_UUID`, the partition's GUID in the partition table) of the partitions of the whole
+    /// disk `real`, from udev. A partition with no UUID in udev is an error.
+    fn partition_uuids(udev: &Path, real: &Path) -> io::Result<BTreeSet<u128>> {
+        let mut out = BTreeSet::new();
+        for entry in fs::read_dir(real)? {
+            let part = entry?.path();
+            // Only a directory can be a partition: `queue`, `dev` and the like are skipped before the check.
+            if !part.is_dir() || !part.join("partition").try_exists()? {
+                continue;
+            }
+            let dev = read_dev(&part)?;
+            let text = read_udev(udev, dev)?;
+            let uuid = value(&text, "ID_PART_ENTRY_UUID").and_then(parse_guid).ok_or_else(|| {
+                io::Error::other(format!("partition {} has no UUID in udev", part.display()))
+            })?;
+            out.insert(uuid);
+        }
+        Ok(out)
+    }
+
+    /// The udev database entry of device `dev`: `udev/b<major>:<minor>`. A missing entry is an error that says so: its
+    /// kind is not `NotFound`, which `unplugged` would read as the disk being gone.
+    fn read_udev(udev: &Path, dev: u64) -> io::Result<String> {
+        let path = udev.join(format!("b{}:{}", major(dev), minor(dev)));
+        fs::read_to_string(&path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
     }
 
     /// The kind of a whole disk from its `queue/rotational` text.
@@ -647,12 +855,24 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
-        use super::super::{DriveKey, Drives, SystemDrives};
+        use super::super::{Drive, DiskId, DriveKey, Drives, SystemDrives};
         use super::*;
 
-        /// A fake sysfs: a disk `sda` with a partition `sda1`, a device-mapper device over the partition, a loop device,
-        /// and a USB disk; then a solid disk `sdc` and a spinning disk `sdd`, and a device-mapper device `dm-1` over both.
-        /// Its `dev/block` links point at each, as sysfs has them.
+        /// The GPT disk GUID of the USB disk `sdb`, and of its replugged self `sdf` (a new number, the same table).
+        const USB_GUID: &str = "9e3f2a10-5b7c-4d8e-9f01-2a3b4c5d6e7f";
+        /// The GPT disk GUID of `sdc`.
+        const GPT_GUID: &str = "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+        /// The MBR signature of `sdd`, which is also on its `dos` table.
+        const SIGNATURE: u32 = 0x2b5c_3d1e;
+        /// The partition UUIDs of `sde1` and `sde2`, the partitions of a disk with no table.
+        const PART_1: &str = "aaaaaaaa-0001-4000-8000-000000000001";
+        const PART_2: &str = "aaaaaaaa-0002-4000-8000-000000000002";
+
+        /// A fake sysfs and udev database under one folder. The disks: `sda` (a serial, with partition `sda1`, and a
+        /// device-mapper device `dm-0` over it); `sdb` (a USB disk with no serial and a GPT table); `sdc` (solid, GPT) and
+        /// `sdd` (spinning, MBR), with `dm-1` over both; `sde` (no table, two partitions); `sdf` (`sdb` plugged in again:
+        /// a new number, the same GPT disk GUID); `sdg` (no udev entry); `sdh` (no table, no partitions); `sdi` (no table,
+        /// a partition with no UUID). The udev entries are `udev/b<major>:<minor>`.
         fn sysfs() -> std::path::PathBuf {
             let root = crate::testing::run_folder("scratch_platform", "drive-sysfs").unwrap();
             let write = |rel: &str, text: &str| {
@@ -690,6 +910,19 @@ mod linux {
                 )
                 .unwrap();
             }
+            write("devices/pci/block/sde/dev", "8:64\n");
+            write("devices/pci/block/sde/queue/rotational", "0\n");
+            write("devices/pci/block/sde/sde1/dev", "8:65\n");
+            write("devices/pci/block/sde/sde1/partition", "1\n");
+            write("devices/pci/block/sde/sde2/dev", "8:66\n");
+            write("devices/pci/block/sde/sde2/partition", "1\n");
+            write("devices/pci/usb2/2-1/block/sdf/dev", "8:80\n");
+            write("devices/pci/usb2/2-1/block/sdf/queue/rotational", "0\n");
+            write("devices/pci/block/sdg/dev", "8:96\n");
+            write("devices/pci/block/sdh/dev", "8:112\n");
+            write("devices/pci/block/sdi/dev", "8:128\n");
+            write("devices/pci/block/sdi/sdi1/dev", "8:129\n");
+            write("devices/pci/block/sdi/sdi1/partition", "1\n");
             fs::create_dir_all(root.join("dev/block")).unwrap();
             for (link, target) in [
                 ("8:0", "devices/pci/block/sda"),
@@ -700,86 +933,125 @@ mod linux {
                 ("8:32", "devices/pci/block/sdc"),
                 ("8:48", "devices/pci/block/sdd"),
                 ("253:1", "devices/virtual/block/dm-1"),
+                ("8:64", "devices/pci/block/sde"),
+                ("8:65", "devices/pci/block/sde/sde1"),
+                ("8:66", "devices/pci/block/sde/sde2"),
+                ("8:80", "devices/pci/usb2/2-1/block/sdf"),
+                ("8:96", "devices/pci/block/sdg"),
+                ("8:112", "devices/pci/block/sdh"),
+                ("8:128", "devices/pci/block/sdi"),
+                ("8:129", "devices/pci/block/sdi/sdi1"),
             ] {
                 std::os::unix::fs::symlink(root.join(target), root.join("dev/block").join(link)).unwrap();
             }
+            write("udev/b8:16", &format!("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID={USB_GUID}\n"));
+            write("udev/b8:32", &format!("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID={GPT_GUID}\n"));
+            write("udev/b8:48", "E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=2b5c3d1e\n");
+            write("udev/b8:64", "E:ID_FS_TYPE=ext4\n");
+            write("udev/b8:65", &format!("E:ID_PART_ENTRY_UUID={PART_1}\n"));
+            write("udev/b8:66", &format!("E:ID_PART_ENTRY_UUID={PART_2}\n"));
+            write("udev/b8:80", &format!("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID={USB_GUID}\n"));
+            write("udev/b8:112", "E:ID_FS_TYPE=vfat\n");
+            write("udev/b8:128", "E:ID_FS_TYPE=ext4\n");
+            write("udev/b8:129", "E:ID_FS_TYPE=ext4\n");
             root
+        }
+
+        /// The drive of device `dev` in the fake system.
+        fn of_dev(dev: u64) -> io::Result<Drive> {
+            let root = sysfs();
+            drive_of_dev(&root, &root.join("udev"), dev)
+        }
+
+        /// sda's identity: it has a wwid, so it is joined by that, not by its number.
+        fn sda() -> DriveKey {
+            let identity = super::super::types::disk_identity("ATA", "ST8000NM", "naa.5000c500a1b2c3d4");
+            DriveKey::Disks([DiskId::Identity(identity.unwrap())].into_iter().collect())
+        }
+
+        fn gpt(text: &str) -> DiskId {
+            DiskId::Disk(parse_guid(text).unwrap())
+        }
+
+        fn volume(text: &str) -> DiskId {
+            DiskId::Volume(parse_guid(text).unwrap())
         }
 
         #[test]
         fn a_whole_disk_is_its_own_drive_and_its_kind_is_read() {
-            let drive = drive_of_dev(&sysfs(), makedev(8, 0)).unwrap();
-            assert_eq!(drive.key, DriveKey::Disks([makedev(8, 0)].into_iter().collect()));
+            let drive = of_dev(makedev(8, 0)).unwrap();
+            assert_eq!(drive.key, sda());
             assert_eq!(drive.kind, Kind::Rotational);
             assert_eq!(drive.label, "sda");
         }
 
-        // A disk's identity is its vendor, model and serial (its wwid, with no serial), the same through a partition and
-        // a device-mapper device over it; a disk with neither (the USB disk here) has none.
+        // A disk's serial identity is its vendor, model and serial (its wwid, with no serial), the same through a partition
+        // and a device-mapper device over it. A disk with no serial has no serial identity; its key is its table's.
         #[test]
         fn a_disk_with_a_wwid_has_an_identity_and_one_without_has_none() {
-            let sysfs = sysfs();
             let expected = super::super::types::disk_identity("ATA", "ST8000NM", "naa.5000c500a1b2c3d4");
             assert!(expected.is_some());
-            assert_eq!(drive_of_dev(&sysfs, makedev(8, 0)).unwrap().identity, expected);
-            assert_eq!(drive_of_dev(&sysfs, makedev(8, 1)).unwrap().identity, expected, "through the partition");
-            assert_eq!(drive_of_dev(&sysfs, makedev(253, 0)).unwrap().identity, expected, "through device-mapper");
-            assert_eq!(drive_of_dev(&sysfs, makedev(8, 16)).unwrap().identity, None);
+            assert_eq!(of_dev(makedev(8, 0)).unwrap().identity, expected);
+            assert_eq!(of_dev(makedev(8, 1)).unwrap().identity, expected, "through the partition");
+            assert_eq!(of_dev(makedev(253, 0)).unwrap().identity, expected, "through device-mapper");
+            assert_eq!(of_dev(makedev(8, 16)).unwrap().identity, None);
         }
 
         #[test]
         fn a_partition_is_on_its_disk() {
-            let drive = drive_of_dev(&sysfs(), makedev(8, 1)).unwrap();
-            assert_eq!(drive.key, DriveKey::Disks([makedev(8, 0)].into_iter().collect()));
+            let drive = of_dev(makedev(8, 1)).unwrap();
+            assert_eq!(drive.key, sda());
             assert_eq!(drive.kind, Kind::Rotational);
             assert_eq!(drive.label, "sda1");
         }
 
         #[test]
         fn a_device_mapper_device_is_on_the_disks_under_it() {
-            let drive = drive_of_dev(&sysfs(), makedev(253, 0)).unwrap();
-            assert_eq!(drive.key, DriveKey::Disks([makedev(8, 0)].into_iter().collect()));
+            let drive = of_dev(makedev(253, 0)).unwrap();
+            assert_eq!(drive.key, sda());
             assert_eq!(drive.kind, Kind::Rotational);
             assert_eq!(drive.label, "dm-0");
         }
 
         #[test]
-        fn a_virtual_device_with_no_disk_is_opaque() {
-            let drive = drive_of_dev(&sysfs(), makedev(7, 0)).unwrap();
-            assert_eq!(drive.key, DriveKey::Opaque);
+        fn a_virtual_device_with_no_disk_is_unsupported() {
+            let drive = of_dev(makedev(7, 0)).unwrap();
+            assert!(matches!(drive.key, DriveKey::Unsupported(_)));
             assert_eq!(drive.kind, Kind::Unknown);
         }
 
         #[test]
-        fn a_usb_disk_does_not_make_its_no_rotation_a_flash_disk() {
-            let drive = drive_of_dev(&sysfs(), makedev(8, 16)).unwrap();
-            assert_eq!(drive.key, DriveKey::Disks([makedev(8, 16)].into_iter().collect()));
-            assert_eq!(drive.kind, Kind::Unknown);
+        fn a_usb_disk_with_a_gpt_table_is_keyed_by_its_disk_guid() {
+            let drive = of_dev(makedev(8, 16)).unwrap();
+            assert_eq!(drive.key, DriveKey::Disks([gpt(USB_GUID)].into_iter().collect()));
+            assert_eq!(drive.identity, None, "no serial: no profile");
+            assert_eq!(drive.kind, Kind::Unknown, "a bridge's no-rotation says nothing");
         }
 
         #[test]
         fn a_file_system_with_no_block_device_is_unsupported() {
-            let error = drive_of_dev(&sysfs(), makedev(0, 5)).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            let drive = of_dev(makedev(0, 5)).unwrap();
+            assert!(matches!(drive.key, DriveKey::Unsupported(_)));
         }
 
         #[test]
         fn a_device_missing_from_sysfs_is_an_error() {
-            assert!(drive_of_dev(&sysfs(), makedev(9, 9)).is_err());
+            assert!(of_dev(makedev(9, 9)).is_err());
         }
 
         #[test]
-        fn a_device_mapper_over_two_disks_is_on_both_in_one_key() {
-            let drive = drive_of_dev(&sysfs(), makedev(253, 1)).unwrap();
-            assert_eq!(drive.key, DriveKey::Disks([makedev(8, 32), makedev(8, 48)].into_iter().collect()));
+        fn a_device_mapper_over_two_disks_is_on_both_by_their_table_identities() {
+            let drive = of_dev(makedev(253, 1)).unwrap();
+            let expected = [gpt(GPT_GUID), DiskId::Signature(SIGNATURE)];
+            assert_eq!(drive.key, DriveKey::Disks(expected.into_iter().collect()));
             assert_eq!(drive.kind, Kind::Rotational, "the spinning disk makes the volume spinning");
             assert_eq!(drive.label, "dm-1");
         }
 
         #[test]
         fn a_disk_with_no_rotation_is_solid_and_one_with_rotation_is_rotational() {
-            assert_eq!(drive_of_dev(&sysfs(), makedev(8, 32)).unwrap().kind, Kind::Solid);
-            assert_eq!(drive_of_dev(&sysfs(), makedev(8, 48)).unwrap().kind, Kind::Rotational);
+            assert_eq!(of_dev(makedev(8, 32)).unwrap().kind, Kind::Solid);
+            assert_eq!(of_dev(makedev(8, 48)).unwrap().kind, Kind::Rotational);
         }
 
         #[test]
@@ -796,8 +1068,8 @@ mod linux {
         fn a_device_number_with_major_zero_has_no_block_device_whatever_its_minor() {
             // Btrfs, overlayfs and ZFS report major 0, and a minor that can be large (anonymous devices).
             for minor in [0, 5, 300] {
-                let error = drive_of_dev(&sysfs(), makedev(0, minor)).unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "minor {minor}");
+                let drive = of_dev(makedev(0, minor)).unwrap();
+                assert!(matches!(drive.key, DriveKey::Unsupported(_)), "minor {minor}");
             }
             assert_eq!(major(makedev(0, 300)), 0);
         }
@@ -808,6 +1080,58 @@ mod linux {
                 assert_eq!((major(makedev(maj, min)), minor(makedev(maj, min))), (maj, min));
             }
             assert_eq!(makedev(8, 1), 0x801);
+        }
+
+        #[test]
+        fn a_replugged_disk_with_a_new_number_and_the_same_table_has_the_same_key() {
+            // `sdb` and `sdf` are one disk: a new number at the replug, the same partition table (D-L29).
+            let before = of_dev(makedev(8, 16)).unwrap();
+            let after = of_dev(makedev(8, 80)).unwrap();
+            assert_eq!(before.key, after.key);
+            assert_eq!(super::super::same_drive(&[before.key, after.key]), vec![0, 0]);
+        }
+
+        #[test]
+        fn a_disk_with_no_table_is_keyed_by_the_uuids_of_its_partitions() {
+            let drive = of_dev(makedev(8, 64)).unwrap();
+            assert_eq!(drive.key, DriveKey::Disks([volume(PART_1), volume(PART_2)].into_iter().collect()));
+        }
+
+        #[test]
+        fn an_unreadable_udev_entry_is_an_error_and_not_unplugged() {
+            // `sdg` has no udev entry: the identity can't be told, so the answer is an error, and not `NotFound`, which
+            // would read as the disk being gone.
+            let error = of_dev(makedev(8, 96)).unwrap_err();
+            assert!(!super::super::unplugged(&error), "{error}");
+        }
+
+        #[test]
+        fn a_disk_with_no_table_and_no_partition_is_an_error() {
+            assert!(of_dev(makedev(8, 112)).is_err(), "a whole-disk file system has no identity here");
+        }
+
+        #[test]
+        fn a_partition_with_no_uuid_in_udev_is_an_error() {
+            assert!(of_dev(makedev(8, 128)).is_err());
+        }
+
+        #[test]
+        fn a_udev_value_is_read_by_its_whole_key() {
+            let entry = "E:ID_PART_TABLE_UUID_X=1\nE:ID_PART_TABLE_UUID=abc\n";
+            assert_eq!(value(entry, "ID_PART_TABLE_UUID"), Some("abc"));
+            assert_eq!(value(entry, "ID_PART_TABLE"), None, "a prefix of a key is not the key");
+            assert_eq!(value(entry, "ID_FS_TYPE"), None);
+        }
+
+        #[test]
+        fn a_partition_table_identity_is_read_for_gpt_and_dos_and_a_broken_one_is_an_error() {
+            let gpt_entry = format!("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID={GPT_GUID}\n");
+            assert_eq!(table_of(&gpt_entry).unwrap(), Some(gpt(GPT_GUID)));
+            assert_eq!(table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=2B5C3D1E\n").unwrap(), Some(DiskId::Signature(SIGNATURE)));
+            assert_eq!(table_of("E:ID_FS_TYPE=vfat\n").unwrap(), None, "no table");
+            assert_eq!(table_of("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=zz\n").is_err(), true, "a GPT with no GUID");
+            assert_eq!(table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=12\n").is_err(), true, "a DOS with no signature");
+            assert_eq!(table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=00000000\n").unwrap(), None, "a zero signature names no disk");
         }
 
         #[test]
@@ -824,12 +1148,39 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::facts::{DiskFact, drive_of_disks, partition_parent};
+    use super::types::{DiskId, guid_text, parse_guid};
     use super::windows_facts as wf;
     use super::*;
+    use std::collections::BTreeSet;
 
     /// A disk of identity `disk + 1000`.
     fn disk(disk: u64, kind: Kind) -> DiskFact {
-        DiskFact { disk, opaque: false, kind, identity: Some(disk + 1000) }
+        DiskFact { disk, opaque: false, kind, identity: Some(disk + 1000), table: None, volumes: BTreeSet::new() }
+    }
+
+    /// A disk with no serial number, named by its GPT disk GUID `guid` (D-L29).
+    fn gpt_disk(number: u64, guid: u128) -> DiskFact {
+        DiskFact { identity: None, table: Some(DiskId::Disk(guid)), ..disk(number, Kind::Solid) }
+    }
+
+    /// A disk with no serial number and no partition table identity, whose volumes are `volumes` (the D-L29 fallback).
+    fn volumes_disk(number: u64, volumes: &[u128]) -> DiskFact {
+        DiskFact { identity: None, volumes: volumes.iter().copied().collect(), ..disk(number, Kind::Solid) }
+    }
+
+    /// The disk `fact` with the serial identity its number gives it (`disk`'s convention).
+    fn with_serial(fact: DiskFact) -> DiskFact {
+        DiskFact { identity: Some(fact.disk + 1000), ..fact }
+    }
+
+    /// A key of disks that have a serial number: each joined by its identity, `disk + 1000`.
+    fn serial_key(disks: &[u64]) -> DriveKey {
+        DriveKey::Disks(disks.iter().map(|&number| DiskId::Identity(number + 1000)).collect())
+    }
+
+    /// A GUID value from a small number, for the tests that need several distinct GUIDs.
+    fn guid(n: u128) -> u128 {
+        n << 64 | 0xabcd
     }
 
     #[test]
@@ -854,7 +1205,7 @@ mod tests {
         let ba = drive_of_dev_facts(&[disk(2, Kind::Solid), disk(1, Kind::Solid)]).unwrap();
         assert_eq!(ab.identity, ba.identity, "the order of the disks does not matter");
         assert!(ab.identity.is_some() && ab.identity != one.identity);
-        let unknown = DiskFact { identity: None, ..disk(3, Kind::Solid) };
+        let unknown = DiskFact { identity: None, ..gpt_disk(3, guid(3)) };
         assert_eq!(drive_of_dev_facts(&[disk(1, Kind::Solid), unknown]).unwrap().identity, None);
     }
 
@@ -873,20 +1224,95 @@ mod tests {
         assert_eq!(wf::parse_identity(&descriptor[..8]), None, "cut short");
     }
 
-    fn key(disks: &[u64]) -> DriveKey {
-        DriveKey::Disks(disks.iter().copied().collect())
+    #[test]
+    fn keys_share_a_disk_when_one_disk_is_in_both_and_a_union_has_the_disks_of_both() {
+        let spanned = serial_key(&[1, 2]);
+        assert!(spanned.shares_disk(&serial_key(&[2])));
+        assert!(!spanned.shares_disk(&serial_key(&[3])));
+        assert!(!DriveKey::Unsupported("test").shares_disk(&spanned), "an unsupported key has no disk to share");
+        assert_eq!(spanned.union(&serial_key(&[3])), serial_key(&[1, 2, 3]));
+        assert_eq!(DriveKey::Unsupported("test").union(&serial_key(&[3])), serial_key(&[3]), "an unsupported key adds nothing");
     }
 
     #[test]
-    fn volumes_that_share_a_disk_are_one_drive_and_an_opaque_one_is_its_own() {
-        let keys = [key(&[1]), key(&[1, 2]), key(&[3]), DriveKey::Opaque, DriveKey::Opaque, key(&[2]), key(&[4])];
-        assert_eq!(same_drive(&keys), vec![0, 0, 2, 3, 3, 0, 6]);
+    fn volumes_that_share_a_disk_are_one_drive_and_an_unsupported_one_is_its_own() {
+        let unsupported = || DriveKey::Unsupported("test");
+        let keys = [serial_key(&[1]), serial_key(&[1, 2]), serial_key(&[3]), unsupported(), unsupported(), serial_key(&[2]), serial_key(&[4])];
+        assert_eq!(same_drive(&keys), vec![0, 0, 2, 3, 4, 0, 6]);
+    }
+
+    #[test]
+    fn a_disk_with_an_identity_is_joined_by_it_alone() {
+        let seven = DriveKey::Disks([DiskId::Identity(7)].into_iter().collect());
+        let eight = DriveKey::Disks([DiskId::Identity(8)].into_iter().collect());
+        assert_eq!(same_drive(&[seven.clone(), eight, seven]), vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn a_disk_with_no_serial_is_keyed_by_its_gpt_disk_guid() {
+        let drive = drive_of_dev_facts(&[gpt_disk(1, guid(1))]).unwrap();
+        assert_eq!(drive.key, DriveKey::Disks([DiskId::Disk(guid(1))].into_iter().collect()));
+        assert_eq!(drive.identity, None, "no serial: no profile");
+    }
+
+    #[test]
+    fn a_disk_with_an_mbr_signature_is_keyed_by_it() {
+        let mbr = DiskFact { table: Some(DiskId::Signature(0x2b5c_3d1e)), ..volumes_disk(1, &[]) };
+        let drive = drive_of_dev_facts(&[mbr]).unwrap();
+        assert_eq!(drive.key, DriveKey::Disks([DiskId::Signature(0x2b5c_3d1e)].into_iter().collect()));
+    }
+
+    #[test]
+    fn a_replugged_disk_with_a_new_number_and_the_same_disk_identity_has_the_same_key() {
+        let before = drive_of_dev_facts(&[gpt_disk(2, guid(1))]).unwrap();
+        let after = drive_of_dev_facts(&[gpt_disk(5, guid(1))]).unwrap();
+        assert_eq!(before.key, after.key, "the number is not in the key");
+        assert_eq!(same_drive(&[before.key, after.key]), vec![0, 0]);
+        // A different disk takes the old number: its own key, so no lane is joined to it.
+        let other = drive_of_dev_facts(&[gpt_disk(2, guid(9))]).unwrap();
+        assert_eq!(same_drive(&[before.key, other.key]), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_disk_with_no_identity_and_no_table_is_keyed_by_all_its_volumes() {
+        let drive = drive_of_dev_facts(&[volumes_disk(1, &[guid(1), guid(2)])]).unwrap();
+        assert_eq!(drive.key, DriveKey::Disks([DiskId::Volume(guid(1)), DiskId::Volume(guid(2))].into_iter().collect()));
+    }
+
+    #[test]
+    fn a_disk_with_a_table_identity_is_keyed_by_it_and_its_volumes_are_not_read() {
+        let fact = DiskFact { volumes: [guid(7)].into_iter().collect(), ..gpt_disk(1, guid(1)) };
+        let drive = drive_of_dev_facts(&[fact]).unwrap();
+        assert_eq!(drive.key, DriveKey::Disks([DiskId::Disk(guid(1))].into_iter().collect()));
+    }
+
+    #[test]
+    fn a_disk_with_no_identity_table_or_volume_is_an_error_and_not_unsupported() {
+        let nothing = volumes_disk(1, &[]);
+        assert!(drive_of_dev_facts(&[nothing]).is_err());
+    }
+
+    #[test]
+    fn a_volume_on_two_disks_is_one_drive_whatever_identity_each_has() {
+        let spanned = drive_of_dev_facts(&[gpt_disk(1, guid(1)), with_serial(disk(2, Kind::Solid))]).unwrap();
+        assert_eq!(spanned.key, DriveKey::Disks([DiskId::Disk(guid(1)), DiskId::Identity(1002)].into_iter().collect()));
+    }
+
+    #[test]
+    fn two_volume_keys_of_one_disk_join_through_a_shared_volume_only() {
+        // A disk's key is all its volumes, so a snapshot that lists them all matches itself. A snapshot with a
+        // different volume set joins only where a volume is in both.
+        let all = DriveKey::Disks([DiskId::Volume(guid(1)), DiskId::Volume(guid(2))].into_iter().collect());
+        let one = DriveKey::Disks([DiskId::Volume(guid(1))].into_iter().collect());
+        let other = DriveKey::Disks([DiskId::Volume(guid(3))].into_iter().collect());
+        assert_eq!(same_drive(&[all.clone(), one, other, all]), vec![0, 0, 2, 0]);
     }
 
     #[test]
     fn a_spanned_volume_is_as_spinning_as_its_most_spinning_disk() {
         let drive = drive_of_dev_facts(&[disk(1, Kind::Rotational), disk(2, Kind::Solid)]).unwrap();
-        assert_eq!((drive.key, drive.kind), (key(&[1, 2]), Kind::Rotational));
+        let both = DriveKey::Disks([DiskId::Identity(1001), DiskId::Identity(1002)].into_iter().collect());
+        assert_eq!((drive.key, drive.kind), (both, Kind::Rotational));
     }
 
     #[test]
@@ -898,10 +1324,11 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_with_a_hidden_disk_is_opaque() {
-        let hidden = DiskFact { disk: 2, opaque: true, kind: Kind::Unknown, identity: None };
+    fn a_volume_with_a_hidden_disk_is_unsupported() {
+        let hidden = DiskFact { disk: 2, opaque: true, kind: Kind::Unknown, identity: None, table: None, volumes: BTreeSet::new() };
         let drive = drive_of_dev_facts(&[disk(1, Kind::Solid), hidden]).unwrap();
-        assert_eq!((drive.key, drive.kind), (DriveKey::Opaque, Kind::Unknown));
+        assert!(matches!(drive.key, DriveKey::Unsupported(_)));
+        assert_eq!(drive.kind, Kind::Unknown);
     }
 
     #[test]
@@ -948,13 +1375,14 @@ mod tests {
         let physical = [BUS_USB, BUS_SATA, BUS_NVME, SCSI, SAS];
         for bus in opaque {
             let drive = drive_of_dev_facts(&[wf::disk_fact(1, Some(bus), Some(true))]).unwrap();
-            assert_eq!(drive.key, DriveKey::Opaque, "bus {bus}");
+            assert!(matches!(drive.key, DriveKey::Unsupported(_)), "bus {bus}");
         }
         for bus in physical {
-            let drive = drive_of_dev_facts(&[wf::disk_fact(1, Some(bus), Some(true))]).unwrap();
-            assert_eq!(drive.key, key(&[1]), "bus {bus}");
+            let drive = drive_of_dev_facts(&[with_serial(wf::disk_fact(1, Some(bus), Some(true)))]).unwrap();
+            assert_eq!(drive.key, serial_key(&[1]), "bus {bus}");
         }
-        assert_eq!(drive_of_dev_facts(&[wf::disk_fact(1, None, None)]).unwrap().key, DriveKey::Opaque, "no bus answer");
+        let no_answer = drive_of_dev_facts(&[wf::disk_fact(1, None, None)]).unwrap();
+        assert!(matches!(no_answer.key, DriveKey::Unsupported(_)), "no bus answer");
     }
 
     #[test]
@@ -1006,6 +1434,81 @@ mod tests {
         assert_eq!(wf::parse_seek_penalty(&penalty[..4]), None);
     }
 
+    /// A layout buffer: the style, then the union at offset 8.
+    fn layout_bytes(style: u32, union: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 8];
+        put(&mut buf, 0, style);
+        buf.extend_from_slice(union);
+        buf
+    }
+
+    /// The bytes of a GUID structure for `text`: `Data1`, `Data2` and `Data3` little-endian, then `Data4` in order.
+    fn guid_structure(text: &str) -> Vec<u8> {
+        let hex: String = text.chars().filter(|&c| c != '-').collect();
+        let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+        let mut out = Vec::new();
+        out.extend([byte(6), byte(4), byte(2), byte(0)]);
+        out.extend([byte(10), byte(8)]);
+        out.extend([byte(14), byte(12)]);
+        out.extend((16..32).step_by(2).map(byte));
+        out
+    }
+
+    #[test]
+    fn a_gpt_layout_gives_its_disk_guid_as_the_guid_text_reads_it() {
+        let text = "12345678-9abc-def0-1122-334455667788";
+        let buf = layout_bytes(1, &guid_structure(text));
+        let layout = wf::parse_layout(&buf).unwrap();
+        assert_eq!(layout, wf::Layout::Gpt(parse_guid(text).unwrap()));
+        assert_eq!(guid_text(parse_guid(text).unwrap()), text);
+        assert_eq!(wf::table_of(layout), Some(DiskId::Disk(parse_guid(text).unwrap())));
+    }
+
+    #[test]
+    fn an_mbr_layout_gives_its_signature_and_a_raw_one_no_table() {
+        let mut union = vec![0u8; 8];
+        put(&mut union, 0, 0x2b5c_3d1e);
+        let mbr = wf::parse_layout(&layout_bytes(0, &union)).unwrap();
+        assert_eq!(mbr, wf::Layout::Mbr(0x2b5c_3d1e));
+        assert_eq!(wf::table_of(mbr), Some(DiskId::Signature(0x2b5c_3d1e)));
+        let raw = wf::parse_layout(&layout_bytes(2, &[0u8; 40])).unwrap();
+        assert_eq!(raw, wf::Layout::Raw);
+        assert_eq!(wf::table_of(raw), None, "no table: the volumes name the disk instead (D-L29)");
+    }
+
+    #[test]
+    fn a_zero_guid_or_signature_names_no_disk_and_a_bad_or_short_layout_is_an_error() {
+        assert_eq!(wf::table_of(wf::Layout::Gpt(0)), None);
+        assert_eq!(wf::table_of(wf::Layout::Mbr(0)), None);
+        assert!(wf::parse_layout(&layout_bytes(7, &[0u8; 40])).is_err(), "a style not known");
+        assert!(wf::parse_layout(&[1, 0, 0]).is_err(), "cut short");
+        assert!(wf::parse_layout(&layout_bytes(1, &[0u8; 8])).is_err(), "a GPT union cut short");
+    }
+
+    #[test]
+    fn a_volume_guid_path_gives_its_guid_and_any_other_text_none() {
+        let text = "12345678-9abc-def0-1122-334455667788";
+        assert_eq!(wf::volume_of_path(&format!(r"\\?\Volume{{{text}}}\")), parse_guid(text));
+        assert_eq!(wf::volume_of_path(&format!(r"\\?\Volume{{{text}}}")), None, "no trailing backslash");
+        assert_eq!(wf::volume_of_path(&format!(r"C:\Volume{{{text}}}\")), None, "not a volume path");
+    }
+
+    #[test]
+    fn a_partition_table_udev_entry_gives_its_identity_and_a_broken_one_is_an_error() {
+        let gpt = "E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=12345678-9abc-def0-1122-334455667788\n";
+        assert_eq!(facts::udev::table_of(gpt).unwrap(), parse_guid("12345678-9abc-def0-1122-334455667788").map(DiskId::Disk));
+        assert_eq!(facts::udev::table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=0003E1E5\n").unwrap(), Some(DiskId::Signature(0x0003_e1e5)));
+        assert_eq!(facts::udev::table_of("E:ID_FS_TYPE=ext4\n").unwrap(), None);
+        assert!(facts::udev::table_of("E:ID_PART_TABLE_TYPE=gpt\n").is_err(), "a GPT with no GUID");
+    }
+
+    #[test]
+    fn the_layout_query_control_code_has_no_access_bits() {
+        // `FILE_ANY_ACCESS` is access bits 0 in the control code (`CTL_CODE`), so a handle with no access rights may send it.
+        #[cfg(windows)]
+        assert_eq!(windows_sys::Win32::System::Ioctl::IOCTL_DISK_GET_DRIVE_LAYOUT_EX, 0x0007_0050);
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_bus_constants_are_windows_own() {
@@ -1036,7 +1539,7 @@ mod tests {
 /// The elevated tests: a test VHD made with `diskpart`, which needs an elevated shell.
 #[cfg(all(windows, test))]
 mod elevated {
-    use super::{Drives, SystemDrives};
+    use super::{DriveKey, Drives, SystemDrives};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -1068,11 +1571,11 @@ mod elevated {
         }
     }
 
-    /// A virtual disk made on C: and mounted in a folder of C: is on its host's drive: the drive of a path on the VHD is the
-    /// drive of a path on the host, with the host's identity and not the opaque virtual disk's (step 1, the VHD placement).
+    /// A virtual disk made on C: and mounted in a folder of C: is no lane's drive: its root is unsupported, whatever its host
+    /// is (D-L10). The host-following of earlier builds is gone.
     #[test]
     #[ignore = "elevated shell and a test VHD"]
-    fn elevated_vhd_root_is_its_hosts_drive() {
+    fn elevated_vhd_root_is_unsupported() {
         let dir = crate::testing::run_folder("scratch_platform", "vhd-placement").unwrap();
         let mount = dir.join("mnt");
         std::fs::create_dir_all(&mount).unwrap();
@@ -1085,19 +1588,16 @@ mod elevated {
         );
         diskpart(&dir, "create", &commands).unwrap();
         let attached = Attached { dir: dir.clone(), vhd };
-        let host = SystemDrives.of(&dir).unwrap();
         let placed = SystemDrives.of(&mount).unwrap();
-        assert_eq!(placed.key, host.key, "the virtual disk's root is on its host's drive");
-        assert_eq!(placed.identity, host.identity, "the host's identity, not an opaque virtual disk's");
+        assert!(matches!(placed.key, DriveKey::Unsupported(_)), "a virtual disk's root is unsupported");
         drop(attached);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A virtual disk inside another virtual disk is on its host's drive, through the outer one: the inner disk's host is
-    /// the outer volume, whose disk is itself a file-backed virtual disk on C:, so the drive of the inner root is C:'s.
+    /// A virtual disk inside another virtual disk is unsupported too: its root's disk is file-backed.
     #[test]
     #[ignore = "elevated shell and a test VHD"]
-    fn elevated_nested_vhd_root_is_its_hosts_drive() {
+    fn elevated_nested_vhd_root_is_unsupported() {
         let dir = crate::testing::run_folder("scratch_platform", "vhd-nested").unwrap();
         let outer_mount = dir.join("outer");
         let inner_mount = dir.join("inner");
@@ -1130,10 +1630,8 @@ mod elevated {
         )
         .unwrap();
         let inner_guard = Attached { dir: dir.clone(), vhd: inner.clone() };
-        let host = SystemDrives.of(&dir).unwrap();
         let nested = SystemDrives.of(&inner_mount).unwrap();
-        assert_eq!(nested.key, host.key, "the inner disk's root is on C:, through the outer disk");
-        assert_eq!(nested.identity, host.identity, "the host's identity, not a virtual disk's");
+        assert!(matches!(nested.key, DriveKey::Unsupported(_)), "a nested virtual disk's root is unsupported");
         drop(inner_guard);
         drop(outer_guard);
         let _ = std::fs::remove_dir_all(&dir);

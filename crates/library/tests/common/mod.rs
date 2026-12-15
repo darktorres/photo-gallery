@@ -6,6 +6,7 @@ use std::sync::Arc;
 use pg_catalog::Catalog;
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::Options;
+use pg_model::ids::RootId;
 use pg_model::location::Location;
 use pg_platform::mounts::MountTable;
 use pg_platform::priority::Priority;
@@ -21,6 +22,11 @@ pub(crate) fn opts() -> Options {
 /// The system's mount table, by which the tests' passes reach their run folders.
 pub(crate) fn mounts() -> Arc<MountTable> {
     pg_platform::testing::system_mounts().0.table()
+}
+
+/// Every root of `c`: the roots a test's passes are given (the library folders the test added, all on the test's volumes).
+pub(crate) fn roots(c: &Catalog) -> Vec<RootId> {
+    c.roots().unwrap().iter().map(|root| root.id).collect()
 }
 
 /// The folder at `path` (in a run folder) as the catalog holds it: its location on its volume.

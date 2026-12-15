@@ -30,9 +30,10 @@ fn imported(prefix: &str) -> Result<(Catalog, Control, PathBuf)> {
         std::fs::write(images.join("b.png"), &same)?;
         Ok(std::fs::write(images.join("c.png"), &other)?)
     })?;
-    pg_import::import(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &ctl)?;
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
     // The Hashes pass makes the hashes the import leaves owed: the pairs are made from them.
-    pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl)?;
+    pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
     Ok((c, ctl, dir))
 }
 
@@ -61,8 +62,9 @@ fn analysed_again(c: &mut Catalog, ctl: &Control) -> Result<()> {
 fn analysed_file_again(c: &mut Catalog, name: &str, ctl: &Control) -> Result<()> {
     let id = state::file_id(c, name)?;
     assert_eq!(c.mark_pending(&[id])?, 1);
-    pg_import::import(c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, ctl)?;
-    pg_import::hashes::hash(c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, ctl)?;
+    let roots = common::roots(c);
+    pg_import::import(c, &common::mounts(), &opts(), &roots, ctl)?;
+    pg_import::hashes::hash(c, &common::mounts(), &opts(), &roots, &|| true, ctl)?;
     Ok(())
 }
 
@@ -74,7 +76,8 @@ fn due(c: &Catalog, name: &str) -> Result<bool> {
 
 /// The files the import lists now, read a page at a time through the import cursor (the list the pass reads).
 fn import_now(c: &Catalog) -> Result<Vec<pg_catalog::WorkItem>> {
-    let mut cursor = c.import_cursor(&pg_catalog::VolumeSet::All)?;
+    let roots = common::roots(c);
+    let mut cursor = c.import_cursor(&roots)?;
     let mut items = Vec::new();
     while let Some(page) = cursor.take(pg_catalog::PAGE_ROWS)? {
         items.extend(page.items);

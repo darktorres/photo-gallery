@@ -30,7 +30,8 @@
 //! not per page, so the cost is a run's, not the page count's.
 //!
 //! **Snapshots (D6, D31).** Each cursor reads its own connection (read-only, on the catalog's file), so it can move into
-//! a pass's feed. S0 and the known total (the counts) are read in the cursor's first transaction. Each page is one short
+//! a pass's feed. S0, the run number (`meta.run`) and the known total (the root sets, `root_sets`) are read in the cursor's
+//! first transaction, with the volumes its roots are on. Each page is one short
 //! transaction. The walk reads the index as it stands at each page, so a row that became due after S0 is listed when the
 //! walk reaches it, and a row changed after S0 that still qualifies is listed too. Both carry a change number past S0,
 //! and the walk does not yield them: the list is the subset of the start snapshot whose change numbers are at or before S0.
@@ -53,7 +54,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use pg_model::ids::{FileId, FolderId};
+use pg_model::ids::{FileId, FolderId, RootId};
 use pg_model::notice::FilePass;
 use pg_model::path::FolderCache;
 use pg_model::turns::Turns;
@@ -65,28 +66,34 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::core::{Catalog, read_only};
-use crate::counts;
 use crate::error::{Error, Result};
 use crate::keyset::{Dir, Key, KeySeek};
-use crate::types::{FOLDER_PATH, PlaceholderWork, VolumeSet, WorkItem, kind_at};
+use crate::types::{FOLDER_PATH, PlaceholderWork, RootSet, WorkItem, kind_at};
 
-/// The placeholder work (`Catalog::pending_placeholders`, `Catalog::owed_placeholders`): the present, non-pending files
-/// whose analysis is good and whose placeholder is not at their identity and the current version (`?1`). A file the app
-/// is writing is left out until the write is done, and a file the Thumbs pass failed at its identity is left out until
-/// it changes or Retry clears its row. The placeholder cursor reads it, and so do the work lists' queries (`work`).
-pub(crate) const OWED_PLACEHOLDERS: &str = concat!(
-    "FROM files f",
-    work_link!(),
-    "JOIN analysis a ON a.file_id = f.id AND a.error IS NULL
-     LEFT JOIN placeholders p ON p.file_id = f.id AND p.size = f.size AND p.mtime = f.mtime
-         AND p.rotation = f.turns AND p.version = ?1
-     WHERE ",
-    present_ready!(f),
-    " AND p.file_id IS NULL
-       AND NOT EXISTS (SELECT 1 FROM file_writes w WHERE w.file_id = f.id AND w.temp IS NOT NULL)
-       AND ",
-    thumbs_not_failed!("f")
-);
+/// The placeholder work's condition, over the file's link `link` (a `JOIN links` clause: `work_link!()` for the whole
+/// catalog, a lane's link for a root set, `RootSet::lane_link`): the present, non-pending files whose analysis is good and
+/// whose placeholder is not at their identity and the current version (`?1`). A file the app is writing is left out until
+/// the write is done, and a file the Thumbs pass failed at its identity is left out until it changes or Retry clears its
+/// row. The placeholder cursor reads it, and so do the work lists' queries (`work`).
+pub(crate) fn owed_placeholders_over(link: &str) -> String {
+    format!(
+        concat!(
+            "FROM files f{link}JOIN analysis a ON a.file_id = f.id AND a.error IS NULL
+             LEFT JOIN placeholders p ON p.file_id = f.id AND p.size = f.size AND p.mtime = f.mtime
+                 AND p.rotation = f.turns AND p.version = ?1
+             WHERE ",
+            present_ready!(f),
+            " AND p.file_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM file_writes w WHERE w.file_id = f.id AND w.temp IS NOT NULL)
+               AND ",
+            thumbs_not_failed!("f")
+        ),
+        link = link,
+    )
+}
+
+/// The whole catalog's link for the placeholder work's count (`Catalog::owed_placeholders`): the work link of every file.
+pub(crate) const WHOLE_LINK: &str = work_link!();
 
 /// The most rows a page examines: the bound of a fetch, whatever the list. A feed asks for at most this many.
 pub const PAGE_ROWS: usize = 4096;
@@ -146,6 +153,9 @@ struct Reads<T> {
     key_probe: String,
     /// S0: the change number at the start. A row past it is skipped.
     s0: i64,
+    /// The run the cursor starts in (`meta.run`): a file marked unreadable in this run is skipped, and a mark of an earlier
+    /// run is not (D11). Bound as `?2` in the probes that test a mark.
+    run: i64,
     /// Whether the total was known at the start.
     known: bool,
     /// The total at the start, when known (else 0).
@@ -197,6 +207,9 @@ struct IndexWalk {
     /// pass checked the volume through ([`Catalog::placeholders_checked`]). A volume with a mark is read by its changes
     /// since the mark ([`changes_page`]), not by its whole index: D-6.
     marks: Vec<Option<i64>>,
+    /// Per volume of `volumes` (empty for the other shapes): whether the set's roots cover every root on the volume. Only
+    /// a covered volume's mark may be stored: a set that lists part of a volume checks only that part (D-6, D18).
+    covered: Vec<bool>,
 }
 
 /// A hashes row's sort key: the volume, the record and the file id.
@@ -406,7 +419,7 @@ fn index_page<T>(walk: &mut IndexWalk, reads: &mut Reads<T>) -> Result<Option<Pa
                 continue;
             };
             if let Some(found) =
-                probe_row(&tx, &reads.probe, &mut reads.folders, &mut reads.last_volume, reads.shape, id)?
+                probe_row(&tx, &reads.probe, &mut reads.folders, &mut reads.last_volume, reads.shape, reads.run, id)?
                     .filter(|found| found.seq <= reads.s0)
             {
                 items.push((reads.make)(found.item, found.poster));
@@ -440,7 +453,8 @@ fn owed_page<T>(walk: &mut OwedWalk, reads: &mut Reads<T>) -> Result<Option<Page
     let tx = reads.conn.unchecked_transaction()?;
     let mut items = Vec::with_capacity(keys.len());
     for (_, _, id) in keys {
-        if let Some(found) = probe_row(&tx, &reads.probe, &mut reads.folders, &mut reads.last_volume, reads.shape, id)?
+        if let Some(found) =
+            probe_row(&tx, &reads.probe, &mut reads.folders, &mut reads.last_volume, reads.shape, reads.run, id)?
             .filter(|found| found.seq <= reads.s0)
         {
             items.push((reads.make)(found.item, found.poster));
@@ -470,7 +484,7 @@ fn build_page<T>(walk: &mut OwedWalk, reads: &mut Reads<T>, class: pg_span::Clas
     reads.examined += examined;
     step.items(examined);
     for id in ids {
-        if let Some(key) = owed_key(&tx, &reads.key_probe, id)? {
+        if let Some(key) = owed_key(&tx, &reads.key_probe, id, reads.run)? {
             walk.push(key, reads.page, &reads.scratch)?;
         }
     }
@@ -556,10 +570,10 @@ fn owed_ids(conn: &Connection, after: Option<i64>, limit: usize) -> Result<Vec<i
     Ok(rows.into_iter().map(|(_, id)| id).collect())
 }
 
-/// The sort key of an owed file, when it is owed now (present, not pending, in the set).
-fn owed_key(conn: &Connection, sql: &str, id: i64) -> Result<Option<OwedKey>> {
+/// The sort key of an owed file, when it is owed now (present, not pending, in the set, not marked in `run`).
+fn owed_key(conn: &Connection, sql: &str, id: i64, run: i64) -> Result<Option<OwedKey>> {
     let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = stmt.query([id])?;
+    let mut rows = stmt.query(rusqlite::params![id, run])?;
     let Some(r) = rows.next()? else {
         return Ok(None);
     };
@@ -567,19 +581,21 @@ fn owed_key(conn: &Connection, sql: &str, id: i64) -> Result<Option<OwedKey>> {
 }
 
 /// The row of file `id` as the shape's probe reads it, if it still qualifies. Its folder's volume is read once for a run
-/// of rows of one folder (`last_volume`, the last folder's).
+/// of rows of one folder (`last_volume`, the last folder's). The probe's parameters are the file id and the run (`?1`,
+/// `?2`), or for a placeholders probe the version and the id.
 fn probe_row(
     conn: &Connection,
     sql: &str,
     folders: &mut FolderCache,
     last_volume: &mut Option<(i64, u64)>,
     shape: Shape,
+    run: i64,
     id: i64,
 ) -> Result<Option<Found>> {
     let params: Vec<Value> = if shape == Shape::Placeholders {
         vec![Value::Integer(PLACEHOLDER_VERSION), Value::Integer(id)]
     } else {
-        vec![Value::Integer(id)]
+        vec![Value::Integer(id), Value::Integer(run)]
     };
     pg_span::tick();
     let mut stmt = conn.prepare_cached(sql)?;
@@ -705,16 +721,51 @@ fn changes_page(
 }
 
 /// The placeholders' marks of `volumes` (their ids, ascending), read in the cursor's first transaction: each volume's
-/// mark when one is stored at the current version and not past `s0`.
-fn placeholder_marks(conn: &Connection, volumes: &[i64], s0: i64) -> Result<Vec<Option<i64>>> {
+/// mark when one is stored at the current version and not past `s0`, and none for a volume the set does not cover
+/// (`covered`, parallel to `volumes`).
+fn placeholder_marks(conn: &Connection, volumes: &[i64], covered: &[bool], s0: i64) -> Result<Vec<Option<i64>>> {
     let _named = pg_span::in_statement("placeholders.marks");
     let mut mark_of = conn.prepare_cached("SELECT version, through FROM placeholder_marks WHERE volume = ?1")?;
     let mut marks = Vec::with_capacity(volumes.len());
-    for &volume in volumes {
+    for (&volume, &covered) in volumes.iter().zip(covered) {
+        if !covered {
+            marks.push(None);
+            continue;
+        }
         let stored: Option<(i64, i64)> = mark_of.query_row([volume], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         marks.push(stored.and_then(|(version, through)| mark_through(version, through, s0)));
     }
     Ok(marks)
+}
+
+/// The known total of an import or borders list over `roots` at `run` (D12, D17): the root-set rows whose set meets the
+/// roots, summed (each file is in exactly one row, so it counts once), less the files the list skips in this run through
+/// their marks. A mark of an earlier run is not skipped, so it is not subtracted (D11). `None` for the shapes whose total
+/// is not kept (the hashes', built later, and the placeholders', unknown). Read in the cursor's first transaction.
+fn root_set_total(conn: &Connection, roots: &RootSet, shape: Shape, run: i64) -> Result<Option<u64>> {
+    let _named = pg_span::in_statement("cursor.root_set_total");
+    let Some(sql) = root_set_sql(roots, shape) else {
+        return Ok(None);
+    };
+    let total: i64 = conn.query_row(&sql, [run], |r| r.get(0))?;
+    Ok(Some(u64::try_from(total).unwrap_or(0)))
+}
+
+/// The statement of [`root_set_total`] (`?1` the run), for the shapes whose total the root sets keep.
+fn root_set_sql(roots: &RootSet, shape: Shape) -> Option<String> {
+    match shape {
+        Shape::Import => Some(format!(
+            "SELECT coalesce(sum(pending - CASE WHEN marks_run = ?1 THEN marks ELSE 0 END), 0)
+             FROM root_sets WHERE {}",
+            roots.meets("roots")
+        )),
+        Shape::Borders => Some(format!(
+            "SELECT coalesce(sum(borders_due - CASE WHEN borders_marks_run = ?1 THEN borders_marks ELSE 0 END), 0)
+             FROM root_sets WHERE {}",
+            roots.meets("roots")
+        )),
+        Shape::Placeholders | Shape::Hashes => None,
+    }
 }
 
 /// What a placeholders pass checked, when it ran its list to the end: the cursor's start (S0) and the volumes it read.
@@ -740,63 +791,70 @@ impl PlaceholderMark {
 impl Cursor<PlaceholderWork> {
     /// What this cursor would mark as checked once its pass has run the list to its end ([`PlaceholderMark`]).
     pub fn placeholder_mark(&self) -> PlaceholderMark {
+        // Only the volumes the set covers fully are checked by the list (a volume it lists in part is not): their marks.
         let (volumes, changes_only) = match &self.walk {
-            Walk::Index(walk) if !walk.marks.is_empty() => {
-                (walk.volumes.clone(), walk.marks.iter().all(Option::is_some))
+            Walk::Index(walk) => {
+                let covered: Vec<usize> = (0..walk.volumes.len()).filter(|&i| walk.covered[i]).collect();
+                let volumes: Vec<i64> = covered.iter().map(|&i| walk.volumes[i]).collect();
+                let changes_only = !covered.is_empty() && covered.iter().all(|&i| walk.marks[i].is_some());
+                (volumes, changes_only)
             }
-            Walk::Index(_) | Walk::Owed(_) => (Vec::new(), false),
+            Walk::Owed(_) => (Vec::new(), false),
         };
         PlaceholderMark { through: self.reads.s0, volumes, changes_only }
     }
 }
 
-/// The probe of a file's row (`?1` the id): the shape's predicate, and the row's columns (the work columns, the change
-/// number, and a placeholder's poster time, else NULL).
-fn probe_text(shape: Shape, volumes: &VolumeSet) -> String {
+/// The probe of a file's row (`?1` the id, `?2` the run): the shape's predicate over the set's lane link (which is also the
+/// membership test, `RootSet::lane_link`), and the row's columns (the work columns, the change number, and a placeholder's
+/// poster time, else NULL). A file marked unreadable in the run (its own mark: import, borders, hashes) is not listed.
+fn probe_text(shape: Shape, roots: &RootSet) -> String {
     let columns = work_columns!();
+    let lane = roots.lane_link("f");
     match shape {
         Shape::Import => format!(
             concat!(
-                "SELECT {columns}, f.seq, NULL FROM files f",
-                work_link!(),
-                "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 1"
+                "SELECT {columns}, f.seq, NULL FROM files f{lane}",
+                "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 1 AND f.unreadable_run IS NOT ?2"
             ),
-            columns = columns
+            columns = columns,
+            lane = lane,
         ),
         Shape::Borders => format!(
             concat!(
-                "SELECT {columns}, f.seq, NULL FROM files f",
-                work_link!(),
-                "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 1 AND {}"
+                "SELECT {columns}, f.seq, NULL FROM files f{lane}",
+                "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 1
+                   AND f.borders_unreadable_run IS NOT ?2 AND {thumbs}"
             ),
-            thumbs_not_failed!("f"),
-            columns = columns
+            columns = columns,
+            lane = lane,
+            thumbs = thumbs_not_failed!("f"),
         ),
         Shape::Placeholders => format!(
-            "SELECT {columns}, f.seq, CASE WHEN f.kind = {} THEN coalesce(a.poster_ms, 0) END {OWED} AND f.id = ?2",
+            "SELECT {columns}, f.seq, CASE WHEN f.kind = {} THEN coalesce(a.poster_ms, 0) END {} AND f.id = ?2",
             pg_model::kind_video!(),
-            OWED = OWED_PLACEHOLDERS,
+            owed_placeholders_over(&lane),
         ),
         Shape::Hashes => format!(
             concat!(
-                "SELECT {columns}, f.seq, NULL FROM hashes_owed h JOIN files f ON f.id = h.file_id",
-                work_link!(),
+                "SELECT {columns}, f.seq, NULL FROM hashes_owed h JOIN files f ON f.id = h.file_id{lane}",
                 "JOIN analysis a ON a.file_id = f.id
-               WHERE h.file_id = ?1 AND f.missing = 0 AND f.pending = 0{}"
+               WHERE h.file_id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.hashes_unreadable_run IS NOT ?2"
             ),
-            volumes.and_in("f.volume"),
-            columns = columns
+            columns = columns,
+            lane = lane,
         ),
     }
 }
 
-/// The hashes build's probe (`?1` the file id): the sort key of an owed row, the volume and the record.
-fn key_probe_text(volumes: &VolumeSet) -> String {
+/// The hashes build's probe (`?1` the file id, `?2` the run): the sort key of an owed row, the volume and the record, over
+/// the set's lane link and not marked in the run (as `probe_text`'s hashes probe).
+fn key_probe_text(roots: &RootSet) -> String {
     format!(
-        "SELECT coalesce(f.volume, 0), (f.file_ref & 0xFFFFFFFFFFFF) FROM hashes_owed h JOIN files f ON f.id = h.file_id
+        "SELECT coalesce(f.volume, 0), (f.file_ref & 0xFFFFFFFFFFFF) FROM hashes_owed h JOIN files f ON f.id = h.file_id{}
            JOIN analysis a ON a.file_id = f.id
-           WHERE h.file_id = ?1 AND f.missing = 0 AND f.pending = 0{}",
-        volumes.and_in("f.volume")
+           WHERE h.file_id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.hashes_unreadable_run IS NOT ?2",
+        roots.lane_link("f")
     )
 }
 
@@ -847,33 +905,34 @@ fn sort_folder_name() -> String {
 }
 
 impl Catalog {
-    /// The import's list, in the order the import reads it: the files pending in `volumes` (`files_to_import`). When every
-    /// volume is listed, the total is `counts.pending` at the start, read with S0 in one transaction (a file that changed
-    /// after S0 is skipped and does not lower it: D6); a set of some volumes has no count of its own, so its total is unknown.
+    /// The import's list, in the order the import reads it: the files pending in the lanes' `roots` (`files_to_import`, the
+    /// file's present link in a root or below it: D17). The total is the root sets' pending count of the roots, less the
+    /// files marked unreadable in this run, read with S0 in one transaction (a file that changed after S0 is skipped and
+    /// does not lower it: D6). It is known for any set of roots, an empty set's being 0.
     ///
     /// Gated (D32): `Error::UpgradePending` while the import's Upgrade step has not landed (`upgrade`), and
     /// `Error::IndexesSetAside` while a first import's walk has its index set aside (`deferred`).
-    pub fn import_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<WorkItem>> {
+    pub fn import_cursor(&self, roots: &[RootId]) -> Result<Cursor<WorkItem>> {
         self.gate(crate::upgrade::Need::Import)?;
         crate::deferred_ddl::gate(&self.conn, crate::deferred_ddl::IMPORT_NEEDS)?;
-        self.open_cursor(Shape::Import, volumes, PathBuf::new(), |item, _| item)
+        self.open_cursor(Shape::Import, &RootSet::new(roots), PathBuf::new(), |item, _| item)
     }
 
-    /// The borders' list: the borders due in `volumes` (`files_borders_due`), not failed by the thumbnails. The total is
-    /// `counts.borders_due` when every volume is listed; otherwise unknown. Gated (D32) on the import's and the borders' steps.
-    pub fn borders_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<WorkItem>> {
+    /// The borders' list: the borders due in the roots (`files_borders_due`), not failed by the thumbnails, not marked
+    /// unreadable by the borders pass in this run. The total is the root sets' borders count less the borders marks of
+    /// this run, known for any set of roots (as the import's). Gated (D32) on the import's and the borders' steps.
+    pub fn borders_cursor(&self, roots: &[RootId]) -> Result<Cursor<WorkItem>> {
         self.gate(crate::upgrade::Need::Borders)?;
-        self.open_cursor(Shape::Borders, volumes, PathBuf::new(), |item, _| item)
+        self.open_cursor(Shape::Borders, &RootSet::new(roots), PathBuf::new(), |item, _| item)
     }
 
-    /// The placeholders' list: the present files in `volumes` that owe a placeholder (the anti-join on `placeholders`,
-    /// `OWED_PLACEHOLDERS`), in (volume, place) order. The total is unknown: the items found raise it. Gated:
+    /// The placeholders' list: the present files in the roots that owe a placeholder (the anti-join on `placeholders`,
+    /// `owed_placeholders_over`), in (volume, place) order. The total is unknown: the items found raise it. Gated:
     /// `Error::IndexesSetAside` while a first import's walk has the indexes it reads set aside (`deferred`).
-    pub fn placeholders_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<PlaceholderWork>> {
+    pub fn placeholders_cursor(&self, roots: &[RootId]) -> Result<Cursor<PlaceholderWork>> {
         crate::deferred_ddl::gate(&self.conn, crate::deferred_ddl::WALKS_NEED)?;
-        self.open_cursor(Shape::Placeholders, volumes, PathBuf::new(), |item, poster_ms| PlaceholderWork {
-            item,
-            poster_ms,
+        self.open_cursor(Shape::Placeholders, &RootSet::new(roots), PathBuf::new(), |item, poster_ms| {
+            PlaceholderWork { item, poster_ms }
         })
     }
 
@@ -912,22 +971,36 @@ impl Catalog {
         Ok(true)
     }
 
-    /// The hashes' list: the owed hashes of present, not pending files in `volumes`, in (volume, place) order. The owed
+    /// The volumes `roots` are on, by serial, ascending: the volumes a pass's progress is carried on (D13). A root the
+    /// catalog does not hold names no volume. The roots are read with their locations (`roots`), not the lists.
+    pub fn root_volumes(&self, roots: &[RootId]) -> Result<Vec<u64>> {
+        let mut volumes: Vec<u64> = self
+            .roots()?
+            .iter()
+            .filter(|root| roots.contains(&root.id))
+            .map(|root| root.location.volume())
+            .collect();
+        volumes.sort_unstable();
+        volumes.dedup();
+        Ok(volumes)
+    }
+
+    /// The hashes' list: the owed hashes of present, not pending files in the roots, in (volume, place) order. The owed
     /// set is sorted in `scratch` (a folder that exists) only when it does not fit one page. The total is unknown until
     /// the set is built ([`Cursor::build`]), and the owed set's size after.
     ///
     /// Gated (D32) on the import's step.
-    pub fn hashes_cursor(&self, volumes: &VolumeSet, scratch: &Path) -> Result<Cursor<WorkItem>> {
+    pub fn hashes_cursor(&self, roots: &[RootId], scratch: &Path) -> Result<Cursor<WorkItem>> {
         self.gate(crate::upgrade::Need::Hashes)?;
-        self.open_cursor(Shape::Hashes, volumes, scratch.to_path_buf(), |item, _| item)
+        self.open_cursor(Shape::Hashes, &RootSet::new(roots), scratch.to_path_buf(), |item, _| item)
     }
 
-    /// A cursor of `shape` over `volumes`, on a connection of its own. S0 and the counts are read in one transaction, and
-    /// the volumes are listed in it: a cursor is made of one snapshot.
+    /// A cursor of `shape` over the lanes' `roots`, on a connection of its own. S0, the run and the root sets' total are
+    /// read in one transaction, with the volumes the roots are on: a cursor is made of one snapshot.
     fn open_cursor<T>(
         &self,
         shape: Shape,
-        volumes: &VolumeSet,
+        roots: &RootSet,
         scratch: PathBuf,
         make: fn(WorkItem, i64) -> T,
     ) -> Result<Cursor<T>> {
@@ -939,23 +1012,31 @@ impl Catalog {
         let conn = read_only(file, self.rules(), CACHE_KIB)?;
         let tx = conn.unchecked_transaction()?;
         let s0: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?;
-        let totals = counts::read(&tx)?;
+        let run: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'run'", [], |r| r.get(0))?;
+        let total = root_set_total(&tx, roots, shape, run)?;
         let volume_ids: Vec<i64> = if shape == Shape::Hashes {
             Vec::new()
         } else {
-            let mut stmt =
-                tx.prepare(&format!("SELECT id FROM volumes WHERE 1{} ORDER BY id", volumes.and_in("id")))?;
+            let mut stmt = tx.prepare(&roots.volumes_sql())?;
             stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?
         };
-        // The placeholders' marks are read with S0, in the same snapshot (D-6).
-        let marks = if shape == Shape::Placeholders { placeholder_marks(&tx, &volume_ids, s0)? } else { Vec::new() };
+        // A placeholders mark is kept for a volume the set covers fully only (D-6): a partial list checks part of it.
+        let (covered, marks) = if shape == Shape::Placeholders {
+            let uncovered: BTreeSet<i64> = {
+                let mut stmt = tx.prepare(&roots.uncovered_volumes_sql())?;
+                stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<BTreeSet<i64>>>()?
+            };
+            let covered: Vec<bool> = volume_ids.iter().map(|volume| !uncovered.contains(volume)).collect();
+            let marks = placeholder_marks(&tx, &volume_ids, &covered, s0)?;
+            (covered, marks)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         tx.commit()?;
         let volumes_listed = volume_ids.len();
-        // The counts are of every volume: a total is known only when the list is of every volume too.
-        let (known, total) = match shape {
-            Shape::Import if *volumes == VolumeSet::All => (true, totals.pending),
-            Shape::Borders if *volumes == VolumeSet::All => (true, totals.borders_due),
-            _ => (false, 0),
+        let (known, total) = match total {
+            Some(total) => (true, total),
+            None => (false, 0),
         };
         let walk = match shape {
             Shape::Hashes => {
@@ -969,15 +1050,17 @@ impl Catalog {
                 at: 0,
                 last: None,
                 marks,
+                covered,
             }),
         };
         let reads = Reads {
             conn,
             folders: FolderCache::default(),
             shape,
-            probe: probe_text(shape, volumes),
-            key_probe: key_probe_text(volumes),
+            probe: probe_text(shape, roots),
+            key_probe: key_probe_text(roots),
             s0,
+            run,
             known,
             total,
             page: PAGE_ROWS,
@@ -1003,40 +1086,65 @@ mod tests {
     use pg_model::num::count_u64;
     use pg_model::rules::PathRules;
 
-    /// A catalog in a file of its own (a cursor reads a file), with six files on volumes 1, 3 and 7 whose records are out of
-    /// id order. Files 1, 3 and 4 are analysed (so their hashes, borders and placeholders are owed), and 2, 5 and 6 are
-    /// pending: the import lists 2, 6 and 5 in that order, as `three_volumes` in `work.rs` does. Returns the folder the
-    /// hashes' sort may use.
+    /// A catalog in a file of its own (a cursor reads a file), on the Windows rules, so each drive is a volume of its own.
+    /// Three drives' folders are roots: `D:\x` (folder 1), `E:\y` (folder 2) and `G:\z` (folder 3). Six files, with records
+    /// out of id order: files 1 and 2 are on D, 3 and 4 on E, 5 and 6 on G (each file's volume is its folder's). Files 1,
+    /// 3 and 4 are analysed (so their hashes, borders and placeholders are owed), and 2, 5 and 6 are pending: the import
+    /// lists 2, 6 and 5 in that order. Returns the folder the hashes' sort may use.
     fn catalog() -> (Catalog, PathBuf) {
+        let rules = PathRules::Windows;
         let dir = pg_testkit::run_folder("scratch_cursors", "cursors").unwrap();
-        let mut c = Catalog::prepare(&dir.join("catalog.db"), versions(), PathRules::Posix).unwrap();
-        state::add_scan(&c, 1, &crate::browse::fixtures::spelled(PathRules::Posix, "D:")).unwrap();
-        state::add_folder(&c, 1, &crate::browse::fixtures::spelled(PathRules::Posix, r"D:\x")).unwrap();
-        let file = |id: i64, file_ref: i64, name: &'static str| File {
+        let mut c = Catalog::prepare(&dir.join("catalog.db"), versions(), rules).unwrap();
+        state::add_scan(&c, 1, &crate::browse::fixtures::spelled(rules, "D:")).unwrap();
+        for (id, path) in [(1, r"D:\x"), (2, r"E:\y"), (3, r"G:\z")] {
+            state::add_folder(&c, id, &crate::browse::fixtures::spelled(rules, path)).unwrap();
+            assert!(c.add_root(&crate::fixture::location(rules, path).unwrap()).unwrap());
+        }
+        let file = |id: i64, folder: i64, file_ref: i64, name: &'static str| File {
             file_ref,
-            ..File::new(FileId::new(id), FolderId::new(1), name, 10, 100)
+            ..File::new(FileId::new(id), FolderId::new(folder), name, 10, 100)
         };
         insert(
             &c,
             &[
-                file(1, 2, "a.jpg"),
-                file(2, 1, "b.jpg"),
-                file(3, 9, "c.jpg"),
-                file(4, 5, "d.jpg"),
-                file(5, 7, "e.jpg"),
-                file(6, 3, "f.jpg"),
+                file(1, 1, 2, "a.jpg"),
+                file(2, 1, 1, "b.jpg"),
+                file(3, 2, 9, "c.jpg"),
+                file(4, 2, 5, "d.jpg"),
+                file(5, 3, 7, "e.jpg"),
+                file(6, 3, 3, "f.jpg"),
             ],
         )
         .unwrap();
-        for (id, volume) in [(1, 1), (2, 1), (3, 3), (4, 3), (5, 7), (6, 7)] {
-            raw::set_volume(&c, FileId::new(id), Some(volume));
+        for (id, drive) in [(1, 'D'), (2, 'D'), (3, 'E'), (4, 'E'), (5, 'G'), (6, 'G')] {
+            raw::set_volume(&c, FileId::new(id), Some(i64::from(drive as u8)));
         }
+        let all = every_root(&c);
         for id in [1, 3, 4] {
-            let items = c.pending_import(&VolumeSet::All).unwrap().items;
+            let items = c.pending_import(&all).unwrap().items;
             let item = items.iter().find(|i| i.id == FileId::new(id)).unwrap().clone();
             store_taken(&mut c, &item, None);
         }
         (c, dir)
+    }
+
+    /// Every root of the catalog: the set the work lists take for the whole library.
+    fn every_root(c: &Catalog) -> Vec<RootId> {
+        c.roots().unwrap().iter().map(|r| r.id).collect()
+    }
+
+    /// The root at `text` (a Windows path, as the fixture spells it).
+    fn root_of(c: &Catalog, text: &str) -> RootId {
+        c.root_id(&crate::fixture::location(PathRules::Windows, text).unwrap()).unwrap().unwrap()
+    }
+
+    /// The root sets the drains are checked on: every root, the E root alone, and the D and G roots.
+    fn lane_sets(c: &Catalog) -> Vec<Vec<RootId>> {
+        vec![
+            every_root(c),
+            vec![root_of(c, r"E:\y")],
+            vec![root_of(c, r"D:\x"), root_of(c, r"G:\z")],
+        ]
     }
 
     /// The ids a cursor yields, drained `want` at a time.
@@ -1052,19 +1160,150 @@ mod tests {
     #[test]
     fn the_import_drains_equal_the_old_query_at_every_page_size() {
         let (c, _dir) = catalog();
-        let want: Vec<i64> = c.pending_import(&VolumeSet::All).unwrap().items.iter().map(|i| i.id.get()).collect();
+        let want: Vec<i64> = c.pending_import(&every_root(&c)).unwrap().items.iter().map(|i| i.id.get()).collect();
         assert!(!want.is_empty());
         for page in [1, 2, 7, 1024] {
-            let cursor = c.import_cursor(&VolumeSet::All).unwrap().with_page(page);
+            let cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(page);
             assert_eq!(drain(cursor, page, |i| i.id.get()), want, "page {page}");
         }
+    }
+
+    /// The known total of the import and of the borders is the list's yield, at every page size and for every root set:
+    /// the total counts the list (D12, D17), so a drain that skips nothing yields exactly it.
+    #[test]
+    fn the_known_totals_are_the_list_yield_at_every_page_size() {
+        let (c, _dir) = catalog();
+        for set in lane_sets(&c) {
+            for page in [1, 2, 7, 1024] {
+                let import = c.import_cursor(&set).unwrap().with_page(page);
+                assert!(import.total_known(), "{set:?}");
+                let total = import.total();
+                let yielded = drain(import, page, |i| i.id.get());
+                assert_eq!(count_u64(yielded.len()), total, "import {set:?} page {page}");
+
+                let borders = c.borders_cursor(&set).unwrap().with_page(page);
+                assert!(borders.total_known(), "{set:?}");
+                let total = borders.total();
+                let yielded = drain(borders, page, |i| i.id.get());
+                assert_eq!(count_u64(yielded.len()), total, "borders {set:?} page {page}");
+            }
+        }
+    }
+
+    /// The placeholders' and the hashes' totals are not kept: unknown at the start (the hashes' is known once built).
+    #[test]
+    fn the_placeholder_and_hashes_totals_are_unknown_at_the_start() {
+        let (c, dir) = catalog();
+        let all = every_root(&c);
+        assert!(!c.placeholders_cursor(&all).unwrap().total_known());
+        assert!(!c.hashes_cursor(&all, &dir).unwrap().total_known());
+    }
+
+    /// An empty root set lists nothing, and its import and borders totals are known and 0.
+    #[test]
+    fn an_empty_root_set_lists_nothing_and_its_totals_are_0() {
+        let (c, _dir) = catalog();
+        let import = c.import_cursor(&[]).unwrap();
+        assert!(import.total_known());
+        assert_eq!(import.total(), 0);
+        assert!(drain(import, 1024, |i| i.id.get()).is_empty());
+        let borders = c.borders_cursor(&[]).unwrap();
+        assert!(borders.total_known());
+        assert_eq!(borders.total(), 0);
+        assert!(drain(borders, 1024, |i| i.id.get()).is_empty());
+    }
+
+    /// A file whose only links are outside every root is in neither the list nor the total, though it is pending.
+    #[test]
+    fn a_file_outside_the_roots_is_in_neither_the_list_nor_the_total() {
+        let (c, _dir) = catalog();
+        state::add_folder(&c, 4, &crate::browse::fixtures::spelled(PathRules::Windows, r"F:\z")).unwrap();
+        let file = File { file_ref: 4, ..File::new(FileId::new(7), FolderId::new(4), "g.jpg", 10, 100) };
+        insert(&c, &[file]).unwrap();
+        raw::set_volume(&c, FileId::new(7), Some(i64::from(b'F')));
+        let all = every_root(&c);
+        let listed: Vec<i64> = c.pending_import(&all).unwrap().items.iter().map(|i| i.id.get()).collect();
+        assert_eq!(listed, vec![2, 6, 5], "file 7 is pending and outside the roots");
+        let cursor = c.import_cursor(&all).unwrap();
+        assert_eq!(cursor.total(), 3, "the total of the roots' pending files");
+        assert_eq!(drain(cursor, 1024, |i| i.id.get()), vec![2, 6, 5]);
+    }
+
+    /// A file with present links in two roots of one drive (`D:\x` and `D:\y`) is listed once and counted once in the
+    /// set of both roots, and in each root's own set it is counted in that root's lane (D16, D17).
+    #[test]
+    fn a_file_in_two_roots_is_listed_and_counted_once() {
+        let (c, _dir) = catalog();
+        state::add_folder(&c, 5, &crate::browse::fixtures::spelled(PathRules::Windows, r"D:\y")).unwrap();
+        assert!(c.add_root(&crate::fixture::location(PathRules::Windows, r"D:\y").unwrap()).unwrap());
+        let file = File { file_ref: 8, ..File::new(FileId::new(8), FolderId::new(1), "h.jpg", 10, 100) };
+        insert(&c, &[file]).unwrap();
+        raw::set_volume(&c, FileId::new(8), Some(i64::from(b'D')));
+        c.conn
+            .execute(
+                "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT file_id, 5, (SELECT mid FROM folders WHERE id = 5), name, ext, size, mtime, 0, changed
+                 FROM links WHERE file_id = 8",
+                [],
+            )
+            .unwrap();
+        let all = every_root(&c);
+        let cursor = c.import_cursor(&all).unwrap().with_page(1024);
+        assert_eq!(cursor.total(), 4, "files 2, 5, 6 and 8, once each");
+        let yielded = drain(cursor, 1024, |i| i.id.get());
+        assert_eq!(yielded.iter().filter(|&&id| id == 8).count(), 1, "{yielded:?}");
+        // Each root's lane counts the file once too: file 2 and file 8 are on D:\x, file 8 alone on D:\y.
+        for (text, want) in [(r"D:\x", 2), (r"D:\y", 1)] {
+            let cursor = c.import_cursor(&[root_of(&c, text)]).unwrap().with_page(1024);
+            assert_eq!(cursor.total(), want, "{text}");
+            let yielded = drain(cursor, 1024, |i| i.id.get());
+            assert_eq!(count_u64(yielded.len()), want, "{text}: {yielded:?}");
+            assert!(yielded.contains(&8), "{text}: {yielded:?}");
+        }
+    }
+
+    /// A file marked unreadable in this run is skipped by the list and by the total, and listed again in the next run,
+    /// when its mark is of an earlier run (D11). The marks are the triggers' count (`root_sets`).
+    #[test]
+    fn a_file_marked_unreadable_in_this_run_is_skipped_until_the_next_run() {
+        let (c, _dir) = catalog();
+        let all = every_root(&c);
+        c.conn
+            .execute("UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2", [])
+            .unwrap();
+        let cursor = c.import_cursor(&all).unwrap().with_page(1024);
+        assert_eq!(cursor.total(), 2, "file 2 is marked in this run");
+        assert_eq!(drain(cursor, 1024, |i| i.id.get()), vec![6, 5]);
+
+        c.conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'run'", []).unwrap();
+        let cursor = c.import_cursor(&all).unwrap().with_page(1024);
+        assert_eq!(cursor.total(), 3, "the mark is of an earlier run now");
+        assert_eq!(drain(cursor, 1024, |i| i.id.get()), vec![2, 6, 5]);
+    }
+
+    /// A placeholders mark is stored only for a volume the lanes' roots cover fully: a set that leaves a root of the D
+    /// volume out checks only part of it, so D gets no mark, and the covered volumes get theirs (D-6, D18).
+    #[test]
+    fn a_partly_covered_volume_gets_no_placeholder_mark() {
+        let (c, _dir) = catalog();
+        state::add_folder(&c, 5, &crate::browse::fixtures::spelled(PathRules::Windows, r"D:\y")).unwrap();
+        assert!(c.add_root(&crate::fixture::location(PathRules::Windows, r"D:\y").unwrap()).unwrap());
+        let d_volume: i64 =
+            c.conn.query_row("SELECT id FROM volumes WHERE serial = ?1", [i64::from(b'D')], |r| r.get(0)).unwrap();
+        let partial = [root_of(&c, r"D:\x"), root_of(&c, r"E:\y"), root_of(&c, r"G:\z")];
+        let mark = c.placeholders_cursor(&partial).unwrap().placeholder_mark();
+        assert_eq!(mark.volumes.len(), 2, "E and G are covered");
+        assert!(!mark.volumes.contains(&d_volume), "D is not: {:?}", mark.volumes);
+        let whole = c.placeholders_cursor(&every_root(&c)).unwrap().placeholder_mark();
+        assert_eq!(whole.volumes.len(), 3);
+        assert!(whole.volumes.contains(&d_volume));
     }
 
     /// The borders, placeholders and hashes drains equal their old queries at every page size, for every volume set.
     #[test]
     fn the_other_drains_equal_the_old_queries_at_every_page_size() {
         let (c, dir) = catalog();
-        for set in [VolumeSet::All, VolumeSet::only(&[3]), VolumeSet::only(&[1, 7])] {
+        for set in lane_sets(&c) {
             let borders: Vec<i64> = c.pending_borders(&set).unwrap().items.iter().map(|i| i.id.get()).collect();
             let hashes: Vec<i64> = c.pending_hashes(&set).unwrap().items.iter().map(|i| i.id.get()).collect();
             let owed: Vec<i64> = c.pending_placeholders(&set).unwrap().items.iter().map(|p| p.item.id.get()).collect();
@@ -1084,7 +1323,7 @@ mod tests {
     #[test]
     fn a_fetch_examines_at_most_one_page() {
         let (c, _dir) = catalog();
-        let mut cursor = c.import_cursor(&VolumeSet::All).unwrap().with_page(1);
+        let mut cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(1);
         let mut fetches: u64 = 0;
         while cursor.take(1).unwrap().is_some() {
             fetches += 1;
@@ -1101,12 +1340,12 @@ mod tests {
         for page in [1usize, 2] {
             // Each page size drains a catalog of its own: the drain marks the files it yields as done.
             let (c, _dir) = catalog();
-            let want: Vec<i64> = c.pending_import(&VolumeSet::All).unwrap().items.iter().map(|i| i.id.get()).collect();
+            let want: Vec<i64> = c.pending_import(&every_root(&c)).unwrap().items.iter().map(|i| i.id.get()).collect();
             let mut done: Vec<i64> = Vec::new();
             let mut stops = 0u64;
             let mut examined = 0u64;
             loop {
-                let mut cursor = c.import_cursor(&VolumeSet::All).unwrap().with_page(page);
+                let mut cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(page);
                 let Some(batch) = cursor.take(page).unwrap() else { break };
                 for item in &batch.items {
                     done.push(item.id.get());
@@ -1132,7 +1371,7 @@ mod tests {
     #[test]
     fn a_row_changed_after_s0_is_skipped_and_leaves_the_known_total() {
         let (c, _dir) = catalog();
-        let mut cursor = c.import_cursor(&VolumeSet::All).unwrap().with_page(1024);
+        let mut cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(1024);
         let total = cursor.total();
         assert!(cursor.total_known());
         assert_eq!(total, 3, "the counts' pending files at S0");
@@ -1155,7 +1394,7 @@ mod tests {
         let (c, _dir) = catalog();
         // File 4 was analysed, so it is not pending at S0 (the cursor's snapshot, taken here); it becomes due after it, and
         // `files_pending_stamp` stamps it past S0.
-        let mut cursor = c.import_cursor(&VolumeSet::All).unwrap().with_page(1024);
+        let mut cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(1024);
         let total = cursor.total();
         assert_eq!(total, 3, "the snapshot is files 2, 5 and 6: file 4 is not pending at S0");
         c.conn.execute("UPDATE files SET pending = 1 WHERE id = 4", []).unwrap();
@@ -1176,10 +1415,10 @@ mod tests {
     fn a_null_file_ref_is_listed_first_on_its_volume_and_the_pages_continue() {
         let (c, _dir) = catalog();
         c.conn.execute("UPDATE files SET file_ref = NULL WHERE id = 2", []).unwrap();
-        let want: Vec<i64> = c.pending_import(&VolumeSet::All).unwrap().items.iter().map(|i| i.id.get()).collect();
+        let want: Vec<i64> = c.pending_import(&every_root(&c)).unwrap().items.iter().map(|i| i.id.get()).collect();
         assert_eq!(want.first(), Some(&2), "the NULL record sorts first: {want:?}");
         for page in [1, 2, 7, 1024] {
-            let cursor = c.import_cursor(&VolumeSet::All).unwrap().with_page(page);
+            let cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(page);
             assert_eq!(drain(cursor, page, |i| i.id.get()), want, "page {page}");
         }
     }
@@ -1189,7 +1428,7 @@ mod tests {
     #[test]
     fn a_mutation_during_the_pass_yields_each_id_at_most_once() {
         let (c, _dir) = catalog();
-        let mut cursor = c.import_cursor(&VolumeSet::All).unwrap().with_page(1);
+        let mut cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(1);
         let mut seen: Vec<i64> = Vec::new();
         let mut step = 0;
         while let Some(page) = cursor.take(1).unwrap() {
@@ -1281,7 +1520,7 @@ mod tests {
     #[test]
     fn a_marked_volume_reads_only_its_changes() {
         let (c, _dir) = catalog();
-        let first = c.placeholders_cursor(&VolumeSet::All).unwrap();
+        let first = c.placeholders_cursor(&every_root(&c)).unwrap();
         let mark = first.placeholder_mark();
         assert!(!mark.changes_only(), "no volume has a mark yet: the first pass walks them");
         // The walk reads in (volume, place) order, not by id.
@@ -1295,7 +1534,7 @@ mod tests {
         assert_eq!(stray, 0);
 
         // Nothing changed since the mark: the cursor reads the changes only, and there are none.
-        let mut quiet = c.placeholders_cursor(&VolumeSet::All).unwrap();
+        let mut quiet = c.placeholders_cursor(&every_root(&c)).unwrap();
         assert!(quiet.placeholder_mark().changes_only());
         while quiet.take(1024).unwrap().is_some() {}
         assert_eq!(quiet.examined(), 0, "no present file is walked when nothing changed");
@@ -1304,7 +1543,7 @@ mod tests {
         // number passes the mark, and it alone is read and yielded. A turn would not do: it makes the file pending, and a
         // pending file owes its import first, not a placeholder.
         c.conn.execute("UPDATE analysis SET poster_ms = coalesce(poster_ms, 0) + 1 WHERE file_id = 3", []).unwrap();
-        let mut changed = c.placeholders_cursor(&VolumeSet::All).unwrap();
+        let mut changed = c.placeholders_cursor(&every_root(&c)).unwrap();
         let mut yielded = Vec::new();
         while let Some(page) = changed.take(1024).unwrap() {
             yielded.extend(page.items.iter().map(|p| p.item.id.get()));
@@ -1352,7 +1591,7 @@ mod tests {
                      SELECT id, 'thumbs', mtime, size, turns, 'x', 0, 0 FROM files WHERE id = 3;",
             )
             .unwrap();
-        let cursor = c.borders_cursor(&VolumeSet::All).unwrap();
+        let cursor = c.borders_cursor(&every_root(&c)).unwrap();
         let whole = c.recorded_failures(FilePass::Borders).unwrap();
         assert_eq!(whole, BTreeSet::from([FileId::new(2), FileId::new(5)]));
         let every: Vec<FileId> = (1..=6).map(FileId::new).collect();
@@ -1361,5 +1600,52 @@ mod tests {
         assert_eq!(cursor.failures_among(FilePass::Borders, &some).unwrap(), BTreeSet::from([FileId::new(2)]));
         assert_eq!(cursor.failures_among(FilePass::Thumbs, &some).unwrap(), BTreeSet::from([FileId::new(3)]));
         assert!(cursor.failures_among(FilePass::Borders, &[]).unwrap().is_empty());
+    }
+
+    /// The import's probe is a primary-key search of the file and its lane link, with the link's membership a search of
+    /// `links_file` and the ancestors a walk of `folders` by key: no scan of `files`, `links` or `folders` (the probe runs
+    /// once a row, so a scan would cost the library per row). The walk stays on `files_to_import`.
+    #[test]
+    fn the_probes_are_key_searches_with_no_scan_of_the_library() {
+        let (c, _dir) = catalog();
+        let roots = RootSet::new(&every_root(&c));
+        for shape in [Shape::Import, Shape::Borders, Shape::Hashes, Shape::Placeholders] {
+            let sql = match shape {
+                Shape::Hashes => key_probe_text(&roots),
+                _ => probe_text(shape, &roots),
+            };
+            let plan = Plan::of(&c.conn, &sql).unwrap();
+            assert!(
+                plan.steps.iter().any(|s| s.detail.contains("INTEGER PRIMARY KEY")),
+                "{shape:?}: {:?}",
+                steps_of(&plan)
+            );
+            let scans: Vec<&str> = plan
+                .steps
+                .iter()
+                .filter(|s| s.detail.starts_with("SCAN ") && !s.detail.contains("up") && !s.detail.contains("CONSTANT"))
+                .map(|s| s.detail.as_str())
+                .collect();
+            assert!(scans.is_empty(), "{shape:?} scans {scans:?}");
+        }
+    }
+
+    /// The total reads only `root_sets`, which holds one row per distinct set of roots (bounded by the roots, not the
+    /// library): its plan names no `files` or `links`.
+    #[test]
+    fn the_root_set_total_reads_only_the_root_sets() {
+        let (c, _dir) = catalog();
+        let roots = RootSet::new(&every_root(&c));
+        for shape in [Shape::Import, Shape::Borders] {
+            let sql = root_set_sql(&roots, shape).unwrap();
+            let plan = Plan::of(&c.conn, &sql).unwrap();
+            assert!(
+                plan.steps.iter().all(|s| !s.detail.contains("files") && !s.detail.contains("links")),
+                "{shape:?}: {:?}",
+                steps_of(&plan)
+            );
+        }
+        assert!(root_set_sql(&roots, Shape::Hashes).is_none());
+        assert!(root_set_sql(&roots, Shape::Placeholders).is_none());
     }
 }

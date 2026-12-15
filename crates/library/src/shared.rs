@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pg_catalog::VolumeSet;
 use pg_jobs::NoticeSink;
@@ -356,6 +356,17 @@ pub(crate) struct Shared {
     scans_done: AtomicU64,
     imports_done: AtomicU64,
     pub(crate) rounds: AtomicU64,
+    /// The volumes each live lane reads, by the lane's number (D18: the volumes of its roots). The coordinator writes it when it
+    /// gives a lane its roots, and forgets it when the lane has ended; the lane reads it for its parks and its round's span.
+    /// A lane with no entry reads no volume.
+    lane_volumes: Mutex<BTreeMap<usize, VolumeSet>>,
+    /// Each live lane's round generation, by the lane's number: the count of its rounds that have ended. A round is the one
+    /// running while the count stands at its value, so a claim made in a round is released once the count has moved past it
+    /// (the coordinator's `Lane::vacated`). Forgotten with the lane (`forget_lane`), and numbers are never reused.
+    lane_rounds: Mutex<BTreeMap<usize, u64>>,
+    /// Called when a lane's round has ended. The coordinator sets it: a group that waits on the disks a lane gave up wakes
+    /// it then (D-L26), so the wait ends without a timer.
+    pub(crate) on_lane_round_end: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Shared {
@@ -390,7 +401,32 @@ impl Shared {
             scans_done: AtomicU64::new(0),
             imports_done: AtomicU64::new(0),
             rounds: AtomicU64::new(0),
+            lane_volumes: Mutex::new(BTreeMap::new()),
+            lane_rounds: Mutex::new(BTreeMap::new()),
+            on_lane_round_end: OnceLock::new(),
         }
+    }
+
+    /// The volumes lane `number` reads (see `lane_volumes`).
+    pub(crate) fn lane_volumes(&self, number: usize) -> VolumeSet {
+        let volumes = self.lane_volumes.lock().unwrap_or_else(PoisonError::into_inner);
+        volumes.get(&number).cloned().unwrap_or(VolumeSet::Only(Vec::new()))
+    }
+
+    /// Sets the volumes lane `number` reads: the coordinator's, when it gives the lane its roots.
+    pub(crate) fn set_lane_volumes(&self, number: usize, set: VolumeSet) {
+        self.lane_volumes.lock().unwrap_or_else(PoisonError::into_inner).insert(number, set);
+    }
+
+    /// Lane `number`'s round generation: the count of its rounds that have ended (see `lane_rounds`). 0 for a lane not known.
+    pub(crate) fn lane_round(&self, number: usize) -> u64 {
+        self.lane_rounds.lock().unwrap_or_else(PoisonError::into_inner).get(&number).copied().unwrap_or(0)
+    }
+
+    /// Forgets lane `number`, once it has ended: its volumes and its round generation.
+    pub(crate) fn forget_lane(&self, number: usize) {
+        self.lane_volumes.lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
+        self.lane_rounds.lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
     }
 
     /// A walk changed the catalog.
@@ -405,10 +441,19 @@ impl Shared {
         self.changes.publish(Change::Imported);
     }
 
-    /// A lane's round ended: counted, and published for the owner's views.
-    pub(crate) fn round_ended(&self) {
+    /// Lane `lane`'s round ended: its generation moves on (`lane_round`), the round is counted, published for the owner's views,
+    /// and the coordinator is told (`on_lane_round_end`). Called after the round's `Round` is dropped, so the lane is out of its
+    /// round when the generation moves.
+    pub(crate) fn round_ended(&self, lane: usize) {
+        {
+            let mut rounds = self.lane_rounds.lock().unwrap_or_else(PoisonError::into_inner);
+            *rounds.entry(lane).or_insert(0) += 1;
+        }
         self.rounds.fetch_add(1, Ordering::Relaxed);
         self.changes.publish(Change::Round);
+        if let Some(hook) = self.on_lane_round_end.get() {
+            hook();
+        }
     }
 
     pub(crate) fn generation(&self) -> Generation {
@@ -429,8 +474,8 @@ mod parks_tests {
         Volumes { volumes: of.iter().copied().collect(), all: false }
     }
 
-    /// A parked volume blocks only the lanes that read it (D2): a lane on another volume runs, one on it does not, and a
-    /// lane that reads every volume does not run either.
+    /// A parked volume blocks only the lanes whose roots are on it (D2): a lane on another volume runs, one on it does not, and
+    /// a set that is every volume (a removal's park, which no lane's own set is) blocks every lane.
     #[test]
     fn a_parked_volume_blocks_only_the_lanes_that_read_it() {
         let parks = Parks::default();
@@ -438,7 +483,7 @@ mod parks_tests {
         assert_eq!(parks.parked("folder"), Some(volumes(&[7])));
         assert!(!parks.is_blocked(&VolumeSet::Only(vec![3])), "a lane on another volume runs");
         assert!(parks.is_blocked(&VolumeSet::Only(vec![7])), "a lane on the parked volume waits");
-        assert!(parks.is_blocked(&VolumeSet::All), "a lane that reads every volume waits");
+        assert!(parks.is_blocked(&VolumeSet::All), "a set of every volume waits");
     }
 
     /// Releasing the key clears the block for the lanes that waited on it.

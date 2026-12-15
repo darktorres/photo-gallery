@@ -112,6 +112,10 @@ pub enum RefusedReason {
     /// The folder's volume is on a disk whose backing can't be seen (Windows): a virtual or file-backed disk (VHD, VHDX),
     /// Storage Spaces, a RAID controller, iSCSI, or an unknown bus. Only NTFS on plain physical disks is supported.
     OpaqueDisk,
+    /// The folder's volume is on no drive the scanner reads (Linux, D-L25, D-L28): a file system with no block device of its
+    /// own (btrfs, ZFS, overlay), a virtual disk, memory (tmpfs), or a WSL drive (9p) whose disk identity is not verified.
+    /// The drive probe's unsupported key, as [`RefusedReason::OpaqueDisk`] is on Windows.
+    UnsupportedDrive,
     /// An NFS mount (Linux): its inode numbers come from the server.
     Nfs,
     /// An SMB or CIFS share (Linux).
@@ -176,6 +180,7 @@ impl RefusedReason {
             RefusedReason::NotNtfs { .. } => "not-ntfs",
             RefusedReason::UnlistedFileSystem { .. } => "unlisted-file-system",
             RefusedReason::OpaqueDisk => "opaque-disk",
+            RefusedReason::UnsupportedDrive => "unsupported-drive",
             RefusedReason::Nfs => "nfs",
             RefusedReason::Smb => "smb",
             RefusedReason::Fat => "fat",

@@ -19,7 +19,7 @@ use pg_thumbcache::{Thumb, ThumbCache, ThumbWork, WalkKey};
 use pg_jobs::control::Control;
 use pg_jobs::failure::{Class, Failed as JobFailed, file_failure, keep_file_failure, shown_location};
 use pg_jobs::pipeline::{self, Batch, Feed, Halt, ItemError, Kept, Options, Order, Read, Settled};
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, RootId};
 use pg_model::notice::FileFailure;
 use pg_model::notice::FilePass;
 use pg_model::num::count_u64;
@@ -362,21 +362,22 @@ struct Writing {
     by_class: BTreeMap<&'static str, usize>,
 }
 
-/// One pass at `height`: the files changed since the last complete one (or all of them, `pending::work`). The
-/// files whose thumbnail couldn't be made are recorded in the catalog's failure ledger (`pg_catalog::ledger`), and the
-/// ledger's files whose thumbnail it makes leave it. Each file is read at the full path `mounts` makes of its location.
-/// The pass's span is at `level`.
+/// One pass at `height` over the files of `roots` (the caller's roots, D18): the files changed since the last complete one
+/// (or all of them, `pending::work`). The files whose thumbnail couldn't be made are recorded in the catalog's failure
+/// ledger (`pg_catalog::ledger`), and the ledger's files whose thumbnail it makes leave it. Each file is read at the full
+/// path `mounts` makes of its location. The pass's span is at `level`.
+#[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
 pub fn run(
     cache: &ThumbCache,
     catalog_path: &Path,
     mounts: &MountTable,
     thumb: ThumbHeight,
     opts: &Options,
+    roots: &[RootId],
     ctl: &Control,
     level: PassLevel,
 ) -> Ran<ThumbStats> {
-    let all = &pg_catalog::VolumeSet::All;
-    run_while(cache, catalog_path, mounts, thumb, opts, all, &|| true, &new_maker, ctl, level)
+    run_while(cache, catalog_path, mounts, thumb, opts, roots, &|| true, &new_maker, ctl, level)
 }
 
 /// The check for work a pass at `height` starts with, over every volume of the catalog at `catalog`: the catalog's
@@ -388,8 +389,9 @@ pub fn pending_work(cache_path: &Path, catalog: &Catalog, height: ThumbHeight) -
         .map_err(Error::CacheRead)?;
     let shared = pending::Shared::default();
     let ctl = Control::new();
-    let Pending { mut feed, .. } =
-        pending::work(&cache, catalog, height, &pg_catalog::VolumeSet::All, &shared, &ctl, pending::PAGE)?;
+    // Every root of the catalog: the check's list is every file the catalog holds, as it was over every volume.
+    let roots: Vec<RootId> = catalog.roots()?.iter().map(|root| root.id).collect();
+    let Pending { mut feed, .. } = pending::work(&cache, catalog, height, &roots, &shared, &ctl, pending::PAGE)?;
     let mut items = Vec::new();
     while let Some(page) = feed.next_page(pending::PAGE).map_err(Error::Pipeline)? {
         items.extend(page.into_iter().map(|item| item.work));
@@ -433,7 +435,7 @@ pub fn run_while(
     mounts: &MountTable,
     thumb: ThumbHeight,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     still_wanted: &(dyn Fn() -> bool + Sync),
     maker: &MakerSource,
     ctl: &Control,
@@ -468,7 +470,7 @@ pub fn run_while(
     let shared = pending::Shared::default();
     let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.thumbs");
     let Pending { mut feed, snapshot, needed } = pending_span
-        .in_scope(|| pending::work(cache, &catalog, thumb, volumes, &shared, ctl, pending::PAGE))
+        .in_scope(|| pending::work(cache, &catalog, thumb, roots, &shared, ctl, pending::PAGE))
         .map_err(stopped(ThumbStats::empty(None)))?;
     drop(pending_span);
     feed.count_into(&pass);
@@ -883,7 +885,7 @@ mod tests {
 
     use pg_catalog::fixture::state;
     use pg_jobs_testkit::Quiet;
-    use pg_model::ids::FileId;
+    use pg_model::ids::{FileId, RootId};
     use pg_platform::file::ReadFailed;
     use pg_platform::priority::Priority;
 
@@ -904,6 +906,17 @@ mod tests {
     /// The folder at `path` (in a run folder) as the catalog holds it.
     fn located(path: &std::path::Path) -> std::io::Result<pg_model::location::Location> {
         Ok(pg_platform::testing::located(path)?.1)
+    }
+
+    /// Every root of catalog `c`: the roots a test's passes are given (the library folders the test added).
+    fn roots_of(c: &Catalog) -> Vec<RootId> {
+        c.roots().unwrap().iter().map(|root| root.id).collect()
+    }
+
+    /// Every root of the catalog at `catalog_path`, as [`roots_of`] gives them.
+    fn roots_at(catalog_path: &std::path::Path) -> Vec<RootId> {
+        let c = Catalog::open_for(catalog_path, pg_platform::native::PATH_RULES, Role::Pool, "thumbs.test").unwrap();
+        roots_of(&c)
     }
 
     /// Asks the pass to stop when `id` is the file asked for, and panics when it is the file that panics.
@@ -953,6 +966,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
+            &roots_at(&catalog_path),
             &Control::new(),
             PassLevel::Info,
         )
@@ -966,6 +980,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
+            &roots_at(&catalog_path),
             &Control::new(),
             PassLevel::Info,
         )
@@ -989,6 +1004,7 @@ mod tests {
                 &test_mounts(),
                 ThumbHeight::of::<64>(),
                 &Options::new(Priority::Normal),
+                &roots_at(&catalog_path),
                 &Control::new(),
                 PassLevel::Info,
             )
@@ -1020,7 +1036,7 @@ mod tests {
         c.add_root(&root).unwrap();
         pg_scan::scan(&mut c, &root, &test_mounts(), &ctl).unwrap();
         let opts = Options::new(Priority::Normal);
-        pg_import::import(&mut c, &test_mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+        pg_import::import(&mut c, &test_mounts(), &opts, &roots_at(&catalog_path), &ctl).unwrap();
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = Some(state::file_id(&c, "a.png").unwrap());
         let before = announced.load(Ordering::SeqCst);
 
@@ -1034,7 +1050,17 @@ mod tests {
         )
         .unwrap();
         let first =
-            run(&cache, &catalog_path, &test_mounts(), ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
+            run(
+                &cache,
+                &catalog_path,
+                &test_mounts(),
+                ThumbHeight::of::<64>(),
+                &opts,
+                &roots_at(&catalog_path),
+                &ctl,
+                PassLevel::Info,
+            )
+            .unwrap();
         assert_eq!(
             (first.needed, first.made, first.failed, first.complete),
             (None, 1, 1, true),
@@ -1049,7 +1075,17 @@ mod tests {
         assert_eq!((failed.file_id, failed.retry), (panicked, false));
         assert!(failed.error.contains("a fault"), "{}", failed.error);
         let second =
-            run(&cache, &catalog_path, &test_mounts(), ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
+            run(
+                &cache,
+                &catalog_path,
+                &test_mounts(),
+                ThumbHeight::of::<64>(),
+                &opts,
+                &roots_at(&catalog_path),
+                &ctl,
+                PassLevel::Info,
+            )
+            .unwrap();
         assert_eq!(
             (second.needed, second.made, second.failed),
             (Some(0), 0, 0),
@@ -1060,7 +1096,17 @@ mod tests {
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = None;
         c.retry_failures(FilePass::Thumbs).unwrap();
         let third =
-            run(&cache, &catalog_path, &test_mounts(), ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
+            run(
+                &cache,
+                &catalog_path,
+                &test_mounts(),
+                ThumbHeight::of::<64>(),
+                &opts,
+                &roots_at(&catalog_path),
+                &ctl,
+                PassLevel::Info,
+            )
+            .unwrap();
         assert_eq!((third.needed, third.made, third.failed), (Some(1), 1, 0));
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
         // The Retry deleted the row itself, so the made file clears nothing: nothing more is announced.
@@ -1074,8 +1120,7 @@ mod tests {
         use pg_jobs::pipeline::Feed;
         let shared = pending::Shared::default();
         let ctl = Control::new();
-        let mut listed =
-            pending::work(cache, c, height, &pg_catalog::VolumeSet::All, &shared, &ctl, pending::PAGE).unwrap();
+        let mut listed = pending::work(cache, c, height, &roots_of(c), &shared, &ctl, pending::PAGE).unwrap();
         let mut items = Vec::new();
         while let Some(page) = listed.feed.next_page(pending::PAGE).unwrap() {
             items.extend(page.into_iter().map(|item| item.work));
@@ -1109,7 +1154,7 @@ mod tests {
         let root = located(&dir.join("images")).unwrap();
         c.add_root(&root).unwrap();
         pg_scan::scan(&mut c, &root, &test_mounts(), &ctl).unwrap();
-        pg_import::import(&mut c, &test_mounts(), &Options::new(Priority::Normal), &pg_catalog::VolumeSet::All, &ctl)
+        pg_import::import(&mut c, &test_mounts(), &Options::new(Priority::Normal), &roots_at(&catalog_path), &ctl)
             .unwrap();
         let (events, quiet) = Quiet::bus();
         let cache = ThumbCache::open(
@@ -1139,7 +1184,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
-            &pg_catalog::VolumeSet::All,
+            &roots_at(&catalog_path),
             &|| false,
             &new_maker,
             &Control::new(),
@@ -1157,7 +1202,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
-            &pg_catalog::VolumeSet::All,
+            &roots_at(&catalog_path),
             &|| true,
             &new_maker,
             &Control::new(),
@@ -1186,6 +1231,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
+            &roots_at(&catalog_path),
             &Control::new(),
             PassLevel::Info,
         )
@@ -1201,6 +1247,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
+            &roots_at(&catalog_path),
             &Control::new(),
             PassLevel::Info,
         )
@@ -1222,6 +1269,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &Options::new(Priority::Normal),
+            &roots_at(&catalog_path),
             &Control::new(),
             PassLevel::Info,
         )
@@ -1248,6 +1296,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &Options::new(Priority::Normal),
+            &roots_at(&catalog_path),
             &ctl,
             PassLevel::Info,
         )
@@ -1279,6 +1328,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
+            &roots_at(&catalog_path),
             &Control::new(),
             PassLevel::Info,
         )
@@ -1298,6 +1348,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
+            &roots_at(&catalog_path),
             &Control::new(),
             PassLevel::Info,
         )
@@ -1356,7 +1407,7 @@ mod tests {
             &test_mounts(),
             ThumbHeight::of::<64>(),
             &opts,
-            &pg_catalog::VolumeSet::All,
+            &roots_at(&catalog_path),
             &|| true,
             &failing,
             &Control::new(),
@@ -1393,7 +1444,7 @@ mod tests {
         c.add_root(&root).unwrap();
         pg_scan::scan(&mut c, &root, &test_mounts(), &ctl).unwrap();
         let opts = Options::new(Priority::Normal);
-        pg_import::import(&mut c, &test_mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+        pg_import::import(&mut c, &test_mounts(), &opts, &roots_at(&catalog_path), &ctl).unwrap();
         // Damaged after the import, at the same size and time (as a disk error would leave it): the catalog has it as
         // it was. Another goes.
         let a = images.join("a.png");
@@ -1415,14 +1466,34 @@ mod tests {
         )
         .unwrap();
         let first =
-            run(&cache, &catalog_path, &test_mounts(), ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
+            run(
+                &cache,
+                &catalog_path,
+                &test_mounts(),
+                ThumbHeight::of::<64>(),
+                &opts,
+                &roots_at(&catalog_path),
+                &ctl,
+                PassLevel::Info,
+            )
+            .unwrap();
         assert_eq!((first.needed, first.made, first.failed, first.unreadable), (None, 1, 2, 1));
         let [failed] = &c.failed_files(FilePass::Thumbs, 10).unwrap()[..] else { panic!("one failure") };
         assert_eq!((failed.file_id, failed.retry), (state::file_id(&c, "a.png").unwrap(), false));
         // Not tried again (its row holds it); the file that could not be read is, and the recorded one is not news again.
         let summary = c.ledger_entries(false).unwrap();
         let second =
-            run(&cache, &catalog_path, &test_mounts(), ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
+            run(
+                &cache,
+                &catalog_path,
+                &test_mounts(),
+                ThumbHeight::of::<64>(),
+                &opts,
+                &roots_at(&catalog_path),
+                &ctl,
+                PassLevel::Info,
+            )
+            .unwrap();
         assert_eq!((second.needed, second.failed), (Some(1), 1));
         assert_eq!(c.ledger_entries(false).unwrap(), summary);
         // Mended in place, and the user's Retry: it is made, and leaves the ledger.
@@ -1430,7 +1501,17 @@ mod tests {
         std::fs::File::options().write(true).open(&a).unwrap().set_modified(mtime).unwrap();
         c.retry_failures(FilePass::Thumbs).unwrap();
         let third =
-            run(&cache, &catalog_path, &test_mounts(), ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
+            run(
+                &cache,
+                &catalog_path,
+                &test_mounts(),
+                ThumbHeight::of::<64>(),
+                &opts,
+                &roots_at(&catalog_path),
+                &ctl,
+                PassLevel::Info,
+            )
+            .unwrap();
         assert_eq!((third.made, third.unreadable), (1, 1));
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
     }
@@ -1448,7 +1529,7 @@ mod tests {
         c.add_root(&root).unwrap();
         pg_scan::scan(&mut c, &root, &test_mounts(), &ctl).unwrap();
         let opts = Options::new(Priority::Normal);
-        pg_import::import(&mut c, &test_mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+        pg_import::import(&mut c, &test_mounts(), &opts, &roots_at(&catalog_path), &ctl).unwrap();
         // Damaged after the import, at the same size and time: the import's analysis is what the catalog has.
         let b = images.join("b.png");
         let (len, mtime) = {
@@ -1469,7 +1550,17 @@ mod tests {
         .unwrap();
         assert_eq!(c.owed_placeholders().unwrap(), 2, "both are owed before the thumbnails");
         let thumbs =
-            run(&cache, &catalog_path, &test_mounts(), ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
+            run(
+                &cache,
+                &catalog_path,
+                &test_mounts(),
+                ThumbHeight::of::<64>(),
+                &opts,
+                &roots_at(&catalog_path),
+                &ctl,
+                PassLevel::Info,
+            )
+            .unwrap();
         assert_eq!((thumbs.made, thumbs.failed), (1, 1));
         assert_eq!(c.owed_placeholders().unwrap(), 1, "the undecodable file is held by its ledger row");
         let placed = crate::placeholders::run_while(
@@ -1477,7 +1568,7 @@ mod tests {
             &test_mounts(),
             &cache,
             &opts,
-            &pg_catalog::VolumeSet::All,
+            &roots_at(&catalog_path),
             &|| true,
             &new_maker,
             &ctl,

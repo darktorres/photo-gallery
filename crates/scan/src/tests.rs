@@ -152,6 +152,11 @@ fn catalog() -> Catalog {
     Catalog::prepare(Path::new(":memory:"), pg_catalog::Versions::current(), pg_platform::native::PATH_RULES).unwrap()
 }
 
+/// Every root of `c`: the roots the import's list is given (the library folders the catalog holds).
+fn every_root(c: &Catalog) -> Vec<pg_model::ids::RootId> {
+    c.roots().unwrap().iter().map(|root| root.id).collect()
+}
+
 #[test]
 fn an_entry_with_no_file_id_makes_its_folder_unreadable() {
     // The folder's other entries are not recorded either: the listing fails as a whole.
@@ -540,7 +545,7 @@ fn a_first_import_sets_its_indexes_aside_and_makes_them_again_unless_stopped() {
         assert_eq!(*gated.lock().unwrap(), Some(true), "stop {stop}: set aside while it walked");
         assert_eq!(c.walks_ready().is_ok(), !stop, "stop {stop}: made again only when complete");
         assert_eq!(
-            c.import_cursor(&pg_catalog::VolumeSet::All).is_ok(),
+            c.import_cursor(&every_root(&c)).is_ok(),
             !stop,
             "stop {stop}: the import's list opens only when complete"
         );
@@ -739,7 +744,7 @@ fn a_version_bump_between_the_listing_and_the_batch_is_not_undone() {
     // The stale analyses are kept, not deleted: they stay what the grid shows until the import redoes them, and the
     // import's queue holds exactly the two files.
     assert_eq!(c.status().unwrap().analyzed, 2, "both analyses are still stored, stale");
-    let mut listed = c.import_cursor(&pg_catalog::VolumeSet::All).unwrap();
+    let mut listed = c.import_cursor(&every_root(&c)).unwrap();
     let mut due = 0;
     while let Some(page) = listed.take(pg_catalog::PAGE_ROWS).unwrap() {
         due += page.items.len();

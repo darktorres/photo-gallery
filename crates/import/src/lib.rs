@@ -49,6 +49,7 @@ use pg_analysis::analyze::Analyzer;
 use pg_catalog::{Catalog, Cursor, PAGE_ROWS, Tx, WorkItem};
 use pg_model::analysis::Analysis;
 use pg_model::format::Format;
+use pg_model::ids::RootId;
 use pg_model::media::{Ext, Kind};
 use pg_model::num::count_u64;
 use pg_platform::mounts::MountTable;
@@ -261,29 +262,30 @@ const STOPPED: pg_span::Class = pg_span::Class::flow("import.stopped");
 const OUTCOMES: &[&str] =
     &[ANALYSED.name, FAILED.name, CHANGED.name, GUARD_REJECTED.name, UNREADABLE.name, STOPPED.name];
 
-/// The pending files analyzed, and never stopped but by `ctl`.
+/// The pending files of the lanes' `roots` analyzed, and never stopped but by `ctl`.
 pub fn import(
     catalog: &mut Catalog,
     mounts: &MountTable,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     ctl: &Control,
 ) -> Result<ImportStats> {
-    import_while(catalog, mounts, opts, volumes, &|| true, ctl)
+    import_while(catalog, mounts, opts, roots, &|| true, ctl)
 }
 
-/// Analyzes the pending files of `volumes`, each read where `mounts` puts it (one whose volume is mounted nowhere fails
-/// as unreadable, and is tried again). `still_wanted` is asked after each batch: false ends the pass there, and the
-/// rest stays pending for the next round, which reads the features again.
+/// Analyzes the pending files in `roots` (a file is in a root when a present link of it is in the root or below it), each
+/// read where `mounts` puts it (one whose volume is mounted nowhere fails as unreadable, and is tried again). `still_wanted`
+/// is asked after each batch: false ends the pass there, and the rest stays pending for the next round, which reads the
+/// features again.
 pub fn import_while(
     catalog: &mut Catalog,
     mounts: &MountTable,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
 ) -> Result<ImportStats> {
-    import_at(catalog, mounts, opts, volumes, still_wanted, ctl, PassLevel::Info)
+    import_at(catalog, mounts, opts, roots, still_wanted, ctl, PassLevel::Info)
 }
 
 /// [`import_while`], its span and records at `level` (the lane's round's).
@@ -291,7 +293,7 @@ pub fn import_at(
     catalog: &mut Catalog,
     mounts: &MountTable,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
     level: PassLevel,
@@ -319,14 +321,14 @@ pub fn import_at(
         jpeg_hint = JPEG_HINT,
         png_hint = PNG_HINT,
         png_gather_from = PNG_GATHER_FROM,
-        volumes = ?volumes,
+        roots = ?roots,
         "import.config"
     );
-    // The list is a cursor: its total is the counts' pending files at its start (S0), read with the first page's snapshot.
-    // Gated on the Upgrade's import step (D32): while it waits, the pass has nothing to do, and is not complete.
+    // The list is a cursor: its total is the root sets' pending files of the roots at its start (S0), read with the first
+    // page's snapshot. Gated on the Upgrade's import step (D32): while it waits, the pass has nothing to do, and is not complete.
     let opened = {
         let _open = pg_span::tally_timer(OPEN);
-        pg_catalog::skip_while_upgrading(catalog.import_cursor(volumes))?
+        pg_catalog::skip_while_upgrading(catalog.import_cursor(roots))?
     };
     let Some(cursor) = opened else {
         tracing::debug!(pass = "import", reason = "upgrade pending", "pass.skipped");
@@ -345,12 +347,21 @@ pub fn import_at(
     }
     let store_tally = pg_span::tally_handle(&pass, STORE);
     let mut stats = ImportStats { pending, complete: true, ..ImportStats::default() };
+    // The volumes the pass reads: its progress is carried per volume (D13), the volumes of its roots.
+    let carried_on = catalog.root_volumes(roots)?;
     if cursor.total_known() && total == 0 {
+        // An empty list is a complete pass: what the volumes settled before is done.
+        ctl.phase_ends(&PassPhase::Import, &carried_on, true);
         return Ok(stats);
     }
 
-    // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(PassPhase::Import, total);
+    // The phase ends when this is dropped, however the pass leaves. It resumes what the pass has settled on its volumes, when
+    // its total is known: an unknown total stays unknown (a carried count would make it a known one).
+    let _phase = if cursor.total_known() {
+        ctl.begin_resumed(PassPhase::Import, total, &carried_on)
+    } else {
+        ctl.begin(PassPhase::Import, total)
+    };
     let completion = Options { order: Order::Completion, ..opts.clone() };
     let feed = ListFeed { cursor, ctl };
     // The pass's analysis failures by class, over its workers: logged when it ends.
@@ -396,6 +407,7 @@ pub fn import_at(
     // Every item of the list ended as one of the outcomes counted, or was skipped by its cursor (the total went down by
     // it); a pass that was stopped before its list ended is not complete.
     let complete = matches!(ended, pipeline::Ended::Exhausted);
+    ctl.phase_ends(&PassPhase::Import, &carried_on, complete);
     if let pipeline::Ended::FeedFailed(failed) = ended {
         return Err(Halt::<Error>::Pipeline(failed).into_pass());
     }
@@ -473,12 +485,20 @@ fn store(
                         done.guard_rejected += 1;
                     }
                 }
-                // Changed while it was read whole (section 7): its bytes are no version of the file, so nothing is stored,
-                // and the file stays pending (its next scan sees the new size and time as well).
-                Err(e) if e.is_changed() => done.changed += 1,
-                // A read that failed is not a result of the file: nothing is stored or recorded, and the file stays
-                // pending, due again at the next pass (any media; BACKGROUND_JOB_AUDIT_FIXES D7).
-                Err(e) if e.is_read() => done.unreadable += 1,
+                // Changed while it was read whole (section 7): its bytes are no version of the file, so nothing is analysed,
+                // and the file stays pending. It is marked unreadable for this run as well (D23): a change during the read is
+                // a read failure, so the list skips it until the next run (D11), and its next scan sees the change.
+                Err(e) if e.is_changed() => {
+                    writer.store_unreadable(&item)?;
+                    done.changed += 1;
+                }
+                // A read that failed is not a result of the file: no analysis is stored, and the file stays pending, marked
+                // unreadable for this run (D11, D15's import mark), and due again at the next run (any media;
+                // BACKGROUND_JOB_AUDIT_FIXES D7).
+                Err(e) if e.is_read() => {
+                    writer.store_unreadable(&item)?;
+                    done.unreadable += 1;
+                }
                 Err(e) => {
                     if writer.store_failure(&item, e.text())? {
                         done.failed += 1;

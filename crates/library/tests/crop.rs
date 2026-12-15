@@ -87,14 +87,15 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
     let opts = opts();
-    pg_import::import(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     for (id, _) in ids(&c).unwrap() {
         assert!(
             c.crop_source(FileId::new(id), &mut PathArena::default()).unwrap().is_none(),
             "the import doesn't look for borders"
         );
     }
-    pg_borders::find(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     let files_ids = ids(&c).unwrap();
     assert_eq!(files_ids.len(), files.len());
     // The bars, and the safety margin past the seam.
@@ -317,8 +318,9 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
     assert_eq!((s.changed, s.missing, s.pairing.replaced), (0, 0, 0));
 
     // The next import analyzes the cut files, and the border pass looks at them: it finds no border in any.
-    pg_import::import(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
-    pg_borders::find(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     for (id, name) in &found {
         assert!(c.border_sides(FileId::new(*id)).unwrap().is_empty(), "{name}: a border found in the cut");
         assert!(c.crop_source(FileId::new(*id), &mut PathArena::default()).unwrap().is_none(), "{name}: cut again");

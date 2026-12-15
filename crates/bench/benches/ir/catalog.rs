@@ -162,7 +162,9 @@ fn pending_import(catalog: Catalog) -> (Catalog, Vec<WorkItem>) {
 
 // The import's list as its cursor gives it, every page (the list the job's pass reads, page by page).
 fn import_list(catalog: &Catalog) -> Vec<WorkItem> {
-    let mut cursor = or_stop(catalog.import_cursor(&pg_catalog::VolumeSet::All), "the import's work");
+    // Every root of the catalog: the list the job's pass reads is the roots the caller passes (D18).
+    let roots: Vec<pg_model::ids::RootId> = or_stop(catalog.roots(), "the import's work").iter().map(|root| root.id).collect();
+    let mut cursor = or_stop(catalog.import_cursor(&roots), "the import's work");
     let mut items = Vec::new();
     while let Some(page) = or_stop(cursor.take(pg_catalog::PAGE_ROWS), "the import's work") {
         items.extend(page.items);

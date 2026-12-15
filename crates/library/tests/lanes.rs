@@ -1,5 +1,5 @@
-//! The job's lanes (`coordinator`): one lane per physical drive its library folders are on, and the cases that collapse
-//! them to one. The folders are put on fake drives (`Drives`), so the lanes' shape is checked on any machine.
+//! The job's lanes (`coordinator`): one lane per physical drive its library folders are on, and the cases that must not
+//! merge them (a folder whose drive can't be told has no lane). The folders are put on fake drives (`Drives`), so the lanes' shape is checked on any machine.
 //!
 //! The fake drives all sit on this machine's one real volume, so these tests count the lanes and do not wait for the
 //! files to be processed: two lanes that read one volume at once would race each other, which is a test of the fake, not
@@ -21,7 +21,7 @@ use pg_model::location::Location;
 use pg_model::progress::PassPhase;
 use pg_model::removal::Begun;
 use pg_model::size::ThumbHeight;
-use pg_platform::drive::{Drive, DriveKey, Drives, Kind};
+use pg_platform::drive::{DiskId, Drive, DriveKey, Drives, Kind};
 use pg_platform::native::PATH_RULES;
 use pg_thumbcache::ThumbCache;
 
@@ -47,9 +47,9 @@ impl Drives for Fake {
     }
 }
 
-/// The drive of one physical disk, by its number.
+/// The drive of one physical disk, by a test identity (the number is the disk's identity in the fake).
 fn disk(number: u64) -> DriveKey {
-    DriveKey::Disks(BTreeSet::from([number]))
+    DriveKey::Disks(BTreeSet::from([DiskId::Identity(number)]))
 }
 
 /// A run folder with two library folders `a` and `b` (empty: a root's place is all these tests need), its catalog with both
@@ -120,15 +120,17 @@ fn folders_on_one_drive_share_a_lane() -> Result<()> {
     Ok(())
 }
 
-/// A folder whose drive can't be told collapses every folder into one lane: fail closed, as one drive did before lanes.
+/// A folder whose drive can't be told gets no lane and merges with none (D-L1): the other folder's lane runs alone.
 #[test]
-fn a_drive_that_cannot_be_told_collapses_the_lanes() -> Result<()> {
+fn a_drive_that_cannot_be_told_gets_no_lane_and_merges_with_none() -> Result<()> {
     let (dir, catalog_path, a, b) = two_folders("unknown")?;
     // Only `a` is known: `b`'s drive is an error.
     let drives = Fake(vec![("a", disk(1))]);
     let (runner, _quiet) = start(&dir, &catalog_path, drives, Features::ALL)?;
     runner.scan(vec![a, b]);
-    pg_testkit::wait_until(WAIT, || "one lane for both", || runner.lanes() == 1);
+    pg_testkit::wait_until(WAIT, || "a's lane", || runner.lanes() == 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(runner.lanes(), 1, "b has no lane, and a's lane is not joined by it");
     assert!(runner.stop(WAIT));
     Ok(())
 }
@@ -263,6 +265,39 @@ fn a_removal_releases_its_parks_once_its_folder_is_hidden() -> Result<()> {
     let before = runner.rounds();
     runner.scan(vec![b]);
     pg_testkit::wait_until(WAIT, || "a round after the removal", || runner.rounds() > before);
+    assert!(runner.stop(WAIT));
+    Ok(())
+}
+
+/// A pause of a lane is recorded by its disk in the catalog, so a new run's lane on that disk starts paused (D-L27): the
+/// pause survives a restart, and only the paused disk's lane is paused.
+#[test]
+fn a_pause_is_read_back_by_a_new_run() -> Result<()> {
+    let (dir, catalog_path, a, b) = two_folders("pause-restart")?;
+    let drives = || Fake(vec![("a", disk(1)), ("b", disk(2))]);
+    let (runner, first_quiet) = start(&dir, &catalog_path, drives(), Features::ALL)?;
+    runner.scan(vec![a.clone(), b.clone()]);
+    pg_testkit::wait_until(WAIT, || "two lanes", || runner.lanes() == 2);
+    let paused = runner.lane_progress()[0].number;
+    assert!(runner.set_lane_paused(paused, true));
+    // The record is written by the coordinator's next round: the run stops only once it is there.
+    pg_testkit::wait_until(
+        WAIT,
+        || "the pause to be recorded",
+        || Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).and_then(|c| c.paused_disks()).is_ok_and(|rows| rows.len() == 1),
+    );
+    assert!(runner.stop(WAIT));
+    drop(first_quiet);
+
+    let (runner, _quiet) = start(&dir, &catalog_path, drives(), Features::ALL)?;
+    runner.scan(vec![a, b]);
+    pg_testkit::wait_until(WAIT, || "two lanes", || runner.lanes() == 2);
+    pg_testkit::wait_until(
+        WAIT,
+        || "the disk's lane to start paused",
+        || runner.lane_progress().iter().filter(|lane| lane.paused).count() == 1,
+    );
+    assert_eq!(runner.lane_progress().len(), 2, "the other disk's lane runs on, unpaused");
     assert!(runner.stop(WAIT));
     Ok(())
 }

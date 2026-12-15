@@ -484,10 +484,19 @@ const LOCAL_FS_TYPES: &[(i64, &str)] = &[
     (0xCA45_1A4E, "bcachefs"),
     (0x2FC1_2FC1, "ZFS"),
     (0x5346_544E, "NTFS"),
-    (0x0102_1994, "tmpfs"),
     (0x794C_7630, "overlayfs"),
-    (0x0102_1997, "9p"),
 ];
+
+/// The file systems with no disk the scanner reads (D-L28), refused as an unsupported drive: tmpfs is memory, not a disk
+/// (c); 9p is WSL's drvfs, a Windows drive whose disk identity this check does not verify, so it is refused until that
+/// identity is verified (b). They are on neither list: [`is_local_fs`] is false for them, and [`fs_kind`] has no kind for
+/// them. This table is the one place 9p is decided.
+const NO_DISK_FS_TYPES: &[(i64, &str)] = &[(0x0102_1994, "tmpfs"), (0x0102_1997, "9p")];
+
+/// Whether the file system with `f_type` is one with no disk the scanner reads (`NO_DISK_FS_TYPES`).
+pub fn is_no_disk_fs(f_type: i64) -> bool {
+    NO_DISK_FS_TYPES.iter().any(|(magic, _)| *magic == f_type)
+}
 
 /// Whether the file system with `f_type` is on the allow list (`LOCAL_FS_TYPES`).
 pub fn is_local_fs(f_type: i64) -> bool {
@@ -1341,6 +1350,20 @@ mod caution_tests {
             assert!(is_local_fs(*magic));
         }
         assert!(!is_local_fs(0x6573_5546), "fuseblk (ntfs-3g) is not on the allow list");
+    }
+
+    /// tmpfs and 9p are the no-disk types, on neither list; btrfs, overlay and ext4 are not (the drive key refuses the first
+    /// two when the probe finds no disk, D-L18, and they are local types).
+    #[test]
+    fn the_no_disk_types_are_refused_by_type_and_on_no_list() {
+        for (magic, name) in NO_DISK_FS_TYPES {
+            assert!(is_no_disk_fs(*magic), "{name}");
+            assert!(!is_local_fs(*magic), "{name} is not on the allow list");
+            assert_eq!(fs_kind(*magic), None, "{name} is not on the deny list");
+        }
+        assert!(!is_no_disk_fs(0xEF53), "ext4 has a disk");
+        assert!(!is_no_disk_fs(0x9123_683E), "btrfs is decided by the drive key, not here");
+        assert!(is_local_fs(0x794C_7630), "overlayfs is a local type; its drive key decides");
     }
 
     // The table is keyed by its numbers: two rows with one number would make the first one win without a sign.

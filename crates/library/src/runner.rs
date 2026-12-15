@@ -416,8 +416,6 @@ fn log_config(shared: &Shared, heights: &HeightCell, features: &FeatureCell, pin
         cpu_permits = pg_jobs::pipeline::cpus(),
         height = heights.get().map(|h| h.get()),
         features = ?features.get(),
-        probe_deadline_ms = duration_ms(crate::coordinator::PROBE_DEADLINE),
-        retire_wait_ms = duration_ms(crate::coordinator::RETIRE_WAIT),
         retry_after_failure_ms = duration_ms(crate::coordinator::RETRY_AFTER_FAILURE),
         removal_recheck_ms = duration_ms(crate::coordinator::REMOVAL_RECHECK),
         upgrade_recheck_ms = duration_ms(crate::coordinator::UPGRADE_RECHECK),
@@ -547,15 +545,9 @@ mod tests {
         let root = location(&dir.join("images"));
         assert!(c.add_root(&root).unwrap());
         pg_scan::scan(&mut c, &root, &mounts(), &Control::new()).unwrap();
-        pg_import::import_while(
-            &mut c,
-            &mounts(),
-            &Options::new(Priority::Normal),
-            &pg_catalog::VolumeSet::All,
-            &|| true,
-            &Control::new(),
-        )
-        .unwrap();
+        let roots: Vec<_> = c.roots().unwrap().iter().map(|r| r.id).collect();
+        pg_import::import_while(&mut c, &mounts(), &Options::new(Priority::Normal), &roots, &|| true, &Control::new())
+            .unwrap();
         (dir, catalog_path, root)
     }
 

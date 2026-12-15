@@ -25,11 +25,11 @@ use pg_model::turns::Turns;
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
 
-/// The volumes a work list covers: every one, or some of them, by their serials (`volumes.serial`; a file row holds the
-/// volume's interned id, `files.volume`).
+/// Volumes by their serials (`volumes.serial`; a file row holds the volume's interned id, `files.volume`). The coordinator's
+/// sets and the parks use it. The work lists do not: they read roots (`RootSet`, D18).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VolumeSet {
-    /// Every volume: the whole catalog.
+    /// Every volume.
     All,
     /// These volumes only.
     Only(Vec<u64>),
@@ -48,18 +48,85 @@ impl VolumeSet {
             VolumeSet::Only(volumes) => volumes.contains(&volume),
         }
     }
+}
 
-    /// ` AND <column> IN (…)` for the set, or nothing for every volume: `column` is a `files.volume` (an interned id), and
-    /// the set's serials are mapped to the ids in the statement. The serials are integers written as literals (as the
-    /// catalog stores them), so a set gives the same statement text each time.
-    pub(crate) fn and_in(&self, column: &str) -> String {
-        match self {
-            VolumeSet::All => String::new(),
-            VolumeSet::Only(volumes) => {
-                let list: Vec<String> = volumes.iter().map(|&v| identity_to_sql(v).to_string()).collect();
-                format!(" AND {column} IN (SELECT id FROM volumes WHERE serial IN ({}))", list.join(","))
-            }
+/// The roots a work list reads (D17, D18): the catalog's root ids, sorted and without repeats. A file is listed when a
+/// present link of it has a root folder of the set on its path to the volume's root, so the list, the total and the probes
+/// all test this one set. The text forms are for statements: the lists of ids, and a condition on `root_sets.roots`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RootSet {
+    ids: Vec<i64>,
+}
+
+impl RootSet {
+    /// The set of `roots`.
+    pub(crate) fn new(roots: &[RootId]) -> RootSet {
+        let mut ids: Vec<i64> = roots.iter().map(|root| root.get()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        RootSet { ids }
+    }
+
+    /// The ids as a statement's list, `1,4,7`. An empty set is `NULL`, which no root id equals (so no root is in it).
+    fn in_list(&self) -> String {
+        if self.ids.is_empty() {
+            return "NULL".to_string();
         }
+        self.ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+    }
+
+    /// A condition, true when the file's link folder `folder` (a column of a `links` alias) is a root of the set or below
+    /// one: the folder and its ancestors, walked up through `folders.parent_id` (D17, D-L21), and each tested against
+    /// `roots`. The walk starts at the folder's own row, so a folder's depth is the walk's length and the statement reads
+    /// one folder row a level (`folders` by its primary key).
+    pub(crate) fn reaches(&self, folder: &str) -> String {
+        format!(
+            "EXISTS (WITH RECURSIVE up(id) AS (SELECT {folder} UNION ALL
+                 SELECT fo.parent_id FROM up JOIN folders fo ON fo.id = up.id WHERE fo.parent_id IS NOT NULL)
+               SELECT 1 FROM up JOIN roots r ON r.folder_id = up.id WHERE r.id IN ({}))",
+            self.in_list()
+        )
+    }
+
+    /// The work link of the file `file` (a `files` alias): its lowest present link whose folder is in the set (`reaches`),
+    /// joined as `l`. A file with no such link is not in the set, so the join is also the membership test: a statement
+    /// that joins it lists exactly the files of the roots (D12, D17). The rest of a statement reads the link's columns.
+    pub(crate) fn lane_link(&self, file: &str) -> String {
+        format!(
+            " JOIN links l ON l.id = (SELECT wl.id FROM links wl WHERE wl.file_id = {file}.id AND wl.missing = 0
+                 AND {} ORDER BY wl.id LIMIT 1) ",
+            self.reaches("wl.folder_id")
+        )
+    }
+
+    /// A condition over a `root_sets` row (`roots` is its sorted comma list of root ids, `1,4`): true when the row's set
+    /// holds one of the set's ids. Each id is tested with its delimiting commas, so `1` is not found in `11`. An empty set
+    /// holds none, so the condition is false for every row.
+    pub(crate) fn meets(&self, roots_column: &str) -> String {
+        if self.ids.is_empty() {
+            return "0".to_string();
+        }
+        let tests: Vec<String> =
+            self.ids.iter().map(|id| format!("instr(',' || {roots_column} || ',', ',{id},') > 0")).collect();
+        format!("({})", tests.join(" OR "))
+    }
+
+    /// The ids the set's roots are on, as the volumes of the folders they name (`folders.volume`, the interned ids),
+    /// ascending: the volumes an index walk reads.
+    pub(crate) fn volumes_sql(&self) -> String {
+        format!(
+            "SELECT DISTINCT fo.volume FROM roots r JOIN folders fo ON fo.id = r.folder_id WHERE r.id IN ({}) ORDER BY 1",
+            self.in_list()
+        )
+    }
+
+    /// The volumes that have a root outside the set, as interned ids: a volume the set does not cover fully. Its
+    /// placeholder mark would name files the set does not list, so the mark is not stored for it (D-6).
+    pub(crate) fn uncovered_volumes_sql(&self) -> String {
+        format!(
+            "SELECT DISTINCT fo.volume FROM roots r JOIN folders fo ON fo.id = r.folder_id WHERE r.id NOT IN ({}) ORDER BY 1",
+            self.in_list()
+        )
     }
 }
 

@@ -221,6 +221,42 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).ok()
 }
 
+/// Advances the run (`meta.run`, D11) by one. Called once per start that prepares the catalog (`open::prepare`, after the
+/// version marks), never by a plain open: the unreadable marks of an earlier run stop counting when the run moves on, and
+/// a rebuild carries the number, so the next prepare advances it once more. Nothing else is written.
+pub(crate) fn begin_run(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('run', 1) ON CONFLICT(key) DO UPDATE SET value = meta.value + 1",
+        [],
+    )?;
+    Ok(())
+}
+
+impl crate::core::Catalog {
+    /// The run the catalog is in (`meta.run`): the unreadable marks of this run count, and an earlier run's do not
+    /// (`root_sets`' marks are read only when their run is this one).
+    pub fn run(&self) -> crate::error::Result<i64> {
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key = 'run'", [], |r| r.get(0))?)
+    }
+
+    /// The disks whose lanes the user paused (D-L27), by the disk identity the platform crate names them with, as stored.
+    pub fn paused_disks(&self) -> crate::error::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT disk FROM paused_disks ORDER BY disk")?;
+        let disks = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(disks)
+    }
+
+    /// Pauses (`paused`) or resumes the lanes of `disk` (D-L27). Resuming a disk that is not paused changes nothing.
+    pub fn set_disk_paused(&mut self, disk: &str, paused: bool) -> crate::error::Result<()> {
+        if paused {
+            self.conn.execute("INSERT OR IGNORE INTO paused_disks(disk) VALUES (?1)", [disk])?;
+        } else {
+            self.conn.execute("DELETE FROM paused_disks WHERE disk = ?1", [disk])?;
+        }
+        Ok(())
+    }
+}
+
 /// The placeholder a row's key holds while [`recompute_keys`] moves the keys of the rows that change: unique to the row
 /// (its id, in a namespace of its own), so no two rows hold it at once and the unique key can't be violated mid-pass.
 #[cfg(test)]
@@ -954,7 +990,7 @@ mod tests {
     };
     use crate::test_support::*;
     use crate::types::TAKEN_ZONE_QUERY;
-    use crate::types::VolumeSet;
+    use crate::types::RootSet;
     use crate::types::rules_name;
     use crate::work::pending_import_sql;
     use pg_model::notice::Carried;
@@ -1881,7 +1917,9 @@ mod tests {
 
     fn a_round_with_nothing_to_import_reads_one_index(rules: PathRules) {
         let (c, _) = one_file(rules);
-        let plan = raw::query_plan(&c, &pending_import_sql(&VolumeSet::All), []);
+        // The import's list is the roots' files: the fixture's folder is the root.
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
+        let plan = raw::query_plan(&c, &pending_import_sql(&RootSet::new(&all_roots(&c))), []);
         assert!(plan.contains("USING INDEX files_to_import") && !plan.contains("TEMP B-TREE"), "{plan}");
         // The Retry of the import's failures reads them from their partial index, not from every analysis.
         let retry = raw::query_plan(&c, crate::ledger::IMPORT_RETRY, []);

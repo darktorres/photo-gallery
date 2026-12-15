@@ -151,16 +151,23 @@ impl Catalog {
             return Ok(false);
         }
         let mut replaced = Vec::new();
+        let mut replaced_roots = Vec::new();
         for r in roots.iter().filter(|r| self.rules.location_under(&r.location, root)) {
             let folder: i64 =
                 tx.query_row("SELECT folder_id FROM roots WHERE id = ?1", [r.id.get()], |row| row.get(0))?;
             tx.execute("DELETE FROM roots WHERE id = ?1", [r.id.get()])?;
             replaced.push(folder);
+            replaced_roots.push(r.id.get());
         }
         // The new root's folder is the chain's last row (made with the rows above it the tree lacks), and the rows of the
         // roots it replaced go unless something else names them (their files, and the rows above the new root).
         let (folder, _) = tree::ensure_place(&tx, self.rules, root)?;
         tx.execute("INSERT INTO roots(folder_id, added) VALUES (?1, unixepoch())", [folder])?;
+        // The sets that named a replaced root now name the new one (`root_sets::remap`): the files under the replaced roots
+        // are the files whose sets change, and no other file has a present link under a root (a removal in progress refuses
+        // an overlapping add above).
+        let new_root = tx.last_insert_rowid();
+        crate::root_sets::remap(&tx, &replaced_roots, Some(new_root))?;
         for replaced in replaced {
             tree::prune_chain(&tx, replaced)?;
         }

@@ -1,6 +1,6 @@
 //! The passes of a lane's round, in order: the folders asked for are walked (`Scans`), the pictures they hold are imported,
 //! their thumbnails and placeholders made, their duplicates hashed and paired, and the borders looked for. Each pass works
-//! over the lane's volumes (`Inner::volume_set`), so the lanes of two drives run these passes at once, and the lanes of
+//! over the lane's roots (`Inner::roots`), so the lanes of two drives run these passes at once, and the lanes of
 //! one drive run them in turn.
 
 use std::sync::Arc;
@@ -379,11 +379,11 @@ impl Pass<Cx<'_>> for Import {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
         let pass = pass_span!(cx, "pass.import", "import");
         let _pass = pass.enter();
-        let volumes = cx.inner.volume_set();
+        let roots = cx.inner.roots();
         let opts = cx.inner.options(TunedPass::Import);
         let mounts = cx.inner.shared.mounts.table();
         let level = import_level(cx.demoted);
-        let s = pg_import::import_at(cx.catalog, &mounts, &opts, &volumes, &|| true, &cx.inner.ctl, level)?;
+        let s = pg_import::import_at(cx.catalog, &mounts, &opts, &roots, &|| true, &cx.inner.ctl, level)?;
         if s.files > 0 {
             cx.inner.imported();
         }
@@ -411,12 +411,12 @@ impl Pass<Cx<'_>> for Hashes {
             cx.inner.files_read(FilePass::Import, imported, imported_complete);
             return Ok(Step::Done);
         }
-        let volumes = cx.inner.volume_set();
+        let roots = cx.inner.roots();
         let s = pg_import::hashes::hash_at(
             cx.catalog,
             &cx.inner.shared.mounts.table(),
             &cx.inner.options(TunedPass::Hashes),
-            &volumes,
+            &roots,
             &|| features.get().duplicates,
             &cx.inner.ctl,
             import_level(cx.demoted),
@@ -497,12 +497,12 @@ impl Pass<Cx<'_>> for Borders {
             cx.inner.files_read(FilePass::Borders, 0, true);
             return Ok(Step::Done);
         }
-        let volumes = cx.inner.volume_set();
+        let roots = cx.inner.roots();
         let s = pg_borders::find_while(
             cx.catalog,
             &cx.inner.shared.mounts.table(),
             &cx.inner.options(TunedPass::Borders),
-            &volumes,
+            &roots,
             &|| features.get().borders,
             &cx.inner.ctl,
         )?;
@@ -539,7 +539,7 @@ impl Pass<Cx<'_>> for Thumbs {
         }
         let heights = cx.inner.shared.heights.clone();
         let opts = cx.inner.options(TunedPass::Thumbs);
-        let volumes = cx.inner.volume_set();
+        let roots = cx.inner.roots();
         let thumbs = &cx.inner.shared.thumbs;
         let ran = pg_thumbs::run_while(
             thumbs,
@@ -547,7 +547,7 @@ impl Pass<Cx<'_>> for Thumbs {
             &cx.inner.shared.mounts.table(),
             height,
             &opts,
-            &volumes,
+            &roots,
             &|| heights.get() == Some(height) && !thumbs.suspended(),
             &pg_thumbs::new_maker,
             &cx.inner.ctl,
@@ -612,7 +612,7 @@ impl Pass<Cx<'_>> for Placeholders {
             return Ok(Step::Done);
         }
         // Its failures (the files that don't decode) are the Thumbs ledger's rows, which the pass writes in its batches.
-        let volumes = cx.inner.volume_set();
+        let roots = cx.inner.roots();
         let thumbs = &cx.inner.shared.thumbs;
         let opts = cx.inner.options(TunedPass::Placeholders);
         let ran = pg_thumbs::placeholders::run_while(
@@ -620,7 +620,7 @@ impl Pass<Cx<'_>> for Placeholders {
             &cx.inner.shared.mounts.table(),
             thumbs,
             &opts,
-            &volumes,
+            &roots,
             &|| !thumbs.suspended(),
             &pg_thumbs::new_maker,
             &cx.inner.ctl,

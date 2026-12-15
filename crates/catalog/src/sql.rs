@@ -140,23 +140,6 @@ macro_rules! work_link {
     };
 }
 
-/// `Catalog::pending_import`'s query, with the volume and the record number for its order.
-#[cfg(test)]
-macro_rules! pending_files {
-    () => {
-        // `missing = 0 AND pending = 1` written out: the index's condition, and the index named (with no statistics the
-        // planner would take `files_present_order`, a scan of every present file, for an empty import).
-        concat!(
-            "SELECT ",
-            work_columns!(),
-            ", f.volume AS volume, f.file_ref & 0xFFFFFFFFFFFF AS record
-             FROM files f INDEXED BY files_to_import",
-            work_link!(),
-            "WHERE f.missing = 0 AND f.pending = 1"
-        )
-    };
-}
-
 /// No write of the app's into file `?1` (or, as `not_being_written!(files)`, the `files` row written) is in progress (`file_writes.temp`, set once the complete new content is
 /// beside the file and the file is open for the copy, before the file is rewritten in place, and cleared in the
 /// transaction that records the result; a copy that keeps failing keeps it): what was read from it is what the

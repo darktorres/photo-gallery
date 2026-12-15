@@ -265,7 +265,7 @@ with `Role::Keeper` (`app/src/catalogs.rs:75`); Qt threads have no Rust name, so
 | `coordinator.rs:585-723` | `route`, the whole planning step | 1, 2, 3, 5, 10 | `coord.route` (`trigger`, `roots`, `probes_started`, `unknown`, `unplugged`, `lanes_before`/`after`, `scans_routed`, `scans_held`, `next_due_ms`) |
 | `coordinator.rs:605-627` | turned files: one `volumes_of` per file, stop and wake lanes | 6, 10 | `coord.turned` |
 | `coordinator.rs:913-945` (thread `:925`) | `drive-probe`: `probe_place` (`lanes.rs:129-146`), metadata, mount folder (`:150-155`), `drives.of` IOCTLs | 1, 2, 3, 4, 7, 12, 13 | `drive.probe` (info) with `.metadata` and `.disks` children; `root` id, `place`, `broken`, `attempts`, `ms` |
-| `coordinator.rs:95-100, 131-139` | probe deadline: root becomes Unknown, plan collapses | 2, 10, 13 | warn `coord.probe_overdue`; info `coord.probe_late` with `ms` |
+| `coordinator.rs:95-100, 131-139` | probe deadline: superseded (`LANE_FORMATION_PLAN.md`, D-L2): probes have no deadline, and no record of one | 2, 10, 13 | none (the probe's `drive.probe` span carries its place and taken state) |
 | `coordinator.rs:117-125` | backoff for a broken answer | 4, 8 | `retry_in_ms`, `attempts` on the probe span |
 | `coordinator.rs:676-700, 731-798` | plan and `assign_lanes`; volume-set change stops a lane | 9, 10 | info `coord.plan` on change (lanes, roots, drive kind, volume sets, reason) |
 | `coordinator.rs:240-272` | `stamp_lanes` stops a lane on a fingerprint change | 10 | info `coord.stamp_stop` |

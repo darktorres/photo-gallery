@@ -86,7 +86,8 @@ fn imported(prefix: &str) -> Result<Imported> {
     let root = common::location(&dir.join("images"))?;
     c.add_root(&root)?;
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl)?;
-    pg_import::import(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &ctl)?;
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
     Ok((dir, files, catalog_path, c))
 }
 
@@ -151,14 +152,15 @@ fn ratings_and_turns_reach_the_files() {
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
     let opts = opts();
-    pg_import::import(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     // The placeholders the grid shows, made from the originals (no cache): their turns are what the turns below check.
     pg_thumbs::placeholders::run_while(
         &mut c,
         &common::mounts(),
         &ThumbCache::disabled(),
         &opts,
-        &pg_catalog::VolumeSet::All,
+        &roots,
         &|| true,
         &pg_thumbs::new_maker,
         &ctl,
@@ -240,7 +242,7 @@ fn ratings_and_turns_reach_the_files() {
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
     assert_eq!(ids(&c).unwrap(), before);
-    pg_import::import(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     assert!(dims(&c).iter().all(|&d| d == (48, 64)), "re-imported upright sizes: {:?}", dims(&c));
     // Until the Placeholders pass makes them again, the placeholders show the pixels they were made from, turned.
     assert!(placeholder_turns(&c).iter().all(|&t| t == 1), "before the pass: {:?}", placeholder_turns(&c));
@@ -249,7 +251,7 @@ fn ratings_and_turns_reach_the_files() {
         &common::mounts(),
         &ThumbCache::disabled(),
         &opts,
-        &pg_catalog::VolumeSet::All,
+        &roots,
         &|| true,
         &pg_thumbs::new_maker,
         &ctl,
@@ -267,7 +269,7 @@ fn ratings_and_turns_reach_the_files() {
     assert!(out.status.success());
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
-    pg_import::import(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     assert_eq!(state::rating_of(&c, FileId::new(before[0].0)).unwrap(), Some(2));
 
     drop(writer);
@@ -302,7 +304,8 @@ fn a_rating_reaches_a_jpeg_that_holds_a_stale_percent() {
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
     let opts = opts();
-    pg_import::import(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     let (id, _) = ids(&c).unwrap().into_iter().next().unwrap();
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
@@ -358,7 +361,8 @@ fn a_file_whose_name_is_not_utf8_is_imported_and_rated_in_place() {
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
     let opts = opts();
-    pg_import::import(&mut c, &common::mounts(), &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     let before = ids(&c).unwrap();
     assert_eq!(before.len(), 2, "both imported: {before:?}");
     let jpeg_id = before.iter().find(|(_, name)| name.ends_with(".jpg")).expect("the JPEG").0;
@@ -368,7 +372,8 @@ fn a_file_whose_name_is_not_utf8_is_imported_and_rated_in_place() {
     let sixty_four = pg_model::size::ThumbHeight::new(64).expect("a height in range");
     let mounts = common::mounts();
     let made =
-        pg_thumbs::run(&thumbs, &catalog_path, &mounts, sixty_four, &opts, &ctl, pg_thumbs::PassLevel::Info).unwrap();
+        pg_thumbs::run(&thumbs, &catalog_path, &mounts, sixty_four, &opts, &roots, &ctl, pg_thumbs::PassLevel::Info)
+            .unwrap();
     assert_eq!((made.made, made.failed), (2, 0), "thumbnails of both files");
     let writer = Writer::start(
         catalog_path.clone(),
@@ -925,8 +930,9 @@ fn a_rating_for_a_file_that_cant_hold_one_leaves_the_queue() {
     let root = common::location(&dir.join("images")).unwrap();
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
-    pg_import::import(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &ctl).unwrap();
-    let (bmp, jpg) = (state::file_id(&c, "f.bmp").unwrap(), state::file_id(&c, "g.jpg").unwrap());
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    let (bmp, jpg) =(state::file_id(&c, "f.bmp").unwrap(), state::file_id(&c, "g.jpg").unwrap());
     for id in [bmp, jpg] {
         state::queue_write(&c, id, "rating", 3).unwrap();
     }
@@ -1173,7 +1179,8 @@ fn a_finished_rotation_copy_turns_the_analysis_back_as_a_normal_write_does() {
     let root = common::location(&dir.join("images")).unwrap();
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
-    pg_import::import(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
 
     // A turn of b.png whose copy was complete when the app stopped: its temp is beside it, and the analysis still
     // shows the turn pending (rotation 1).
@@ -1257,7 +1264,8 @@ fn a_job_that_panics_fails_alone_and_the_writer_goes_on() {
     let root = common::location(&dir.join("images")).unwrap();
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
-    pg_import::import(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
     // Turns: a PNG's is rewritten without ExifTool; the poisoned JPEG is queued beside it.
     let (poisoned, healthy) = (state::file_id(&c, "a.jpg").unwrap(), state::file_id(&c, "b.png").unwrap());
     for id in [poisoned, healthy] {
@@ -1581,7 +1589,8 @@ fn a_removed_folder_added_again_gets_its_analyses_and_its_ratings_back() {
     // Added again: scanned and imported, as the app does a folder it is given.
     assert!(c.add_root(&root.location).unwrap());
     pg_scan::scan(&mut c, &root.location, &common::mounts(), &Control::new()).unwrap();
-    pg_import::import(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &Control::new()).unwrap();
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &Control::new()).unwrap();
     let (again, _) = state::file_and_location(&c, "b.png").unwrap();
     assert_eq!(state::analysis_sizes(&c).unwrap().len(), analysed, "the analyses are back");
     assert_eq!(state::rating_of(&c, again).unwrap(), Some(3), "the rating comes back with the file");

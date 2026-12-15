@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, RootId};
 use pg_model::notice::FilePass;
 use pg_model::num::count_u64;
 use pg_model::turns::Turns;
@@ -13,14 +13,14 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::core::{Catalog, ReadOnly, Reader};
-use crate::cursors::OWED_PLACEHOLDERS;
+use crate::cursors::{WHOLE_LINK, owed_placeholders_over};
 use crate::error::Result;
 use crate::keyset::{Dir, Key, KeySeek};
 use crate::transaction::{checkpoint_truncate, write_transaction};
-use crate::types::{PairingWork, WorkItem, pairing_marks};
-// The oracles and the test-only statements are the only users of these two.
+use crate::types::{PairingWork, RootSet, WorkItem, pairing_marks};
+// The oracles are the only users of this one.
 #[cfg(test)]
-use crate::types::{PlaceholderWork, VolumeSet};
+use crate::types::PlaceholderWork;
 use pg_model::versions::PLACEHOLDER_VERSION;
 
 /// `Catalog::volumes`' query (`pg_query::volumes_sql!`): the thumbnail cache runs the same statement over the attached
@@ -76,14 +76,15 @@ impl Catalog {
         Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The files of `volumes` that can have a thumbnail, in file-id order, each given to `each` (section 10, D10; it
-    /// returns `Break` to stop). With `since` (a checkpoint's change number) no later than the catalog's, only the files
+    /// The files of `roots` that can have a thumbnail, in file-id order, each given to `each` (section 10, D10; it returns
+    /// `Break` to stop). A file is listed when a present link of it is in the set's roots (the import list's membership,
+    /// D18), and it is read through that lane link (`RootSet::lane_link`), so its folder and name are the lane's. With `since` (a checkpoint's change number) no later than the catalog's, only the files
     /// changed after it; otherwise every one. The files that failed and haven't changed are left out (`thumbs_not_failed!`).
     /// The change number and the candidates are one read's. Gated with `since`: `Error::IndexesSetAside` while a first
     /// import's walk has the change index set aside (`deferred`), which that read seeks.
     pub fn thumb_candidates(
         &self,
-        volumes: &[i64],
+        roots: &[RootId],
         since: Option<i64>,
         each: &mut dyn FnMut(&ThumbCandidate<'_>) -> std::ops::ControlFlow<()>,
     ) -> Result<CandidateRead> {
@@ -93,23 +94,24 @@ impl Catalog {
         let tx = self.conn.unchecked_transaction()?;
         let seq: i64 = tx.query_row("SELECT seq FROM thumb_clock", [], |r| r.get(0))?;
         let since = since.filter(|&c| c <= seq);
-        let list: Vec<String> = volumes.iter().map(i64::to_string).collect();
-        // `+f.volume` keeps the planner off the volume index: the change index with a checkpoint, the table in id order
-        // without.
+        // The change index with a checkpoint, the table in id order without.
         let changed = if since.is_some() { "f.seq > ?1 AND " } else { "" };
+        // The work link is the lane's (`RootSet::lane_link`), the import's: the join is the membership, and the thumbnail
+        // is read through a path under the roots. The conditions are `thumb_sources`' (`source_condition`).
         let sql = format!(
             concat!(
-                "SELECT f.id, f.folder_id, f.folder, f.name, f.mtime, f.turns, f.size, f.poster_ms, f.seq, f.volume, f.file_ref,
-                        f.content_gen, f.folder_volume
-                 FROM thumb_sources f
-                 WHERE {changed}+f.volume IN ({})
-                   AND ",
-                thumbs_not_failed!("f"),
-                "
+                "SELECT f.id, l.folder_id, (SELECT path FROM folders WHERE id = l.folder_id), l.name, f.mtime, f.turns, f.size,
+                        CASE WHEN f.kind = {video} THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0) END,
+                        f.seq, v.serial, f.file_ref, f.content_gen,
+                        (SELECT fv.serial FROM folders fo JOIN volumes fv ON fv.id = fo.volume WHERE fo.id = l.folder_id)
+                 FROM files f JOIN volumes v ON v.id = f.volume{lane}
+                 WHERE {changed}{source}
                  ORDER BY f.id"
             ),
-            list.join(","),
-            changed = changed
+            video = pg_model::kind_video!(),
+            lane = RootSet::new(roots).lane_link("f"),
+            changed = changed,
+            source = source_condition()
         );
         {
             let mut stmt = tx.prepare(&sql)?;
@@ -169,11 +171,17 @@ impl Catalog {
 
     /// The page of the thumbs walk of `volume` (its serial) after `after` (the place and the id of the last row read, `None`
     /// for the first page): the files of the volume that can have a thumbnail (the conditions of `thumb_sources`, with
-    /// `files_present_order` as the index), in place order, at most `limit` of them. The page is one keyset seek on that
-    /// index (`WALK_KEYS`), so it costs the same wherever it is on the volume. An empty page is the end of the volume.
-    /// Gated: `Error::IndexesSetAside` while a first import's walk has that index set aside (`deferred`): without it each
-    /// page would scan the table.
-    pub fn thumb_walk_page(&self, volume: i64, after: Option<(i64, i64)>, limit: usize) -> Result<Vec<WalkCandidate>> {
+    /// `files_present_order` as the index) and that `roots` list (D18), read through the lane link, in place order, at most `limit` of
+    /// them. The page is one keyset seek on that index (`WALK_KEYS`), so it costs the same wherever it is on the volume. An
+    /// empty page is the end of the volume. Gated: `Error::IndexesSetAside` while a first import's walk has that index set
+    /// aside (`deferred`): without it each page would scan the table.
+    pub fn thumb_walk_page(
+        &self,
+        roots: &[RootId],
+        volume: i64,
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<WalkCandidate>> {
         crate::deferred_ddl::gate(&self.conn, &["files_present_order"])?;
         let tx = self.conn.unchecked_transaction()?;
         let Some(volume_id): Option<i64> =
@@ -184,7 +192,7 @@ impl Catalog {
         let last: Option<Vec<Value>> = after.map(|(place, id)| vec![Value::Integer(place), Value::Integer(id)]);
         let rows = walk_keys().next_page(
             &tx,
-            &walk_select(),
+            &walk_select(&RootSet::new(roots)),
             &walk_filter(),
             &[Value::Integer(volume_id)],
             last.as_deref(),
@@ -253,9 +261,23 @@ fn walk_keys() -> KeySeek {
     ])
 }
 
-/// The walk's columns: the keys first, then the candidate's. The poster time is a video's (`kind_video!`), 0 when the analysis
-/// has none; a picture has none (NULL).
-fn walk_select() -> String {
+/// The conditions a file must meet to be a thumbs source (the view `thumb_sources`' `WHERE`, on alias `f`): a present file,
+/// with a successful analysis of its current mtime and content, that the failure ledger does not hold unchanged
+/// (`thumbs_not_failed!`).
+fn source_condition() -> String {
+    format!(
+        "f.missing = 0
+         AND EXISTS (SELECT 1 FROM analysis a WHERE a.file_id = f.id AND a.error IS NULL AND a.mtime = f.mtime
+                     AND a.content_gen = f.content_gen)
+         AND {}",
+        thumbs_not_failed!("f")
+    )
+}
+
+/// The walk's columns: the keys first, then the candidate's. The file's work link is the lane's (`RootSet::lane_link`, the
+/// import's): the join is the membership, so a page lists only the files under `set`'s roots, and reads each through a path
+/// under them. The poster time is a video's (`kind_video!`), 0 when the analysis has none; a picture has none (NULL).
+fn walk_select(set: &RootSet) -> String {
     format!(
         concat!(
             "SELECT (f.file_ref & 0xFFFFFFFFFFFF), f.id, l.folder_id, (SELECT path FROM folders WHERE id = l.folder_id),
@@ -263,24 +285,18 @@ fn walk_select() -> String {
                 CASE WHEN f.kind = {video} THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0) END,
                 f.content_gen,
                 (SELECT v.serial FROM folders fo JOIN volumes v ON v.id = fo.volume WHERE fo.id = l.folder_id)
-         FROM files f",
-            work_link!()
+         FROM files f{lane}"
         ),
-        video = pg_model::kind_video!()
+        video = pg_model::kind_video!(),
+        lane = set.lane_link("f")
     )
 }
 
-/// The walk's condition, with the volume (its interned id) as `?1`: the present files of the volume, with a successful
-/// analysis of their current mtime (`thumb_sources`), that the failure ledger does not hold unchanged (`thumbs_not_failed!`).
-/// Written out as `files_present_order`'s partial condition and its columns, so the planner uses that index.
+/// The walk's condition, with the volume (its interned id) as `?1`: the present files of the volume that are thumbs sources
+/// (`source_condition`). Written out as `files_present_order`'s partial condition and its columns, so the planner uses that
+/// index.
 fn walk_filter() -> String {
-    format!(
-        "f.missing = 0 AND f.volume = ?1
-         AND EXISTS (SELECT 1 FROM analysis a WHERE a.file_id = f.id AND a.error IS NULL AND a.mtime = f.mtime
-                     AND a.content_gen = f.content_gen)
-         AND {}",
-        thumbs_not_failed!("f")
-    )
+    format!("f.volume = ?1 AND {}", source_condition())
 }
 
 /// The statement the borders oracle runs: the due analyses of the set (`from`, from `borders_from`) that the Thumbs pass has
@@ -324,47 +340,43 @@ impl Catalog {
     }
 }
 
-/// The import oracle's query (`Catalog::pending_import`), for `volumes`: the old whole-list statement.
+/// The run's number as the oracles read it (`meta.run`): a file marked unreadable in the run is not listed (D11).
 #[cfg(test)]
-pub(crate) fn pending_import_sql(volumes: &VolumeSet) -> String {
-    format!("{}{} ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id", pending_files!(), volumes.and_in("f.volume"))
+const RUN_NOW: &str = "(SELECT value FROM meta WHERE key = 'run')";
+
+/// The import oracle's query (`Catalog::pending_import`), for the roots `roots`: the old whole-list statement, read in one
+/// pass, in the order the cursor gives (volume, then record). The lane link is the one the cursor probes (`RootSet::lane_link`).
+#[cfg(test)]
+pub(crate) fn pending_import_sql(roots: &RootSet) -> String {
+    format!(
+        "SELECT {}, f.volume AS volume, f.file_ref & 0xFFFFFFFFFFFF AS record
+         FROM files f INDEXED BY files_to_import{}
+         WHERE f.missing = 0 AND f.pending = 1 AND f.unreadable_run IS NOT {RUN_NOW}
+         ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id",
+        work_columns!(),
+        roots.lane_link("f"),
+    )
 }
 
-/// The files whose borders are due, for `volumes`: the partial index `files_borders_due` (the condition written out as
-/// the index's, so the planner uses it), in its (volume, place) order. The flag is the file's (`files.borders_due`).
+/// The files whose borders are due, for the roots: the borders' condition (`files_borders_due`'s, not failed by the
+/// thumbnails, not marked by the borders pass in the run), the `FROM` clause of [`borders_statement`].
 #[cfg(test)]
-fn borders_from(volumes: &VolumeSet) -> String {
-    match volumes {
-        VolumeSet::All => {
-            concat!("FROM files f", work_link!(), "WHERE f.missing = 0 AND f.pending = 0 AND f.borders_due = 1")
-                .to_string()
-        }
-        VolumeSet::Only(_) => format!(
-            concat!("FROM files f", work_link!(), "WHERE f.missing = 0 AND f.pending = 0 AND f.borders_due = 1{}"),
-            volumes.and_in("f.volume")
-        ),
-    }
+fn borders_from(roots: &RootSet) -> String {
+    format!(
+        "FROM files f{}WHERE f.missing = 0 AND f.pending = 0 AND f.borders_due = 1 AND f.borders_unreadable_run IS NOT {RUN_NOW}",
+        roots.lane_link("f")
+    )
 }
 
-/// The owed-hashes rows joined for `volumes`, with the same choice of driver as [`borders_from`].
+/// The owed-hashes rows joined for the roots: the hashes' condition (not marked by the hashes pass in the run), the
+/// `FROM` clause of [`pending_hashes`]' statement.
 #[cfg(test)]
-fn hashes_from(volumes: &VolumeSet) -> String {
-    match volumes {
-        VolumeSet::All => concat!(
-            "FROM hashes_owed h CROSS JOIN analysis a CROSS JOIN files f",
-            work_link!(),
-            "WHERE h.file_id = a.file_id AND f.id = a.file_id"
-        )
-        .to_string(),
-        VolumeSet::Only(_) => format!(
-            concat!(
-                "FROM files f CROSS JOIN hashes_owed h CROSS JOIN analysis a",
-                work_link!(),
-                "WHERE h.file_id = f.id AND a.file_id = f.id{}"
-            ),
-            volumes.and_in("f.volume")
-        ),
-    }
+fn hashes_from(roots: &RootSet) -> String {
+    format!(
+        "FROM hashes_owed h JOIN analysis a ON a.file_id = h.file_id JOIN files f ON f.id = h.file_id{}
+         WHERE f.hashes_unreadable_run IS NOT {RUN_NOW}",
+        roots.lane_link("f")
+    )
 }
 
 /// The oracle's rows, each a work item made from `work_columns!()` (and the row's other columns, through `make`): the
@@ -798,35 +810,36 @@ const OWED_HASHES: &str =
 /// and compare it with these). Each is one statement, read in one pass: the list's order is the cursor's.
 #[cfg(test)]
 impl Catalog {
-    /// Files whose analysis is absent or stale (`files.pending`), in on-disk order (volume, then MFT record number). The
-    /// import's oracle.
-    pub(crate) fn pending_import(&self, volumes: &VolumeSet) -> Result<Oracle<WorkItem>> {
-        oracle_rows(&self.conn, &pending_import_sql(volumes), [], |item, _| Ok(item))
+    /// Files whose analysis is absent or stale (`files.pending`) and whose present link is in the roots, in on-disk order
+    /// (volume, then MFT record number). The import's oracle.
+    pub(crate) fn pending_import(&self, roots: &[RootId]) -> Result<Oracle<WorkItem>> {
+        oracle_rows(&self.conn, &pending_import_sql(&RootSet::new(roots)), [], |item, _| Ok(item))
     }
 
-    /// Files whose borders are due, of the set, that the Thumbs pass has not failed, in on-disk order: the borders oracle.
-    pub(crate) fn pending_borders(&self, volumes: &VolumeSet) -> Result<Oracle<WorkItem>> {
-        oracle_rows(&self.conn, &borders_statement(&borders_from(volumes)), [], |item, _| Ok(item))
+    /// Files whose borders are due in the roots, that the Thumbs pass has not failed, in on-disk order: the borders oracle.
+    pub(crate) fn pending_borders(&self, roots: &[RootId]) -> Result<Oracle<WorkItem>> {
+        oracle_rows(&self.conn, &borders_statement(&borders_from(&RootSet::new(roots))), [], |item, _| Ok(item))
     }
 
-    /// The owed hashes of present, non-pending files, in on-disk order: the hashes oracle.
-    pub(crate) fn pending_hashes(&self, volumes: &VolumeSet) -> Result<Oracle<WorkItem>> {
+    /// The owed hashes of the roots' present, non-pending files, in on-disk order: the hashes oracle.
+    pub(crate) fn pending_hashes(&self, roots: &[RootId]) -> Result<Oracle<WorkItem>> {
         let sql = format!(
             "SELECT {} {} AND f.missing = 0 AND f.pending = 0 ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id",
             work_columns!(),
-            hashes_from(volumes),
+            hashes_from(&RootSet::new(roots)),
         );
         oracle_rows(&self.conn, &sql, [], |item, _| Ok(item))
     }
 
-    /// The files that owe a placeholder (`OWED_PLACEHOLDERS`), in on-disk order: the placeholders oracle.
-    pub(crate) fn pending_placeholders(&self, volumes: &VolumeSet) -> Result<Oracle<PlaceholderWork>> {
-        let and = volumes.and_in("f.volume");
+    /// The files in the roots that owe a placeholder (`owed_placeholders_over`, on the lane's link), in on-disk order: the
+    /// placeholders oracle.
+    pub(crate) fn pending_placeholders(&self, roots: &[RootId]) -> Result<Oracle<PlaceholderWork>> {
         let sql = format!(
-            "SELECT {}, CASE WHEN f.kind = {} THEN coalesce(a.poster_ms, 0) END AS poster_ms {OWED_PLACEHOLDERS}{and}
+            "SELECT {}, CASE WHEN f.kind = {} THEN coalesce(a.poster_ms, 0) END AS poster_ms {}
              ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id",
             work_columns!(),
             pg_model::kind_video!(),
+            owed_placeholders_over(&RootSet::new(roots).lane_link("f")),
         );
         oracle_rows(&self.conn, &sql, [PLACEHOLDER_VERSION], |item, r| {
             Ok(PlaceholderWork { item, poster_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0) })
@@ -837,7 +850,8 @@ impl Catalog {
 impl Catalog {
     /// How many files the Placeholders pass still owes a placeholder (the rows `pending_placeholders` gives).
     pub fn owed_placeholders(&self) -> Result<u64> {
-        Ok(self.conn.query_row(&format!("SELECT count(*) {OWED_PLACEHOLDERS}"), [PLACEHOLDER_VERSION], |r| r.get(0))?)
+        let owed = owed_placeholders_over(WHOLE_LINK);
+        Ok(self.conn.query_row(&format!("SELECT count(*) {owed}"), [PLACEHOLDER_VERSION], |r| r.get(0))?)
     }
 
     /// How many present, non-pending files are stored without their duplicate hashes (`hashes_owed`): the status's count
@@ -916,48 +930,62 @@ mod tests {
     use pg_model::rules::PathRules;
     use std::path::Path;
 
-    /// Six files on volumes 1, 3 and 7, their records out of id order: on volume 3, file 4's record is below file 3's,
-    /// and on volume 7, file 6's below file 5's. Files 1, 3 and 4 are analysed (their hashes and borders are owed, and
-    /// they are placed); files 2, 5 and 6 are pending.
+    /// Six files on three drives, each a root (`D:\x`, `E:\y`, `G:\z`), their records out of id order: on E, file 4's record
+    /// is below file 3's, and on G, file 6's below file 5's. Files 1 and 2 are on D, 3 and 4 on E, 5 and 6 on G. Files 1,
+    /// 3 and 4 are analysed (their hashes and borders are owed, and they are placed); files 2, 5 and 6 are pending.
     fn three_volumes() -> Catalog {
-        let rules = PathRules::Posix;
+        let rules = PathRules::Windows;
         let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
         crate::fixture::state::add_scan(&c, 1, &spelled(rules, "D:")).unwrap();
-        crate::fixture::state::add_folder(&c, 1, &spelled(rules, r"D:\x")).unwrap();
-        let file = |id: i64, file_ref: i64, name: &'static str| File {
+        for (id, path) in [(1, r"D:\x"), (2, r"E:\y"), (3, r"G:\z")] {
+            crate::fixture::state::add_folder(&c, id, &spelled(rules, path)).unwrap();
+            assert!(c.add_root(&crate::fixture::location(rules, path).unwrap()).unwrap());
+        }
+        let file = |id: i64, folder: i64, file_ref: i64, name: &'static str| File {
             file_ref,
-            ..File::new(FileId::new(id), FolderId::new(1), name, 10, 100)
+            ..File::new(FileId::new(id), FolderId::new(folder), name, 10, 100)
         };
         insert(
             &c,
             &[
-                file(1, 2, "a.jpg"),
-                file(2, 1, "b.jpg"),
-                file(3, 9, "c.jpg"),
-                file(4, 5, "d.jpg"),
-                file(5, 7, "e.jpg"),
-                file(6, 3, "f.jpg"),
+                file(1, 1, 2, "a.jpg"),
+                file(2, 1, 1, "b.jpg"),
+                file(3, 2, 9, "c.jpg"),
+                file(4, 2, 5, "d.jpg"),
+                file(5, 3, 7, "e.jpg"),
+                file(6, 3, 3, "f.jpg"),
             ],
         )
         .unwrap();
-        for (id, volume) in [(1, 1), (2, 1), (3, 3), (4, 3), (5, 7), (6, 7)] {
-            raw::set_volume(&c, FileId::new(id), Some(volume));
+        for (id, drive) in [(1, 'D'), (2, 'D'), (3, 'E'), (4, 'E'), (5, 'G'), (6, 'G')] {
+            raw::set_volume(&c, FileId::new(id), Some(i64::from(drive as u8)));
         }
+        let all = every(&c);
         for id in [1, 3, 4] {
-            let items = c.pending_import(&VolumeSet::All).unwrap().items;
+            let items = c.pending_import(&all).unwrap().items;
             let item = items.iter().find(|i| i.id == FileId::new(id)).unwrap();
             store_taken(&mut c, item, None);
         }
         c
     }
 
-    /// The ids of the import, hashes, borders and placeholder lists for `volumes`, in the order each gives them.
-    fn lists(c: &Catalog, volumes: &VolumeSet) -> [Vec<i64>; 4] {
+    /// Every root of the catalog: the roots the work lists take for the whole library.
+    fn every(c: &Catalog) -> Vec<RootId> {
+        c.roots().unwrap().iter().map(|r| r.id).collect()
+    }
+
+    /// The root at `text` (a Windows path), as the lists take it.
+    fn root_at(c: &Catalog, text: &str) -> RootId {
+        c.root_id(&crate::fixture::location(PathRules::Windows, text).unwrap()).unwrap().unwrap()
+    }
+
+    /// The ids of the import, hashes, borders and placeholder lists for `roots`, in the order each gives them.
+    fn lists(c: &Catalog, roots: &[RootId]) -> [Vec<i64>; 4] {
         [
-            c.pending_import(volumes).unwrap().items.iter().map(|i| i.id.get()).collect(),
-            c.pending_hashes(volumes).unwrap().items.iter().map(|i| i.id.get()).collect(),
-            c.pending_borders(volumes).unwrap().items.iter().map(|i| i.id.get()).collect(),
-            c.pending_placeholders(volumes).unwrap().items.iter().map(|p| p.item.id.get()).collect(),
+            c.pending_import(roots).unwrap().items.iter().map(|i| i.id.get()).collect(),
+            c.pending_hashes(roots).unwrap().items.iter().map(|i| i.id.get()).collect(),
+            c.pending_borders(roots).unwrap().items.iter().map(|i| i.id.get()).collect(),
+            c.pending_placeholders(roots).unwrap().items.iter().map(|p| p.item.id.get()).collect(),
         ]
     }
 
@@ -968,55 +996,35 @@ mod tests {
         let c = three_volumes();
         let pulse = pg_span::current().expect("the test thread has a pulse");
         let before = pulse.loop_progress();
-        let list = c.pending_import(&VolumeSet::All).unwrap();
+        let list = c.pending_import(&every(&c)).unwrap();
         assert_eq!(list.items.len(), 3);
         assert!(pulse.loop_progress() >= before + 3, "{} -> {}", before, pulse.loop_progress());
     }
 
-    /// The statement `pending_hashes` runs for `volumes`, as it is written there (its FROM clause is `hashes_from`).
-    fn hashes_statement(volumes: &VolumeSet) -> String {
-        format!(
-            "SELECT {} {} AND f.missing = 0 AND f.pending = 0 ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id",
-            work_columns!(),
-            hashes_from(volumes),
-        )
-    }
-
     #[test]
-    fn the_lists_of_all_volumes_are_the_lists_of_each_volume_in_volume_then_record_order() {
+    fn the_lists_of_all_roots_are_the_lists_of_each_root_in_volume_then_record_order() {
         let c = three_volumes();
-        let all = lists(&c, &VolumeSet::All);
+        let all = lists(&c, &every(&c));
         assert_eq!(all, [vec![2, 6, 5], vec![1, 4, 3], vec![1, 4, 3], vec![1, 4, 3]]);
         let mut union: [Vec<i64>; 4] = Default::default();
-        for volume in [1, 3, 7] {
-            for (acc, part) in union.iter_mut().zip(lists(&c, &VolumeSet::Only(vec![volume]))) {
+        for path in [r"D:\x", r"G:\z", r"E:\y"] {
+            for (acc, part) in union.iter_mut().zip(lists(&c, &[root_at(&c, path)])) {
                 acc.extend(part);
             }
         }
-        assert_eq!(union, all, "the volumes' lists, one after another, are the whole catalog's");
+        assert_eq!(union, all, "the roots' lists, one after another, are the whole catalog's");
         assert_eq!(
-            lists(&c, &VolumeSet::Only(vec![3])),
+            lists(&c, &[root_at(&c, r"E:\y")]),
             [vec![], vec![4, 3], vec![4, 3], vec![4, 3]],
-            "within a volume, by record"
+            "within a root, by record"
         );
     }
 
+    /// No root lists nothing: a catalog with no roots has no work, whatever its files.
     #[test]
-    fn the_import_list_of_a_volume_is_a_search_of_the_volume_index_with_no_sort() {
+    fn no_roots_list_nothing() {
         let c = three_volumes();
-        let plan = raw::query_plan(&c, &pending_import_sql(&VolumeSet::Only(vec![1])), []);
-        assert!(plan.contains("files_to_import (volume=?)") && !plan.contains("TEMP B-TREE"), "{plan}");
-    }
-
-    #[test]
-    fn a_volume_filtered_borders_or_hashes_list_drives_from_the_files() {
-        let c = three_volumes();
-        let set = VolumeSet::Only(vec![3]);
-        for (label, sql) in [("borders", borders_statement(&borders_from(&set))), ("hashes", hashes_statement(&set))] {
-            let plan = raw::query_plan(&c, &sql, []);
-            assert!(plan.contains("SEARCH f USING INDEX") && plan.contains("(volume=?)"), "{label}: {plan}");
-            assert!(!plan.contains("SCAN a") && !plan.contains("SCAN h"), "{label}: {plan}");
-        }
+        assert_eq!(lists(&c, &[]), [vec![], vec![], vec![], vec![]]);
     }
 
     #[test]
@@ -1031,48 +1039,34 @@ mod tests {
     #[test]
     fn volumes_are_the_distinct_volumes_in_order_and_a_displaced_row_is_none() {
         let c = three_volumes();
-        assert_eq!(c.volumes().unwrap(), vec![1, 3, 7]);
+        // The serials of the drives D, E and G.
+        let (d, e, g) = (i64::from(b'D'), i64::from(b'E'), i64::from(b'G'));
+        assert_eq!(c.volumes().unwrap(), vec![d, e, g]);
         raw::set_volume(&c, FileId::new(2), None);
-        assert_eq!(c.volumes().unwrap(), vec![1, 3, 7], "a NULL volume is no volume, and its file is still on 1");
+        assert_eq!(c.volumes().unwrap(), vec![d, e, g], "a NULL volume is no volume, and its file is still on D");
         raw::set_volume(&c, FileId::new(1), None);
-        assert_eq!(c.volumes().unwrap(), vec![3, 7], "volume 1 has no files now");
+        assert_eq!(c.volumes().unwrap(), vec![e, g], "volume D has no files now");
     }
 
+    /// The import oracle's statement reads the lane's link and the run's mark, in record order, with no `IN` list of
+    /// volumes: the roots are the lane's (`RootSet::lane_link`), and the volume order is the statement's.
     #[test]
-    fn a_volume_set_holds_each_id_as_the_scan_stores_it() {
-        assert_eq!(VolumeSet::only(&[1, 2]), VolumeSet::Only(vec![1, 2]));
-        assert_eq!(VolumeSet::only(&[i64::MAX.unsigned_abs()]), VolumeSet::Only(vec![i64::MAX.unsigned_abs()]));
-        assert_eq!(VolumeSet::only(&[u64::MAX]), VolumeSet::Only(vec![u64::MAX]));
+    fn the_import_oracle_reads_the_lane_link_and_the_run_mark_in_record_order() {
+        let sql = pending_import_sql(&RootSet::new(&[RootId::new(1), RootId::new(2)]));
+        assert!(sql.contains("JOIN links l ON l.id = (SELECT wl.id FROM links wl"), "{sql}");
+        assert!(sql.contains("r.id IN (1,2)"), "{sql}");
+        assert!(sql.contains("f.unreadable_run IS NOT (SELECT value FROM meta WHERE key = 'run')"), "{sql}");
+        assert!(sql.ends_with("ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id"), "{sql}");
     }
 
+    /// A file that is pending, on a catalog with no roots, is in no list: the lanes' roots are the only way in.
     #[test]
-    fn the_volume_clause_is_a_literal_list() {
-        assert_eq!(VolumeSet::All.and_in("f.volume"), "");
-        // A volume's serial is stored as the SQL integer of its bits: u64::MAX is -1. The serials are mapped to their ids.
-        let ids = |list: &str| format!(" AND f.volume IN (SELECT id FROM volumes WHERE serial IN ({list}))");
-        assert_eq!(VolumeSet::Only(vec![3, u64::MAX]).and_in("f.volume"), ids("3,-1"));
-        assert_eq!(VolumeSet::Only(vec![]).and_in("f.volume"), ids(""));
-    }
-
-    #[test]
-    fn the_import_list_filters_by_its_volumes_in_record_order() {
-        let sql = pending_import_sql(&VolumeSet::Only(vec![3]));
-        assert_eq!(sql.matches("serial IN (3)").count(), 1, "{sql}");
-        assert!(!pending_import_sql(&VolumeSet::All).contains("IN ("));
-        assert!(pending_import_sql(&VolumeSet::All).ends_with("ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id"));
-    }
-
-    #[test]
-    fn a_volume_set_limits_each_pending_list_to_its_volumes() {
-        let (c, id) = crate::test_support::one_file(pg_model::rules::PathRules::Posix);
-        let volume = raw::volume_of(&c, FileId::new(id)).unwrap();
-        let here = VolumeSet::Only(vec![volume.cast_unsigned()]);
-        let elsewhere = VolumeSet::Only(vec![volume.cast_unsigned() + 1]);
-        assert_eq!(c.pending_import(&VolumeSet::All).unwrap().len(), 1);
-        assert_eq!(c.pending_import(&here).unwrap().len(), 1, "its own volume lists it");
-        assert!(c.pending_import(&elsewhere).unwrap().is_empty(), "another volume does not");
-        assert!(c.pending_borders(&elsewhere).unwrap().is_empty());
-        assert!(c.pending_hashes(&elsewhere).unwrap().is_empty());
+    fn a_file_with_no_root_is_in_no_list() {
+        let (c, _id) = crate::test_support::one_file(PathRules::Posix);
+        assert_eq!(c.pending_import(&[]).unwrap().len(), 0);
+        assert_eq!(c.pending_borders(&[]).unwrap().len(), 0);
+        assert_eq!(c.pending_hashes(&[]).unwrap().len(), 0);
+        assert_eq!(c.pending_placeholders(&[]).unwrap().len(), 0);
     }
 }
 
@@ -1087,12 +1081,13 @@ mod thumb_walk_tests {
     use pg_model::rules::PathRules;
 
     /// A catalog of three files on one volume, placed out of id order (2, 1, 3 on disk), with file 3 missing (so not a walk
-    /// row), and every file analysed. Returns the catalog, and its folder for the run.
+    /// row), and every file analysed, under the one root `D:\x`. Returns the catalog, and its folder for the run.
     fn catalog() -> (Catalog, std::path::PathBuf) {
         let dir = pg_testkit::run_folder("scratch_thumb_walk", "walk").unwrap();
-        let c = Catalog::prepare(&dir.join("catalog.db"), crate::test_support::versions(), PathRules::Posix).unwrap();
-        state::add_scan(&c, 1, &crate::browse::fixtures::spelled(PathRules::Posix, "D:")).unwrap();
-        state::add_folder(&c, 1, &crate::browse::fixtures::spelled(PathRules::Posix, r"D:\x")).unwrap();
+        let c = Catalog::prepare(&dir.join("catalog.db"), crate::test_support::versions(), PathRules::Windows).unwrap();
+        state::add_scan(&c, 1, &crate::browse::fixtures::spelled(PathRules::Windows, "D:")).unwrap();
+        state::add_folder(&c, 1, &crate::browse::fixtures::spelled(PathRules::Windows, r"D:\x")).unwrap();
+        assert!(c.add_root(&crate::fixture::location(PathRules::Windows, r"D:\x").unwrap()).unwrap());
         insert(
             &c,
             &[
@@ -1113,21 +1108,28 @@ mod thumb_walk_tests {
         volumes[0]
     }
 
+    /// The catalog's roots: the set the walk lists (its one root).
+    fn roots(c: &Catalog) -> Vec<RootId> {
+        c.roots().unwrap().into_iter().map(|r| r.id).collect()
+    }
+
     /// The first page is the first present file in place order, the next one resumes after its key, and an empty page is the
     /// end of the volume (file 3 is missing, so it is not a row of the walk).
     #[test]
     fn a_walk_page_is_in_place_order_and_resumes_after_its_key() {
         let (c, _dir) = catalog();
         let volume = the_volume(&c);
-        let first = c.thumb_walk_page(volume, None, 1).unwrap();
+        let roots = roots(&c);
+        let first = c.thumb_walk_page(&roots, volume, None, 1).unwrap();
         assert_eq!(first.iter().map(|w| w.id.get()).collect::<Vec<_>>(), vec![2]);
         assert_eq!(first[0].place, 10);
-        let second = c.thumb_walk_page(volume, Some((first[0].place, first[0].id.get())), 1).unwrap();
+        let second = c.thumb_walk_page(&roots, volume, Some((first[0].place, first[0].id.get())), 1).unwrap();
         assert_eq!(second.iter().map(|w| w.id.get()).collect::<Vec<_>>(), vec![1]);
         assert_eq!(second[0].place, 30);
-        let end = c.thumb_walk_page(volume, Some((second[0].place, second[0].id.get())), 1).unwrap();
+        let end = c.thumb_walk_page(&roots, volume, Some((second[0].place, second[0].id.get())), 1).unwrap();
         assert!(end.is_empty(), "the end of the volume");
-        assert!(c.thumb_walk_page(volume + 1000, None, 4096).unwrap().is_empty(), "another volume has none");
+        assert!(c.thumb_walk_page(&roots, volume + 1000, None, 4096).unwrap().is_empty(), "another volume has none");
+        assert!(c.thumb_walk_page(&[], volume, None, 4096).unwrap().is_empty(), "no root lists nothing");
     }
 
     /// A page of the walk is one keyset seek on `files_present_order`: the statement's plan names the index, uses no temp
@@ -1139,7 +1141,7 @@ mod thumb_walk_tests {
         let volume_id: i64 =
             c.conn.query_row("SELECT id FROM volumes WHERE serial = ?1", [volume], |r| r.get(0)).unwrap();
         let (sql, _values) = walk_keys().page_statement(
-            &walk_select(),
+            &walk_select(&RootSet::new(&roots(&c))),
             &walk_filter(),
             &[Value::Integer(volume_id)],
             Some(&[Value::Integer(10), Value::Integer(2)][..]),

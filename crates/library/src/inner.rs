@@ -8,10 +8,10 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use pg_catalog::VolumeSet;
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::{Options, Readers, Tuning};
 use pg_jobs::tuner::{Decision, MAX_READERS, TunerConfig};
+use pg_model::ids::RootId;
 use pg_model::location::Location;
 use pg_model::notice::{FilePass, Notice};
 use pg_model::size::ThumbHeight;
@@ -48,8 +48,8 @@ pub(crate) struct Inner {
     pub(crate) ctl: Arc<Control>,
     /// The lane's drive for people (`E:`), empty when it can't be told (see [`Inner::label`]).
     label: Mutex<String>,
-    /// The volumes this lane's passes read.
-    volumes: Mutex<VolumeSet>,
+    /// The roots this lane's passes read: the lane's roots on mounted volumes (D18). The coordinator gives them.
+    roots: Mutex<Vec<RootId>>,
     /// The folders to walk, in order: the coordinator routes each request here.
     scans: Mutex<VecDeque<Location>>,
     /// The folder a scan is walking now (`Runner::stop_scans_under`).
@@ -78,7 +78,8 @@ impl Inner {
             number,
             ctl,
             label: Mutex::new(String::new()),
-            volumes: Mutex::new(VolumeSet::All),
+            // A new lane reads nothing until the coordinator gives it its roots (`LANE_FORMATION_PLAN.md`, Phase 2).
+            roots: Mutex::new(Vec::new()),
             scans: Mutex::new(VecDeque::new()),
             scanning: Mutex::new(None),
             busy: Mutex::new(Vec::new()),
@@ -171,14 +172,14 @@ impl Inner {
         }
     }
 
-    /// The volumes this lane's passes read.
-    pub(crate) fn volume_set(&self) -> VolumeSet {
-        self.volumes.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    /// The roots this lane's passes read (D18: the roots on mounted volumes, given by the coordinator).
+    pub(crate) fn roots(&self) -> Vec<RootId> {
+        self.roots.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Gives the lane its volumes; a round in progress keeps the ones it began with.
-    pub(crate) fn set_volumes(&self, volumes: VolumeSet) {
-        *self.volumes.lock().unwrap_or_else(PoisonError::into_inner) = volumes;
+    /// Gives the lane its roots; a round in progress keeps the ones it began with.
+    pub(crate) fn set_roots(&self, roots: Vec<RootId>) {
+        *self.roots.lock().unwrap_or_else(PoisonError::into_inner) = roots;
     }
 
     /// The folders to walk. A holder that panicked left it whole (a request is pushed or popped, or not).

@@ -222,7 +222,8 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
     catalog.add_root(&root).unwrap();
     pg_scan::scan(&mut catalog, &root, &mounts, &ctl).unwrap();
     let opts = opts();
-    let stats = pg_import::import(&mut catalog, &mounts, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let roots = common::roots(&catalog);
+    let stats = pg_import::import(&mut catalog, &mounts, &opts, &roots, &ctl).unwrap();
     assert_eq!((stats.files, stats.failed), (6, 0));
     let rows = state::media_rows(&catalog).unwrap();
     for (name, kind, w, h, duration, poster, no_pixel_hash) in &rows {
@@ -249,7 +250,8 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
     let sixty_four = pg_model::size::ThumbHeight::new(64).expect("a height in range");
     let catalog_path = dir.join("catalog.sqlite");
     let made =
-        pg_thumbs::run(&cache, &catalog_path, &mounts, sixty_four, &opts, &ctl, pg_thumbs::PassLevel::Info).unwrap();
+        pg_thumbs::run(&cache, &catalog_path, &mounts, sixty_four, &opts, &roots, &ctl, pg_thumbs::PassLevel::Info)
+            .unwrap();
     assert_eq!((made.made, made.failed), (6, 0));
 }
 

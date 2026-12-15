@@ -21,7 +21,7 @@
 > | 1 Drives      | `pg_platform::drive` (Windows extents, bus, seek penalty; Linux sysfs; union-find; `Opaque` for disks whose backing can't be seen; `Unknown` for buses that lie about seek penalty), and `pg_platform::memory` (physical RAM).                                                                                                                                                                                                               | Linux nested mounts (a root holding another device). `Options::for_drive` and listing workers by `Kind`: no measured values yet, so no table.          |
 > | 2 Catalog     | `VolumeSet`, volume-filtered work lists (`CROSS JOIN` join order; `+f.volume` for the checkpoint), the thumbs checkpoint per `(height, volume)`, busy retry at `BEGIN IMMEDIATE`, `remove_root` in batches, `Catalog::volumes()` (a loose index scan, not a range scan).                                                                                                                                                                     | None.                                                                                                                                                  |
 > | 3 Jobs        | Lane child controls (own stop, pause and progress; shared global pause; per-lane snapshots; a per-lane pause that `Runner::set_lane_paused` sets and reads), `CpuGate` (wired by `Lanes::start`), `Budget` and `Governor` (each lane's budget split under the cap, rebalanced when a lane retires), and the pool reads its budget live.                                                                                                           | Per-lane page-cache sizes: the connections keep their sizes. `Options::for_drive` and listing workers by kind: no measured values yet (R1).            |
-> | 4 Library     | `lanes::plan` (fail closed, unplugged roots get no lane, opaque drives share one), the coordinator (deadline probes, routing, retirement, crop parking, turned files routed to the lanes of their volumes through `Writer::take_turned`), per-lane stops, `LaneProgress` with drive labels, the serial escape hatch (`Features::serial_drives`, a pref), notices that name the drive (`UnreadableFiles.drives`), `tests/lanes.rs` (9 tests). | The pairing cooldown (its length is a measurement, R1). Linux nested mounts (Phase 1). The lane tests the tree lacks (L1, L2, L4, L6): see the ledger. |
+> | 4 Library     | `lanes::plan` (superseded by `LANE_FORMATION_PLAN.md`: unknown, unsupported and unplugged roots get no lane; drives are matched by disk), the coordinator (probes with no deadline, routing, retirement, crop parking, turned files routed to the lanes of their volumes through `Writer::take_turned`), per-lane stops, `LaneProgress` with drive labels, the serial escape hatch (`Features::serial_drives`, a pref), notices that name the drive (`UnreadableFiles.drives`), `tests/lanes.rs` (9 tests). | The pairing cooldown (its length is a measurement, R1). Linux nested mounts (Phase 1). The lane tests the tree lacks (L1, L2, L4, L6): see the ledger. |
 > | 5 CLI         | The command line ran one lane per drive through `pg_library::lanes` (`command_groups`, `run_each`) until phase A2 removed it; `pg-driver run` runs the app's lanes. C1's `--serial` comparison is void.                                                                                                                                                                                                                                      | `report.rs` per-lane progress from `Control::snapshots()`: a lane's lines follow a heading with its drive's label.                                                          |
 > | 6 Front ends  | Per-lane rows with their own bar and pause in `StatusBar.qml`, over a `LaneModel`; every working or paused lane has a row, and the shared bar is gone. `LaneProgress` serves; there is no separate `LaneInfo`.                                                                                                                                                                                                                               | Screenshots of the stacked rows (`just shots`, the `lanes` scenario).                                                                                  |
 > | 7 Docs        | This file, `docs/reference/IO.md` (spike results), `docs/reference/STORAGE.md` (the drive kinds as the job detects them), `crates/README.md` (the lanes), and the scan plan's Phase 4 note on the device query.                                                                                                                                                                                                                              | `docs/plans/PLAN.md` "1 reader per HDD" still holds (one lane per spindle), so it is unchanged.                                                        |
@@ -78,14 +78,14 @@ the listing workers; none was built (no `IOCTL_STORAGE_QUERY_PROPERTY` in `crate
   `Unknown`) + a label (`E:`). Runtime only, never stored (disk numbers change at reboot). Overlapping disk sets (a spanned
   volume on disks {1,2} and one on {2}) are merged by union-find into one drive. A volume id belongs to exactly one lane (a
   cloned disk shares its volume serial, `dir.rs:302-311`: those roots merge into one lane).
-- **Fail closed**: if the drive of any library root can't be resolved, **every** root collapses into one lane (today's
-  behaviour exactly). A mixed result would put two lanes on one spindle, the thrash this exists to avoid. The `Kind` only
-  tunes readers; it never decides grouping.
+- **Unknown drives act only when known** (superseded by `LANE_FORMATION_PLAN.md`, D-L1 and D-L5): a root whose drive is
+  unknown, unsupported, unplugged or missing forms no lane and merges with none; the lanes of the known roots keep running.
+  The original fail-closed collapse (every root into one lane) is gone, and so is the escape hatch that forced one lane.
+  The `Kind` only tunes readers; it never decides grouping.
 - **Lane** = a long-lived thread (own `Service`, own `Catalog` connection, own child `Control`, own scan queue) per drive,
   running `Scans, Import, Thumbs, Placeholders, Hashes, Pairing, Borders` over **only its volumes** (`volume IN (…)`).
 - **Runner** = a registry of lanes plus a coordinator thread for what is global: Crops/Cuts, topology, lane lifecycle,
-  notice aggregation. An escape hatch in `FeatureCell` ("process drives one at a time", default off) forces one lane, for
-  setups the probe can't see through (two VHDs on one HDD, Storage Spaces).
+  notice aggregation. A probe of a root's drive has no deadline (`LANE_FORMATION_PLAN.md`, D-L2).
 - **Stop and pause**: no shared stop flag. Each lane's `Control` has its own stop; the coordinator fans a stop out to the lane
   children (quit still does `service.quit()` first, then the stops, as `runner.rs:258-264`). Pause is two-level: global, and
   per lane; a lane is paused if either holds. A request for drive B stops only B's lane.
@@ -138,8 +138,8 @@ that result goes to the user before any code is written.
   If the seek-penalty query needs more access than a normal user has (Phase 0 spike), `Kind` is `Unknown`; the key, from the
   volume's extents, needs none.
 - **Disks whose physical backing can't be seen** (file-backed virtual, Storage Spaces, iSCSI, unknown bus: two of them may
-  share one spindle) get the single `DriveKey::Opaque`: they all group into one lane, serialized with one another and running
-  beside the visible physical drives. USB disks are distinct physical drives and keep their own keys.
+  share one spindle) get `DriveKey::Unsupported`: superseded (`LANE_FORMATION_PLAN.md`, D-L9): no lane reads them, and the
+  root is refused at add. USB disks are distinct physical drives and keep their own keys.
 - Linux: `stat` → `major:minor` → `/sys/dev/block/M:m`, a partition's parent disk, `slaves/*` recursively for `dm`/`md`,
   `queue/rotational`; major 0 (btrfs, overlay, ZFS) → error. Other targets → error.
 - The `windows-sys` entry in `[workspace.dependencies]` gains `Win32_System_Ioctl` (+ `Cargo.lock`); it lists that feature now.
@@ -297,7 +297,7 @@ that result goes to the user before any code is written.
   6. a duplicate across drives is paired; Pairing runs before Borders in each lane; the cooldown;
   7. two lanes' unreadable counts add up and resolve only when both are clean; per-lane `RoundFailed` doesn't wipe another's;
   8. the thumb checkpoint: A completes, B is stopped, the next round redoes only B;
-  9. one unresolved root collapses everything to one lane (= today); the escape hatch likewise;
+  9. one unresolved root forms no lane and merges with none (superseded: `LANE_FORMATION_PLAN.md`, D-L1);
   10. a crop on A's files parks only A; a turned file wakes only its lane;
   11. two lanes' batches never exceed the busy budget (`watch_holds`/`take_holds`); a busy `BEGIN` is retried;
   12. every existing runner test passes with one lane.
@@ -337,13 +337,13 @@ Phase 1 here built it.
 - A byte account shared *across* pools (deadlock against `Pool::take`'s order); the governor resizes each pool instead.
 - More than one lane per drive, a lane per partition or per root, network drives (already refused).
 - Pairing per lane (it is a global join, gated).
-- Resolving the physical disks under a VHD or Storage Spaces virtual disk: they group as one opaque lane, and the escape
-  hatch remains.
+- Resolving the physical disks under a VHD or Storage Spaces virtual disk: superseded. Such a root is unsupported and has no
+  lane (`LANE_FORMATION_PLAN.md`, D-L9, D-L10); nothing follows a virtual disk to its host.
 
 ## Decisions
 
 - D1 Lane per physical drive, whole pass sequence per lane (user).
-- D2 Fail closed: any unresolved root collapses everything to one lane; `Kind` tunes readers only.
+- D2 Fail closed: superseded (`LANE_FORMATION_PLAN.md`, D-L1): an unresolved root forms no lane; `Kind` tunes readers only.
 - D3 `Unknown` kind uses the HDD defaults (8 readers); a bus that lies is never `Solid`.
 - D4 One status line per drive; the CLI shares the module with `--serial` (user).
 - D5 No shared stop flag: per-lane stops, fanned out by the coordinator; pause shared with a children registry.
@@ -355,7 +355,7 @@ Phase 1 here built it.
 - D10 Every work list is index-served per volume, by join order and the `+f.volume` form for the checkpoint, not by a migration
   (spike results in Phase 2).
 - D11 Pause is global and per lane.
-- D12 Drives whose backing can't be seen group into one opaque lane.
+- D12 Drives whose backing can't be seen: superseded (`LANE_FORMATION_PLAN.md`, D-L9): unsupported, no lane.
 
 ## Verification
 

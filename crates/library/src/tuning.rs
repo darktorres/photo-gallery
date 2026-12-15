@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use pg_jobs::tuner::{Learned, Prior, Tuner, TunerConfig};
 use pg_model::profile::{DriveProfiles, ProfileEntry};
-use pg_platform::drive::{Drive, DriveKey, Kind};
+use pg_platform::drive::{DiskId, Drive, DriveKey, Kind};
 
 /// Told one line for each change of a lane's reader count (`RunnerConfig::on_tuning`).
 pub type TuningLog = Arc<dyn Fn(&str) + Send + Sync>;
@@ -220,7 +220,7 @@ mod tests {
     }
 
     fn binding(kind: Kind, identity: Option<u64>) -> Option<Binding> {
-        Some(Binding { key: DriveKey::Disks(BTreeSet::from([1])), kind, identity })
+        Some(Binding { key: DriveKey::Disks(BTreeSet::from([DiskId::Identity(1)])), kind, identity })
     }
 
     /// A read-bound window of 3 s at 100 MB/s, whatever the count.

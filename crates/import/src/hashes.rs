@@ -17,6 +17,7 @@ use pg_catalog::{Catalog, OwedHashes, PAGE_ROWS, WorkItem};
 use pg_jobs::control::Control;
 use pg_jobs::failure::Failed;
 use pg_jobs::pipeline::{self, Batch, Halt, ItemError, Kept, Options, Order, Read, Settled};
+use pg_model::ids::RootId;
 use pg_model::media::Kind;
 use pg_model::num::count_u64;
 use pg_model::progress::PassPhase;
@@ -84,11 +85,11 @@ pub fn hash(
     catalog: &mut Catalog,
     mounts: &MountTable,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
 ) -> Result<Stats> {
-    hash_at(catalog, mounts, opts, volumes, still_wanted, ctl, PassLevel::Info)
+    hash_at(catalog, mounts, opts, roots, still_wanted, ctl, PassLevel::Info)
 }
 
 /// [`hash`], its span and records at `level` (the lane's round's).
@@ -96,7 +97,7 @@ pub fn hash_at(
     catalog: &mut Catalog,
     mounts: &MountTable,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
     level: PassLevel,
@@ -124,13 +125,13 @@ pub fn hash_at(
         batch = pg_catalog::PASS_BATCH,
         page_rows = PAGE_ROWS,
         scratch = %scratch.display(),
-        volumes = ?volumes,
+        roots = ?roots,
         "hashes.config"
     );
     // Gated on the Upgrade's import step (D32): while it waits, nothing is hashed and the pass is not complete.
     let opened = {
         let _open = pg_span::tally_timer(OPEN);
-        pg_catalog::skip_while_upgrading(catalog.hashes_cursor(volumes, &scratch))?
+        pg_catalog::skip_while_upgrading(catalog.hashes_cursor(roots, &scratch))?
     };
     let Some(mut cursor) = opened else {
         tracing::debug!(pass = "hashes", reason = "upgrade pending", "pass.skipped");
@@ -281,9 +282,15 @@ fn flush(
                     done.files = done.files.saturating_sub(1);
                     done.stopped_in_hash += 1;
                 }
-                // Changed while it was read: nothing is stored, and it stays owed, as the import leaves such a file pending.
-                Err(e) if e.is_changed() => done.changed += 1,
+                // Changed while it was read: nothing is stored, and it stays owed, as the import leaves such a file pending. It is
+                // marked unreadable for this run as well (D21, D23), so the list skips it until the next run (D11).
+                Err(e) if e.is_changed() => {
+                    writer.store_hashes_unreadable(&item)?;
+                    done.changed += 1;
+                }
+                // A read that failed: its own mark (`hashes_unreadable_run`, D21), for this run.
                 Err(e) if e.is_read() => {
+                    writer.store_hashes_unreadable(&item)?;
                     done.failed += 1;
                     done.unreadable += 1;
                 }

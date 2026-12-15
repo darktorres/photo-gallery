@@ -392,6 +392,9 @@ impl<'a> Prepare<'a> {
         pg_span::note("setting the version marks");
         crate::upgrade::begin_marks(&conn, versions)
             .map_err(|e| Error::step(format!("catalog {}: its version marks", path.display()), e))?;
+        // The run advances once per prepare (D11): the marks of the run that ended stop counting. A plain open never does.
+        crate::lifecycle::begin_run(&conn)
+            .map_err(|e| Error::step(format!("catalog {}: its run", path.display()), e))?;
         // The build that last changed the catalog is named by it, so a later refusal can say which build to open it with.
         if changes {
             conn.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")]).map_err(

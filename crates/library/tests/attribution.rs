@@ -8,7 +8,7 @@
 //! made these crates unreachable as pg-log's dev-dependencies. One scenario per test binary, since the pipeline's install and
 //! attach are process-wide.
 
-use pg_catalog::{Catalog, VolumeSet};
+use pg_catalog::Catalog;
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::Options;
 use pg_log::pipeline::{Attach, attach, install, path, read};
@@ -38,7 +38,8 @@ fn no_span_of_the_real_scan_and_import_is_flagged_unattributed() {
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &mounts, &ctl).unwrap();
     let opts = Options::new(Priority::Normal);
-    let stats = pg_import::import(&mut c, &mounts, &opts, &VolumeSet::All, &ctl).unwrap();
+    let roots: Vec<pg_model::ids::RootId> = c.roots().unwrap().iter().map(|root| root.id).collect();
+    let stats = pg_import::import(&mut c, &mounts, &opts, &roots, &ctl).unwrap();
     assert_eq!(stats.files, 3, "every picture was stored, so the passes did real work");
     // The records are written by the writer thread: flush them before the file is read.
     assert!(pg_log::pipeline::flush(std::time::Duration::from_secs(10)), "the queued records reached the run file");

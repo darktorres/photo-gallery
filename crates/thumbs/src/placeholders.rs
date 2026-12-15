@@ -26,6 +26,7 @@ use pg_catalog::{Catalog, Cursor, PAGE_ROWS, PlaceholderWork, WorkItem};
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::{self, Batch, Feed, FeedError, Halt, ItemError, Kept, Options, Order, Read, Settled};
 use pg_model::analysis::ThumbHash;
+use pg_model::ids::RootId;
 use pg_model::media::Kind;
 use pg_model::notice::FilePass;
 use pg_model::num::count_u64;
@@ -245,7 +246,7 @@ pub fn run_while(
     mounts: &MountTable,
     cache: &ThumbCache,
     opts: &Options,
-    volumes: &pg_catalog::VolumeSet,
+    roots: &[RootId],
     still_wanted: &(dyn Fn() -> bool + Sync),
     maker: &MakerSource,
     ctl: &Control,
@@ -283,7 +284,7 @@ pub fn run_while(
     // The list is a cursor. Its total is not known before the pass (no counts row holds the owed set): the items it finds
     // make the total, so the phase starts at 0 and grows. Its span ends with the open: the pages are the feed's.
     let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.placeholders");
-    let opened = pending_span.in_scope(|| pg_catalog::skip_while_upgrading(catalog.placeholders_cursor(volumes)));
+    let opened = pending_span.in_scope(|| pg_catalog::skip_while_upgrading(catalog.placeholders_cursor(roots)));
     drop(pending_span);
     // While a first import's walk has the indexes the list reads set aside, the pass has nothing to do now and is not
     // complete: the lanes are woken once they are made (`pg_catalog::Error::IndexesSetAside`).

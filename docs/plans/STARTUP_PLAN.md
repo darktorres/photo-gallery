@@ -510,7 +510,7 @@ today's row rate it is about 2.7 hours (inferred).
 
 ## Phase 7. Background work is visible
 
-- **7.1 Rows.** `rows_of` (`crates/library/src/lane_model.rs:106`) makes rows only for crops and lanes. The upgrade, the hide job,
+- **7.1 Rows.** `rows_of` (`crates/desktop-library/src/lane_model.rs:106`) makes rows only for crops and lanes. The upgrade, the hide job,
   the delete job and the startup sweep get rows, with counts where the work has them. The comment at `coordinator.rs:2472` already
   claims one for deletes.
 - **7.2 The startup sweep** checks for quit and reports what it has examined. Whether it must run at every start, or only when

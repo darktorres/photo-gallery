@@ -1,5 +1,6 @@
 // One lane's row in the status bar, above its line (StatusBar's column of them): its drive, its status, its failed count,
-// its bar while it works, and its own Pause. The row is the LaneModel's (src/lane_model.rs): each role is a required property here, and a
+// its bar while it works, and its own Pause. A library folder no lane reads has a row too: its status says why, and it has
+// no bar and no Pause. The row is the LaneModel's (src/lane_model.rs): each role is a required property here, and a
 // change of one is a change of this row in place, so the bar and a press in flight are not rebuilt. Each part sits in a cell
 // of its own width: a part that is hidden leaves its cell's width, so the rows line up whichever of them work.
 pragma ComponentBehavior: Bound
@@ -15,7 +16,7 @@ RowLayout {
         id: words
     }
     required property int index
-    // The lane's number (-1 for the crop row, which has no Pause of its own).
+    // The lane's number (-1 for the crop row and a folder with no lane, which have no Pause of their own).
     required property int number
     required property bool pausable
     // The drive's label, empty when it can't be told and for the crop row.
@@ -50,13 +51,20 @@ RowLayout {
         color: Theme.statusText
         elide: Text.ElideRight
     }
+    // A status too long for its cell (a folder's path and an error) is whole in its tooltip.
     Label {
+        id: laneStatus
         objectName: "laneStatus"
         Layout.preferredWidth: 320
         text: laneRow.status
         textFormat: Text.PlainText
         color: Theme.statusText
         elide: Text.ElideRight
+        ToolTip.visible: statusHover.hovered && laneStatus.truncated
+        ToolTip.text: laneRow.status
+        HoverHandler {
+            id: statusHover
+        }
     }
     // The pass's failed count: a link to the inbox's ledger of its files while the inbox lists it, else plain text with a
     // tooltip saying it isn't recorded yet.

@@ -25,7 +25,7 @@ mod types;
 #[cfg(any(target_os = "linux", test))]
 mod udev;
 
-pub use types::{DiskId, Drive, DriveKey, Drives, Kind, ParseDiskIdError, stable_hash};
+pub use types::{DiskId, Drive, DriveKey, Drives, Kind, ParseDiskIdError, Unsupported, stable_hash};
 
 #[cfg(test)]
 use types::disk_identity;
@@ -132,13 +132,9 @@ fn union<T: Ord + Copy>(parent: &mut BTreeMap<T, T>, a: T, b: T) {
 /// What a platform's probe says about one physical disk, and how its volume is put together from them.
 #[cfg(any(windows, target_os = "linux", test))]
 mod facts {
-    use super::types::{DiskId, Drive, DriveKey, Kind};
+    use super::types::{DiskId, Drive, DriveKey, Kind, Unsupported};
     use std::collections::BTreeSet;
     use std::io;
-
-    /// The reason a disk whose backing can't be seen is unsupported (see [`DriveKey::Unsupported`]).
-    pub(super) const OPAQUE_REASON: &str =
-        "a disk whose backing can't be seen (a virtual disk, Storage Spaces, RAID, iSCSI, or an unknown bus)";
 
     /// One physical disk, as its volume sees it.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,7 +192,8 @@ mod facts {
             return Err(io::Error::other(format!("{label}: no disk is behind the volume")));
         }
         if disks.iter().any(|disk| disk.opaque) {
-            return Ok(Drive { key: DriveKey::Unsupported(OPAQUE_REASON), kind: Kind::Unknown, label, identity: None });
+            let key = DriveKey::Unsupported(Unsupported::Opaque);
+            return Ok(Drive { key, kind: Kind::Unknown, label, identity: None });
         }
         let kind = if disks.iter().any(|disk| disk.kind == Kind::Rotational) {
             Kind::Rotational
@@ -375,7 +372,7 @@ mod windows_facts {
 #[cfg(windows)]
 mod windows {
     use super::facts::{DiskFact, drive_of_disks};
-    use super::types::{DiskId, Drive, DriveKey, Kind};
+    use super::types::{DiskId, Drive, DriveKey, Kind, Unsupported};
     use super::windows_facts as wf;
     use crate::native::Unit;
     use std::collections::BTreeSet;
@@ -404,13 +401,6 @@ mod windows {
     /// `ERROR_NO_MORE_FILES`: the volume enumeration has no more volumes.
     const ERROR_NO_MORE_FILES: i32 = 18;
 
-    /// The reason a network share is unsupported (see [`DriveKey::Unsupported`]).
-    const REMOTE_REASON: &str = "a network share";
-
-    /// The reason a file-backed virtual disk is unsupported: its reads land on the volume its backing file is on, which is
-    /// not a disk this probe can join (D-L10).
-    const FILE_BACKED_REASON: &str = "a file-backed virtual disk";
-
     pub(super) fn of(path: &Path) -> io::Result<Drive> {
         let units: Vec<Unit> = path.as_os_str().encode_wide().collect();
         // The volume root with its separator, as `GetVolumePathNameW` gives it (`E:\`).
@@ -424,7 +414,8 @@ mod windows {
         };
         // A network share has no local disk to join: its drive type is the answer, before any disk is asked.
         if drive_type(&root) == DRIVE_REMOTE {
-            return Ok(Drive { key: DriveKey::Unsupported(REMOTE_REASON), kind: Kind::Unknown, label, identity: None });
+            let key = DriveKey::Unsupported(Unsupported::NetworkShare);
+            return Ok(Drive { key, kind: Kind::Unknown, label, identity: None });
         }
         let volume = open(guid.trim_end_matches('\\'))?;
         let mut disks = Vec::new();
@@ -439,12 +430,8 @@ mod windows {
             disks.push(fact);
         }
         if file_backed {
-            return Ok(Drive {
-                key: DriveKey::Unsupported(FILE_BACKED_REASON),
-                kind: Kind::Unknown,
-                label,
-                identity: None,
-            });
+            let key = DriveKey::Unsupported(Unsupported::FileBacked);
+            return Ok(Drive { key, kind: Kind::Unknown, label, identity: None });
         }
         drive_of_disks(label, &disks)
     }
@@ -655,7 +642,7 @@ mod windows {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::facts::{DiskFact, drive_of_disks, partition_parent};
-    use super::types::{DiskId, Drive, DriveKey, Kind, parse_guid};
+    use super::types::{DiskId, Drive, DriveKey, Kind, Unsupported, parse_guid};
     use super::udev::{table_of, value};
     use std::collections::BTreeSet;
     use std::fs;
@@ -685,12 +672,8 @@ mod linux {
         if major(dev) == 0 {
             // Btrfs, overlayfs, ZFS and the like report no block device of their own: no lane reads them (D-L18).
             let label = format!("{}:{}", major(dev), minor(dev));
-            return Ok(Drive {
-                key: DriveKey::Unsupported("a file system with no block device"),
-                kind: Kind::Unknown,
-                label,
-                identity: None,
-            });
+            let key = DriveKey::Unsupported(Unsupported::NoBlockDevice);
+            return Ok(Drive { key, kind: Kind::Unknown, label, identity: None });
         }
         let top = sysfs.join("dev").join("block").join(format!("{}:{}", major(dev), minor(dev)));
         let mut disks = Vec::new();
@@ -762,7 +745,7 @@ mod linux {
         };
         // A USB bridge reports no rotation for a spinning disk, so only "rotational" is trusted behind one.
         let usb = text.contains("/usb");
-        let identity = identity_in(&real.join("device"));
+        let identity = identity_in(&real.join("device"))?;
         // D-L29: a disk with no serial number is named by its partition table, else by its partitions' UUIDs.
         let (table, volumes) = if identity.is_none() { table_in(udev, &real, dev)? } else { (None, BTreeSet::new()) };
         out.push(DiskFact {
@@ -777,12 +760,19 @@ mod linux {
     }
 
     /// A whole disk's identity from its sysfs `device` folder: its `vendor` and `model`, and its `serial`, or its
-    /// `wwid` where it has no serial (SCSI and NVMe disks give one or the other). `None` with neither.
-    fn identity_in(device: &Path) -> Option<u64> {
-        let read = |name: &str| fs::read_to_string(device.join(name)).unwrap_or_default();
-        let serial = read("serial");
-        let serial = if serial.trim().is_empty() { read("wwid") } else { serial };
-        super::types::disk_identity(&read("vendor"), &read("model"), &serial)
+    /// `wwid` where it has no serial (SCSI and NVMe disks give one or the other). `None` with neither. A file that is not
+    /// there is empty; a file that can't be read is an error, never a disk with no identity (D-L16).
+    fn identity_in(device: &Path) -> io::Result<Option<u64>> {
+        let read = |name: &str| -> io::Result<String> {
+            match fs::read_to_string(device.join(name)) {
+                Ok(text) => Ok(text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+                Err(e) => Err(e),
+            }
+        };
+        let serial = read("serial")?;
+        let serial = if serial.trim().is_empty() { read("wwid")? } else { serial };
+        Ok(super::types::disk_identity(&read("vendor")?, &read("model")?, &serial))
     }
 
     /// The identity of a whole disk with no serial number, from udev's entry for it: its partition table's identity
@@ -935,6 +925,9 @@ mod linux {
             write("devices/pci/block/sdi/dev", "8:128\n");
             write("devices/pci/block/sdi/sdi1/dev", "8:129\n");
             write("devices/pci/block/sdi/sdi1/partition", "1\n");
+            // A disk whose `serial` can't be read (here a folder of that name): an error answer, not a disk with no identity (D-L16).
+            write("devices/pci/block/sdj/dev", "8:144\n");
+            fs::create_dir_all(root.join("devices/pci/block/sdj/device/serial")).unwrap();
             fs::create_dir_all(root.join("dev/block")).unwrap();
             for (link, target) in [
                 ("8:0", "devices/pci/block/sda"),
@@ -954,6 +947,7 @@ mod linux {
                 ("8:112", "devices/pci/block/sdh"),
                 ("8:128", "devices/pci/block/sdi"),
                 ("8:129", "devices/pci/block/sdi/sdi1"),
+                ("8:144", "devices/pci/block/sdj"),
             ] {
                 std::os::unix::fs::symlink(root.join(target), root.join("dev/block").join(link)).unwrap();
             }
@@ -996,6 +990,13 @@ mod linux {
             assert_eq!(drive.key, sda());
             assert_eq!(drive.kind, Kind::Rotational);
             assert_eq!(drive.label, "sda");
+        }
+
+        // A serial that can't be read is an error answer (D-L16): the disk is not taken as one with no identity, which the lanes
+        // would then compare with the others.
+        #[test]
+        fn an_unreadable_serial_is_an_error_not_a_disk_with_no_identity() {
+            assert!(of_dev(makedev(8, 144)).is_err(), "a serial that can't be read is an error answer");
         }
 
         // A disk's serial identity is its vendor, model and serial (its wwid, with no serial), the same through a partition
@@ -1259,18 +1260,15 @@ mod tests {
         let spanned = serial_key(&[1, 2]);
         assert!(spanned.shares_disk(&serial_key(&[2])));
         assert!(!spanned.shares_disk(&serial_key(&[3])));
-        assert!(!DriveKey::Unsupported("test").shares_disk(&spanned), "an unsupported key has no disk to share");
+        let unsupported = DriveKey::Unsupported(Unsupported::Opaque);
+        assert!(!unsupported.shares_disk(&spanned), "an unsupported key has no disk to share");
         assert_eq!(spanned.union(&serial_key(&[3])), serial_key(&[1, 2, 3]));
-        assert_eq!(
-            DriveKey::Unsupported("test").union(&serial_key(&[3])),
-            serial_key(&[3]),
-            "an unsupported key adds nothing"
-        );
+        assert_eq!(unsupported.union(&serial_key(&[3])), serial_key(&[3]), "an unsupported key adds nothing");
     }
 
     #[test]
     fn volumes_that_share_a_disk_are_one_drive_and_an_unsupported_one_is_its_own() {
-        let unsupported = || DriveKey::Unsupported("test");
+        let unsupported = || DriveKey::Unsupported(Unsupported::Opaque);
         let keys = [
             serial_key(&[1]),
             serial_key(&[1, 2]),

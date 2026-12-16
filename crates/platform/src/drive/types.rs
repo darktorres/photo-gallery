@@ -49,17 +49,29 @@ pub enum DiskId {
     Volume(u128),
 }
 
+/// Why no lane reads a volume ([`DriveKey::Unsupported`]). The words the user sees are the front end's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unsupported {
+    /// A network share: it has no local disk to join (D-L9).
+    NetworkShare,
+    /// A file-backed virtual disk: its reads land on the volume its backing file is on, which is not a disk the probe can
+    /// join (D-L10).
+    FileBacked,
+    /// A disk whose backing can't be seen: a virtual disk, Storage Spaces, a RAID controller, iSCSI, or an unknown bus.
+    Opaque,
+    /// A file system with no block device of its own (btrfs, ZFS, overlay; D-L18).
+    NoBlockDevice,
+}
+
 /// The physical disks behind a volume. Volumes that share a disk share a drive. A volume whose drive can't be joined to
-/// any lane is [`DriveKey::Unsupported`], with the reason the user is shown.
+/// any lane is [`DriveKey::Unsupported`], with the reason.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DriveKey {
     /// The disks, each by its [`DiskId`]. A disk with a serial number is its [`DiskId::Identity`]; one without is its
     /// partition table's identity, or its volumes' when it has none.
     Disks(std::collections::BTreeSet<DiskId>),
-    /// A volume that no lane reads, with the reason: a network share, a file-backed virtual disk, a disk whose backing
-    /// can't be seen (a virtual disk, Storage Spaces, a RAID controller, iSCSI, or an unknown bus), or a file system with no
-    /// block device.
-    Unsupported(&'static str),
+    /// A volume that no lane reads, with the reason.
+    Unsupported(Unsupported),
 }
 
 impl DriveKey {

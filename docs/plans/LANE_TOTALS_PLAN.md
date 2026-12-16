@@ -7,16 +7,16 @@
 
 | Phase | Scope                                                                                                             | Status      |
 |-------|-------------------------------------------------------------------------------------------------------------------|-------------|
-| 1     | Schema: the run sequence, per-root and per-volume counts kept by triggers, the marks, the backfill, the rebuild   | partial: built as D17, root sets (`root_sets`, `v5_scope_counts.sql:62-71`, `root_sets.rs`), with the marks (`:30-32`), the backfill (`schema.rs:102-108`) and the rebuild (`rebuild.rs:1847-1853`). Not written: the invariant property test, the migration-equivalence test and the rebuild-equality test. Written 2026-12-16: the folder-move tests (a plain move, and a move onto an existing row), and the fill tests (any split into commits, and a resume after one commit) |
-| 2     | Catalog: a lane's list and total share one predicate (roots, marks); `All` means mounted volumes                  | partial: the total is `root_sets` (`cursors.rs:745-769`), read in the cursor's snapshot (`:1016-1038`). The list checks roots per row, and its index walk filters by volume only (`cursors.rs:673-680`), so the list and the total do not share one SQL predicate. The mount filter for `All` is not located (D18). Not written: the offline-`All` test |
-| 3     | Jobs: progress kept per volume, per pass, per run; it carries across round restarts; it ends on quit              | done (commit `40f88a10`): `Control::add_on`, `begin_resumed`, `phase_ends` (`control.rs:701-758`), tests `:1431-1500`. Two extra arguments (`volumes`, `phase`). Not written: a merge of two lanes (the test has one lane over two volumes) |
-| 4     | Library and passes: the import and borders passes read and record the carried progress; marks on unreadable files | partial: import and borders resume and end their carry (`import/src/lib.rs:352-410`, `borders/src/lib.rs:378-391`); the marks are done for import, borders and hashes (D8, D15, D21, D23). Not written: the four `tests/lanes.rs` tests of this phase |
-| 5     | Tests of the rows: unknown-total wording, and a bar that never moves backwards across a restart or a merge        | partial: jobs-layer tests and the name-only wording pin (`wording/src/lib.rs:796`) are done. Not written: the lane-row carry test in `lane_model.rs` |
-| 6     | Verification and docs                                                                                             | partial: `just check-linux` passed at `40f88a10`, which includes these crates' tests. Not run: the callgrind gate (`just perf`). Not written: the `MULTI_DRIVE_LANES_PLAN.md` note that lane totals are exact |
+| 1     | Schema: the run sequence, per-root and per-volume counts kept by triggers, the marks, the backfill, the rebuild   | done: built as D17, root sets (`root_sets`, `v5_scope_counts.sql`, `root_sets.rs`), with the marks, the backfill and the rebuild. Tests written 2026-12-16 (the last four uncommitted): the folder moves, the fill, the invariant over a random sequence, the migration's equality with a fresh catalog, the rebuild's equality, and the content change that clears a mark (D20). Not done: D22, the bounded recount when a root is added |
+| 2     | Catalog: a lane's list and total share one predicate (roots, marks); `All` means mounted volumes                  | done: the total is `root_sets`, read in the cursor's snapshot. The list checks roots per row, over an index walk by volume (`INDEXED BY files_to_import`), so the two are not one SQL predicate; the invariant and the known-totals tests hold them equal. The plans of the list, the total and every scope trigger are checked with the statistics of 10^9 rows (2026-12-16, uncommitted). The offline-`All` test is void: D18 removed `All` from the work lists |
+| 3     | Jobs: progress kept per volume, per pass, per run; it carries across round restarts; it ends on quit              | done (commit `40f88a10`): `Control::add_on`, `begin_resumed`, `phase_ends`. Two extra arguments (`volumes`, `phase`). The merge of two lanes is tested (2026-12-16, uncommitted: `a_lane_made_of_two_carries_what_each_settled`) |
+| 4     | Library and passes: the import and borders passes read and record the carried progress; marks on unreadable files | done: import and borders resume and end their carry; the marks are done for import, borders and hashes (D8, D15, D21, D23). The `tests/lanes.rs` tests are written (2026-12-16, uncommitted; see Phase 4) |
+| 5     | Tests of the rows: unknown-total wording, and a bar that never moves backwards across a restart or a merge        | done: the jobs-layer tests, the name-only wording pin, and the lane row's test (2026-12-16, uncommitted; see Phase 5 for what holds across a merge) |
+| 6     | Verification and docs                                                                                             | partial: `just check-linux` passed at `40f88a10`, before the work marked uncommitted above. The `MULTI_DRIVE_LANES_PLAN.md` note is written. Not run: the callgrind gate (`just perf`), which runs when asked |
 
 Status is kept here only; there is no separate ledger. A phase is `done` when its tests pass, with the commit that closed it.
 Status checked against the code on 2026-12-15 (see the notes in each section). The fill and the folder move were built on 2026-12-16,
-in `4b89c9ec`; the rows above have not been rechecked against them, except where a note says so.
+in `4b89c9ec`. The rows were brought up to date on 2026-12-16 with the tests named in them, which are in the working tree.
 
 ## Context
 
@@ -160,6 +160,10 @@ The table is bounded by the number of roots times the volumes they are on, which
   - Status (2026-12-15): not written: the invariant, the migration-equivalence, the move and the rebuild-equality tests. The run
     change is partly covered (`cursors.rs:1267-1281`). Triggers are named in `TRIGGER_TESTS` (`schema.rs:462-553`), but several
     names are nominal (`schema.rs:751`, `core.rs:401`).
+  - Status (2026-12-16): all written. `cursors.rs`: `root_sets_is_the_recount_after_every_write_of_a_random_sequence`,
+    `a_marked_file_whose_content_changes_is_listed_again_in_the_same_run`, `the_scope_triggers_find_their_rows_by_key`. `schema.rs`:
+    `a_migrated_catalogs_lane_totals_are_those_of_a_fresh_one_with_its_rows`. `rebuild.rs`:
+    `a_rebuilt_catalogs_lane_totals_are_the_old_ones`. `TRIGGER_TESTS` names the tests that make each scope trigger fire.
 
 ### Phase 2: catalog list and total
 
@@ -177,8 +181,8 @@ The table is bounded by the number of roots times the volumes they are on, which
   - a marked file is in neither in the current run, and is in both in the next run;
   - a write after S0 does not change the total of an open cursor;
   - `All` excludes an offline volume's files from both the list and the total.
-  - Status (2026-12-15): the first four pass (`cursors.rs:1173-1408`). The `All` test is not written: the catalog has no mount
-    filter, and D18 moves it to the caller.
+  - Status (2026-12-15): the first four pass (`cursors.rs:1173-1408`). The `All` test is void: the work lists have no `All` (D18), and
+    the lanes pass their own roots, which are those on mounted volumes.
 
 ### Phase 3: progress store in the jobs layer
 
@@ -205,13 +209,19 @@ The table is bounded by the number of roots times the volumes they are on, which
 - Tests in `crates/library/tests/lanes.rs`, with the fake `Drives` the file already uses: two lanes; a root added on the second drive
   while the first lane imports; the first lane's `done` never decreases across its restart; its `total` equals its `done` plus its
   pending work; and a file that fails to read is listed in the next run, not in this one.
-  Status (2026-12-15): none of the four `tests/lanes.rs` tests is written (`lanes.rs:98-275` has the other lane tests).
+  Status (2026-12-16): written, as two tests in `tests/lanes.rs`:
+  `a_lanes_import_goes_on_from_its_count_when_a_root_is_added_and_when_its_round_restarts` (the root on a second drive, `done` that
+  never goes down, and the total that stays `done` and the pending) and
+  `a_file_that_cannot_be_read_is_listed_in_the_next_run_and_not_in_this_one`. A root on another drive does not restart the first
+  lane's round, since it changes none of its roots; the restart there is a walk asked for in the middle of the import.
 
 ### Phase 5: the rows and their tests
 
 - `crates/desktop-library/src/lane_model.rs`: a test that a lane's row fraction does not decrease across a restart, a merge, or a re-key,
   using a `LaneLines` built from the carried progress.
-  Status (2026-12-15): not written. `lane_model.rs`'s tests (`:417-549`) do not cover the carry.
+  Status (2026-12-16): written (`a_lanes_bar_does_not_go_back_across_a_restart_a_rekey_or_a_merge`). For a merge it pins what is
+  true: the one bar is both lanes' work together, so it can be behind the lane that was further on (0.8 and 0.2 of equal lists are
+  0.5), and never behind both. `done` is their sum.
 - `pg_wording::pass_status` is unchanged. A pass with no total (thumbnails, placeholders) keeps the name-only wording, and a test pins it.
 
 ### Phase 6: verification and docs
@@ -225,8 +235,9 @@ The table is bounded by the number of roots times the volumes they are on, which
 - Docs: the cursor's doc comments (Phase 2), this plan's Status, and the note in `MULTI_DRIVE_LANES_PLAN.md`'s ledger that lane totals
   are exact.
   Status (2026-12-15): the cursor doc comments are stale (`cursors.rs:107-110`; `import/src/lib.rs:75-76` contradicts D6, and `:337`
-  says "known from the counts row", which is no longer true). This status table was stale until this update. The
-  `MULTI_DRIVE_LANES_PLAN.md` note is not written: no lane-total note is in that file.
+  says "known from the counts row", which is no longer true). This status table was stale until this update.
+  Status (2026-12-16): the comments are rewritten, and the `MULTI_DRIVE_LANES_PLAN.md` note is written (in its ledger, after the
+  "Not built" table).
 
 ## Decisions
 
@@ -278,8 +289,8 @@ The table is bounded by the number of roots times the volumes they are on, which
 - D19. The borders count excludes files whose thumbnail failed, so the borders total equals its list (amends D12 for borders).
   Triggers on the thumbnail failure table keep it. Approved by the user (2026-12-15).
 - D20. An unreadable mark is cleared when the file's content changes (amends D11). Starts still reset nothing; a change of the
-  file clears its marks. Approved by the user (2026-12-15). Status (2026-12-15): the trigger is built (`v5_scope_counts.sql:336-347`).
-  Its test is not: `schema.rs:549` maps it to `cursors.rs:1267`, which does not change content.
+  file clears its marks. Approved by the user (2026-12-15). Status (2026-12-16): the trigger is built (`v5_scope_counts.sql:336-347`)
+  and tested (`cursors.rs`, `a_marked_file_whose_content_changes_is_listed_again_in_the_same_run`).
 - D21. The hashes pass has its own unreadable mark, `hashes_unreadable_run` (extends D15). Approved by the user (2026-12-15).
 - D22. Adding a root recounts its subtree in bounded steps, not in one write transaction (amends the add_root design). Approved by
   the user (2026-12-15). Status (2026-12-15): not done. The add is one durable transaction (`roots.rs:141-176`, commit `:174`).

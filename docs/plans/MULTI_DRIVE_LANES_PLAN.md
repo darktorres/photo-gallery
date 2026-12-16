@@ -397,6 +397,10 @@ its check passes, then `done` with the commit that closed it. Phase numbers refe
 | N13 | 6     | Screenshots of the stacked rows (`just shots`: the `lanes` scenario, from `tools/shots/lanes.txt`)                                                                        | N11                                    | open: the scenario is added, its reference is recorded from the feature commit, and the screenshot read                                                                              |
 | N14 | 7     | `docs/plans/SCAN_OPTIMIZATION_PLAN.md` Phase 4 note that Phase 1 here built the device query; `crates/README.md` check                                                    | none                                   | done (uncommitted): the note is in the scan plan; `crates/README.md` names the lanes                                                                                                 |
 
+Lane totals (2026-12-16): a lane's import and borders totals are exact, the files its list yields, kept per set of roots by the catalog's
+triggers (`root_sets`), and a lane's progress goes on across a restart of its round. See `docs/plans/LANE_TOTALS_PLAN.md`. Thumbnails and
+placeholders still have no known total.
+
 ### Built, not tested
 
 | ID | Phase | Gap                                                                                                                                              | Status                                                                                                                                                |

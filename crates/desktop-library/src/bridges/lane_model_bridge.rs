@@ -31,6 +31,9 @@ pub mod qobject {
         #[qml_element]
         /// Whether a row exists only because of the hold: the window asks for a refresh until it has gone.
         #[qproperty(bool, settling, READ, NOTIFY, FINAL)]
+        /// Whether a folder's drive is being asked and has not answered: the window asks for a refresh now and then, so its row
+        /// comes when the wait is long enough to show, and says how long it has lasted.
+        #[qproperty(bool, asking, READ, NOTIFY, FINAL)]
         type LaneModel = super::LaneRust;
     }
 
@@ -104,7 +107,7 @@ pub mod qobject {
         );
 
         /// Bring the rows up to the job now (or the fixture): called on each progress pass, and by the window's timer
-        /// while `settling`.
+        /// while `settling` or `asking`.
         #[qinvokable]
         fn refresh(self: Pin<&mut LaneModel>);
     }

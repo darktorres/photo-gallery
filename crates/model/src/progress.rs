@@ -5,8 +5,10 @@
 use alloc::string::String;
 use core::time::Duration;
 
+use crate::ids::RootId;
 use crate::location::Location;
 use crate::num;
+use crate::refusal::RefusedReason;
 use crate::size::ThumbHeight;
 
 /// What one lane of the job is doing: its drive's label for people (`E:`, empty when the drive can't be told), and its
@@ -25,6 +27,54 @@ pub struct LaneProgress {
     pub paused: bool,
     /// The reads in flight its last tuned pass held (`pg_jobs::tuner`): `None` before one ran, or for a pinned lane.
     pub readers: Option<usize>,
+}
+
+/// A library folder no lane reads now, and why (LANE_FORMATION_PLAN, D-L6): a row of the lanes' list, as [`LaneProgress`] is.
+/// A folder whose volume is mounted nowhere has none: the folder list says it is offline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnlanedRoot {
+    /// The library folder's id: the row's identity.
+    pub root: RootId,
+    /// The library folder.
+    pub folder: Location,
+    /// Its drive's label, from the last time its drive could be told; empty before that.
+    pub label: String,
+    /// Why no lane reads it.
+    pub why: Unlaned,
+}
+
+/// Why no lane reads a library folder.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Unlaned {
+    /// Its drive is being asked, and has not answered yet (D-L12): nothing is cancelled and nothing times out.
+    Asking {
+        /// The time since the question began.
+        since: Duration,
+    },
+    /// Its drive is known, and a lane holds a disk of it (D-L13): it waits for that lane to let the disk go.
+    Behind {
+        /// The number of the lane it waits for.
+        lane: usize,
+        /// That lane's drive label; empty when it can't be told.
+        label: String,
+    },
+    /// Which drives the user paused could not be read yet, so no lane starts: its drive may be a paused one (D-L27).
+    PausesUnread,
+    /// Its drive can't be told (D-L4): asked again after a while.
+    Unknown {
+        /// The error the drive gave, as text.
+        error: String,
+    },
+    /// Its volume is mounted and the folder is not there (D-L19): asked again after a while.
+    FolderMissing {
+        /// The refusal the folder ledger has.
+        reason: RefusedReason,
+    },
+    /// Its drive is one no lane reads (D-L9, D-L10, D-L18).
+    Unsupported {
+        /// The refusal the folder ledger has.
+        reason: RefusedReason,
+    },
 }
 
 /// A phase of preparing a catalog, in the order a change makes them. Each phase is reported by the step that makes it, when

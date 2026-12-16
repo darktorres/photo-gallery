@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pg_model::location::Location;
 use pg_model::refusal::{Fact, RefusedReason};
 use pg_model::rules::PathRules;
-use pg_platform::drive::{Drive, DriveKey, Drives, same_drive, unplugged};
+use pg_platform::drive::{Drive, DriveKey, Drives, Unsupported, same_drive, unplugged};
 use pg_platform::mounts::MountTable;
 
 /// What a root's probe found: its volume and drive, that it is not there, or that it can't be told.
@@ -35,12 +35,36 @@ pub enum Place {
         reason: RefusedReason,
     },
     /// Can't be told: a probe's error that is not `Unplugged` (D-L4). No lane; retried on the backoff.
-    Unknown,
-    /// A drive no lane reads (D-L9, D-L10, D-L18), with the reason.
-    Unsupported {
-        /// The reason, as the drive probe gives it (`DriveKey::Unsupported`).
-        reason: &'static str,
+    Unknown {
+        /// The error, as text.
+        error: String,
     },
+    /// A drive no lane reads (D-L9, D-L10, D-L18). Its refusal goes in the folder ledger as a missing folder's does (D-L28),
+    /// and its scans wait for the folder to be on a drive that is read.
+    Unsupported {
+        /// The refusal the ledger records for the folder.
+        reason: RefusedReason,
+    },
+}
+
+impl Place {
+    /// The refusal of a folder that is not read where it is: a missing folder's, and one on a drive no lane reads. Its scans
+    /// are work nothing can do now, so they do not keep the job busy (`coordinator`'s `Registry::unread`).
+    pub(crate) fn refusal(&self) -> Option<&RefusedReason> {
+        match self {
+            Place::FolderMissing { reason } | Place::Unsupported { reason } => Some(reason),
+            Place::Mounted { .. } | Place::Unplugged | Place::Unknown { .. } => None,
+        }
+    }
+}
+
+/// The refusal of a folder on a drive no lane reads, as the scan's check words it.
+fn unsupported(why: Unsupported) -> RefusedReason {
+    match why {
+        Unsupported::NetworkShare => RefusedReason::NetworkDrive,
+        Unsupported::FileBacked | Unsupported::Opaque => RefusedReason::OpaqueDisk,
+        Unsupported::NoBlockDevice => RefusedReason::UnsupportedDrive,
+    }
 }
 
 /// A group of roots that make one lane: its roots in order, and the key of the disks they are on (the union of their drives).
@@ -136,6 +160,8 @@ pub fn assign(drives: &[Drive]) -> Vec<usize> {
 /// or its mount folder's, `of`) and `drive.probe.disks` (the drive's queries, `Drives::of`). A probe waits for the OS's
 /// answer or error; there is no deadline (D-L2).
 pub(crate) fn probe_place(rules: PathRules, root: &Location, mounts: &MountTable, drives: &dyn Drives) -> Place {
+    let failed =
+        |e: &std::io::Error| if unplugged(e) { Place::Unplugged } else { Place::Unknown { error: e.to_string() } };
     let Some(full) = mounts.full(root) else { return Place::Unplugged };
     let folder = pg_platform::names::disk_path(rules, &full);
     let found = {
@@ -153,7 +179,7 @@ pub(crate) fn probe_place(rules: PathRules, root: &Location, mounts: &MountTable
                 Place::Unplugged
             };
         }
-        Err(e) => return if unplugged(&e) { Place::Unplugged } else { Place::Unknown },
+        Err(e) => return failed(&e),
     };
     let volume = root.volume();
     let asked = {
@@ -161,15 +187,9 @@ pub(crate) fn probe_place(rules: PathRules, root: &Location, mounts: &MountTable
         drives.of(&probed)
     };
     match asked {
-        Ok(Drive { key: DriveKey::Unsupported(reason), .. }) => Place::Unsupported { reason },
+        Ok(Drive { key: DriveKey::Unsupported(why), .. }) => Place::Unsupported { reason: unsupported(why) },
         Ok(drive) => Place::Mounted { volume, drive },
-        Err(e) => {
-            if unplugged(&e) {
-                Place::Unplugged
-            } else {
-                Place::Unknown
-            }
-        }
+        Err(e) => failed(&e),
     }
 }
 
@@ -189,7 +209,7 @@ pub(crate) fn place_name(place: Option<&Place>) -> &'static str {
         Some(Place::Mounted { .. }) => "mounted",
         Some(Place::Unplugged) => "unplugged",
         Some(Place::FolderMissing { .. }) => "folder_missing",
-        Some(Place::Unknown) => "unknown",
+        Some(Place::Unknown { .. }) => "unknown",
         Some(Place::Unsupported { .. }) => "unsupported",
         None => "unprobed",
     }
@@ -213,7 +233,12 @@ mod tests {
     }
 
     fn unsupported() -> Drive {
-        Drive { key: DriveKey::Unsupported("test"), kind: Kind::Unknown, label: "virtual".to_string(), identity: None }
+        Drive {
+            key: DriveKey::Unsupported(Unsupported::Opaque),
+            kind: Kind::Unknown,
+            label: "virtual".to_string(),
+            identity: None,
+        }
     }
 
     #[test]
@@ -276,7 +301,7 @@ mod tests {
     fn an_unknown_root_forms_no_lane_and_merges_with_nothing() {
         let roots = [
             (root("/a"), mounted(1, &[1])),
-            (root("/b"), Some(Place::Unknown)),
+            (root("/b"), Some(Place::Unknown { error: "no answer".into() })),
             (root("/c"), mounted(3, &[2])),
             (root("/d"), Some(Place::Unplugged)),
             (root("/e"), None),
@@ -289,7 +314,7 @@ mod tests {
         let roots = [
             (root("/a"), mounted(1, &[1])),
             (root("/b"), Some(Place::FolderMissing { reason: RefusedReason::NetworkPath })),
-            (root("/c"), Some(Place::Unsupported { reason: "a network share" })),
+            (root("/c"), Some(Place::Unsupported { reason: RefusedReason::NetworkDrive })),
         ];
         assert_eq!(plan_of(&roots), vec![vec![root("/a")]]);
     }

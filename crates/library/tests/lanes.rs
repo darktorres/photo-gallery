@@ -1,27 +1,33 @@
 //! The job's lanes (`coordinator`): one lane per physical drive its library folders are on, and the cases that must not
 //! merge them (a folder whose drive can't be told has no lane). The folders are put on fake drives (`Drives`), so the lanes' shape is checked on any machine.
 //!
-//! The fake drives all sit on this machine's one real volume, so these tests count the lanes and do not wait for the
-//! files to be processed: two lanes that read one volume at once would race each other, which is a test of the fake, not
-//! of the lanes. The processing of separate volumes is what the real drives show (`docs/reference/IO.md`).
+//! The fake drives all sit on this machine's one real volume, so the tests of two lanes count the lanes and do not wait for
+//! the files to be processed: two lanes that read one volume at once would race each other, which is a test of the fake, not
+//! of the lanes. The processing of separate volumes is what the real drives show (`docs/reference/IO.md`). The tests that do
+//! wait for files have one lane on that volume.
 
 use std::collections::BTreeSet;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pg_catalog::{Catalog, Role};
+use pg_jobs::control::Control;
 use pg_jobs::events::Bus;
 use pg_jobs_testkit::{Quiet, RecordingSink};
+use pg_library::mask::{PassKind, PassMask};
 use pg_library::runner::{Runner, RunnerConfig};
 use pg_library::shared::{FeatureCell, HeightCell};
 use pg_model::features::Features;
 use pg_model::location::Location;
-use pg_model::progress::PassPhase;
+use pg_model::progress::{PassPhase, Unlaned};
 use pg_model::removal::Begun;
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::{DiskId, Drive, DriveKey, Drives, Kind};
+use pg_platform::mounts::{Mount, MountPoint, MountTable, Mounts};
 use pg_platform::native::PATH_RULES;
 use pg_thumbcache::ThumbCache;
 
@@ -75,6 +81,19 @@ fn start(
     drives: Fake,
     features: Features,
 ) -> Result<(Runner, Quiet<pg_thumbcache::Event>)> {
+    let mounts = pg_platform::testing::system_mounts().0;
+    start_with(dir, catalog_path, drives, features, mounts, RunnerConfig::default())
+}
+
+/// [`start`], over the volumes of `mounts`, with the settings of `config`.
+fn start_with(
+    dir: &Path,
+    catalog_path: &Path,
+    drives: impl Drives + Send + Sync + 'static,
+    features: Features,
+    mounts: Arc<Mounts>,
+    config: RunnerConfig,
+) -> Result<(Runner, Quiet<pg_thumbcache::Event>)> {
     let id = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?.catalog_id()?;
     let (events, quiet) = Quiet::bus();
     let cache = ThumbCache::open(&dir.join("thumbs.sqlite"), &id, None, pg_model::versions::THUMBS_VERSION, events)?;
@@ -87,10 +106,226 @@ fn start(
         FeatureCell::new(features),
         Arc::new(Bus::new(64)),
         RecordingSink::new(),
-        (Arc::new(drives), pg_platform::testing::system_mounts().0),
-        RunnerConfig::default(),
+        (Arc::new(drives), mounts),
+        config,
     )?;
     Ok((runner, quiet))
+}
+
+/// The settings of a run whose rounds run `passes` alone, with one reader and one decode thread, so a list takes a while.
+fn one_at_a_time(passes: &[PassKind]) -> RunnerConfig {
+    RunnerConfig {
+        pin_readers: Some(NonZeroUsize::MIN),
+        pin_workers: Some(NonZeroUsize::MIN),
+        passes: PassMask::only(passes),
+        ..RunnerConfig::default()
+    }
+}
+
+/// Writes `count` pictures into the folder `name` of the run folder, and walks it, so they are in the catalog, pending.
+fn pictures(dir: &Path, catalog_path: &Path, name: &str, count: usize) -> Result<()> {
+    let pixels: Vec<u8> = (0..64u32 * 64 * 3).map(|i| i.wrapping_mul(2_654_435_761).to_be_bytes()[0]).collect();
+    let png = pg_codec::fixtures::png_rgb(64, 64, &pixels)?;
+    for number in 0..count {
+        std::fs::write(dir.join(name).join(format!("{name}{number:04}.png")), &png)?;
+    }
+    let (mounts, folder) = pg_platform::testing::located(&dir.join(name))?;
+    let mut catalog = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?;
+    pg_scan::scan(&mut catalog, &folder, &mounts, &Control::new())?;
+    Ok(())
+}
+
+/// The files the import still has to read under the library folder `root`, in this run: the total of a list opened now.
+fn pending(catalog: &Catalog, root: &Location) -> Result<u64> {
+    let id = catalog.root_id(root)?.ok_or("the folder is a root")?;
+    Ok(catalog.import_cursor(&[id])?.total())
+}
+
+/// Drives whose answer for the folder `b` waits until `open` is set, as a drive that does not answer does.
+struct Gate {
+    drives: Fake,
+    open: Arc<AtomicBool>,
+}
+
+impl Drives for Gate {
+    fn of(&self, path: &Path) -> io::Result<Drive> {
+        if path.file_name().is_some_and(|name| name == "b") {
+            while !self.open.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.drives.of(path)
+    }
+}
+
+/// A folder whose drive can't be told is not read, though its volume is one a lane reads (D-L7, D-L14): the lane lists its
+/// own roots' files only, and the other folder's stay pending.
+#[test]
+fn a_volume_with_an_unknown_root_is_read_for_the_known_one_only() -> Result<()> {
+    let (dir, catalog_path, a, b) = two_folders("unknown-root-files")?;
+    pictures(&dir, &catalog_path, "a", 3)?;
+    pictures(&dir, &catalog_path, "b", 3)?;
+    let mounts = pg_platform::testing::system_mounts().0;
+    let drives = Fake(vec![("a", disk(1))]);
+    let (runner, _quiet) =
+        start_with(&dir, &catalog_path, drives, Features::ALL, mounts, one_at_a_time(&[PassKind::Import]))?;
+    runner.wake();
+    let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
+    pg_testkit::wait_until(WAIT, || "a's files to be imported", || pending(&catalog, &a).is_ok_and(|left| left == 0));
+    let rounds = runner.rounds();
+    runner.wake();
+    pg_testkit::wait_until(WAIT, || "one more round", || runner.rounds() > rounds);
+    assert_eq!(pending(&catalog, &b)?, 3, "no file of b was read");
+    assert_eq!(runner.lanes(), 1);
+    assert!(runner.stop(WAIT));
+    Ok(())
+}
+
+/// A first plan with a root whose drive has not answered, on the volume of a lane that runs: the lane reads its own root's
+/// files, and none of the other's. The answer, when it comes, names the lane's drive: the root joins that lane, and its files
+/// are read there.
+#[test]
+fn a_root_whose_drive_answers_late_is_not_read_until_it_joins_the_lane() -> Result<()> {
+    let (dir, catalog_path, a, b) = two_folders("late-answer")?;
+    pictures(&dir, &catalog_path, "a", 3)?;
+    pictures(&dir, &catalog_path, "b", 3)?;
+    let mounts = pg_platform::testing::system_mounts().0;
+    let open = Arc::new(AtomicBool::new(false));
+    let drives = Gate { drives: Fake(vec![("a", disk(1)), ("b", disk(1))]), open: open.clone() };
+    let (runner, _quiet) =
+        start_with(&dir, &catalog_path, drives, Features::ALL, mounts, one_at_a_time(&[PassKind::Import]))?;
+    runner.wake();
+    let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
+    pg_testkit::wait_until(WAIT, || "a's files to be imported", || pending(&catalog, &a).is_ok_and(|left| left == 0));
+    let number = runner.lane_progress()[0].number;
+    let rows = runner.unlaned_roots();
+    assert_eq!(rows.len(), 1, "b has the one row of a folder with no lane: {rows:?}");
+    assert_eq!(rows[0].folder, b);
+    assert!(matches!(rows[0].why, Unlaned::Asking { .. }), "{rows:?}");
+    assert_eq!(pending(&catalog, &b)?, 3, "no file of b was read");
+    open.store(true, Ordering::SeqCst);
+    pg_testkit::wait_until(WAIT, || "b's files to be imported", || pending(&catalog, &b).is_ok_and(|left| left == 0));
+    let lanes = runner.lane_progress();
+    assert_eq!(
+        lanes.iter().map(|lane| lane.number).collect::<Vec<_>>(),
+        vec![number],
+        "b joined the lane of its drive"
+    );
+    assert!(runner.unlaned_roots().is_empty(), "and its row went");
+    assert!(runner.stop(WAIT));
+    Ok(())
+}
+
+/// The import's progress of a lane across a root added on another drive, and across a restart of its round (a walk asked for
+/// in the middle of it): `done` never goes down, and the total stays `done` and what is pending (D1, D13).
+#[test]
+fn a_lanes_import_goes_on_from_its_count_when_a_root_is_added_and_when_its_round_restarts() -> Result<()> {
+    const FILES: u64 = 600;
+    let (dir, catalog_path, a, b) = two_folders("import-carry")?;
+    let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
+    catalog.remove_root(catalog.root_id(&b)?.ok_or("b is a root")?)?;
+    pictures(&dir, &catalog_path, "a", usize::try_from(FILES)?)?;
+    // The second drive's folder is on a volume of its own, as on a real machine: a lane's progress is kept by volume. The volume
+    // is made up, so its walk is refused; only its lane matters here.
+    let system = pg_platform::testing::system_mounts().0.table();
+    let real = system.mount_of(a.volume()).ok_or("the run folder's volume is mounted")?.clone();
+    let at = pg_platform::names::normalize_path(&dir)?;
+    let made_up = Mount {
+        volume: a.volume().wrapping_add(1),
+        label: String::new(),
+        guid_path: String::new(),
+        points: vec![MountPoint::whole(at)],
+    };
+    let far = Location::new(made_up.volume, vec![pg_model::name::Name::from("b")]);
+    let mounts = Mounts::fixed(MountTable::new(PATH_RULES, vec![real, made_up]));
+    let drives = Fake(vec![("a", disk(1)), ("b", disk(2))]);
+    let config = one_at_a_time(&[PassKind::Scans, PassKind::Import]);
+    let (runner, _quiet) = start_with(&dir, &catalog_path, drives, Features::ALL, mounts, config)?;
+    runner.wake();
+    let import = |number: usize| {
+        let lane = runner.lane_progress().into_iter().find(|lane| lane.number == number)?;
+        (lane.progress.phase == PassPhase::Import).then_some(lane.progress)
+    };
+    pg_testkit::wait_until(WAIT, || "a's lane", || runner.lanes() == 1);
+    let number = runner.lane_progress()[0].number;
+    pg_testkit::wait_until(WAIT, || "the import to have read a file", || import(number).is_some_and(|p| p.done > 0));
+    // Paused in the middle of its list, so what comes next finds it there.
+    assert!(runner.set_lane_paused(number, true));
+    let before =
+        import(number).ok_or("the import had ended before the pause: the list is too short for this machine")?;
+    assert!(before.done < FILES, "the pause came in the middle of the list");
+    assert_eq!(before.total, FILES, "the total is every file pending when the list was opened");
+
+    assert!(catalog.add_root(&far)?);
+    runner.scan(vec![far]);
+    pg_testkit::wait_until(WAIT, || "the second drive's lane", || runner.lanes() == 2);
+    let added = import(number).ok_or("the first lane is still in its import")?;
+    assert!(added.done >= before.done, "the root added took nothing from the first lane");
+
+    // A walk asked for stops the round: it ends, the folder is walked, and a new round goes on with the import.
+    runner.scan(vec![a.clone()]);
+    pg_testkit::wait_until(WAIT, || "the stopped round to end", || import(number).is_none());
+    let left = pending(&catalog, &a)?;
+    assert!(left > 0, "it ended in the middle of the list");
+    assert!(runner.set_lane_paused(number, false));
+    let mut most = added.done;
+    let mut resumed = None;
+    pg_testkit::wait_until(
+        WAIT,
+        || "the import to end",
+        || {
+            if let Some(progress) = import(number) {
+                assert!(progress.done >= most, "done went down: {} after {most}", progress.done);
+                assert_eq!(progress.total, FILES, "the total is what was done and what is left");
+                most = progress.done;
+                resumed.get_or_insert(progress.done);
+            }
+            pending(&catalog, &a).is_ok_and(|left| left == 0)
+        },
+    );
+    let resumed = resumed.ok_or("no reading of the import in the new round")?;
+    assert!(resumed >= FILES - left, "the new round began at {resumed}, with {left} of {FILES} left");
+    assert!(runner.stop(WAIT));
+    Ok(())
+}
+
+/// A file that can't be read is not listed again in this run (D11), by any of its rounds, and is in the next one (a run begins
+/// when the app prepares the catalog).
+#[test]
+fn a_file_that_cannot_be_read_is_listed_in_the_next_run_and_not_in_this_one() -> Result<()> {
+    let (dir, catalog_path, a, _b) = two_folders("unreadable-next-run")?;
+    pictures(&dir, &catalog_path, "a", 2)?;
+    let (name, aside) = (dir.join("a").join("a0000.png"), dir.join("aside.png"));
+    std::fs::rename(&name, &aside)?;
+    let drives = || Fake(vec![("a", disk(1)), ("b", disk(1))]);
+    let run = || {
+        let mounts = pg_platform::testing::system_mounts().0;
+        start_with(&dir, &catalog_path, drives(), Features::ALL, mounts, one_at_a_time(&[PassKind::Import]))
+    };
+    let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
+    let analysed = || pg_catalog::fixture::state::analysis_sizes(&catalog).map(|rows| rows.len());
+    assert_eq!(pending(&catalog, &a)?, 2);
+    let (runner, first_quiet) = run()?;
+    runner.wake();
+    pg_testkit::wait_until(WAIT, || "the list to end", || pending(&catalog, &a).is_ok_and(|left| left == 0));
+    assert_eq!(analysed()?, 1, "the other file was read, and this one was not");
+    // The file can be read again, and this run's rounds still do not list it.
+    std::fs::rename(&aside, &name)?;
+    let rounds = runner.rounds();
+    runner.wake();
+    pg_testkit::wait_until(WAIT, || "one more round", || runner.rounds() > rounds);
+    assert_eq!(analysed()?, 1, "it waits for the next run");
+    assert!(runner.stop(WAIT));
+    drop(first_quiet);
+
+    drop(Catalog::prepare(&catalog_path, pg_library::versions(), PATH_RULES)?);
+    assert_eq!(pending(&catalog, &a)?, 1, "the next run lists it");
+    let (runner, _quiet) = run()?;
+    runner.wake();
+    pg_testkit::wait_until(WAIT, || "the file to be read", || analysed().is_ok_and(|read| read == 2));
+    assert_eq!(pending(&catalog, &a)?, 0);
+    assert!(runner.stop(WAIT));
+    Ok(())
 }
 
 /// The folders on two drives make two lanes, one for each drive.

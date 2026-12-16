@@ -541,16 +541,16 @@ mod tests {
         ("hash_runs_file_missing", "schema::hash_runs_count_the_present_files_of_each_hash"),
         ("hash_runs_status_up", "schema::a_duplicate_run_crossing_one_stamps_its_present_files"),
         ("hash_runs_status_down", "schema::a_duplicate_run_crossing_one_stamps_its_present_files"),
-        ("scope_links_inserted", "cursors::the_known_totals_are_the_list_yield_at_every_page_size"),
-        ("scope_links_deleted", "removal::a_removed_folder_is_deleted_with_its_children"),
-        ("scope_links_moved", "schema::a_move_or_missing_flip_unparks_the_queued_writes"),
-        ("scope_files_before_change", "core::pending_follows_what_the_analysis_was_made_from"),
-        ("scope_files_after_change", "core::pending_follows_what_the_analysis_was_made_from"),
-        ("scope_files_deleted", "removal::a_removed_folder_is_deleted_with_its_children"),
-        ("scope_files_clear_marks", "cursors::a_file_marked_unreadable_in_this_run_is_skipped_until_the_next_run"),
-        ("scope_thumbs_inserted", "ledger::a_failure_is_one_row_for_the_file_as_it_failed"),
-        ("scope_thumbs_deleted", "ledger::a_failure_is_one_row_for_the_file_as_it_failed"),
-        ("scope_thumbs_updated", "ledger::a_failure_is_one_row_for_the_file_as_it_failed"),
+        ("scope_links_inserted", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
+        ("scope_links_deleted", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
+        ("scope_links_moved", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
+        ("scope_files_before_change", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
+        ("scope_files_after_change", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
+        ("scope_files_deleted", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
+        ("scope_files_clear_marks", "cursors::a_marked_file_whose_content_changes_is_listed_again_in_the_same_run"),
+        ("scope_thumbs_inserted", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
+        ("scope_thumbs_deleted", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
+        ("scope_thumbs_updated", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
     ];
 
     /// The schema's triggers are exactly the ones [`TRIGGER_TESTS`] names: a trigger added without a row there fails here.
@@ -849,6 +849,62 @@ mod tests {
         ))
         .unwrap();
         conn
+    }
+
+    /// A catalog at `version` with two library roots (folders 2 and 3) and files in each, in both, in neither and gone: some
+    /// pending, some with borders due, one of those with a failed thumbnail. The same statements at every version, so from
+    /// version 5 on the triggers count the rows as they are written.
+    fn two_roots_at(version: i64) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        let below = usize::try_from(version - BASELINE_SCHEMA).unwrap();
+        let set = SchemaSet { baseline: BASELINE, migrations: &MIGRATIONS[..below] };
+        bring_to(&conn, &set, pg_platform::native::PATH_RULES, version, &Hooks::none()).unwrap();
+        conn.execute_batch(&format!(
+            "{ONE_FOLDER}
+             INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid) VALUES
+                 (2, 1, x'02', x'02', 1, x'02', x'02', 1), (3, 1, x'03', x'03', 1, x'03', x'03', 1),
+                 (4, 2, x'04', x'04', 1, x'0204', x'0204', 1);
+             INSERT INTO roots(folder_id, added) VALUES (2, 0), (3, 0);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 24)
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, borders_due, seq, changed, content_gen)
+                 SELECT i, 1, i, 0, 1, 1, 0, i % 3 = 0, i % 2 = 0, 0, 0, 1 FROM n;
+             INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT id, 1 + id % 4, 1, CAST('a' || id AS BLOB), 0, 1, 1, id % 11 = 0, 0 FROM files;
+             INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT id, 3, 1, CAST('b' || id AS BLOB), 0, 1, 1, 0, 0 FROM files WHERE id % 5 = 0;
+             INSERT INTO file_failures(file_id, pass, mtime, size, rotation, error, retry, first_seen)
+                 SELECT id, 'thumbs', mtime, size, 0, 'x', 0, 0 FROM files WHERE id IN (4, 9);"
+        ))
+        .unwrap();
+        conn
+    }
+
+    /// A version 4 catalog migrated, and filled in commits, has the lane totals of a catalog that was at this version all
+    /// along and was given the same rows (LANE_TOTALS_PLAN, Phase 1): the fill counts as the triggers do.
+    #[test]
+    fn a_migrated_catalogs_lane_totals_are_those_of_a_fresh_one_with_its_rows() {
+        let rows = |conn: &Connection| -> Vec<String> {
+            conn.prepare(
+                "SELECT roots || ' ' || present || ' ' || pending || ' ' || borders_due FROM root_sets
+                 WHERE present <> 0 ORDER BY roots",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let fresh = two_roots_at(5);
+        let counted = rows(&fresh);
+        assert_eq!(counted.len(), 3, "files in each root alone, and in both: {counted:?}");
+        let migrated = two_roots_at(4);
+        let set =
+            SchemaSet { baseline: BASELINE, migrations: &MIGRATIONS[..usize::try_from(5 - BASELINE_SCHEMA).unwrap()] };
+        bring_to(&migrated, &set, pg_platform::native::PATH_RULES, 5, &Hooks::none()).unwrap();
+        assert!(crate::root_sets::owed(&migrated).unwrap(), "the migration owes the fill");
+        assert!(rows(&migrated).is_empty(), "and makes no row itself");
+        crate::root_sets::fill_owed_in(&migrated, &crate::progress::NO_PROGRESS, 5).unwrap();
+        assert_eq!(rows(&migrated), counted);
     }
 
     /// The link triggers of version 4 keep the rules of version 3's (`v4_link_triggers_unsorted.sql`): over random

@@ -174,6 +174,19 @@ msg-paused-pass = Paused · { $status }
 msg-lane-paused-pass = Paused · { $what } { $done } of { $total }
 msg-lane-paused-found = Paused · { $what } · { $count } images found
 
+# The row of a library folder nothing reads now (`pg_model::progress::Unlaned`): its state, then the folder, then the detail
+msg-unlaned-asking = Waiting for its drive to answer ({ $time }) · { $folder }
+msg-unlaned-behind = Waiting for the work on { $drive } to stop · { $folder }
+msg-unlaned-behind-unnamed = Waiting for other work on its drive to stop · { $folder }
+msg-unlaned-pauses-unread = Waiting to read which drives are paused · { $folder }
+msg-unlaned-unknown = Its drive can't be read · { $folder } · { $error }
+msg-unlaned-missing = Folder not found · { $folder } · { $reason }
+msg-unlaned-unsupported = Not read · { $folder } · { $reason }
+# The time a wait has lasted
+msg-waited-seconds = { $seconds } s
+msg-waited-minutes = { $minutes } min
+msg-waited-hours = { $hours } h { $minutes } min
+
 # The Yandex panel's search and save lines
 msg-yandex-starting = Starting…
 msg-yandex-saving = { $count ->

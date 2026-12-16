@@ -6,6 +6,10 @@
 //! while the lane had work less than `HOLD` ago, which the library measures (`LaneProgress::since_work`). `settling` says
 //! when a row exists only because of that hold, so the window asks again until it has gone (`Main.qml`'s timer).
 //!
+//! A library folder no lane reads has a row too, after the lanes' (`UnlanedRoot`, D-L6): why it has none, in place of a
+//! pass. Its row goes when the folder has its lane. One whose drive is being asked is shown only once it has waited
+//! `ASKED`, since most drives answer at once; `asking` says the window has such a folder to look at again.
+//!
 //! With `--lane-rows=<file>` (the screenshots' fixed lanes) the rows come from the file, through the same `rows_of`, and
 //! the library is not asked.
 use crate::bridges::lane_model_bridge::qobject;
@@ -21,7 +25,7 @@ use pg_app::LaneLines;
 use pg_desktop_core::rows::{qt_int, to_row};
 use pg_model::notice::{FilePass, LedgerKind};
 use pg_model::progress::LaneProgress;
-use pg_model::progress::{Mark, PassPhase, Progress};
+use pg_model::progress::{Mark, PassPhase, Progress, Unlaned, UnlanedRoot};
 use pg_model::size::ThumbHeight;
 use pg_wording::Places;
 
@@ -34,6 +38,10 @@ use pg_desktop_shared::command_line;
 /// thumbnails' cache check), so those don't blink the row. Tuned in the run.
 pub const HOLD: Duration = Duration::from_secs(3);
 
+/// How long a folder's drive is asked before the wait is a row: a drive that answers at once (every start asks every
+/// folder's) would only blink one.
+pub const ASKED: Duration = Duration::from_secs(1);
+
 const ROLE_NUMBER: i32 = 256;
 const ROLE_PAUSABLE: i32 = 257;
 const ROLE_LABEL: i32 = 258;
@@ -45,10 +53,10 @@ const ROLE_INDETERMINATE: i32 = 263;
 const ROLE_FAILED: i32 = 264;
 const ROLE_FAILED_PASS: i32 = 265;
 
-/// The `number` of a key: the lane's, or -1 for the crop row.
+/// The `number` of a key: the lane's, or -1 for a row that is no lane's.
 fn number_of(key: RowKey) -> i32 {
     match key {
-        RowKey::Crop => -1,
+        RowKey::Crop | RowKey::Root(_) => -1,
         RowKey::Lane(number) => to_row(Some(number)),
     }
 }
@@ -100,9 +108,28 @@ fn row_of(key: RowKey, label: String, progress: &Progress, paused: bool, places:
     }
 }
 
-/// The rows the job's lines show now, in order: the crop's first, then the lanes' by number. The crop's row shows while it
-/// had work less than `HOLD` ago; a lane's while it is paused itself, or had work less than `HOLD` ago. A lane never
-/// given a row by the library (`since_work` `None`, not paused) has none.
+/// The row of a library folder no lane reads: why, with no bar and no Pause.
+fn unlaned_row(root: &UnlanedRoot, places: &Places) -> LaneRow {
+    let key = RowKey::Root(root.root);
+    LaneRow {
+        key,
+        number: number_of(key),
+        pausable: false,
+        label: root.label.clone(),
+        status: pg_wording::unlaned_status(root, places),
+        failed: String::new(),
+        failed_pass: kind_code(None),
+        paused: false,
+        working: false,
+        progress: 0.0,
+        indeterminate: false,
+    }
+}
+
+/// The rows the job's lines show now, in order: the crop's first, then the lanes' by number, then the folders no lane reads.
+/// The crop's row shows while it had work less than `HOLD` ago; a lane's while it is paused itself, or had work less than
+/// `HOLD` ago. A lane never given a row by the library (`since_work` `None`, not paused) has none. A folder whose drive is
+/// being asked has its row once it has waited `ASKED`.
 pub fn rows_of(lines: &LaneLines, places: &Places) -> Vec<LaneRow> {
     let mut rows = Vec::new();
     if lines.crop_since_work.is_some_and(|since| since < HOLD) {
@@ -113,15 +140,25 @@ pub fn rows_of(lines: &LaneLines, places: &Places) -> Vec<LaneRow> {
             rows.push(row_of(RowKey::Lane(lane.number), lane.label.clone(), &lane.progress, lane.paused, places));
         }
     }
+    for root in &lines.unlaned {
+        if !matches!(root.why, Unlaned::Asking { since } if since < ASKED) {
+            rows.push(unlaned_row(root, places));
+        }
+    }
     rows.sort_by_key(|row| row.key);
     rows.dedup_by_key(|row| row.key);
     rows
 }
 
 /// Whether some row exists only because of the hold: it has no work now and no pause of its own. The model is asked
-/// again until that row goes.
+/// again until that row goes. The row of a folder with no lane is there for as long as that is so, not for the hold.
 pub fn settling(rows: &[LaneRow]) -> bool {
-    rows.iter().any(|row| !row.working && !row.paused)
+    rows.iter().any(|row| !matches!(row.key, RowKey::Root(_)) && !row.working && !row.paused)
+}
+
+/// Whether a folder's drive is being asked now: its row comes after a while, and its time goes on, with no event to say so.
+pub fn asking(lines: &LaneLines) -> bool {
+    lines.unlaned.iter().any(|root| matches!(root.why, Unlaned::Asking { .. }))
 }
 
 /// The change from one list of rows to the next, as the model reports it.
@@ -154,7 +191,7 @@ pub fn plan(old: &[LaneRow], new: &[LaneRow]) -> Plan {
 /// of `idle`, `import`, `hashes`, `pairing`, `borders`, `thumbs`, `placeholders`, `crop`.
 /// Returns the lines, or the first line that doesn't parse, with its number.
 pub fn parse_fixture(text: &str) -> Result<LaneLines, String> {
-    let mut lines = LaneLines { crop: Progress::idle(), crop_since_work: None, lanes: Vec::new() };
+    let mut lines = no_lines();
     for (at, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -183,6 +220,11 @@ pub fn parse_fixture(text: &str) -> Result<LaneLines, String> {
         }
     }
     Ok(lines)
+}
+
+/// The lines of a job with nothing to show.
+fn no_lines() -> LaneLines {
+    LaneLines { crop: Progress::idle(), crop_since_work: None, lanes: Vec::new(), unlaned: Vec::new() }
 }
 
 fn progress_of(phase: &str, done: &str, total: &str, elapsed: &str) -> Result<Progress, String> {
@@ -237,14 +279,14 @@ fn load_fixture() -> Option<LaneLines> {
         Ok(text) => text,
         Err(e) => {
             tracing::warn!("the lane rows {} can't be read: {e:#}", path.display());
-            return Some(LaneLines { crop: Progress::idle(), crop_since_work: None, lanes: Vec::new() });
+            return Some(no_lines());
         }
     };
     match parse_fixture(&text) {
         Ok(fixture) => Some(fixture),
         Err(e) => {
             tracing::warn!("the lane rows {} don't parse: {e:#}", path.display());
-            Some(LaneLines { crop: Progress::idle(), crop_since_work: None, lanes: Vec::new() })
+            Some(no_lines())
         }
     }
 }
@@ -320,7 +362,7 @@ impl qobject::LaneModel {
     }
 
     /// Brings the rows up to the job now (or the fixture): the changes from the rows shown, each row whose content changed
-    /// told so, then `settling`. Asked on each progress pass, and by the timer while `settling`.
+    /// told so, then `settling` and `asking`. Asked on each progress pass, and by the timer while either is set.
     pub fn refresh(mut self: Pin<&mut Self>) {
         self.as_mut().follow_drives();
         if !self.loaded {
@@ -329,11 +371,14 @@ impl qobject::LaneModel {
             self.as_mut().rust_mut().loaded = true;
         }
         let places = pg_desktop_core::app::places();
-        let new: Vec<LaneRow> = match &self.fixture {
-            Some(lines) => rows_of(lines, &places),
+        let (new, asks): (Vec<LaneRow>, bool) = match &self.fixture {
+            Some(lines) => (rows_of(lines, &places), false),
             None => match running() {
-                Some(library) => rows_of(&library.lane_lines(), &places),
-                None => Vec::new(),
+                Some(library) => {
+                    let lines = library.lane_lines();
+                    (rows_of(&lines, &places), asking(&lines))
+                }
+                None => (Vec::new(), false),
             },
         };
         let change = plan(&self.rows, &new);
@@ -371,12 +416,19 @@ impl qobject::LaneModel {
             self.as_mut().rust_mut().settling = settling;
             self.as_mut().settling_changed();
         }
+        if self.asking != asks {
+            self.as_mut().rust_mut().asking = asks;
+            self.as_mut().asking_changed();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pg_model::ids::RootId;
+    use pg_model::location::Location;
+    use pg_model::refusal::{Fact, RefusedReason};
     use pg_model::rules::PathRules as Rules;
 
     /// The places the rows are worded with: no mount table, Windows rules (a lane's rows name no location).
@@ -393,7 +445,13 @@ mod tests {
     }
 
     fn lines(crop_since: Option<Duration>, lanes: Vec<LaneProgress>) -> LaneLines {
-        LaneLines { crop: Progress::idle(), crop_since_work: crop_since, lanes }
+        LaneLines { crop_since_work: crop_since, lanes, ..no_lines() }
+    }
+
+    /// A library folder with no lane, as the library reports it.
+    fn unlaned(id: i64, why: Unlaned) -> UnlanedRoot {
+        let folder = Location::new(1, vec![pg_model::name::Name::from("photos")]);
+        UnlanedRoot { root: RootId::new(id), folder, label: "E:".into(), why }
     }
 
     /// A row with the given key and status, working, for the change tests.
@@ -442,6 +500,7 @@ mod tests {
             crop,
             crop_since_work: Some(Duration::ZERO),
             lanes: vec![lane(7, working(1, 4), Some(Duration::ZERO), false)],
+            unlaned: Vec::new(),
         };
         let rows = rows_of(&lines, &places());
         assert_eq!(rows[0].key, RowKey::Crop);
@@ -477,9 +536,8 @@ mod tests {
         let a = lane(3, working(1, 4), Some(Duration::ZERO), false);
         let b = lane(1, working(1, 4), Some(Duration::ZERO), false);
         let again = lane(3, working(2, 4), Some(Duration::ZERO), false);
-        let lines =
-            LaneLines { crop: Progress::idle(), crop_since_work: Some(Duration::ZERO), lanes: vec![a, b, again] };
-        let keys: Vec<RowKey> = rows_of(&lines, &places()).iter().map(|r| r.key).collect();
+        let keys: Vec<RowKey> =
+            rows_of(&lines(Some(Duration::ZERO), vec![a, b, again]), &places()).iter().map(|r| r.key).collect();
         assert_eq!(keys, vec![RowKey::Crop, RowKey::Lane(1), RowKey::Lane(3)]);
     }
 
@@ -528,8 +586,83 @@ mod tests {
         assert!(!rows[0].failed.is_empty());
         assert_eq!(rows[0].failed_pass, kind_code(Some(LedgerKind::File(FilePass::Import))));
         let crop = Progress { phase: PassPhase::Crop, done: 1, total: 4, failed: 2, ..Progress::idle() };
-        let rows = rows_of(&LaneLines { crop, crop_since_work: Some(Duration::ZERO), lanes: vec![] }, &places());
+        let rows = rows_of(&LaneLines { crop, crop_since_work: Some(Duration::ZERO), ..no_lines() }, &places());
         assert_eq!(rows[0].failed_pass, -1, "the crop lists its failures under no ledger");
+    }
+
+    /// Each folder with no lane has a row with its state and reason (D-L6), after the lanes' rows: no bar, no Pause, and not
+    /// one the hold keeps.
+    #[test]
+    fn a_folder_with_no_lane_has_a_row_with_its_state_and_reason() {
+        let missing = RefusedReason::Unreadable { fact: Fact::Folder, error: "not found".into() };
+        let whys = [
+            Unlaned::Asking { since: ASKED },
+            Unlaned::Behind { lane: 1, label: "E:".into() },
+            Unlaned::PausesUnread,
+            Unlaned::Unknown { error: "no answer".into() },
+            Unlaned::FolderMissing { reason: missing },
+            Unlaned::Unsupported { reason: RefusedReason::OpaqueDisk },
+        ];
+        let roots: Vec<UnlanedRoot> = (1..).zip(whys).map(|(id, why)| unlaned(id, why)).collect();
+        let lines = LaneLines {
+            lanes: vec![lane(1, working(1, 4), Some(Duration::ZERO), false)],
+            unlaned: roots.clone(),
+            ..no_lines()
+        };
+        let rows = rows_of(&lines, &places());
+        assert_eq!(rows.len(), 1 + roots.len(), "the lane's row and one for each folder");
+        assert_eq!(rows[0].key, RowKey::Lane(1), "the lanes come first");
+        for (row, root) in rows[1..].iter().zip(&roots) {
+            assert_eq!(row.key, RowKey::Root(root.root));
+            assert_eq!(row.status, pg_wording::unlaned_status(root, &places()));
+            assert_eq!((row.number, row.label.as_str()), (-1, "E:"));
+            assert!(!row.pausable && !row.working && !row.paused && !row.indeterminate);
+        }
+        assert!(!settling(&rows), "no row here goes by the hold");
+        let statuses: std::collections::BTreeSet<&str> = rows.iter().map(|row| row.status.as_str()).collect();
+        assert_eq!(statuses.len(), rows.len(), "each state reads apart from the others");
+    }
+
+    /// A drive that answers at once blinks no row: the wait is a row once it has lasted `ASKED`, and `asking` has the window
+    /// look again from the start. The row goes when the folder has its lane.
+    #[test]
+    fn a_wait_for_a_drive_is_a_row_after_a_while_and_goes_when_its_folder_has_a_lane() {
+        let wait = |since| LaneLines { unlaned: vec![unlaned(4, Unlaned::Asking { since })], ..no_lines() };
+        let fresh = wait(ASKED - Duration::from_millis(1));
+        assert!(rows_of(&fresh, &places()).is_empty());
+        assert!(asking(&fresh), "and the window looks again");
+        let shown = rows_of(&wait(ASKED), &places());
+        assert_eq!(shown.iter().map(|row| row.key).collect::<Vec<_>>(), vec![RowKey::Root(RootId::new(4))]);
+        let later = rows_of(&wait(ASKED + Duration::from_secs(5)), &places());
+        assert_eq!(plan(&shown, &later), Plan { ops: vec![], changed: vec![0], settling: false }, "its time goes on");
+        let laned = lines(None, vec![lane(1, working(1, 4), Some(Duration::ZERO), false)]);
+        assert!(!asking(&laned));
+        let rows = rows_of(&laned, &places());
+        assert_eq!(rows.iter().map(|row| row.key).collect::<Vec<_>>(), vec![RowKey::Lane(1)], "the folder's row went");
+    }
+
+    /// The bar across a restart, a re-key and a merge (LANE_TOTALS_PLAN, Phase 5). The counts are what the jobs layer gives a
+    /// resumed phase (`Control::begin_resumed`: the carried `done`, and that plus the pending as the total). The same work
+    /// in a new round, or under a lane of another number, is the same bar. Two lanes' work in one lane is one bar of both:
+    /// its count is their sum, and it is not behind the lane that was further from its end.
+    #[test]
+    fn a_lanes_bar_does_not_go_back_across_a_restart_a_rekey_or_a_merge() {
+        let shown = |number: usize, done: u64, total: u64| {
+            let rows =
+                rows_of(&lines(None, vec![lane(number, working(done, total), Some(Duration::ZERO), false)]), &places());
+            assert!(rows[0].working && !rows[0].indeterminate, "a carried total is a known one");
+            rows[0].progress
+        };
+        let before = shown(1, 30, 100);
+        // The round stopped at 30 of 100 and started again: 30 carried, 70 pending.
+        assert_eq!(shown(1, 30, 30 + 70), before, "a restart");
+        assert!(shown(1, 31, 30 + 70) > before, "and it goes on from there");
+        assert_eq!(shown(2, 30, 30 + 70), before, "a lane made anew on the same drive");
+        // Merged with a lane at 10 of 50: 40 done, 70 and 40 pending.
+        let other = shown(3, 10, 50);
+        let merged = shown(1, 30 + 10, (30 + 10) + (70 + 40));
+        assert!(merged >= before.min(other), "the merged bar is not behind both");
+        assert_eq!(merged, 40.0 / 150.0, "it is both lanes' work together");
     }
 
     #[test]

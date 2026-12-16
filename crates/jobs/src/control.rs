@@ -1489,6 +1489,32 @@ mod tests {
         drop(guard);
     }
 
+    /// Two lanes of one job, each on its own volume, become one lane over both (a merge): the new lane's phase carries what
+    /// each settled, since the progress is the volumes', not the lanes' (D13).
+    #[test]
+    fn a_lane_made_of_two_carries_what_each_settled() {
+        let root = Control::new();
+        for (volume, files) in [(1, 3), (2, 2)] {
+            let lane = root.lane();
+            let guard = lane.begin_resumed(PassPhase::Import, 10, &[volume]);
+            for file in 0..files {
+                lane.add_on(Some(volume), 0, file == 0);
+            }
+            lane.phase_ends(&PassPhase::Import, &[volume], false);
+            drop(guard);
+        }
+        let merged = root.lane();
+        let guard = merged.begin_resumed(PassPhase::Import, 15, &[1, 2]);
+        let sum = merged.snapshot();
+        assert_eq!((sum.done, sum.failed, sum.total), (5, 2, 20), "both lanes' files, and the fifteen left");
+        merged.phase_ends(&PassPhase::Import, &[1, 2], true);
+        drop(guard);
+        let again = root.lane();
+        let guard = again.begin_resumed(PassPhase::Import, 4, &[1, 2]);
+        assert_eq!((again.snapshot().done, again.snapshot().total), (0, 4), "its end is both volumes' end");
+        drop(guard);
+    }
+
     #[test]
     fn a_resumed_phase_begun_while_paused_keeps_its_carry() {
         let ctl = Control::new();

@@ -22,8 +22,8 @@ use pg_model::ids::{FileId, RootId};
 use pg_model::job::Change;
 use pg_model::location::{Location, ShowLocation};
 use pg_model::notice::{Notice, Op, Trigger};
-use pg_model::progress::LaneProgress;
 use pg_model::progress::Progress;
+use pg_model::progress::{LaneProgress, UnlanedRoot};
 use pg_model::refusal::RefusedReason;
 use pg_model::removal::Begun;
 use pg_model::size::ThumbHeight;
@@ -125,7 +125,7 @@ struct WriterSlot {
     stopping: bool,
 }
 
-/// The job's rows now: the crop thread, and each lane (`LaneProgress`, in the lanes' order).
+/// The job's rows now: the crop thread, each lane (`LaneProgress`, in the lanes' order), and each library folder no lane reads.
 pub struct LaneLines {
     /// The crop thread's progress.
     pub crop: Progress,
@@ -133,6 +133,8 @@ pub struct LaneLines {
     pub crop_since_work: Option<Duration>,
     /// Each lane's progress, in the lanes' order.
     pub lanes: Vec<LaneProgress>,
+    /// The library folders no lane reads, each with why, in the library's order.
+    pub unlaned: Vec<UnlanedRoot>,
 }
 
 /// What the library is doing now, for the status line and the progress: a snapshot the app's `Library::status` takes.
@@ -380,11 +382,11 @@ impl Library {
         self.runner.set_lane_paused(number, paused)
     }
 
-    /// The rows of the job now: the crop's progress and its time since work, and each lane's. Reads the runner only, so
-    /// the writer is left alone (`status` also tends it).
+    /// The rows of the job now: the crop's progress and its time since work, each lane's, and the folders no lane reads. Reads
+    /// the runner only, so the writer is left alone (`status` also tends it).
     pub fn lane_lines(&self) -> LaneLines {
         let (crop, crop_since_work) = self.runner.crop_progress();
-        LaneLines { crop, crop_since_work, lanes: self.runner.lane_progress() }
+        LaneLines { crop, crop_since_work, lanes: self.runner.lane_progress(), unlaned: self.runner.unlaned_roots() }
     }
 
     /// The job's and the writer's state now.

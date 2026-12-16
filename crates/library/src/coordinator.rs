@@ -32,7 +32,7 @@ use pg_model::location::Location;
 use pg_model::notice::{ERROR_CAP, Notice, Op, Trigger, error_text, tidy};
 use pg_model::num::count_u64;
 use pg_model::progress::LaneProgress;
-use pg_model::progress::{PassPhase, Progress};
+use pg_model::progress::{PassPhase, Progress, Unlaned, UnlanedRoot};
 use pg_model::refusal::RefusedReason;
 use pg_model::removal::Volumes;
 use pg_model::rules::PathRules;
@@ -100,9 +100,10 @@ struct Probe {
     /// The fingerprint of the root when a scan under it was refused because its volume was offline (`Handed::Refused`): the scan
     /// is held while the root still holds it (`refusal_holds`), so it is not walked again at CPU speed while the volume is away.
     refused: Option<Fingerprint>,
-    /// Whether the folder ledger holds the root's folder as missing (`Place::FolderMissing`, D-L19). `route` records it once
-    /// for each spell of the folder's absence, and the next answer that is not a missing folder clears it (`answered`).
-    ledger_missing: bool,
+    /// The refusal the folder ledger holds for the root's folder (`Place::refusal`: a missing folder, D-L19, or one on a drive
+    /// no lane reads, D-L28). `route` records it once for each spell of it, and an answer with no refusal, or another one,
+    /// clears it (`answered`).
+    recorded: Option<RefusedReason>,
     /// The disks the root was last seen on, from the last answer that found it mounted, and that drive's label. Kept through an
     /// unplug, so a paused disk stays paused while its root is away (D-L27). `None` until a mounted answer: a root whose disks
     /// are not known may be on any disk, so no pause on a disk is cleared for it.
@@ -172,8 +173,8 @@ impl Probe {
             self.disks = Some(disks_of(&drive.key));
             self.label = drive.label.clone();
         }
-        if !matches!(answer.place, Place::FolderMissing { .. }) {
-            self.ledger_missing = false;
+        if self.recorded.as_ref() != answer.place.refusal() {
+            self.recorded = None;
         }
         self.answer = Some(answer);
         Taken::Current
@@ -247,10 +248,18 @@ struct Registry {
     next_number: usize,
     /// The folders asked for, not yet given to a lane (their root has none yet, or the request is new).
     scans: VecDeque<Location>,
-    /// The folders asked for whose root's folder is missing from a mounted volume (D-L19). Their refusal is in the folder
-    /// ledger (`route` records it), so they wait here for the folder to come back, and are not in `scans`: a wait for a
-    /// missing folder is not work the job owes, so the job goes quiet (`unrouted`).
-    missing: VecDeque<Location>,
+    /// The folders asked for whose root is refused where it is (`Place::refusal`): missing from its mounted volume (D-L19), or on
+    /// a drive no lane reads (D-L28). Their refusal is in the folder ledger (`route` records it), so they wait here for the
+    /// folder to be one a lane reads, and are not in `scans`: that wait is not work the job owes, so the job goes quiet
+    /// (`unrouted`).
+    unread: VecDeque<Location>,
+    /// The library folders, as the last round read them: the rows of those with no lane are made of them (`unlaned`).
+    library: Vec<(Location, RootId)>,
+    /// The folders whose drive is known and that the last plan gave no lane, each with what it waits for (`assign_lanes`).
+    held: Vec<(Location, Holder)>,
+    /// The rows of the folders with no lane, as they were last announced (`unlaned`, with no time in them): a change is told to
+    /// the hook, as a lane that comes or goes is.
+    told: Vec<UnlanedRoot>,
     /// The crops asked for: the files, and the folder.
     crops: VecDeque<(Vec<FileId>, PathBuf)>,
     /// The cuts asked for: the files. Queued only once confirmed (`Runner::cut_borders`).
@@ -283,6 +292,59 @@ struct Registry {
     /// Whether the last plan left a group waiting for the disks a lane holds (D-L26): then a lane's round that ends wakes the
     /// coordinator (`lane_round_ended`), so the group is planned again without a timer.
     waiting: bool,
+}
+
+/// What a folder whose drive is known waits for, when the plan gave it no lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holder {
+    /// The lane of this number, which claims a disk the folder needs (D-L13, D-L26).
+    Lane(usize),
+    /// The record of the paused disks, which is not read yet (D-L27).
+    Pauses,
+}
+
+impl Registry {
+    /// The library folders no lane reads now, each with why (D-L6, D-L12), in the library's order. A folder on a volume that is
+    /// mounted nowhere is left out (the folder list says so) unless its drive is being asked again (it was plugged in, and has
+    /// not answered), and so is one whose drive has just answered: the next round gives it its lane. `now` is the time the
+    /// questions' ages are taken at.
+    fn unlaned(&self, rules: &PathRules, now: Instant) -> Vec<UnlanedRoot> {
+        let label_of = |number: usize| {
+            let lane = self.lanes.iter().chain(&self.retiring).find(|lane| lane.inner.number == number);
+            lane.map(|lane| lane.inner.label()).unwrap_or_default()
+        };
+        self.library
+            .iter()
+            .filter(|(folder, _)| !self.lanes.iter().any(|lane| lane.roots.contains(folder)))
+            .filter_map(|(folder, root)| {
+                let probe = self.probes.get(&rules.display_location(folder))?;
+                let asked = |began: Instant| Unlaned::Asking { since: now.saturating_duration_since(began) };
+                let why = match probe.answer.as_ref().map(|answer| &answer.place) {
+                    None => asked(probe.running.unwrap_or(now)),
+                    Some(Place::Mounted { .. }) => match self.held.iter().find(|(held, _)| held == folder)?.1 {
+                        Holder::Lane(lane) => Unlaned::Behind { lane, label: label_of(lane) },
+                        Holder::Pauses => Unlaned::PausesUnread,
+                    },
+                    Some(Place::Unplugged) => asked(probe.running?),
+                    Some(Place::Unknown { error }) => Unlaned::Unknown { error: error.clone() },
+                    Some(Place::FolderMissing { reason }) => Unlaned::FolderMissing { reason: reason.clone() },
+                    Some(Place::Unsupported { reason }) => Unlaned::Unsupported { reason: reason.clone() },
+                };
+                Some(UnlanedRoot { root: *root, folder: folder.clone(), label: probe.label.clone(), why })
+            })
+            .collect()
+    }
+}
+
+/// The rows of `unlaned` with the questions' ages taken out: what is compared to tell whether the rows changed, since an age
+/// changes with every look.
+fn ageless(mut rows: Vec<UnlanedRoot>) -> Vec<UnlanedRoot> {
+    for row in &mut rows {
+        if let Unlaned::Asking { since } = &mut row.why {
+            *since = Duration::ZERO;
+        }
+    }
+    rows
 }
 
 /// The disks of a drive key: none for a drive no lane reads (`Unsupported`).
@@ -722,6 +784,11 @@ impl Lanes {
         lines
     }
 
+    /// The library folders no lane reads now, each with why (`Registry::unlaned`).
+    pub(crate) fn unlaned(&self) -> Vec<UnlanedRoot> {
+        self.registry().unlaned(&PATH_RULES, Instant::now())
+    }
+
     /// Pauses or resumes the lane numbered `number` alone, and records the pause by its disks (D-L27). A paused row (a paused
     /// disk with no lane) is resumed by its number too. `false` when no lane or row has that number (it has retired).
     pub(crate) fn set_lane_paused(&self, number: usize, paused: bool) -> bool {
@@ -863,8 +930,8 @@ impl Lanes {
 
     /// Whether every request has been given to a lane: no crop or cut is waiting for one, no turned file is waiting for its lane to
     /// start again, and, when `scans` (the scan pass runs), no scan is waiting either (`Runner::quiescent`). A scan waiting for a
-    /// root with no lane is waiting too, but not one whose folder is missing from a mounted volume: that one is in the folder
-    /// ledger, and waits in `Registry::missing`.
+    /// root with no lane is waiting too, but not one whose root is refused where it is (its folder missing from a mounted
+    /// volume, or its drive one no lane reads): that one is in the folder ledger, and waits in `Registry::unread`.
     pub(crate) fn unrouted(&self, scans: bool) -> bool {
         let reg = self.registry();
         (!scans || reg.scans.is_empty()) && reg.crops.is_empty() && reg.cuts.is_empty() && reg.turned.is_empty()
@@ -877,7 +944,7 @@ impl Lanes {
         {
             let mut reg = self.registry();
             reg.scans.retain(|path| !rules.location_under(path, root));
-            reg.missing.retain(|path| !rules.location_under(path, root));
+            reg.unread.retain(|path| !rules.location_under(path, root));
             for lane in &reg.lanes {
                 lane.inner.scans().retain(|path| !rules.location_under(path, root));
                 lane.inner.busy().retain(|path| !rules.location_under(path, root));
@@ -1013,8 +1080,8 @@ impl Lanes {
             self.wake_turned(&conn, &turned);
         }
         let mut routed = Routed::default();
-        // The folders missing from their mounted volumes that this round records in the folder ledger, with their refusals.
-        let mut missing_record: Vec<(Location, RefusedReason)> = Vec::new();
+        // The folders refused where they are that this round records in the folder ledger, with their refusals.
+        let mut refusals: Vec<(Location, RefusedReason)> = Vec::new();
         let (retiring, next) = {
             let mut guard = self.registry();
             let reg: &mut Registry = &mut guard;
@@ -1034,12 +1101,13 @@ impl Lanes {
                     reg.fresh.retain(|path| !rules.location_under(path, root));
                     routed.probes_started += 1;
                     let asked = Asked { root: root.clone(), key: key.clone(), started: now, attempts };
-                    if self.spawn_probe(asked, rules, table.clone()).is_err() {
+                    if let Err(e) = self.spawn_probe(asked, rules, table.clone()) {
                         // No thread to ask with: the root is unknown, and broken, until a probe can run, and it is asked again
                         // after a backoff.
-                        tracing::warn!(root = %key, "drive.probe: no thread to probe the root's drive on");
+                        tracing::warn!(root = %key, error = %e, "drive.probe: no thread to probe the root's drive on");
                         let probe = reg.probes.entry(key.clone()).or_default();
-                        probe.answered(Probed { place: Place::Unknown, stamp: cur }, true, now, now);
+                        let place = Place::Unknown { error: e.to_string() };
+                        probe.answered(Probed { place, stamp: cur }, true, now, now);
                     }
                 }
             }
@@ -1067,17 +1135,18 @@ impl Lanes {
                 })
                 .collect();
             routed.unknown =
-                count_u64(places.iter().filter(|(_, place)| matches!(place, Some(Place::Unknown))).count());
+                count_u64(places.iter().filter(|(_, place)| matches!(place, Some(Place::Unknown { .. }))).count());
             routed.unplugged =
                 count_u64(places.iter().filter(|(_, place)| matches!(place, Some(Place::Unplugged))).count());
-            // A root whose folder is missing from its mounted volume is recorded once for each spell of its absence (D-L19): the
-            // flag says it is recorded, and `answered` clears it when the folder is back.
+            // A root that is refused where it is (its folder missing from its mounted volume, D-L19, or its drive one no lane
+            // reads, D-L28) is recorded once for each spell of it: `recorded` is the refusal the ledger has, and `answered`
+            // clears it when the answer is another.
             for ((root, key), (_, place)) in roots.iter().zip(&keys).zip(&places) {
-                let Some(Place::FolderMissing { reason }) = place else { continue };
+                let Some(reason) = place.as_ref().and_then(Place::refusal) else { continue };
                 let probe = reg.probes.entry(key.clone()).or_default();
-                if !probe.ledger_missing {
-                    probe.ledger_missing = true;
-                    missing_record.push((root.clone(), reason.clone()));
+                if probe.recorded.is_none() {
+                    probe.recorded = Some(reason.clone());
+                    refusals.push((root.clone(), reason.clone()));
                 }
             }
             let groups = lanes::plan(&places);
@@ -1093,8 +1162,8 @@ impl Lanes {
             // The scans a shrunk lane gave up join this round's, so they are routed below, not left for a wake that may not come.
             let mut pending = pending;
             pending.extend(moved);
-            // The folders waiting for their missing folder to come back are asked again this round, as the others are.
-            pending.extend(std::mem::take(&mut reg.missing));
+            // The folders waiting for their root to be one a lane reads are looked at again this round, as the others are.
+            pending.extend(std::mem::take(&mut reg.unread));
             stamp_lanes(reg, &rules, &table, now);
             for lane in &reg.lanes {
                 let place_of =
@@ -1103,9 +1172,14 @@ impl Lanes {
                 // The lane's tuners follow its drive: bound on every round, started again only when it changed.
                 lane.inner.bind_drive(crate::lanes::lane_drive(&lane.roots, place_of).as_ref());
             }
-            // A label that changed and a lane that retired change the rows without any progress event: tell the hook.
-            // The hook only publishes on the bus, so it is safe under the registry lock.
-            if before != lane_names(&reg.lanes) {
+            // The rows of the folders with no lane, of the plan just made.
+            reg.library.clone_from(&library);
+            let told = ageless(reg.unlaned(&rules, now));
+            // A label that changed, a lane that retired, and a folder with no lane that came, went or waits for something else
+            // change the rows without any progress event: tell the hook. The hook only publishes on the bus, so it is safe
+            // under the registry lock.
+            if before != lane_names(&reg.lanes) || told != reg.told {
+                reg.told = told;
                 self.root.announce();
             }
             // A folder whose volume was offline when its walk was refused waits in the queue while its root still holds that
@@ -1114,15 +1188,15 @@ impl Lanes {
             let mut held = VecDeque::new();
             for path in pending {
                 let root = roots.iter().find(|root| rules.location_under(&path, root));
-                // A folder missing from its mounted volume is not read, and holds no lane: it waits for the folder to come back.
-                let missing = root.is_some_and(|root| {
+                // A folder refused where it is is not read, and holds no lane: it waits for its root to be one a lane reads.
+                let refused = root.is_some_and(|root| {
                     places.iter().any(|(place_root, place)| {
-                        place_root == root && matches!(place, Some(Place::FolderMissing { .. }))
+                        place_root == root && place.as_ref().is_some_and(|place| place.refusal().is_some())
                     })
                 });
-                if missing {
-                    if !reg.missing.contains(&path) {
-                        reg.missing.push_back(path);
+                if refused {
+                    if !reg.unread.contains(&path) {
+                        reg.unread.push_back(path);
                     }
                     continue;
                 }
@@ -1152,22 +1226,22 @@ impl Lanes {
         if !self.retire(retiring) {
             retry = true;
         }
-        // The folders missing from their mounted volumes go in the folder ledger: the row the scan writes for a folder it refuses,
-        // with its walk the newest, so the next complete walk of the folder sweeps it (`ScanLease::mark_missing`). A write that
-        // fails clears the flag, and the root is recorded again on the backoff.
+        // The folders refused where they are go in the folder ledger: the row the scan writes for a folder it refuses, with its
+        // walk the newest, so the next complete walk of the folder sweeps it (`ScanLease::mark_missing`). A write that fails
+        // clears the mark, and the root is recorded again on the backoff.
         let mut recorded = false;
-        for (root, reason) in missing_record {
+        for (root, reason) in refusals {
             match conn.folder_refused(&root, &reason.to_string()) {
                 Ok(written) => {
                     if written {
-                        tracing::info!(folder = %rules.display_location(&root), "coord.missing: the folder is missing from its mounted volume; refused into the folder ledger");
+                        tracing::info!(folder = %rules.display_location(&root), reason = %reason, "coord.refused: no lane reads the folder where it is; refused into the folder ledger");
                     }
                     recorded |= written;
                 }
                 Err(e) => {
-                    tracing::warn!(folder = %rules.display_location(&root), error = %e, "coord.missing: the missing folder is not recorded; it is recorded again");
+                    tracing::warn!(folder = %rules.display_location(&root), reason = %reason, error = %e, "coord.refused: the refused folder is not recorded; it is recorded again");
                     if let Some(probe) = self.registry().probes.get_mut(&rules.display_location(&root)) {
-                        probe.ledger_missing = false;
+                        probe.recorded = None;
                     }
                     retry = true;
                 }
@@ -1283,7 +1357,7 @@ impl Lanes {
     /// matched lane whose group adds a disk another lane claims waits: it keeps the disks and roots it has, less the roots its
     /// group no longer has, until that lane is gone (`Step::Keep` with `blocked`). A group that waits is planned again when a
     /// round ends (`lane_round_ended`) or a retiring lane ends (`finish_retired`), which both wake the coordinator. A kept lane
-    /// whose volumes changed is asked to stop, so its round starts again with them.
+    /// that gained a root, or whose volumes changed, is asked to stop, so its round starts again with them.
     ///
     /// The scans a lane gives up when it shrinks (its roots' walks queued or begun there) are returned too: the round routes
     /// them, since no wake is issued for them later.
@@ -1325,25 +1399,31 @@ impl Lanes {
         // What each group does. A group that needs a disk another lane claims waits (D-L13, D-L26): a new lane waits for it, and a
         // matched lane that would grow onto it keeps its disks and roots for now.
         let mut plan: Vec<Step> = Vec::with_capacity(groups.len());
+        // What the group of each step waits for, when it does (the rows of the folders with no lane say it, D-L12).
+        let mut holders: Vec<Option<Holder>> = Vec::with_capacity(groups.len());
         for (group, matched_to) in groups.iter().zip(&matched) {
             let wanted = disks_of(&group.key);
-            let step = match *matched_to {
+            let (step, holder) = match *matched_to {
                 Some(index) => match old.get(index).and_then(Option::as_ref) {
                     Some(lane) => {
                         let had = disks_of(&lane.key);
-                        let blocked = wanted.iter().any(|disk| {
-                            !had.contains(disk) && claimed.get(disk).is_some_and(|owner| *owner != lane.inner.number)
-                        });
-                        Step::Keep { index, blocked }
+                        let owner = wanted
+                            .iter()
+                            .filter(|disk| !had.contains(disk))
+                            .find_map(|disk| claimed.get(disk).filter(|owner| **owner != lane.inner.number));
+                        (Step::Keep { index, blocked: owner.is_some() }, owner.copied().map(Holder::Lane))
                     }
-                    None => Step::Wait,
+                    None => (Step::Wait, None),
                 },
                 // Fail closed (D-L27): with the record unread, any disk may be a paused one, so no lane starts.
-                None if !reg.paused_loaded => Step::Wait,
-                None if wanted.iter().any(|disk| claimed.contains_key(disk)) => Step::Wait,
-                None => Step::Start,
+                None if !reg.paused_loaded => (Step::Wait, Some(Holder::Pauses)),
+                None => match wanted.iter().find_map(|disk| claimed.get(disk)) {
+                    Some(owner) => (Step::Wait, Some(Holder::Lane(*owner))),
+                    None => (Step::Start, None),
+                },
             };
             plan.push(step);
+            holders.push(holder);
         }
         // The new lanes are started first, since a start can fail. A failure changes nothing: the lanes are back as they were, the
         // started ones are ended, and the error is returned.
@@ -1378,6 +1458,8 @@ impl Lanes {
                         settle_pause(reg, &lane, &disks_of(&group.key));
                         self.shared.set_lane_volumes(lane.inner.number, set.clone());
                         lane.inner.set_roots(root_ids(library, &group.roots));
+                        // Its thread runs already, and its first round may have begun with no roots: a round of them follows.
+                        lane.service.wake_by("roots");
                         kept.push(Lane {
                             roots: group.roots.clone(),
                             key: group.key.clone(),
@@ -1412,34 +1494,10 @@ impl Lanes {
                         continue;
                     }
                     let set = lanes::lane_volumes(roots.iter().filter_map(|root| volume_of(volumes, root)));
-                    // A change of the lane's volumes stops its round, unless the lane is in a non-resumable read that the change leaves alone.
-                    if lane.volumes != set && !guards_full_read(lane.inner.full_read(), &set) {
-                        tracing::info!(
-                            lane = lane.inner.number,
-                            before = ?lane.volumes,
-                            after = ?set,
-                            "coord.volumes: the lane's volumes changed; its round stops"
-                        );
-                        lane.inner.ctl.request_stop();
-                        lane.service.wake_by("volumes");
-                    }
-                    // A paused lane that gives disks up is stopped: its round waits at the checkpoints while the pause lasts, and would
-                    // hold the disks for that long. A stop ends the round at its next checkpoint (`checkpoint_until`), and begins no
-                    // round of its own (the next one holds nothing it gave up). A full read is not stopped: it quits after its read,
-                    // as for a change of volumes (`guards_full_read`).
+                    // A root the lane gained, on a volume it has or on a new one, or a volume that left it: the round in progress
+                    // lists the roots it began with, so it is not the round of the lane's roots any more (D-L14).
+                    let changed = lane.volumes != set || roots.iter().any(|root| !lane.roots.contains(root));
                     let gives_up = had.difference(&keeps).next().is_some();
-                    if gives_up
-                        && lane.inner.ctl.in_round()
-                        && lane.inner.ctl.is_own_paused()
-                        && lane.inner.full_read().is_none()
-                    {
-                        tracing::info!(
-                            lane = lane.inner.number,
-                            "coord.shrink: a paused lane gave disks up; its round stops"
-                        );
-                        lane.inner.ctl.request_stop();
-                        lane.service.wake_by("shrunk");
-                    }
                     // The disks given up are held while the round they were given up in has not ended (D-L26): the lane's round
                     // generation (`Shared::lane_round`) says whether it has. The round is read before the state, so a round that ends
                     // between the two is taken as ended, which releases the disks: the safe direction is not a hold.
@@ -1462,12 +1520,51 @@ impl Lanes {
                     let key = if blocked { DriveKey::Disks(keeps) } else { group.key.clone() };
                     self.shared.set_lane_volumes(lane.inner.number, set.clone());
                     lane.inner.set_roots(root_ids(library, &roots));
+                    // The stops and the wakes come after the lane has its roots: a round they start reads the new ones.
+                    //
+                    // A non-resumable read that the change leaves alone is not stopped (`guards_full_read`), but the lane is woken,
+                    // so a round of the new roots follows the read's.
+                    if changed {
+                        let stops = !guards_full_read(lane.inner.full_read(), &set);
+                        tracing::info!(
+                            lane = lane.inner.number,
+                            before = ?lane.volumes,
+                            after = ?set,
+                            roots = roots.len(),
+                            stops,
+                            "coord.volumes: the lane's roots or volumes changed; a round of them follows"
+                        );
+                        if stops {
+                            lane.inner.ctl.request_stop();
+                        }
+                        lane.service.wake_by("volumes");
+                    }
+                    // A paused lane that gives disks up is stopped: its round waits at the checkpoints while the pause lasts, and would
+                    // hold the disks for that long. A stop ends the round at its next checkpoint (`checkpoint_until`), and begins no
+                    // round of its own (the next one holds nothing it gave up). A full read is not stopped: it quits after its read,
+                    // as for a change of volumes (`guards_full_read`).
+                    if gives_up && in_round && lane.inner.ctl.is_own_paused() && lane.inner.full_read().is_none() {
+                        tracing::info!(
+                            lane = lane.inner.number,
+                            "coord.shrink: a paused lane gave disks up; its round stops"
+                        );
+                        lane.inner.ctl.request_stop();
+                        lane.service.wake_by("shrunk");
+                    }
                     kept.push(Lane { roots, key, volumes: set, vacated, ..lane });
                 }
             }
         }
         // The old lanes no group took are retiring.
         retiring.extend(old.into_iter().flatten());
+        // The folders this plan gave no lane, each with what its group waits for: a blocked lane has only some of its group's.
+        reg.held = groups
+            .iter()
+            .zip(&holders)
+            .filter_map(|(group, holder)| holder.map(|holder| (group, holder)))
+            .flat_map(|(group, holder)| group.roots.iter().map(move |root| (root.clone(), holder)))
+            .filter(|(root, _)| !kept.iter().any(|lane| lane.roots.contains(root)))
+            .collect();
         reg.waiting = waiting;
         reg.lanes = kept;
         Ok((retiring, moved))
@@ -1700,13 +1797,14 @@ impl Lanes {
             let place = match panics::catch(AssertUnwindSafe(|| probe_place(rules, &root, &table, drives.as_ref()))) {
                 Ok(place) => place,
                 Err(payload) => {
-                    tracing::warn!(root = %key, panic = %panics::message(&*payload), "drive.probe: the probe panicked; the root is unknown until it is asked again");
-                    Place::Unknown
+                    let error = panics::message(&*payload);
+                    tracing::warn!(root = %key, panic = %error, "drive.probe: the probe panicked; the root is unknown until it is asked again");
+                    Place::Unknown { error: error.to_string() }
                 }
             };
             let stamp = table.fingerprint(&root);
             // A folder gone from a mounted volume is retried too (D-L19); an unplugged volume is not (its event brings it back).
-            let broken = matches!(place, Place::Unknown | Place::FolderMissing { .. });
+            let broken = matches!(place, Place::Unknown { .. } | Place::FolderMissing { .. });
             span.record("place", crate::lanes::place_name(Some(&place)));
             span.record("broken", broken);
             let Some(lanes) = weak.upgrade() else { return };
@@ -2700,6 +2798,11 @@ mod tests {
         Location::new(1, vec![Name::from("photos")])
     }
 
+    /// An answer that can't tell the drive.
+    fn unknown() -> Place {
+        Place::Unknown { error: "no answer".into() }
+    }
+
     /// A probe whose answer `place` was given against `table`.
     fn answered(table: &MountTable, place: Place) -> Probe {
         Probe { answer: Some(Probed { place, stamp: table.fingerprint(&photos()) }), ..Probe::default() }
@@ -2775,7 +2878,7 @@ mod tests {
         let root = photos();
         let mounted = table(&["E:"], "g1");
         let mut probe = Probe { running: Some(now), ..Probe::default() };
-        let broken = Probed { place: Place::Unknown, stamp: mounted.fingerprint(&root) };
+        let broken = Probed { place: unknown(), stamp: mounted.fingerprint(&root) };
         probe.answered(broken, true, now, now);
         assert_eq!(probe.attempts, 1);
         assert_eq!(probe.retry_at, Some(now + Duration::from_secs(5)), "the first broken answer waits the base");
@@ -2784,7 +2887,7 @@ mod tests {
         assert!(probe.wanted(&mounted.fingerprint(&root), now + Duration::from_secs(5), false), "due: asked again");
 
         probe.running = Some(now);
-        probe.answered(Probed { place: Place::Unknown, stamp: mounted.fingerprint(&root) }, true, now, now);
+        probe.answered(Probed { place: unknown(), stamp: mounted.fingerprint(&root) }, true, now, now);
         assert_eq!(probe.retry_at, Some(now + Duration::from_secs(10)), "each broken answer in a row doubles the wait");
 
         probe.running = Some(now);
@@ -2887,7 +2990,7 @@ mod tests {
         let mounted = table(&["E:"], "g1");
         let fp = mounted.fingerprint(&photos());
         let mut probe = Probe { running: Some(now), ..Probe::default() };
-        let older = Probed { place: Place::Unknown, stamp: fp.clone() };
+        let older = Probed { place: unknown(), stamp: fp.clone() };
         assert_eq!(probe.answered(older, true, now - Duration::from_secs(1), now), Taken::Superseded);
         assert_eq!(probe.place(), None, "no answer kept");
         assert_eq!(
@@ -2913,12 +3016,21 @@ mod tests {
         };
         probe.answered(Probed { place: missing.clone(), stamp: fp.clone() }, true, now, now);
         assert_eq!(probe.retry_at, Some(now + Duration::from_secs(5)), "retried after the base backoff");
-        assert_eq!(probe.place(), Some(missing), "and shown with its reason");
-        probe.ledger_missing = true;
+        assert_eq!(probe.place(), Some(missing.clone()), "and shown with its reason");
+        probe.recorded = missing.refusal().cloned();
+        probe.running = Some(now);
+        probe.answered(Probed { place: missing.clone(), stamp: fp.clone() }, true, now, now);
+        assert_eq!(probe.recorded.as_ref(), missing.refusal(), "the same refusal again is the one the ledger has");
+        probe.running = Some(now);
+        let opaque = Place::Unsupported { reason: RefusedReason::OpaqueDisk };
+        probe.answered(Probed { place: opaque, stamp: fp.clone() }, false, now, now);
+        assert_eq!(probe.recorded, None, "another refusal is recorded anew");
+        assert_eq!(probe.retry_at, None, "and a drive no lane reads is not retried by time");
+        probe.recorded = missing.refusal().cloned();
         probe.running = Some(now);
         probe.answered(Probed { place: Place::Unplugged, stamp: fp }, false, now, now);
         assert_eq!(probe.retry_at, None, "an unplugged volume is not retried by time");
-        assert!(!probe.ledger_missing, "and an answer that is not a missing folder clears the ledger's mark");
+        assert_eq!(probe.recorded, None, "and an answer that is no refusal clears the ledger's mark");
     }
 
     fn shape(lanes: &[&[&str]]) -> PlanShape {
@@ -2972,6 +3084,8 @@ mod tests {
     struct Fake {
         drives: Mutex<Vec<(&'static str, DriveKey)>>,
         slow: Mutex<Option<(&'static str, Duration, bool)>>,
+        /// A folder whose next ask of its drive panics (once).
+        panic: Mutex<Option<&'static str>>,
     }
 
     /// The drive key of the given disks (`DiskId::Identity`), as the fake drives report it.
@@ -2981,7 +3095,12 @@ mod tests {
 
     impl Fake {
         fn new(drives: &[(&'static str, DriveKey)]) -> Fake {
-            Fake { drives: Mutex::new(drives.to_vec()), slow: Mutex::new(None) }
+            Fake { drives: Mutex::new(drives.to_vec()), slow: Mutex::new(None), panic: Mutex::new(None) }
+        }
+
+        /// The next ask of `folder`'s drive panics, once.
+        fn panic_once(&self, folder: &'static str) {
+            *self.panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder);
         }
 
         /// Puts `folder` on the drive of `key` from now on.
@@ -3016,6 +3135,13 @@ mod tests {
                 if !answers {
                     return Err(io::Error::other("the drive did not answer"));
                 }
+            }
+            let panics_now = {
+                let mut panic = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
+                if panic.as_ref().is_some_and(|folder| *folder == name) { panic.take() } else { None }
+            };
+            if panics_now.is_some() {
+                panic!("the drive probe of {name} panicked");
             }
             let drives = self.drives.lock().unwrap_or_else(PoisonError::into_inner);
             let (_, key) = drives
@@ -3344,9 +3470,15 @@ mod tests {
         assert!(lanes.all().is_empty(), "while the probe runs its root has no lane");
         assert!(!lanes.unrouted(true), "and its scan is held");
         assert_eq!(probes_asked(&lanes), asked, "and it is not asked again while it runs");
+        let row = row_of(&lanes, &job.a).expect("its row");
+        assert!(
+            matches!(row.why, Unlaned::Asking { since } if since >= Duration::from_millis(400)),
+            "the row says how long its drive has been asked: {row:?}"
+        );
         pg_testkit::wait_until(WAIT, || "the probe's answer", || !probing(&lanes));
         settle(&lanes);
         assert_eq!(lanes.all().len(), 1, "the answer forms the lane");
+        assert_eq!(row_of(&lanes, &job.a), None, "and the row goes with it");
         job.stop();
     }
 
@@ -3368,7 +3500,40 @@ mod tests {
             assert!(probe.retry_at.is_some(), "the broken answer backs off");
         }
         assert!(lanes.all().is_empty(), "and its root has no lane meanwhile");
+        assert_eq!(
+            row_of(&lanes, &job.a).map(|row| row.why),
+            Some(Unlaned::Unknown { error: "the drive did not answer".into() }),
+            "its row has the drive's error"
+        );
         // The backed-off retry asks again, and the drive answers now.
+        pg_testkit::wait_until(
+            WAIT,
+            || "the retry's answer",
+            || lanes.registry().probes.values().all(|p| p.attempts == 0 && p.running.is_none()),
+        );
+        settle(&lanes);
+        assert_eq!(lanes.all().len(), 1, "the good answer forms the lane");
+        job.stop();
+    }
+
+    /// A panicking probe is an error answer (D-L15): its root has no lane and is retried after the backoff, and a later good
+    /// answer forms the lane. The panic does not take the coordinator down.
+    #[test]
+    fn a_panicking_probe_gives_an_error_answer_and_is_retried() {
+        let job = Job::new("coord-panicked", &[("a", 1)]);
+        let lanes = job.lanes();
+        job.drives.panic_once("a");
+        lanes.request_scans(vec![job.a.clone()]);
+        pg_testkit::wait_until(
+            WAIT,
+            || "the panic's answer",
+            || lanes.registry().probes.values().any(|p| p.attempts == 1 && p.running.is_none()),
+        );
+        {
+            let reg = lanes.registry();
+            assert!(probe_of(&reg, &job.a).retry_at.is_some(), "the panic is a broken answer, which backs off");
+        }
+        assert!(lanes.all().is_empty(), "and its root has no lane meanwhile");
         pg_testkit::wait_until(
             WAIT,
             || "the retry's answer",
@@ -3446,6 +3611,157 @@ mod tests {
         lanes.all().into_iter().find(|lane| lane.roots.contains(root))
     }
 
+    /// The row of `root`, if it has one: a folder no lane reads (`Registry::unlaned`).
+    fn row_of(lanes: &Lanes, root: &Location) -> Option<UnlanedRoot> {
+        lanes.unlaned().into_iter().find(|row| &row.folder == root)
+    }
+
+    /// The folder ledger's rows: each refused folder, with its error.
+    fn refused_folders(job: &Job) -> Vec<(Location, Option<String>)> {
+        let catalog = Catalog::open(&job.catalog_path, PATH_RULES, Role::Keeper).expect("a catalog");
+        let rows = catalog.failed_folders(10).expect("the ledger");
+        rows.into_iter().map(|row| (row.location, Some(row.error))).collect()
+    }
+
+    /// A folder missing from its mounted volume (D-L19): no lane, a row with the reason, a row in the folder ledger, and a job
+    /// that goes quiet with its walk asked for. The volume's other folder keeps its lane. The folder back, the walk asked for
+    /// is done on the lane.
+    #[test]
+    fn a_missing_folder_is_in_the_ledger_and_its_walk_does_not_keep_the_job_busy() {
+        let job = Job::new("coord-missing", &[("a", 1), ("b", 1)]);
+        let lanes = job.lanes();
+        let gone = job.catalog_path.with_file_name("b");
+        std::fs::remove_dir(&gone).expect("folder b goes");
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        let lane = lanes.all().remove(0);
+        assert_eq!(lane.roots, vec![job.a.clone()], "the other folder of the volume has the lane");
+        let Some(Unlaned::FolderMissing { reason }) = row_of(&lanes, &job.b).map(|row| row.why) else {
+            panic!("b's row says its folder is missing: {:?}", lanes.unlaned());
+        };
+        assert_eq!(
+            refused_folders(&job).into_iter().find(|(folder, _)| *folder == job.b),
+            Some((job.b.clone(), Some(reason.to_string()))),
+            "the ledger has the same refusal"
+        );
+        assert!(lanes.unrouted(true), "b's walk waits apart, and is not work the job owes");
+        assert!(lanes.registry().unread.contains(&job.b), "it is kept for when the folder is back");
+        std::fs::create_dir(&gone).expect("folder b is back");
+        round(&lanes, |lanes| lanes.request_scans(vec![job.b.clone()]));
+        pg_testkit::wait_until(WAIT, || "b to join the lane", || lane_of(&lanes, &job.b).is_some());
+        settle(&lanes);
+        assert_eq!(lanes.all().len(), 1, "on the same drive, so the same lane");
+        assert!(lanes.registry().unread.is_empty(), "its walk went to the lane");
+        assert_eq!(row_of(&lanes, &job.b), None, "and its row went");
+        job.stop();
+    }
+
+    /// D-L28a: a root whose drive became one no lane reads is refused as a missing folder is: a row with the reason, a row in the
+    /// folder ledger, and a job that goes quiet with its walk asked for. It is not asked again by time, only when it is asked
+    /// for, and a drive that is read again gives it its lane.
+    #[test]
+    fn a_root_on_an_unsupported_drive_is_refused_into_the_ledger_and_does_not_keep_the_job_busy() {
+        let opaque = DriveKey::Unsupported(pg_platform::drive::Unsupported::Opaque);
+        let job = Job::with_keys("coord-unsupported", &[("a", disks(&[1])), ("b", opaque)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        assert_eq!(lanes.all().len(), 1, "only a has a lane");
+        let reason = RefusedReason::OpaqueDisk;
+        assert_eq!(
+            row_of(&lanes, &job.b).map(|row| row.why),
+            Some(Unlaned::Unsupported { reason: reason.clone() }),
+            "b's row says why"
+        );
+        assert_eq!(
+            refused_folders(&job).into_iter().find(|(folder, _)| *folder == job.b),
+            Some((job.b.clone(), Some(reason.to_string()))),
+            "and so does the ledger"
+        );
+        assert!(lanes.unrouted(true), "b's walk is not work the job owes");
+        {
+            let reg = lanes.registry();
+            assert_eq!(probe_of(&reg, &job.b).due(), None, "no timer asks it again");
+        }
+        job.drives.move_to("b", 2);
+        round(&lanes, |lanes| lanes.request_scans(vec![job.b.clone()]));
+        assert!(lane_of(&lanes, &job.b).is_some(), "the drive is one that is read: b has its lane");
+        assert_eq!(row_of(&lanes, &job.b), None, "and no row");
+        job.stop();
+    }
+
+    /// D-L8: a change of the mount table that moves a root's stamp asks the root again, and its held answer keeps its lane while
+    /// the probe runs. The same drive keeps the lane; another drive retires it, and the root gets a lane there.
+    #[test]
+    fn a_moved_stamp_keeps_the_lane_on_the_same_drive_and_retires_it_on_another() {
+        let job = Job::new("coord-stamp", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let number = lanes.all()[0].inner.number;
+        let renamed = |guid: &str| {
+            let mounts = job.base.mount_of(1).map(|mount| Mount { guid_path: guid.to_string(), ..mount.clone() });
+            MountTable::new(PATH_RULES, mounts.into_iter().collect())
+        };
+        job.drives.slow_once("a", Duration::from_millis(1000), true);
+        job.writer.set(renamed("g1"));
+        let probes = probes_asked(&lanes);
+        lanes.mounts_changed();
+        pg_testkit::wait_until(WAIT, || "the probe to start", || probes_asked(&lanes) > probes && probing(&lanes));
+        assert_eq!(lanes.all().len(), 1, "the held answer keeps the lane while its drive is asked");
+        assert_eq!(row_of(&lanes, &job.a), None, "and the root has no waiting row");
+        settle(&lanes);
+        assert_eq!(
+            lane_of(&lanes, &job.a).map(|lane| lane.inner.number),
+            Some(number),
+            "the same drive: the same lane"
+        );
+        job.drives.move_to("a", 2);
+        job.writer.set(renamed("g2"));
+        round(&lanes, |lanes| lanes.mounts_changed());
+        pg_testkit::wait_until(
+            WAIT,
+            || "a's lane on disk 2",
+            || lane_of(&lanes, &job.a).is_some_and(|lane| claims(&lane) == BTreeSet::from([DiskId::Identity(2)])),
+        );
+        assert_ne!(lane_of(&lanes, &job.a).map(|lane| lane.inner.number), Some(number), "another drive: another lane");
+        pg_testkit::wait_until(WAIT, || "the old lane to end", || lanes.retiring().is_empty());
+        job.stop();
+    }
+
+    /// D-L3: a lane's volumes are its own roots', never those of a root whose drive has not answered, and a lane that has been
+    /// given none yet reads none.
+    #[test]
+    fn a_lanes_volumes_are_those_of_its_own_answered_roots() {
+        let job = Job::new("coord-volumes", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        // b, on a volume of its own, whose drive does not answer for as long as the test looks.
+        let first = job.base.mount_of(1).expect("the test's volume").clone();
+        let second = Mount { volume: 2, ..first.clone() };
+        job.drives.slow_once("b", Duration::from_secs(3600), true);
+        job.writer.set(MountTable::new(PATH_RULES, vec![first, second]));
+        let b = Location::new(2, vec![Name::from("b")]);
+        add_root(&job, &b);
+        lanes.request_scans(vec![b.clone()]);
+        pg_testkit::wait_until(
+            WAIT,
+            || "b's drive to be asked",
+            || matches!(row_of(&lanes, &b).map(|row| row.why), Some(Unlaned::Asking { .. })),
+        );
+        let lane = lane_of(&lanes, &job.a).expect("a's lane");
+        assert_eq!(lanes.all().len(), 1, "b has no lane");
+        assert_eq!(lane.volumes, VolumeSet::Only(vec![1]), "b's volume is not in the lane's set");
+        assert_eq!(
+            lanes.shared.lane_volumes(lane.inner.number),
+            VolumeSet::Only(vec![1]),
+            "nor in what its round reads"
+        );
+        assert_eq!(
+            lanes.shared.lane_volumes(lane.inner.number + 1),
+            VolumeSet::Only(Vec::new()),
+            "a lane not given its roots yet reads no volume"
+        );
+        job.stop();
+    }
+
     /// Adds `root` to the catalog the job's runner reads (a folder the user adds again).
     fn add_root(job: &Job, root: &Location) {
         let catalog = Catalog::open(&job.catalog_path, PATH_RULES, Role::Keeper).expect("a catalog");
@@ -3492,6 +3808,14 @@ mod tests {
         assert_eq!(lanes.all().len(), 1, "no lane starts on disk 2 while the lane that gave it up is in its round");
         assert_eq!(claims(&lanes.all()[0]), BTreeSet::from([DiskId::Identity(1)]), "the lane claims the disk it keeps");
         assert!(lane_of(&lanes, &job.b).is_none(), "b waits");
+        let label = lanes.all()[0].inner.label();
+        assert!(!label.is_empty(), "the lane has its drive's label");
+        assert_eq!(
+            row_of(&lanes, &job.b).map(|row| row.why),
+            Some(Unlaned::Behind { lane: lane.inner.number, label }),
+            "and its row names the lane it waits for"
+        );
+        assert_eq!(row_of(&lanes, &job.a), None, "a has its lane, so it has no row of its own");
         drop(hold);
         drop(round_held);
         // The round's end, as `lane.rs` reports it after the round is dropped: the disk it gave up is free from here.
@@ -3661,6 +3985,11 @@ mod tests {
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
         assert!(lanes.all().is_empty(), "the first read was refused: no lane starts on disk 1");
         assert!(!lanes.registry().paused_loaded, "the record is not read yet");
+        assert_eq!(
+            row_of(&lanes, &job.a).map(|row| row.why),
+            Some(Unlaned::PausesUnread),
+            "its row says what the folder waits for"
+        );
         PAUSED_LOAD_REFUSALS.lock().unwrap_or_else(PoisonError::into_inner).insert(job.catalog_path.clone(), 0);
         pg_testkit::wait_until(WAIT, || "the record to be read, and the lane to start", || !lanes.all().is_empty());
         assert!(lanes.registry().paused_loaded, "the record was read");

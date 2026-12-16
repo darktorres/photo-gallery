@@ -433,16 +433,17 @@ ApplicationWindow {
     LogModel {
         id: logModel
     }
-    // The lanes the status bar shows, one row each (LaneModel). Refreshed as the job's progress is read; while a row only
-    // waits out its hold, the timer asks again, so the row goes when it should.
+    // The lanes the status bar shows, one row each (LaneModel), and the folders no lane reads. Refreshed as the job's progress
+    // is read; while a row only waits out its hold, the timer asks again, so the row goes when it should, and while a
+    // folder's drive is being asked it asks once a second, so the row says how long.
     LaneModel {
         id: laneRows
         Component.onCompleted: refresh()
     }
     Timer {
-        interval: 250
+        interval: laneRows.settling ? 250 : 1000
         repeat: true
-        running: laneRows.settling
+        running: laneRows.settling || laneRows.asking
         onTriggered: laneRows.refresh()
     }
     // The inbox: its entries, the bell's count and the toast. Followed from the start, so the opening's notices toast.

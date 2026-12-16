@@ -106,8 +106,9 @@ const KEY_BYTES: usize = 24;
 
 /// One page of a cursor: the items it yields, and what its examined rows came to for the feed's total. `skipped` is always
 /// 0: a row the cursor does not yield never lowers a known total (D6, the module's docs), so no feed lowers a total for it.
-/// `found` counts the items yielded past a total that was not known, which raise it. A total is known for the import, and
-/// for the borders of every volume; the others are unknown.
+/// `found` counts the items yielded past a total that was not known, which raise it. The import's and the borders' totals are
+/// known, for any set of roots (the root sets' counts, D17); the hashes' is known once its owed set is built, and the
+/// placeholders' is not.
 #[derive(Debug)]
 pub struct Page<T> {
     /// The items, in the list's order.
@@ -1405,6 +1406,106 @@ mod tests {
         assert_eq!(root_set_rows(&c), recount, "the resumed fill is the recount");
     }
 
+    /// The `root_sets` rows as a reader at `run` takes them: a marks count of another run is no count (D11), and a row that
+    /// counts nothing is no row. The triggers keep a zero count at the run it was made in, and a recount gives it run 0; no
+    /// reader tells the two apart.
+    fn root_sets_at(c: &Catalog, run: i64) -> Vec<String> {
+        c.conn
+            .prepare(
+                "SELECT roots || ' ' || present || ' ' || pending || ' ' || borders_due || ' ' || m || ' ' || bm FROM (
+                     SELECT roots, present, pending, borders_due, CASE WHEN marks_run = ?1 THEN marks ELSE 0 END AS m,
+                         CASE WHEN borders_marks_run = ?1 THEN borders_marks ELSE 0 END AS bm
+                     FROM root_sets)
+                 WHERE present <> 0 OR pending <> 0 OR borders_due <> 0 OR m <> 0 OR bm <> 0 ORDER BY roots",
+            )
+            .unwrap()
+            .query_map([run], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The invariant (LANE_TOTALS_PLAN, Phase 1): after each write of a deterministic random sequence, `root_sets` is the
+    /// recount of the catalog, as a reader at the current run takes it. The writes change a file's state (pending, borders,
+    /// both marks, size, its thumbnail's failure), its links (missing, removed, added in another root), the files themselves,
+    /// a folder's place across roots, and the run. The recount is rolled back, so the rows carry every write since the start.
+    #[test]
+    fn root_sets_is_the_recount_after_every_write_of_a_random_sequence() {
+        let (c, _dir) = catalog();
+        state::add_folder(&c, 4, &crate::browse::fixtures::spelled(PathRules::Windows, r"D:\x\m")).unwrap();
+        let rules = PathRules::Windows;
+        let mut next: i64 = 7;
+        let mut run: i64 = 1;
+        let mut at_x = true;
+        // xorshift: a fixed sequence, so a failure names a write that repeats.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut step = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for op in 0..1_500 {
+            let roll = step() % 18;
+            let file = 1 + i64::try_from(step() % u64::try_from(next - 1).unwrap()).unwrap();
+            let on_file = |sql: &str| c.conn.execute(sql, [file]).map(drop).unwrap();
+            match roll {
+                // More files are made than deleted, so the sequence does not run dry.
+                0..=2 => {
+                    let name: &'static str = Box::leak(format!("n{next}.jpg").into_boxed_str());
+                    insert(&c, &[File::new(FileId::new(next), FolderId::new(4), name, 10, 100)]).unwrap();
+                    next += 1;
+                }
+                3 | 4 => on_file("UPDATE files SET pending = 1 - pending WHERE id = ?1"),
+                5 => on_file("UPDATE files SET borders_due = 1 - borders_due WHERE id = ?1"),
+                6 | 7 => {
+                    let column = if roll == 6 { "unreadable_run" } else { "borders_unreadable_run" };
+                    c.conn
+                        .execute(&format!("UPDATE files SET {column} = ?2 WHERE id = ?1"), rusqlite::params![file, run])
+                        .map(drop)
+                        .unwrap();
+                }
+                8 => on_file("UPDATE files SET size = size + 1 WHERE id = ?1"),
+                9 | 10 => on_file("UPDATE links SET missing = 1 - missing WHERE file_id = ?1"),
+                11 => on_file("DELETE FROM links WHERE id = (SELECT max(id) FROM links WHERE file_id = ?1)"),
+                12 => {
+                    // A second link, in G:\z (root 3): the file's set has two roots. Its id is past the fixture's, which gives
+                    // a file's first link the file's id.
+                    c.conn
+                        .execute(
+                            "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                             SELECT 1000000 + ?2, f.id, 3, (SELECT mid FROM folders WHERE id = 3), CAST('l' || ?2 AS BLOB),
+                                 0, f.size, f.mtime, 0, 0 FROM files f WHERE f.id = ?1",
+                            rusqlite::params![file, op],
+                        )
+                        .map(drop)
+                        .unwrap();
+                }
+                13 => on_file(
+                    "INSERT INTO file_failures(file_id, pass, mtime, size, rotation, error, retry, first_seen)
+                     SELECT id, 'thumbs', mtime, size, turns, 'x', 0, 0 FROM files WHERE id = ?1
+                     ON CONFLICT(file_id, pass) DO UPDATE SET
+                         mtime = excluded.mtime, size = excluded.size, rotation = excluded.rotation",
+                ),
+                14 => on_file("DELETE FROM file_failures WHERE file_id = ?1 AND pass = 'thumbs'"),
+                15 => on_file("DELETE FROM files WHERE id = ?1"),
+                16 => run += 1,
+                _ => {
+                    // The folder 4 moves between roots: D:\x (root 1) and E:\y (root 2).
+                    let to = if at_x { r"E:\y\m" } else { r"D:\x\m" };
+                    crate::tree::move_folder(&c.conn, rules, 4, &crate::fixture::location(rules, to).unwrap()).unwrap();
+                    at_x = !at_x;
+                }
+            }
+            let live = root_sets_at(&c, run);
+            c.conn.execute_batch("SAVEPOINT recount").unwrap();
+            crate::root_sets::backfill(&c.conn).unwrap();
+            let recount = root_sets_at(&c, run);
+            c.conn.execute_batch("ROLLBACK TO recount; RELEASE recount").unwrap();
+            assert_eq!(live, recount, "after write {op} (roll {roll}, file {file}, run {run})");
+        }
+    }
+
     /// A measurement, not a check (LANE_TOTALS_PLAN, Phase 1): the fill's time per commit on a synthetic library of 300,000
     /// files over six roots, and the one-statement backfill's time for comparison. It asserts each split gives the recount's
     /// rows. Run by hand: `cargo test -p pg-catalog --lib measure_the_fill_by_commit_size -- --ignored --nocapture`.
@@ -1478,6 +1579,26 @@ mod tests {
         let cursor = c.import_cursor(&all).unwrap().with_page(1024);
         assert_eq!(cursor.total(), 3, "the mark is of an earlier run now");
         assert_eq!(drain(cursor, 1024, |i| i.id.get()), vec![2, 6, 5]);
+    }
+
+    /// A marked file whose content changes is listed and counted again in the same run (D20): the mark was made of bytes that
+    /// are not there any more. A change that is not of its content keeps the mark.
+    #[test]
+    fn a_marked_file_whose_content_changes_is_listed_again_in_the_same_run() {
+        let (c, _dir) = catalog();
+        let all = every_root(&c);
+        let listed = || {
+            let cursor = c.import_cursor(&all).unwrap().with_page(1024);
+            (cursor.total(), drain(cursor, 1024, |i| i.id.get()))
+        };
+        c.conn
+            .execute("UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2", [])
+            .unwrap();
+        assert_eq!(listed(), (2, vec![6, 5]), "file 2 is marked in this run");
+        c.conn.execute("UPDATE files SET borders_due = 1 - borders_due WHERE id = 2", []).unwrap();
+        assert_eq!(listed(), (2, vec![6, 5]), "its borders are not its content");
+        c.conn.execute("UPDATE files SET mtime = mtime + 1 WHERE id = 2", []).unwrap();
+        assert_eq!(listed(), (3, vec![2, 6, 5]), "its content changed, in the same run");
     }
 
     /// A placeholders mark is stored only for a volume the lanes' roots cover fully: a set that leaves a root of the D
@@ -1803,30 +1924,89 @@ mod tests {
 
     /// The import's probe is a primary-key search of the file and its lane link, with the link's membership a search of
     /// `links_file` and the ancestors a walk of `folders` by key: no scan of `files`, `links` or `folders` (the probe runs
-    /// once a row, so a scan would cost the library per row). The walk stays on `files_to_import`.
+    /// once a row, so a scan would cost the library per row). The walk stays on `files_to_import`. Checked with no
+    /// statistics, then with those of a 1B-row library.
     #[test]
     fn the_probes_are_key_searches_with_no_scan_of_the_library() {
         let (c, _dir) = catalog();
         let roots = RootSet::new(&every_root(&c));
-        for shape in [Shape::Import, Shape::Borders, Shape::Hashes, Shape::Placeholders] {
-            let sql = match shape {
-                Shape::Hashes => key_probe_text(&roots),
-                _ => probe_text(shape, &roots),
-            };
-            let plan = Plan::of(&c.conn, &sql).unwrap();
-            assert!(
-                plan.steps.iter().any(|s| s.detail.contains("INTEGER PRIMARY KEY")),
-                "{shape:?}: {:?}",
-                steps_of(&plan)
-            );
-            let scans: Vec<&str> = plan
-                .steps
-                .iter()
-                .filter(|s| s.detail.starts_with("SCAN ") && !s.detail.contains("up") && !s.detail.contains("CONSTANT"))
-                .map(|s| s.detail.as_str())
-                .collect();
-            assert!(scans.is_empty(), "{shape:?} scans {scans:?}");
+        let check = |conn: &Connection| {
+            for shape in [Shape::Import, Shape::Borders, Shape::Hashes, Shape::Placeholders] {
+                let sql = match shape {
+                    Shape::Hashes => key_probe_text(&roots),
+                    _ => probe_text(shape, &roots),
+                };
+                let plan = Plan::of(conn, &sql).unwrap();
+                assert!(
+                    plan.steps.iter().any(|s| s.detail.contains("INTEGER PRIMARY KEY")),
+                    "{shape:?}: {:?}",
+                    steps_of(&plan)
+                );
+                assert_bounded(&plan, &["up"]);
+            }
+        };
+        check(&c.conn);
+        with_billion_stats(&c.conn, LIBRARY_STATS, |conn| {
+            check(conn);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The planner's statistics of a library of a billion files, each with a link, in a million folders.
+    const LIBRARY_STATS: &[crate::fixture::plan::Stat<'_>] =
+        &[("files", None, "1000000000"), ("links", None, "1000000000"), ("folders", None, "1000000")];
+
+    /// `sql` with each `old.column` and `new.column` as a parameter: a trigger's statement as one that can be planned alone.
+    fn unbound(sql: &str) -> String {
+        let mut out = String::new();
+        let mut rest = sql;
+        while let Some(at) = ["old.", "new."].iter().filter_map(|row| rest.find(row)).min() {
+            let (before, from) = rest.split_at(at);
+            out.push_str(before);
+            let column = from[4..].find(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(from.len(), |n| 4 + n);
+            let alone = !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            out.push_str(if alone { "?1" } else { &from[..column] });
+            rest = &from[column..];
         }
+        out.push_str(rest);
+        out
+    }
+
+    /// Every statement of the lane totals' triggers finds its file, its links and its `root_sets` row by key (LANE_TOTALS_PLAN,
+    /// Phase 2): they run once a written row, so a scan of the library would cost it per row. Only `roots` is scanned (the
+    /// key is built in its id order, see `v5_scope_counts.sql`), and the walk up the folders.
+    #[test]
+    fn the_scope_triggers_find_their_rows_by_key() {
+        let (c, _dir) = catalog();
+        let triggers: Vec<(String, String)> = c
+            .conn
+            .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'scope\\_%' ESCAPE '\\'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(triggers.len() >= 9, "the scope triggers are in the schema: {triggers:?}");
+        let check = |conn: &Connection| {
+            for (name, sql) in &triggers {
+                let body = sql.split_once("BEGIN").unwrap().1.trim_end().strip_suffix("END").unwrap();
+                // The comments go first: one may hold a `;`.
+                let body: String =
+                    body.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+                for statement in body.split(';').filter(|s| !s.trim().is_empty()) {
+                    let plan = Plan::of(conn, &unbound(statement)).unwrap();
+                    assert!(!plan.steps.is_empty(), "{name}: nothing was planned");
+                    assert_bounded(&plan, &["r", "up"]);
+                }
+            }
+        };
+        check(&c.conn);
+        with_billion_stats(&c.conn, LIBRARY_STATS, |conn| {
+            check(conn);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// The total reads only `root_sets`, which holds one row per distinct set of roots (bounded by the roots, not the

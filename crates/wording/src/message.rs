@@ -533,6 +533,68 @@ messages! {
         /// The images found so far, as text.
         count: String
     } => "msg-lane-paused-found",
+    /// A library folder whose drive has not answered yet, and how long it has been asked.
+    UnlanedAsking {
+        /// The time since the question, as text.
+        time: String,
+        /// The folder, as text.
+        folder: String
+    } => "msg-unlaned-asking",
+    /// A library folder that waits for the lane on its drive.
+    UnlanedBehind {
+        /// That lane's drive label.
+        drive: String,
+        /// The folder, as text.
+        folder: String
+    } => "msg-unlaned-behind",
+    /// A library folder that waits for the lane on its drive, when that lane has no label.
+    UnlanedBehindUnnamed {
+        /// The folder, as text.
+        folder: String
+    } => "msg-unlaned-behind-unnamed",
+    /// A library folder that waits for the record of the paused drives.
+    UnlanedPausesUnread {
+        /// The folder, as text.
+        folder: String
+    } => "msg-unlaned-pauses-unread",
+    /// A library folder whose drive can't be told.
+    UnlanedUnknown {
+        /// The folder, as text.
+        folder: String,
+        /// The drive's error, as text.
+        error: String
+    } => "msg-unlaned-unknown",
+    /// A library folder missing from its mounted volume.
+    UnlanedMissing {
+        /// The folder, as text.
+        folder: String,
+        /// The refusal's words (`refused_reason`).
+        reason: String
+    } => "msg-unlaned-missing",
+    /// A library folder on a drive that is not read.
+    UnlanedUnsupported {
+        /// The folder, as text.
+        folder: String,
+        /// The refusal's words (`refused_reason`).
+        reason: String
+    } => "msg-unlaned-unsupported",
+    /// A wait of less than a minute.
+    WaitedSeconds {
+        /// The seconds, as text.
+        seconds: String
+    } => "msg-waited-seconds",
+    /// A wait of less than an hour.
+    WaitedMinutes {
+        /// The minutes, as text.
+        minutes: String
+    } => "msg-waited-minutes",
+    /// A wait of an hour or more.
+    WaitedHours {
+        /// The hours, as text.
+        hours: String,
+        /// The minutes past them, as text.
+        minutes: String
+    } => "msg-waited-hours",
     /// The Yandex panel's line while a search or a save starts.
     YandexStarting => "msg-yandex-starting",
     /// A save of `count` results about to start.

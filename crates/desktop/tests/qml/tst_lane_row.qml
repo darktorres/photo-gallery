@@ -2,6 +2,7 @@
 // running lane with no known total (not when the lane is paused); a row with no work or no Pause keeps
 // its cells, so the rest of the row stays where it is; and its Pause is named for its drive. Run by `just qmltest`.
 import QtQuick
+import QtQuick.Controls
 import QtTest
 import pg.gallery
 
@@ -96,6 +97,29 @@ TestCase {
         waitForRendering(row);
         verify(!findChild(row, "laneToggle").visible, "no lane's own pause: no button");
         compare(findChild(row, "laneToggle").parent.mapToItem(row, 0, 0).x, toggleX, "the cell is still there");
+    }
+
+    // A folder with no lane: a status and nothing else. One too long for its cell is cut, and its tooltip, which shows while the
+    // pointer is on it, has it whole; a short one has no tooltip.
+    function test_a_folder_with_no_lane_is_a_status_whose_tooltip_has_it_whole() {
+        const long = "Folder not found · D:\\" + "Photos\\".repeat(30) + " · not found";
+        const row = rowOf({
+            number: -1,
+            pausable: false,
+            working: false,
+            label: "",
+            status: long
+        });
+        const status = findChild(row, "laneStatus");
+        verify(!findChild(row, "laneBar").visible);
+        verify(!findChild(row, "laneToggle").visible);
+        verify(status.truncated);
+        verify(!status.ToolTip.visible);
+        mouseMove(status, 10, status.height / 2);
+        tryVerify(() => status.ToolTip.visible);
+        compare(status.ToolTip.text, long);
+        row.status = "Not read";
+        tryVerify(() => !status.ToolTip.visible);
     }
 
     // The button's name carries the drive, so each row's Pause says which drive it pauses; with no drive it is plain.

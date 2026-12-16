@@ -32,6 +32,7 @@ mod tests {
         ("catalog/src/fixture/raw.rs", "fixture: a file set missing through its links, for the catalog's tests"),
         ("catalog/src/fixture/state.rs", "fixture: the state a test sets (mark_missing, a file moved to a volume)"),
         ("catalog/src/counts.rs", "test: the counts oracle sets missing per file"),
+        ("catalog/src/cursors.rs", "test: the root sets' invariant flips missing per file"),
         ("catalog/src/ledger.rs", "test: the ledger tests set missing per file"),
         ("catalog/src/lookup.rs", "test: a lookup test sets missing per file"),
         ("catalog/src/schema.rs", "test: the trigger tests set missing per file"),

@@ -73,7 +73,7 @@ pub enum PassLevel {
 }
 
 /// A work cursor as a pipeline's feed: each page's totals go to the pass's control (a known total is left as it is, since a
-/// skipped row lowers a known total: D6; an unknown one goes up by the items it found), and the items are given at most as many
+/// skipped row never lowers it: D6; an unknown one goes up by the items it found), and the items are given at most as many
 /// as the pipeline asks for. Each item is a unit, its file (`pg_span::Unit::File`), labelled by its size, extension and
 /// kind; the rows the cursor examined are the feed's own count.
 /// The import's list and the hashes' are both cursors of work items (`pg_catalog::Cursor`).
@@ -334,7 +334,8 @@ pub fn import_at(
         tracing::debug!(pass = "import", reason = "upgrade pending", "pass.skipped");
         return Ok(ImportStats { complete: false, ..ImportStats::default() });
     };
-    // The count is known from the counts row: the pass's total (the rate's denominator) and the `pending` record.
+    // The count is known from the root sets (`root_sets`, D17): the pass's total (the rate's denominator) and the `pending`
+    // record.
     let total = cursor.total();
     let known = cursor.total_known();
     pass.total(total);

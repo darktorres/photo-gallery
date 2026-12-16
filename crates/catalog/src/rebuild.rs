@@ -2757,6 +2757,7 @@ mod tests {
              INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid) VALUES
                  (3, NULL, x'', x'', 1, x'', x'00', 1), (1, 3, x'61', x'61', 1, x'61', x'61', 1),
                  (2, 3, x'62', x'62', 1, x'62', x'62', 2);
+             INSERT INTO roots(folder_id, added) VALUES (1, 0), (2, 0);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
              INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
                  SELECT i, 1, i, 0, i * 10, 1000 + i, CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END, 0, 0, 0, 1 FROM n;
@@ -2842,6 +2843,40 @@ mod tests {
             rebuild_in_place(&path, batch).unwrap();
             assert_eq!(dump(&path), expected, "batch size {batch}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rebuilt catalog has the lane totals the old one's triggers kept (LANE_TOTALS_PLAN, Phase 1), its marks included: they
+    /// are made again from the carried rows, never carried.
+    #[test]
+    fn a_rebuilt_catalogs_lane_totals_are_the_old_ones() {
+        let dir = run_folder("scratch_catalog", "rebuilt-totals").unwrap();
+        let path = populated_old(&dir, "old.sqlite");
+        let rows = |conn: &Connection| -> Vec<String> {
+            conn.prepare(
+                "SELECT roots || ' ' || present || ' ' || pending || ' ' || borders_due || ' ' || marks || ' ' || marks_run
+                 FROM root_sets ORDER BY roots",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let conn = Connection::open(&path).unwrap();
+        pg_query::register_functions(&conn, PATH_RULES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT id, 1, 1, CAST('h' || id AS BLOB), 1, size, mtime, 0, 0 FROM files WHERE id IN (1, 9, 15);
+             UPDATE files SET pending = 1 WHERE id % 3 = 0;
+             UPDATE files SET unreadable_run = 2 WHERE id % 9 = 0;",
+        )
+        .unwrap();
+        let before = rows(&conn);
+        assert_eq!(before.len(), 3, "files in each root alone, and in both: {before:?}");
+        drop(conn);
+        rebuild_in_place(&path, 7).unwrap();
+        assert_eq!(rows(&Connection::open(&path).unwrap()), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -8,12 +8,12 @@
 
 | Phase | Scope                                                                                                   | Status      |
 |-------|---------------------------------------------------------------------------------------------------------|-------------|
-| 1     | Lane formation without a collapse: `Unknown`, `Unsupported` and the other non-lane states form no group | partial: the collapse is gone and the Windows unsupported states are done (`lanes.rs:57-77`, `drive.rs:426-448`, `:685-693`). Linux: a device with slaves (device-mapper, md) is opaque and is not followed to its disks (fixed 2026-12-16, `drive.rs:717-731`, D-L10). Open: a failed sysfs identity read still reads as no identity (D-L16) |
-| 2     | Lane reads: folder-scoped lists, per-disk admission, identity matching, the keep-or-retire rule         | partial: volume sets (`lanes.rs:81-86`), admission (`coordinator.rs:1312-1356`), drive matching, keep-or-retire (`:1390-1466`) and the folder-scoped list (`types.rs:82-100`, `cursors.rs:656-662`, D-L21) are in code. Open: the index plan on a populated catalog (only a one-file fixture, `lifecycle.rs:1920`); tests named in Phase 2 that do not exist by name (see Phase 2) |
-| 3     | No probe deadline; panic recovery; stale answers dropped                                                | done (commit `40f88a10`). Not written: the panicking-probe test (`catch` at `coordinator.rs:1700-1706` has none). `Taken::Superseded` remains as the stale-answer record (`coordinator.rs:119`) |
-| 4     | Error answers retried on a capped backoff; only errors are retried                                      | done: backoff and `FolderMissing` (`coordinator.rs:1709`, `lanes.rs:145-155`). The folder-missing row in the lane list is not built (Phase 5) |
-| 5     | Visible states (waiting, folder missing, unsupported), and refusal at add for unsupported roots        | partial: refusal at add holds on Windows and Linux (`scan/refusal.rs:21-24`, `:92-97`, `folders.rs:40`). Not built: the lane-list rows for waiting, unknown, folder-missing and unsupported roots (`lane_model.rs` builds lane rows only), their wording in `crates/wording` (`text.ftl` has none), and the model tests. The notice for a scan-time refusal (D-L28a) is not located |
-| 6     | Tests of the rules                                                                                      | partial: unit tests for the rules, the group key, `DriveKey`, admission waits (`coordinator.rs:3480`, `:3510`, `:3804`), the blocked probe (`:3385`) and a stale answer (`:2885`). Not written by name: see Phase 6 |
+| 1     | Lane formation without a collapse: `Unknown`, `Unsupported` and the other non-lane states form no group | done (2026-12-16, uncommitted): the collapse is gone, and the unsupported states are done on Windows and Linux (`lanes.rs`, `drive.rs`). The reason is an enum (`pg_platform::drive::Unsupported`), worded by `crates/wording`. A failed sysfs identity read is an error (D-L16, `identity_in`). Linux: a device-mapper device over one disk is followed to it; md, and a device over several, is opaque (D-L10, `facts_in`) |
+| 2     | Lane reads: folder-scoped lists, per-disk admission, identity matching, the keep-or-retire rule         | done (2026-12-16, uncommitted). A fault was found and fixed: a root that joined a lane on a volume the lane already read did not restart its round, and a new lane's first round could begin before its roots were set (see Phase 2). The index plans are checked with the statistics of 10^9 rows (`cursors.rs`, `the_probes_are_key_searches_with_no_scan_of_the_library`) |
+| 3     | No probe deadline; panic recovery; stale answers dropped                                                | done (commit `40f88a10`); the panicking-probe test is written (2026-12-16, uncommitted). `Taken::Superseded` remains as the stale-answer record |
+| 4     | Error answers retried on a capped backoff; only errors are retried                                      | done: backoff and `FolderMissing`; its row is Phase 5's |
+| 5     | Visible states (waiting, folder missing, unsupported), and refusal at add for unsupported roots        | built (2026-12-16, uncommitted): the rows (`Registry::unlaned`, `UnlanedRoot`, `lane_model.rs` `unlaned_row`), and the refusal of a root whose drive became unsupported (D-L28a). Refusal at add holds on Windows and Linux. Open: the user's review of the wording, and the rows have not been seen on screen |
+| 6     | Tests of the rules                                                                                      | done but for hardware (2026-12-16, uncommitted): see Phase 6. Open: the replug test, a mapped share, and a real two-drive run, which need the user's drives |
 | 7     | Docs and code comments that describe the old rules                                                      | done (2026-12-16): `LOGGING.md:275`, the `coord.plan` reasons, and the coordinator's comments at `:964` and `:2059` are done. `MULTI_DRIVE_LANES_PLAN.md`'s Linux, probe, fail-closed and Phase 7 lines are rewritten or marked superseded (its "Not doing" list at line 338 was accurate). `docs/reference/STORAGE.md`'s drive-kinds passage is rewritten (2026-12-16). Checked with no rule to change: `IO.md` (its lanes tuning is still unmeasured), `crates/README.md`, `PLAN.md` (its "1 reader per HDD" line is gone) and `SCAN_OPTIMIZATION_PLAN.md`. `MULTI_DRIVE_LANES_PLAN.md` line 45 now cites `PLAN.md` section 4 instead, so no stale citation remains |
 
 Phase 2's folder-scoped list is in the code: membership is D-L21 (a root's folders are its subtree, found from the root folder,
@@ -21,7 +21,9 @@ and a file carries no root). The per-root counts it needed are settled in `LANE_
 kept here only; there is no separate ledger. A phase is `done` when its tests pass, with the commit that closed it.
 Status checked against the code at `40f88a10` on 2026-12-15; the build and tests were run for that commit (`just check-linux`
 passed), and the rows that need hardware are marked as such. Changed since, in `4b89c9ec`: the Phase 7 doc and comment fixes (this
-plan's Phase 7 row) and the lane totals' folder move and fill (`LANE_TOTALS_PLAN.md`). The other rows have not been rechecked against them.
+plan's Phase 7 row) and the lane totals' folder move and fill (`LANE_TOTALS_PLAN.md`). Rows 1 to 6 were brought up to date on
+2026-12-16 with the work named in them, which is in the working tree and not committed. Line numbers in the sections below are of the
+commits they name; the rows above name functions instead.
 
 ## Context
 
@@ -75,7 +77,7 @@ A root is in exactly one state, as `Probe::place` reports it.
 | `Unplugged`              | none             | none           | the volume is not mounted (`NotFound` or not ready; `lanes.rs:139`) |
 | `FolderMissing { reason }` | none           | none (the folder is not read) | the volume is mounted but the folder is absent; refused into the folder ledger at once, its scans wait for the folder to come back (D-L19) |
 | `Unknown`                | none             | none           | an error other than the above, retried on backoff (D-L4)                    |
-| `Unsupported { reason }` | none             | none           | network share, virtual or opaque disk, or a volume with no block device (D-L9, D-L10, D-L18) |
+| `Unsupported { reason }` | none             | none           | network share, virtual or opaque disk, or a volume with no block device (D-L9, D-L10, D-L18); refused into the folder ledger as a missing folder is (D-L28a), and asked again only when the table changes or the folder is asked for |
 
 There is no time-based state. The only ways out of `not probed` and `probe running` are an answer or an error.
 
@@ -86,8 +88,9 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
 - A failed identity query is an error answer, retried. It is never read as "no identity", so the two readings are never compared (D-L16).
 - A disk with no serial is matched by its partition table's GUID or signature, with its volume GUIDs as the fallback (D-L29; D-L17
   is superseded). The replug test (see Open checks) is not run, so the case is not verified on hardware.
-- Remote, virtual, opaque and no-block-device volumes return `Unsupported`, with the reason, on Windows and Linux. On Linux a device
-  with slaves (device-mapper, md) is opaque: it is not followed to its member disks (fixed 2026-12-16, `drive.rs:717-731`).
+- Remote, virtual, opaque and no-block-device volumes return `Unsupported`, with the reason, on Windows and Linux. On Linux a
+  device-mapper device over one disk or partition (LUKS, LVM on one disk) is followed to that disk; an md device (RAID), and a device
+  over several, is opaque and is not followed (D-L10, amended 2026-12-16; `drive.rs`, `facts_in`).
 
 ### Lane formation
 
@@ -120,7 +123,9 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
   (`cursors.rs:673-680`), so a lane reads every pending file on its volumes and skips the others' rows.
 - The total uses the same predicate (`LANE_TOTALS_PLAN.md` D12), so the list and the total always agree.
 - A new lane starts with an empty set. Its first round reads nothing until its set is set in the same routing pass.
-- A lane whose set changes restarts its round (`coordinator.rs:1127-1137`).
+- A lane that gains a root, or whose volumes change, restarts its round: a round lists the roots it began with. A lane that only loses
+  a root on a volume it keeps is not stopped (D-L26). The stop and the wake come after the lane has its new roots
+  (`assign_lanes`, 2026-12-16; see Phase 2).
 
 ### Probe (D-L2, D-L15)
 
@@ -140,6 +145,9 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
   - drive not known (`Unknown`), with the error;
   - folder missing (D-L19): refused into the folder ledger, which counts it (`folder_failures`); it is not held, and it does not keep the job busy;
   - unsupported, with the reason (D-L9, D-L10, D-L18).
+- As built (2026-12-16): the waiting-for-its-drive row comes once the drive has been asked for a second (`ASKED`), since every start
+  asks every drive and most answer at once. A sixth row exists: waiting for the record of the paused drives (D-L27). An unplugged root has
+  no row, as the list above has none for it: the folder list says it is offline. It gets the waiting row while its drive is asked again.
 - Nothing is cancelled and nothing times out (D-L12).
 - A root on an unsupported drive is refused at add time through the existing refusal path (D-L20). A root that becomes unsupported
   later, for example by a drive change, shows its reason.
@@ -189,6 +197,15 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
   - a volume with one readable root and one unknown root is listed for the readable root only;
   - a lane's set does not include an unprobed root's volume (the case in the Context, item 2);
   - a new lane's set is empty until assigned.
+  Status (2026-12-16): written. In `coordinator.rs`: `a_group_waits_for_the_disk_a_shrinking_lane_gave_up_until_its_round_ends`,
+  `a_moved_stamp_keeps_the_lane_on_the_same_drive_and_retires_it_on_another`, `a_lanes_volumes_are_those_of_its_own_answered_roots`.
+  In `tests/lanes.rs`: `a_volume_with_an_unknown_root_is_read_for_the_known_one_only`.
+- **Found by these tests (2026-12-16), fixed.** `assign_lanes` stopped and woke a lane only when its volume set changed, which was
+  right while a lane listed by volume. Since D-L14 it lists by root, so a root that joined on a volume the lane already read (a drive
+  that answered late, a folder that came back) was given to the lane, and its pending files waited for an unrelated wake. A lane is now
+  stopped and woken when it gains a root. Two orders were wrong as well: the stop and the wake came before the lane had its new roots, so a
+  quick round could read the old ones; and a new lane's thread starts before its roots are set, with no wake after, so its first round
+  could read none.
 
 ### Phase 3: no deadline
 
@@ -211,8 +228,8 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
 
 - The broken-answer path keeps its backoff (`crates/platform/src/backoff.rs`, 5 s base, 60 s cap), but only for errors (D-L4).
 - The `Unplugged` retry on a mounted volume (`coordinator.rs:1304-1308`) is replaced by `FolderMissing` (D-L19): it is retried on the
-  same backoff, refused into the folder ledger at once, and shown with its reason. Its scans wait in `Registry::missing`, not in the
-  queue, so the job goes quiet while the folder is away.
+  same backoff, refused into the folder ledger at once, and shown with its reason. Its scans wait in `Registry::unread` (named `missing`
+  until 2026-12-16, when the unsupported roots joined it), not in the queue, so the job goes quiet while the folder is away.
 - Tests: an error answer is retried after the backoff; the delay grows and is capped; a later good answer forms the lane; a
   folder-missing root is retried and shows its state.
 
@@ -226,6 +243,19 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
   (`crates/app/src/app.rs:139-140`, `crates/platform/src/dir.rs:216`); it becomes a refusal.
 - Tests for the model: a root with no lane produces its row with its state and reason; the row goes when its place is known; a
   refused root is not added.
+- Status (2026-12-16): built. The coordinator says why each root has no lane (`Registry::unlaned`), the runner and the app pass it on
+  (`Runner::unlaned_roots`, `LaneLines::unlaned`), and the lane model makes a row of it after the lanes' rows, with no bar and no Pause. A
+  status cut short by its cell is whole in its tooltip. The window looks again once a second while a drive is being asked (`asking`). The
+  words, for review (`text.ftl`, `msg-unlaned-*`):
+  - `Waiting for its drive to answer (42 s) · D:\Photos`
+  - `Waiting for the work on E: to stop · D:\Photos`, or `Waiting for other work on its drive to stop · …` when that drive has no label
+  - `Waiting to read which drives are paused · D:\Photos`
+  - `Its drive can't be read · D:\Photos · <the drive's error>`
+  - `Folder not found · D:\Photos · <the ledger's reason>`
+  - `Not read · D:\Photos · <the ledger's reason>`
+  Tests: `lane_model.rs` (`a_folder_with_no_lane_has_a_row_with_its_state_and_reason`,
+  `a_wait_for_a_drive_is_a_row_after_a_while_and_goes_when_its_folder_has_a_lane`), `wording/src/lib.rs`
+  (`a_folder_with_no_lane_says_its_state_then_its_folder_then_the_detail`), `tst_lane_row.qml` (the tooltip).
 
 ### Phase 6: tests of the rules
 
@@ -251,6 +281,20 @@ listing test; the first-plan-unprobed test; the waiting-row test; the panicking-
 and ledger-row test. Present under other names: the admission waits (`coordinator.rs:3480`, `:3510`, `:3804`), the blocked probe
 (`:3385`), the stale answer (`:2885`), the unknown root (`lanes.rs:276`). The lane tests are in `coordinator.rs`, not `tests/lanes.rs`.
 
+Status (2026-12-16): the tests that were not written are, by these names:
+
+- the late answer joins the lane, and the first plan with an unprobed root: `tests/lanes.rs`,
+  `a_root_whose_drive_answers_late_is_not_read_until_it_joins_the_lane`;
+- the moved stamp, kept or retired: `coordinator.rs`, `a_moved_stamp_keeps_the_lane_on_the_same_drive_and_retires_it_on_another`;
+- the volume with an unknown root: `tests/lanes.rs`, `a_volume_with_an_unknown_root_is_read_for_the_known_one_only`;
+- the waiting row names the lane: `coordinator.rs`, in
+  `a_group_waits_for_the_disk_a_shrinking_lane_gave_up_until_its_round_ends`; the rows of a slow drive, a failed one and the unread
+  pauses are in the tests of those cases;
+- the panicking probe: `coordinator.rs`, `a_panicking_probe_gives_an_error_answer_and_is_retried`;
+- the missing folder, its ledger row and the quiet job: `coordinator.rs`,
+  `a_missing_folder_is_in_the_ledger_and_its_walk_does_not_keep_the_job_busy`, and the same for an unsupported drive,
+  `a_root_on_an_unsupported_drive_is_refused_into_the_ledger_and_does_not_keep_the_job_busy`.
+
 ### Phase 7: docs and comments
 
 - `MULTI_DRIVE_LANES_PLAN.md`: the fail-closed line (lines 81-83), the escape-hatch lines (87-88, and the ledger items at 233, 300,
@@ -275,8 +319,7 @@ and ledger-row test. Present under other names: the admission waits (`coordinato
 - D-L4. Error answers are retried on the existing capped backoff; only errors are retried. Confirmed by the user (2026-12-14).
 - D-L5. The escape hatch is not built; its description is removed from the lanes plan. Confirmed by the user (2026-12-14). Status
   (2026-12-15): not built; the description is still in `MULTI_DRIVE_LANES_PLAN.md` at lines 233 and 329.
-- D-L6. A waiting root shows its state in the lane list. Confirmed by the user (2026-12-14). Status (2026-12-15): not built;
-  the lane list shows lanes only (see Phase 5).
+- D-L6. A waiting root shows its state in the lane list. Confirmed by the user (2026-12-14). Status (2026-12-16): built (Phase 5).
 - D-L7. Per folder, not per volume. A folder whose readability or drive is unknown is excluded from its lane's list; its volume's
   other folders keep their lane. Confirmed by the user (2026-12-14, option C). Its mechanism is D-L14.
 - D-L8. On a change of a root's place: if the new drive is the lane's drive, the lane keeps the root, its session and its membership,
@@ -285,15 +328,15 @@ and ledger-row test. Present under other names: the admission waits (`coordinato
 - D-L9. Network shares get no lane. A mapped share, a UNC path, and a volume whose drive type is remote are not read by a lane.
   Confirmed by the user (2026-12-14).
 - D-L10. Opaque and virtual disks get no lane: Storage Spaces, RAID, iSCSI, unknown buses, and file-backed virtual disks. The
-  host-following rule is removed. Confirmed by the user (2026-12-14). Status (2026-12-16): removed on Windows, and on Linux for
-  device-mapper and md (`drive.rs:717-731`; tests `drive.rs` `a_device_mapper_device...`, `a_raid_device_over_two_disks...`).
-  Consequence to confirm: every device-mapper device with slaves is now opaque, so a LUKS or LVM volume on a single physical disk
-  on Linux gets no lane, as "virtual" in this decision reads. Before 2026-12-15 it was followed to its disk.
+  host-following rule is removed. Confirmed by the user (2026-12-14). Amended 2026-12-16, as the code has it (`drive.rs`, `facts_in`): on
+  Linux a device-mapper device over one disk or partition (LUKS, LVM on one disk) reads that disk, so it is followed to it and gets
+  its lane; an md device, and a device over several, is opaque (tests `a_device_mapper_device_over_one_disk_is_on_that_disk`,
+  `a_device_mapper_over_two_disks_is_unsupported_and_neither_disk_is_its_drive`).
 - D-L11. A disk is matched by its identity when it has one, and by its disk number when it has none. Confirmed by the user
   (2026-12-14). Superseded by D-L22 and D-L29: the disk number is not a key (`drive.rs:146-147`). Its replug test is open.
 - D-L12. A waiting root shows what it waits for and for how long, from its probe's start. It acts on nothing: no cancel, no timeout.
-  Confirmed by the user (2026-12-14). Status (2026-12-15): no cancel or timeout is in the code. The display is not built:
-  `Probe.running` holds the start, but nothing shows it.
+  Confirmed by the user (2026-12-14). Status (2026-12-16): built; no cancel or timeout is in the code, and the row has the time since
+  the probe's start (`Unlaned::Asking`).
 - D-L13. Admission is deferred and per disk. A new lane starts on a disk only when no live or retiring lane holds that disk. It waits
   with no timeout and no cancel. A synchronous wait in `route` is rejected (D-L1). Cost: a read that never returns holds its disk
   until it returns or the app restarts. Confirmed by the user (2026-12-15).
@@ -303,8 +346,8 @@ and ledger-row test. Present under other names: the admission waits (`coordinato
   dropped. Confirmed by the user (2026-12-15).
 - D-L16. Identity is matched per disk. A volume joins a lane when any of its disks is among the lane's disks. A failed identity query
   is an error answer, retried, not an identity-less disk. `drive.rs` may change for this, and only for this. Confirmed by the user
-  (2026-12-15). Status (2026-12-15): partial. The Windows query errors (`drive.rs:616-620`). On Linux, a failed sysfs read of the
-  serial or wwid still reads as no identity (`drive.rs:770-773`).
+  (2026-12-15). Status (2026-12-16): done. The Windows query errors, and on Linux a failed sysfs read of the serial or wwid is an
+  error too (`identity_in`); only a file that is not there reads as no identity.
 - D-L17. Superseded by D-L22. It matched a disk with no identity by its number or its volume GUID, which could merge two disks.
   Confirmed by the user (2026-12-15); replaced on the user's agreement (2026-12-15).
 - D-L21. A root's files are the files with a link in its subtree. The subtree is found by descending the folder tree from the root's
@@ -333,7 +376,10 @@ and ledger-row test. Present under other names: the admission waits (`coordinato
 - D-L28. Refusal for unsupported drives on Linux (D-L25) is extended: (a) a root on an unsupported drive is refused at its next
   scan as well as at add, with a notice that says why, and nothing is deleted; (b) WSL drive roots (the 9p file system, `/mnt/c`)
   are refused until their disk identity is verified, following the fail-closed rule of D-L9 and D-L10; (c) tmpfs is refused, since
-  it is memory and not a disk. Approved by the user (2026-12-15).
+  it is memory and not a disk. Approved by the user (2026-12-15). Status of (a) (2026-12-16): the scan's own refusal (`scan/src/run.rs`)
+  could not be reached, since an unsupported root has no lane to walk it, and its request kept the job busy for ever. The coordinator now
+  refuses it as it does a missing folder (D-L19): the reason goes in the folder ledger, which the inbox shows, and in its lane-list row;
+  its scans wait apart (`Registry::unread`), and the job goes quiet.
 - D-L29. The disk's own identity identifies a disk with no serial (amends D-L22): its GPT disk GUID, or its MBR disk signature
   where there is no GPT. A reformat does not change it, so no lane is left on a spindle by a new volume GUID. Volume GUIDs are the
   fallback only where the disk identity cannot be read, and then D-L26's admission rule applies. The read is verified on this machine
@@ -344,11 +390,9 @@ and ledger-row test. Present under other names: the admission waits (`coordinato
   reason, and not `Unknown`. Confirmed by the user (2026-12-15). Amended by the user (2026-12-15, option B): the folder is refused
   into the folder ledger at once, with the reason the scan gives an unreadable folder, and it is not held. It is not read, and it
   forms no lane. Its scans do not keep the job busy: they wait until the folder is back, and the next scan of it routes normally.
-  Status (2026-12-15): the ledger refusal, the wait and the retry are in code (`coordinator.rs:1076-1082`, `:1117-1127`, `:2906`).
-  "Shown with its reason" in the lane list is not built.
+  Status (2026-12-16): done. The ledger refusal, the wait and the retry are in code, and its row has the reason (Phase 5).
 - D-L20. Roots on an unsupported drive are refused at add time through the existing refusal path. A root that becomes unsupported
-  later shows its reason in the lane list. Confirmed by the user (2026-12-15). Status (2026-12-15): the refusal at add is done on
-  Windows and Linux. The lane-list reason is not built (see D-L6).
+  later shows its reason in the lane list. Confirmed by the user (2026-12-15). Status (2026-12-16): done on Windows and Linux.
 
 ## Risks
 
@@ -374,7 +418,9 @@ and ledger-row test. Present under other names: the admission waits (`coordinato
 - **Replug test (D-L22).** Two volumes on a serial-less disk, unplugged and replugged, with the disk number and volume GUID compared
   before and after. It checks that the GUID survives the replug, which D-L22 relies on. It needs the hardware and an explicit request.
 - **Query plans with the folder filter.** The root filter and the marks filter must keep the partial index `files_to_import`
-  (`baseline.sql:503`) in use. Check on a populated scratch catalog in Phase 2.
+  (`baseline.sql:503`) in use. Checked (2026-12-16) with the statistics of a library of 10^9 files, in place of a populated catalog:
+  the list names its index (`INDEXED BY`), and no probe scans the library (`cursors.rs`,
+  `the_probes_are_key_searches_with_no_scan_of_the_library`).
 - **Remote drive detection.** The probe needs a drive-type call that does not depend on the folder. Design it in Phase 1 and check
   it on a mapped share, which this machine does not have.
 - **Removed roots and re-add.** `route` drops a removed root's probe entry (`coordinator.rs:1024`, was `:850`), so a re-added root can

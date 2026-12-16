@@ -266,7 +266,7 @@ mod fakes {
 mod drive_key_tests {
     use std::collections::BTreeSet;
 
-    use pg_platform::drive::{DiskId, DriveKey};
+    use pg_platform::drive::{DiskId, DriveKey, Unsupported};
 
     use super::fakes::{FakeDrives, physical};
     use super::*;
@@ -282,7 +282,7 @@ mod drive_key_tests {
     #[test]
     fn an_unsupported_drive_is_refused_with_the_reason_its_system_gives() {
         let folder = Path::new("/photos");
-        let unsupported = FakeDrives(Ok(DriveKey::Unsupported("test")));
+        let unsupported = FakeDrives(Ok(DriveKey::Unsupported(Unsupported::Opaque)));
         assert_eq!(
             check_drive_key(&unsupported, folder, RefusedReason::UnsupportedDrive),
             Err(RefusedReason::UnsupportedDrive)
@@ -306,7 +306,7 @@ mod ntfs_tests {
     use std::cell::Cell;
     use std::collections::BTreeSet;
 
-    use pg_platform::drive::DiskId;
+    use pg_platform::drive::{DiskId, Unsupported};
     use pg_platform::names::units_of;
 
     use super::fakes::{FakeDrives, physical};
@@ -408,7 +408,7 @@ mod ntfs_tests {
     // physical disks (USB, SATA, NVMe, SCSI, SAS), one or spanned, is taken.
     #[test]
     fn a_folder_on_an_opaque_disk_is_refused_and_one_on_physical_disks_is_taken() {
-        let opaque = DriveKey::Unsupported("test");
+        let opaque = DriveKey::Unsupported(Unsupported::Opaque);
         assert_eq!(check_on(&Fake::local(), &FakeDrives(Ok(opaque))), Err(RefusedReason::OpaqueDisk));
         assert_eq!(check_on(&Fake::local(), &physical()), Ok(()));
         let spanned = FakeDrives(Ok(DriveKey::Disks(BTreeSet::from([DiskId::Identity(0), DiskId::Identity(1)]))));
@@ -423,7 +423,8 @@ mod ntfs_tests {
 
     #[test]
     fn the_earlier_checks_refuse_before_the_drive_is_asked() {
-        let refused = check_on(&Fake { fs: "FAT32", ..Fake::local() }, &FakeDrives(Ok(DriveKey::Unsupported("test"))));
+        let opaque = FakeDrives(Ok(DriveKey::Unsupported(Unsupported::Opaque)));
+        let refused = check_on(&Fake { fs: "FAT32", ..Fake::local() }, &opaque);
         assert_eq!(refused, Err(RefusedReason::NotNtfs { file_system: "FAT32".into() }));
     }
 

@@ -33,7 +33,7 @@ use crate::coordinator::Lanes;
 use crate::mask::{PassKind, PassMask};
 use crate::shared::{FeatureCell, Generation, HeightCell, Pins, Shared};
 use crate::tuning::{ProfileStore, TuningLog};
-use pg_model::progress::LaneProgress;
+use pg_model::progress::{LaneProgress, UnlanedRoot};
 
 /// The settings a job starts with: the counts a developer pins for the run, the passes a round runs, where the lanes keep
 /// what they learn of their drives, and who is told when a lane's reader count changes. The handles the job shares (the
@@ -289,8 +289,9 @@ impl Runner {
     /// is queued or running, no write is left, and no removal is unfinished. The folder walks count only while the scan pass
     /// runs (`set_passes`): a walk asked for while it is left out waits for the next run that includes it, as the work of any
     /// pass left out does, and is not a reason to wait here. A root with no lane (its drive is not there) keeps the job busy
-    /// while its walk is asked for, so a run waiting for it times out rather than finishing early. `false` when the catalog
-    /// can't be read.
+    /// while its walk is asked for, so a run waiting for it times out rather than finishing early; but not a root refused where
+    /// it is (its folder missing from its mounted volume, or its drive one no lane reads), which the folder ledger has. `false`
+    /// when the catalog can't be read.
     pub fn quiescent(&self) -> bool {
         let scans = self.passes().contains(PassKind::Scans);
         let retiring = self.lanes.retiring();
@@ -343,6 +344,11 @@ impl Runner {
     /// (`progress`) is the first of them that works.
     pub fn lane_progress(&self) -> Vec<LaneProgress> {
         self.lanes.progress_lines()
+    }
+
+    /// The library folders no lane reads now, each with why (`UnlanedRoot`): rows of the lanes' list beside the lanes' own.
+    pub fn unlaned_roots(&self) -> Vec<UnlanedRoot> {
+        self.lanes.unlaned()
     }
 
     /// The crop thread's progress and its time since work (`LaneProgress::since_work`): the crop is a row of its own.

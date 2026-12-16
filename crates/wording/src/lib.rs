@@ -15,11 +15,13 @@ mod places;
 mod test_support;
 mod words;
 
+use std::time::Duration;
+
 use pg_model::detection::Class;
 use pg_model::media::MediaType;
 use pg_model::notice::Notice;
 use pg_model::player::PlayerError;
-use pg_model::progress::{PassPhase, PreparePhase, Progress};
+use pg_model::progress::{PassPhase, PreparePhase, Progress, Unlaned, UnlanedRoot};
 use pg_model::query::{
     BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape, VerdictFilter,
 };
@@ -375,6 +377,31 @@ pub fn lane_paused_status(p: &Progress, places: &Places) -> String {
         _ if p.total == 0 => render(&Message::PausedPass { status: what }),
         _ => render(&Message::LanePausedPass { what, done: group_digits(p.done), total: group_digits(p.total) }),
     }
+}
+
+/// The row of a library folder no lane reads: its state first, then the folder, then the detail (a row cut short still says
+/// the state). The drive's label is the row's own, not this line's.
+pub fn unlaned_status(row: &UnlanedRoot, places: &Places) -> String {
+    let folder = places.show(&row.folder);
+    render(&match &row.why {
+        Unlaned::Asking { since } => Message::UnlanedAsking { time: waited(*since), folder },
+        Unlaned::Behind { label, .. } if label.is_empty() => Message::UnlanedBehindUnnamed { folder },
+        Unlaned::Behind { label, .. } => Message::UnlanedBehind { drive: label.clone(), folder },
+        Unlaned::PausesUnread => Message::UnlanedPausesUnread { folder },
+        Unlaned::Unknown { error } => Message::UnlanedUnknown { folder, error: error.clone() },
+        Unlaned::FolderMissing { reason } => Message::UnlanedMissing { folder, reason: refused_reason(reason) },
+        Unlaned::Unsupported { reason } => Message::UnlanedUnsupported { folder, reason: refused_reason(reason) },
+    })
+}
+
+/// How long a wait has lasted, in whole units already passed: "42 s", "3 min", "1 h 5 min".
+fn waited(time: Duration) -> String {
+    let s = time.as_secs();
+    render(&match s {
+        0..60 => Message::WaitedSeconds { seconds: s.to_string() },
+        60..3600 => Message::WaitedMinutes { minutes: (s / 60).to_string() },
+        _ => Message::WaitedHours { hours: (s / 3600).to_string(), minutes: (s % 3600 / 60).to_string() },
+    })
 }
 
 /// How many files the pass in progress failed on ("2 failed": those it recorded, and those it couldn't read), the status
@@ -797,6 +824,48 @@ mod tests {
         assert_eq!(pass_status(&unknown, rules), "Upgrading the catalog", "an unknown total says its name only");
         let known = Progress { phase: PassPhase::Upgrade, ..p.clone() };
         assert_eq!(pass_status(&known, rules), "Upgrading the catalog 1,500 of 4,000 · 100/s · 25 s left");
+    }
+
+    #[test]
+    fn a_folder_with_no_lane_says_its_state_then_its_folder_then_the_detail() {
+        let places = &Places::rules(PathRules::Windows);
+        let folder = PathRules::Windows
+            .display_location(&pg_model::location::Location::new(7, vec![pg_model::name::Name::from("Photos")]));
+        let said = |why: Unlaned| {
+            let row = UnlanedRoot {
+                root: pg_model::ids::RootId::new(1),
+                folder: pg_model::location::Location::new(7, vec![pg_model::name::Name::from("Photos")]),
+                label: "E:".into(),
+                why,
+            };
+            unlaned_status(&row, places)
+        };
+        let asking = |secs| said(Unlaned::Asking { since: Duration::from_secs(secs) });
+        assert_eq!(asking(59), format!("Waiting for its drive to answer (59 s) · {folder}"));
+        assert_eq!(asking(119), format!("Waiting for its drive to answer (1 min) · {folder}"), "whole units passed");
+        assert_eq!(asking(3_900), format!("Waiting for its drive to answer (1 h 5 min) · {folder}"));
+        assert_eq!(
+            said(Unlaned::Behind { lane: 3, label: "E:".into() }),
+            format!("Waiting for the work on E: to stop · {folder}")
+        );
+        assert_eq!(
+            said(Unlaned::Behind { lane: 3, label: String::new() }),
+            format!("Waiting for other work on its drive to stop · {folder}")
+        );
+        assert_eq!(said(Unlaned::PausesUnread), format!("Waiting to read which drives are paused · {folder}"));
+        assert_eq!(
+            said(Unlaned::Unknown { error: "access denied".into() }),
+            format!("Its drive can't be read · {folder} · access denied")
+        );
+        let reason = RefusedReason::Unreadable { fact: pg_model::refusal::Fact::Folder, error: "not found".into() };
+        assert_eq!(
+            said(Unlaned::FolderMissing { reason }),
+            format!("Folder not found · {folder} · the folder can't be read: not found")
+        );
+        assert_eq!(
+            said(Unlaned::Unsupported { reason: RefusedReason::NetworkDrive }),
+            format!("Not read · {folder} · its drive is a network drive")
+        );
     }
 
     #[test]

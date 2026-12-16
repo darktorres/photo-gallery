@@ -149,7 +149,7 @@ TestCase {
         galleryStub.viewedFileId = 0;
     }
 
-    // The bar's "find similar" asks for the shown file by its id (Main.qml hands it to the Yandex panel), not a path.
+    // The bar's "find similar" asks for the shown file by its id (GalleryPage.qml hands it to the Yandex panel), not a path.
     function test_find_similar_carries_the_shown_file_id() {
         galleryStub.viewedFileId = 42;
         const v = viewer(-1, 3);

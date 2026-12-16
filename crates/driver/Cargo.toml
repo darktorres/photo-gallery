@@ -31,6 +31,8 @@ pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 # The root span of a run (`cmd.driver.run`).
 pg-span = { path = "../span" }
+# The words of the catalog's preparation steps, as the window says them.
+pg-wording = { path = "../wording" }
 pg-writeback = { path = "../writeback" }
 anyhow.workspace = true
 clap.workspace = true

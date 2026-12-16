@@ -132,6 +132,10 @@ SCENARIOS = {
     # The status bar's rows, stacked: a lane working, one paused with no known total, one paused and idle, one in its hold,
     # and the crop. The rows come from lanes.txt, not the job, so the screenshot is the same whatever the drives are.
     "lanes": scenario("--lane-rows={FIX}\\lanes.txt"),
+    # The window before its page: an opening half way through a step, and one that failed. Held by the hook, so nothing is
+    # opened and the screens are the same in every run.
+    "opening-preparing": scenario("--opening=preparing"),
+    "opening-failed": scenario("--opening=failed"),
 }
 # The pseudo-locale: every line of the front end in the pseudo-locale. No reference has it, so it is run on the
 # working tree only and its screenshot kept under target/shots/pseudo, for a look; it is not compared.
@@ -140,6 +144,7 @@ PSEUDO = {
     "pseudo-library": scenario("--locale=pseudo", "--library=1"),
     # The stacked rows in the pseudo-locale: their fixed cells are what a longer translation breaks.
     "pseudo-lanes": scenario("--locale=pseudo", "--lane-rows={FIX}\\lanes.txt"),
+    "pseudo-opening": scenario("--locale=pseudo", "--opening=preparing"),
 }
 
 

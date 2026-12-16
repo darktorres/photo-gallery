@@ -13,7 +13,8 @@ use pg_span::Counts;
 
 use crate::core::Catalog;
 use crate::error::{Error, Result};
-use crate::progress::{FreeSpace, PrepareProgress};
+use crate::interrupt::interruptible;
+use crate::progress::{FreeSpace, PrepareWatch};
 use crate::transaction::{checkpoint_truncate, write_transaction};
 use crate::types::{SWEEP_BATCH, Versions, rules_name};
 #[cfg(test)]
@@ -50,10 +51,22 @@ pub(crate) fn check_rules(conn: &Connection, path: &Path, rules: PathRules) -> R
 
 /// The lock `Catalog::prepare` holds on the catalog (`pg_dbfile::Lock`): two processes preparing one catalog do it one
 /// after the other, and the second finds the first's catalog current, since it judges the file only once it holds the lock.
-/// It waits however long the first takes. It is not taken for `:memory:`.
-pub(crate) fn take_lock(path: &Path) -> Result<pg_dbfile::Lock> {
-    match pg_dbfile::Lock::take(path) {
-        Ok(lock) => Ok(lock),
+/// It waits however long the first takes, says so to `watch` ([`PreparePhase::Wait`]), and is stopped by it. It is not
+/// taken for `:memory:`.
+pub(crate) fn take_lock(path: &Path, watch: &dyn PrepareWatch) -> Result<pg_dbfile::Lock> {
+    let mut waited = false;
+    let taken = pg_dbfile::Lock::take_while(path, || {
+        if !std::mem::replace(&mut waited, true) {
+            watch.phase(PreparePhase::Wait);
+        }
+        !watch.stopped()
+    });
+    if waited && matches!(taken, Ok(Some(_))) {
+        watch.phase(PreparePhase::Check);
+    }
+    match taken {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err(Error::Cancelled),
         // The lock file is made beside the catalog, so a folder that can't be written refuses it by name.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(refuse_read_only(path)),
         Err(e) => Err(Error::step(format!("catalog {}: its lock file", path.display()), e)),
@@ -402,6 +415,14 @@ fn vacuum_has_room(len: Option<u64>, catalog: Option<Space>, temp: Option<Space>
     has_room(len, catalog.map(|s| s.free), VACUUM_ROOM) && has_room(len, temp.map(|s| s.free), VACUUM_TEMP_ROOM)
 }
 
+/// The folder of SQLite's temporary files, when its volume is another than that of the catalog at `path` (told apart as
+/// [`vacuum_has_room`] does). `None` when the two can't be read.
+pub(crate) fn temp_on_another_volume(path: &Path) -> Option<std::path::PathBuf> {
+    let temp = pg_platform::sqlite::temp_folder();
+    let (catalog, other) = (pg_platform::volume::space(folder_of(path))?, pg_platform::volume::space(&temp)?);
+    (catalog.total != other.total).then_some(temp)
+}
+
 /// The folder whose volume holds the catalog file at `path`.
 fn folder_of(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
@@ -444,12 +465,13 @@ const RETRY_AT_START: &str = "it is tried again at the next start";
 /// free pages, and the WAL is merged again, then the mark is cleared. Not run without room for it ([`vacuum_has_room`]),
 /// and a `VACUUM` that fails (busy, the disk filled) fails nothing: the catalog is whole either way, so it is logged and
 /// the mark kept, for the next start. `path` is `None` for an in-memory catalog. The checkpoints and the `VACUUM` are
-/// reported to `progress` as they start.
+/// reported to `watch` as they start. A stop interrupts the `VACUUM` in its first half, while it makes the temporary file
+/// (the copy back into the catalog runs to its end), is returned, and leaves the mark.
 pub(crate) fn vacuum_if_owed(
     conn: &Connection,
     path: Option<&Path>,
     exclusive: bool,
-    progress: &dyn PrepareProgress,
+    watch: &dyn PrepareWatch,
 ) -> Result<()> {
     let owed: i64 = conn.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0))?;
     if owed == 0 {
@@ -472,19 +494,20 @@ pub(crate) fn vacuum_if_owed(
     // Incremental auto-vacuum: set first, a `VACUUM` is what makes it take effect on a file that has pages.
     let compacted = (|| -> Result<()> {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
-        progress.phase(PreparePhase::Checkpoint);
+        watch.phase(PreparePhase::Checkpoint);
         checkpoint_truncate(conn)?;
-        progress.phase(PreparePhase::Vacuum);
+        watch.phase(PreparePhase::Vacuum);
         pg_span::note("VACUUM after the migration");
         {
             // The whole file is written by it, which the progress handler does not step through: named for the watchdog.
             let _statement = pg_span::in_statement("VACUUM");
-            conn.execute_batch("VACUUM;")?;
+            interruptible(conn, &|| watch.stopped(), || Ok(conn.execute_batch("VACUUM;")?))?;
         }
-        progress.phase(PreparePhase::Checkpoint);
+        watch.phase(PreparePhase::Checkpoint);
         checkpoint_truncate(conn)
     })();
     match compacted {
+        Err(e) if e.is_stop() && watch.stopped() => Err(e),
         Ok(()) => {
             conn.execute("UPDATE meta SET value = 0 WHERE key = 'vacuum_owed'", [])?;
             Ok(())
@@ -2008,13 +2031,13 @@ mod tests {
         conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
         let other = raw::on_disk(&path);
         other.execute_batch("PRAGMA busy_timeout = 0;").unwrap();
-        super::vacuum_if_owed(&other, Some(&path), true, &crate::progress::NO_PROGRESS).unwrap();
+        super::vacuum_if_owed(&other, Some(&path), true, &crate::progress::UNWATCHED).unwrap();
         let owed: i64 = other.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap();
         assert_eq!(owed, 1, "kept for the next start");
         conn.execute_batch("COMMIT;").unwrap();
         reader.execute_batch("COMMIT;").unwrap();
         drop((conn, reader));
-        super::vacuum_if_owed(&other, Some(&path), true, &crate::progress::NO_PROGRESS).unwrap();
+        super::vacuum_if_owed(&other, Some(&path), true, &crate::progress::UNWATCHED).unwrap();
         let owed: i64 = other.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap();
         assert_eq!(owed, 0, "done once nothing holds the file");
         drop(other);

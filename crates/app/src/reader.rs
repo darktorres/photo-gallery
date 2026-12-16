@@ -447,7 +447,7 @@ mod tests {
     fn catalog(name: &str) -> (PathBuf, PathBuf) {
         let (dir, layout) = crate::test_support::catalog_home(name);
         let mounts = std::sync::Arc::new(pg_platform::mounts::MountTable::empty(pg_platform::native::PATH_RULES));
-        let c = pg_library::open_catalog(&layout, mounts).unwrap();
+        let c = pg_library::open_catalog(&layout, mounts, &crate::Unwatched).unwrap();
         let folder = dir.to_str().unwrap();
         fixture::state::add_scan(&c, 1, folder).unwrap();
         fixture::state::add_folder(&c, 1, folder).unwrap();

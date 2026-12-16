@@ -33,7 +33,7 @@ impl Lock {
     /// large catalog runs for minutes, and the second process finds its result once the lock is free. No time limit
     /// applies, because the operating system frees the lock when its holder exits, so a killed holder cannot leave it held.
     pub fn take(path: &Path) -> io::Result<Lock> {
-        let file = OpenOptions::new().create(true).write(true).truncate(false).open(beside(path, LOCK_SUFFIX))?;
+        let file = Lock::open(path)?;
         {
             // The wait is for another process to let go: the thread is idle, not stalled.
             let _idle = pg_span::idle();
@@ -41,6 +41,30 @@ impl Lock {
         }
         tracing::trace!(path = %path.display(), "database layout lock");
         Ok(Lock { _held: file })
+    }
+
+    /// [`Lock::take`], for a caller that shows its wait and can give it up: while another holder has the lock, `wait` is
+    /// asked every [`LOCK_WAIT`] whether to go on waiting (first as soon as the lock is found held). `None` once it says no.
+    pub fn take_while(path: &Path, mut wait: impl FnMut() -> bool) -> io::Result<Option<Lock>> {
+        let file = Lock::open(path)?;
+        // As above: idle, not stalled.
+        let _idle = pg_span::idle();
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    tracing::trace!(path = %path.display(), "database layout lock");
+                    return Ok(Some(Lock { _held: file }));
+                }
+                Err(TryLockError::Error(e)) => return Err(e),
+                Err(TryLockError::WouldBlock) if wait() => std::thread::sleep(LOCK_WAIT),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+            }
+        }
+    }
+
+    /// The lock file of the database at `path`, made if it isn't there.
+    fn open(path: &Path) -> io::Result<File> {
+        OpenOptions::new().create(true).write(true).truncate(false).open(beside(path, LOCK_SUFFIX))
     }
 }
 

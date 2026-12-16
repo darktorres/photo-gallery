@@ -69,13 +69,17 @@ mod tests {
         let screenshot = include_str!("../cpp/screenshot.cpp");
         let shell_bridge = include_str!("../../desktop/src/bridges/shell_bridge.rs");
         let main = include_str!("../../desktop/qml/Main.qml");
+        let page = include_str!("../../desktop/qml/GalleryPage.qml");
         assert!(deadline.contains("\"timeout\""));
         assert!(shell_bridge.contains("fn timeout(self: Pin<&mut Shell>);"));
         assert!(screenshot.contains("\"pending\""));
         assert!(shell_bridge.contains("fn pending(self: &Shell) -> bool;"));
         assert!(screenshot.contains("\"shellCore\""));
-        assert!(main.contains("readonly property var shellCore: shell"));
+        // The window has both names, and takes them from its page once there is one.
+        assert!(main.contains("readonly property var shellCore: win.page ? win.page.shellCore : null"));
+        assert!(page.contains("readonly property var shellCore: shell"));
         assert!(screenshot.contains("\"ready\""));
-        assert!(main.contains("property bool ready: false"));
+        assert!(main.contains("readonly property bool ready: win.page ? win.page.ready : "));
+        assert!(page.contains("property bool ready: false"));
     }
 }

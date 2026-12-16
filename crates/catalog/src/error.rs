@@ -80,6 +80,10 @@ pub enum Error {
     /// A statement stopped before it finished: the reader gave up on it (its cancel flag was set).
     #[error("interrupted")]
     Interrupted,
+    /// The preparation was stopped by the one that watches it (`PrepareWatch::stopped`), at a point the next start goes on
+    /// from. The catalog is not open.
+    #[error("the catalog's preparation was stopped; it goes on at the next start")]
+    Cancelled,
     /// A pass needs an Upgrade step (`upgrade`, BOUNDED_MEMORY_PLAN 2.5, D32) that has not landed: its list is not read yet.
     /// `steps` are the ones still due. Nothing was read or written; the pass is skipped for this run (`skip_while_upgrading`),
     /// and the lane runs it again once the steps have landed.
@@ -228,12 +232,16 @@ pub enum Error {
         free: u64,
     },
     /// The disk filled while the catalog at `path` was rebuilt: its manifest is kept, and the next start resumes the rebuild.
+    /// Which disk isn't known when the temporary files are on another one, so then both are named.
     #[error(
-        "catalog {path}: the disk filled during its rebuild; free some space and start again (the rebuild resumes)"
+        "catalog {path}: the disk filled during its rebuild{}; free some space and start again (the rebuild resumes)",
+        .temp.as_deref().map(|t| format!(" (its own drive, or the one of the temporary files, {t})")).unwrap_or_default()
     )]
     OutOfSpace {
         /// The catalog's path.
         path: String,
+        /// The folder of the temporary files, when it is on another drive than the catalog.
+        temp: Option<String>,
     },
     /// A library folder whose removal was under way is a library folder again: the removal is not discarded.
     #[error("{} is a library folder again: its removal is not discarded", root_text(.location))]
@@ -334,6 +342,21 @@ impl Error {
         false
     }
 
+    /// Whether a stop ended the work: [`Error::Cancelled`], or the interrupt of a statement, anywhere in its chain (a step
+    /// that names itself keeps what it failed on under it).
+    pub fn is_stop(&self) -> bool {
+        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(error) = cause {
+            let interrupted = error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code)
+                == Some(rusqlite::ErrorCode::OperationInterrupted);
+            if interrupted || matches!(error.downcast_ref::<Error>(), Some(Error::Cancelled | Error::Interrupted)) {
+                return true;
+            }
+            cause = error.source();
+        }
+        false
+    }
+
     /// The catalog file's path and why `prepare` refused it, when this is a refusal.
     pub fn refusal(&self) -> Option<(&str, &CatalogRefusal)> {
         match self {
@@ -379,6 +402,9 @@ mod tests {
         assert!(wrapped.is_busy(), "{wrapped}");
         assert!(!Error::from(failure(rusqlite::ffi::SQLITE_LOCKED)).is_busy());
         assert!(!Error::Interrupted.is_busy());
+        let interrupt = || failure(rusqlite::ffi::SQLITE_INTERRUPT);
+        assert!(Error::step("an index", interrupt()).is_stop() && Error::from(interrupt()).is_stop());
+        assert!(Error::step("a migration", Error::Cancelled).is_stop() && !wrapped.is_stop());
     }
 
     /// A step's error reaches a notice with the error under it: `{:#}` on a thiserror type drops that cause, so the notice

@@ -90,13 +90,16 @@ impl From<Error> for pg_jobs::failure::Failed {
 /// The catalog of `layout` (one as SQLite opens it, `Layout::for_sqlite`), prepared for this build (`Catalog::preparing`
 /// with [`versions`], under the native rules). A catalog this build can't use is moved aside and rebuilt;
 /// [`pg_catalog::Catalog::rebuilt`] says so. `mounts` is the volumes' table as it was read: an older layout's full paths
-/// are placed by it, so it must be known (`MountTable::known`).
+/// are placed by it, so it must be known (`MountTable::known`). `watch` is told each step of a preparation that changes the
+/// file, and can stop it (`pg_catalog::Error::Cancelled`); [`pg_catalog::Unwatched`] does neither.
 pub fn open_catalog(
     layout: &layout::Layout,
     mounts: std::sync::Arc<pg_platform::mounts::MountTable>,
+    watch: &dyn pg_catalog::PrepareWatch,
 ) -> pg_catalog::Result<pg_catalog::Catalog> {
     pg_catalog::Catalog::preparing(&layout.catalog_path(), versions(), pg_platform::native::PATH_RULES)
         .mounts(mounts)
+        .watch(watch)
         .run()
 }
 

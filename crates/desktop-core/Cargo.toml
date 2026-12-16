@@ -18,5 +18,4 @@ pg-platform = { path = "../platform" }
 pg-span = { path = "../span" }
 pg-wording = { path = "../wording" }
 cxx-qt.workspace = true
-thiserror.workspace = true
 tracing.workspace = true

@@ -1812,7 +1812,6 @@ dependencies = [
  "pg-platform",
  "pg-span",
  "pg-wording",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -1944,6 +1943,7 @@ dependencies = [
  "pg-platform",
  "pg-span",
  "pg-testkit",
+ "pg-wording",
  "pg-writeback",
  "serde_json",
  "thiserror 2.0.21",

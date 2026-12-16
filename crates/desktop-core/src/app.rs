@@ -7,26 +7,23 @@
 
 use std::sync::OnceLock;
 
-use pg_app::{App, Config};
+use pg_app::App;
 use pg_model::notice::{Notice, Op, Trigger};
 
 static APP: OnceLock<App> = OnceLock::new();
 
-/// Why the app didn't open.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// The app didn't open: the catalog, the library's folders (`pg_app::Error`, which the window words).
-    #[error(transparent)]
-    App(#[from] pg_app::Error),
-    /// [`open`] was called before: the app is held for the process, so it opens once.
-    #[error("the app was opened twice")]
-    OpenedTwice,
+/// Keep `app`, which an opening opened ([`crate::opening`]), for the process: [`get`] gives it from now on. Once, on the GUI
+/// thread, before the page that reads it is made. A second app is let go, and logged: the first is the one in use.
+pub fn hold(app: App) {
+    if let Err(second) = APP.set(app) {
+        tracing::error!("the app was opened twice; the second one is closed");
+        drop(second);
+    }
 }
 
-/// Open the app from `config`. Call once, on the GUI thread, before the UI starts.
-pub fn open(config: Config) -> Result<(), Error> {
-    let app = App::open(config)?;
-    APP.set(app).map_err(|_| Error::OpenedTwice)
+/// Whether the app is open: [`get`] gives it.
+pub fn is_open() -> bool {
+    APP.get().is_some()
 }
 
 /// Tell the user `notice`: the inbox keeps it (and logs it) as its kind says.
@@ -77,18 +74,18 @@ pub fn observe_result_in<T, E>(
     }
 }
 
-/// The app. Only after [`open`].
+/// The app. Only once it is open ([`hold`]).
 pub fn get() -> &'static App {
     #[expect(
         clippy::expect_used,
-        reason = "`run` opens the app before Qt starts and quits when it can't, so no Qt call comes before it"
+        reason = "the window's page, whose objects are the ones that call this, is made once the app is open (Main.qml)"
     )]
-    let app: &'static App = APP.get().expect("app::open not called");
+    let app: &'static App = APP.get().expect("the app is not open yet");
     app
 }
 
 /// How the window's words show a location: the app's mount table, as it is when they are rendered. One for the process,
-/// so two messages made from it compare equal (`Places` compares by the table it shows by). Only after [`open`].
+/// so two messages made from it compare equal (`Places` compares by the table it shows by). Only once the app is open.
 pub fn places() -> pg_wording::Places {
     static PLACES: OnceLock<pg_wording::Places> = OnceLock::new();
     PLACES.get_or_init(|| pg_wording::Places::new(get().catalogs().mounts().clone())).clone()

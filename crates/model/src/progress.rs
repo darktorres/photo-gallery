@@ -77,13 +77,31 @@ pub enum Unlaned {
     },
 }
 
+/// What a count within a [`PreparePhase`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareUnit {
+    /// Rows, by the place of their keys: a table whose ids have gaps counts the gaps too.
+    Rows,
+    /// Bytes of a file.
+    Bytes,
+    /// Pieces of work done one after the other (an index each, a count each), of unlike sizes.
+    Parts,
+}
+
 /// A phase of preparing a catalog, in the order a change makes them. Each phase is reported by the step that makes it, when
 /// that step starts; a step that makes no change reports nothing. (The catalog reports them: `pg_catalog::PreparePhase`
 /// re-exports this type.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparePhase {
+    /// Waiting for another process, which is preparing the same catalog, to finish. Nothing is read or written yet.
+    Wait,
     /// Judging the file: its version, its schema and its path rules. Nothing is written yet.
     Check,
+    /// Reading the write-ahead log a process that ended unexpectedly left beside the catalog (SQLite's recovery).
+    Recover {
+        /// The size of the log, in bytes.
+        bytes: u64,
+    },
     /// Copying the catalog aside before a migration changes it.
     Backup,
     /// Step `step` (0-based) of `steps` of the migration that takes the catalog from `from` to `to`.

@@ -2,7 +2,7 @@
 // inbox's toast (a click opens the inbox; an info goes by itself), the inbox's button with its unread count, and in dev
 // mode the log view's button. The background job is on its lanes' rows (LaneModel), above this line: each working or
 // paused lane, and the crop, has a row of its own with its status, its failed count, its bar and its own Pause. The
-// library calls are signals: Main makes them. A name, a path or an error is plain text: one holding markup (`<b>`) is
+// library calls are signals: the page makes them. A name, a path or an error is plain text: one holding markup (`<b>`) is
 // shown as written, never as rich text.
 pragma ComponentBehavior: Bound
 
@@ -16,7 +16,7 @@ ToolBar {
     Words {
         id: words
     }
-    // The selection's text (Main's selectionInfo).
+    // The selection's text (the page's selectionInfo).
     required property string selection
     // The library's write-back status, and whether it failed.
     required property string writeStatus

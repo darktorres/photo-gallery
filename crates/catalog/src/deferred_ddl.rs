@@ -13,8 +13,7 @@
 //! 100M rows outlasts the app's close; cut off by the process's end it would be lost all the same, and hold the close
 //! meanwhile (FAST_FIRST_IMPORT_PLAN row R6).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use pg_model::location::Location;
 use pg_model::rules::PathRules;
@@ -22,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
+use crate::interrupt::interruptible;
 use crate::transaction::{checkpoint_truncate_by, write_transaction};
 use crate::types::{SCAN_LEASE_SECS, stored_location, under_params};
 
@@ -38,10 +38,6 @@ pub(crate) const IMPORT_NEEDS: &[&str] = &["files_to_import"];
 pub(crate) const PAIRING_NEEDS: &[&str] = &["files_present_order", "files_to_import"];
 /// What the placeholders' and thumbnails' walks read: the present files in place order, and the changes since a mark.
 pub(crate) const WALKS_NEED: &[&str] = &["files_present_order", "files_seq"];
-
-/// How often a build that runs looks at its stop: the longest a stop waits for the build to be interrupted, against a
-/// build of minutes.
-const STOP_POLL: Duration = Duration::from_millis(20);
 
 /// Whether `conn`'s catalog has the table of set-aside objects (a catalog of an earlier version, judged before its
 /// migration, does not).
@@ -82,12 +78,17 @@ pub(crate) fn orphaned(conn: &Connection) -> Result<Vec<String>> {
     owed(conn, None)
 }
 
-/// Makes the [`orphaned`] indexes, until `stop` says to stop ([`build`]). The names made.
-pub(crate) fn build_orphaned(conn: &Connection, stop: &(dyn Fn() -> bool + Sync)) -> Result<Vec<String>> {
+/// Makes the [`orphaned`] indexes, until `stop` says to stop ([`build`]). `told` is told how many of how many are made, at
+/// the start and after each. The names made.
+pub(crate) fn build_orphaned(
+    conn: &Connection,
+    stop: &(dyn Fn() -> bool + Sync),
+    told: &dyn Fn(usize, usize),
+) -> Result<Vec<String>> {
     if !has_table(conn)? {
         return Ok(Vec::new());
     }
-    build(conn, None, stop)
+    build_told(conn, None, stop, told)
 }
 
 /// Takes the [`orphaned`] indexes over for the walk `scan`, on `conn` (the walk's transaction): their rows name it from
@@ -124,9 +125,19 @@ fn owed(conn: &Connection, scan: Option<i64>) -> Result<Vec<String>> {
 /// module's docs); a busy one is said and left to the next checkpoint. Each build is the span `scan.index`, with its name
 /// and its time.
 ///
-/// `stop` is asked before each build and, while one runs, every [`STOP_POLL`]: a stop interrupts the running build (its
+/// `stop` is asked before each build and while one runs ([`interruptible`]): a stop interrupts the running build (its
 /// transaction rolls back, and its row stays owed) and makes no other. The names made, those before a stop included.
 pub(crate) fn build(conn: &Connection, scan: Option<i64>, stop: &(dyn Fn() -> bool + Sync)) -> Result<Vec<String>> {
+    build_told(conn, scan, stop, &|_, _| {})
+}
+
+/// [`build`], with `told` told how many of how many are made.
+fn build_told(
+    conn: &Connection,
+    scan: Option<i64>,
+    stop: &(dyn Fn() -> bool + Sync),
+    told: &dyn Fn(usize, usize),
+) -> Result<Vec<String>> {
     let names = owed(conn, scan)?;
     if names.is_empty() || stop() {
         return Ok(Vec::new());
@@ -135,7 +146,7 @@ pub(crate) fn build(conn: &Connection, scan: Option<i64>, stop: &(dyn Fn() -> bo
     // back to what it had however the builds end.
     let before: i64 = conn.query_row("PRAGMA threads", [], |r| r.get(0))?;
     conn.pragma_update(None, "threads", BUILD_THREADS)?;
-    let built = build_each(conn, names, stop);
+    let built = build_each(conn, names, stop, told);
     let restored = conn.pragma_update(None, "threads", before);
     let built = built?;
     restored?;
@@ -148,11 +159,21 @@ pub(crate) fn build(conn: &Connection, scan: Option<i64>, stop: &(dyn Fn() -> bo
 const BUILD_THREADS: i64 = 4;
 
 /// [`build`]'s loop: each of `names` made in a transaction of its own, then the WAL emptied, until a stop.
-fn build_each(conn: &Connection, names: Vec<String>, stop: &(dyn Fn() -> bool + Sync)) -> Result<Vec<String>> {
+fn build_each(
+    conn: &Connection,
+    names: Vec<String>,
+    stop: &(dyn Fn() -> bool + Sync),
+    told: &dyn Fn(usize, usize),
+) -> Result<Vec<String>> {
     let mut built = Vec::new();
-    for name in names {
+    let total = names.len();
+    told(0, total);
+    for (at, name) in names.into_iter().enumerate() {
+        if at > 0 {
+            told(at, total);
+        }
         if stop() {
-            break;
+            return Ok(built);
         }
         let span = pg_span::pg_span!(
             tracing::Level::INFO,
@@ -171,12 +192,12 @@ fn build_each(conn: &Connection, names: Vec<String>, stop: &(dyn Fn() -> bool + 
             tx.query_row("SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = ?1)", [&name], |r| r.get(0))?;
         if !present {
             let _statement = pg_span::in_statement("scan.index");
-            match run_until_stopped(&tx, &sql, stop) {
+            match interruptible(&tx, stop, || Ok(tx.execute_batch(&sql)?)) {
                 // Interrupted by the stop: the transaction (dropped here) rolls back, and the row stays owed.
                 Err(Error::Interrupted) if stop() => {
                     span.record("stopped", true);
                     tracing::info!(index = %name, "an index build was stopped with its walk; it stays owed");
-                    break;
+                    return Ok(built);
                 }
                 ran => ran?,
             }
@@ -189,34 +210,8 @@ fn build_each(conn: &Connection, names: Vec<String>, stop: &(dyn Fn() -> bool + 
         }
         built.push(name);
     }
+    told(total, total);
     Ok(built)
-}
-
-/// Runs `sql` (one build's statement) on `conn`, interrupted (`sqlite3_interrupt`, [`Error::Interrupted`]) once `stop`
-/// says to stop while it runs. A watcher thread asks `stop` every [`STOP_POLL`] until the statement ends, and is joined
-/// before this returns, so its interrupt can reach no later statement: one that comes after the statement ended finds
-/// none running, and SQLite clears it as the next one starts. The connection's own progress handler (its cancel flag,
-/// the statement ticks) is left as it is.
-fn run_until_stopped(conn: &Connection, sql: &str, stop: &(dyn Fn() -> bool + Sync)) -> Result<()> {
-    let interrupt = conn.get_interrupt_handle();
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| {
-            while !done.load(Ordering::SeqCst) {
-                if stop() {
-                    interrupt.interrupt();
-                    return;
-                }
-                std::thread::park_timeout(STOP_POLL);
-            }
-        });
-        let ran = conn.execute_batch(sql);
-        done.store(true, Ordering::SeqCst);
-        watcher.thread().unpark();
-        // A watcher that panicked (its `stop` did) interrupted nothing more: the statement's own result stands.
-        let _ = watcher.join();
-        ran.map_err(Error::from)
-    })
 }
 
 /// Whether the walk of `root` that begins now continues a first import: the first import's speedups that stay exact on

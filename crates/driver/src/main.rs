@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,6 +19,7 @@ use clap::{Parser, Subcommand};
 use pg_driver::{Headless, Home, Setup};
 use pg_library::mask::{PassKind, PassMask};
 use pg_log::pipeline::{Attach, read, reports, summary, trace};
+use pg_model::progress::{PreparePhase, PrepareUnit};
 use pg_model::size::ThumbHeight;
 use serde_json::{Value, json};
 
@@ -399,7 +401,37 @@ fn open_home(setup: &Setup) -> Result<Headless> {
     if let Err(error) = pg_log::pipeline::attach(home.path()) {
         tracing::warn!(error = %error, "the run's log file could not be made: its records wait for the next attach");
     }
-    Ok(home.open_catalog()?)
+    Ok(home.open_catalog(&Steps::default())?)
+}
+
+/// Says the steps of the catalog's preparation on stderr, as the window shows them: each step as it starts, and how far a
+/// long one is every [`Steps::EVERY`]. It never stops the preparation.
+#[derive(Default)]
+struct Steps {
+    /// The step in progress, as it was said, and when a line was last written.
+    now: Mutex<Option<(String, Instant)>>,
+}
+
+impl Steps {
+    /// How often a step in progress says how far it is.
+    const EVERY: Duration = Duration::from_secs(5);
+}
+
+impl pg_app::PrepareWatch for Steps {
+    fn phase(&self, phase: PreparePhase) {
+        let step = pg_wording::prepare_step(phase);
+        // The preparation goes on whether or not the console takes the line.
+        let _ = stderr_line(&step);
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = Some((step, Instant::now()));
+    }
+
+    fn count(&self, done: u64, total: u64, unit: PrepareUnit) {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((step, said)) = now.as_mut().filter(|(_, said)| said.elapsed() >= Self::EVERY) {
+            let _ = stderr_line(format!("{step}: {}", pg_wording::prepare_count(done, total, unit)));
+            *said = Instant::now();
+        }
+    }
 }
 
 /// The readers of the run files: `open` (the verdict), `summary` (the table) and `tail` (the last records).

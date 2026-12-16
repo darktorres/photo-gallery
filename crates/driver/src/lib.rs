@@ -191,8 +191,9 @@ impl Home {
         &self.setup.home
     }
 
-    /// The catalog step: opens the app over the home. The job is not started yet: [`Headless::start`] does that.
-    pub fn open_catalog(self) -> Result<Headless> {
+    /// The catalog step: opens the app over the home. The job is not started yet: [`Headless::start`] does that. `watch` is
+    /// told each step of a preparation that changes the catalog, which can take minutes ([`pg_app::Unwatched`] is not).
+    pub fn open_catalog(self, watch: &dyn pg_app::PrepareWatch) -> Result<Headless> {
         let Home { setup, layout } = self;
         let config = Config {
             start: StartConfig {
@@ -210,7 +211,7 @@ impl Home {
             },
             ..Config::from_layout(layout.clone())
         };
-        let app = App::open(config)?;
+        let app = App::open_with(config, watch)?;
         app.library().set_features(setup.features);
         Ok(Headless { app, layout, writer: setup.writer, default_passes: setup.passes })
     }
@@ -229,7 +230,7 @@ impl Headless {
     /// yet: `start` does that. Creates the home's catalog folder when it is missing and `setup.create` is set. A caller with a
     /// log attaches it between the two steps, with [`Home::open_catalog`] called by hand.
     pub fn open(setup: &Setup) -> Result<Headless> {
-        Home::check(setup)?.open_catalog()
+        Home::check(setup)?.open_catalog(&pg_app::Unwatched)
     }
 
     /// Starts the job (and the writer, when the run has one). Starting twice is harmless.

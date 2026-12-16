@@ -1,5 +1,5 @@
 // The top bar: the open folder and its file count, the subfolders and filters, the sort, the saved views and the size
-// slider. It shows the state and reports what the user asks for (signals); Main makes the calls on the Rust objects.
+// slider. It shows the state and reports what the user asks for (signals); the page makes the calls on the Rust objects.
 pragma ComponentBehavior: Bound
 
 import QtQuick

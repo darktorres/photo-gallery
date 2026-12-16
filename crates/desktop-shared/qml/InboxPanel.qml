@@ -1,10 +1,10 @@
 // The inbox, over a dimmed window: what the app told the user, newest first (Notices, src/notices.rs). A row is the
 // notice's title, where it comes from, when it was last posted, and how many times; the selected row's details open
-// below it, with Copy and Dismiss, which the panel asks of Main (its signals), as Clear all. A ledger is one row: its
+// below it, with Copy and Dismiss, which the panel asks of the page (its signals), as Clear all. A ledger is one row: its
 // details are what it lists (FailedFiles, src/failed_files.rs: a pass's failed files, or the folders the scans couldn't
 // take, under their library folders), "loading" until the list's read is delivered, each with Reveal; the row has Retry
-// (the thumbnails) or "Show the failed files" (the import). Opening it marks what it shows read (Main: Notices'
-// setViewing). Made the first time it is opened (Main's inboxLoader), then kept. Escape or Close dismisses it; Tab stays
+// (the thumbnails) or "Show the failed files" (the import). Opening it marks what it shows read (the page: Notices'
+// setViewing). Made the first time it is opened (the page's inboxLoader), then kept. Escape or Close dismisses it; Tab stays
 // within it.
 //
 // The selection is an entry (its `key` role) at its row, which the panel follows as rows are inserted, moved and removed:
@@ -22,7 +22,7 @@ ModalOverlay {
     Words {
         id: words
     }
-    // The entries (Main's Notices), and what the ledger's entry shown lists (Main's FailedFiles), of which the ledger
+    // The entries (the page's Notices), and what the ledger's entry shown lists (its FailedFiles), of which the ledger
     // holds `failedTotal`; whether that list is being read, and the error its read failed with ("": it didn't).
     required property var notices
     required property var failedFiles
@@ -46,7 +46,7 @@ ModalOverlay {
     required property bool selectedCanRetry
     required property bool selectedCanShowFiles
     required property bool detailsOpen
-    // The row to open when the panel opens, or when it appears (the status bar's "N failed": Main finds the pass's
+    // The row to open when the panel opens, or when it appears (the status bar's "N failed": the page finds the pass's
     // ledger; -1: none).
     property int expandRow: -1
     // The ledger code of the scans' folders (`ledgers::kind_code` on Rust's `LedgerKind::ScanFolders`, which the ledgers'
@@ -63,13 +63,13 @@ ModalOverlay {
     signal revealRequested(real fileId)
     signal folderRevealRequested(int row)
     signal showFilesRequested
-    // The selection and the details are the notices' (Main's Notices), so the panel asks the window for each change.
+    // The selection and the details are the notices' (the page's Notices), so the panel asks the window for each change.
     signal selectRequested(int row)
     signal unselectRequested
     signal detailsOpenRequested(bool open)
     signal dismissSelectedRequested
     signal retrySelectedRequested
-    // The entry at `expandRow` was expanded: the request is spent, so the window drops it (Main: inboxExpandPass).
+    // The entry at `expandRow` was expanded: the request is spent, so the window drops it (the page: inboxExpandPass).
     signal expandApplied
 
     // Select `row` (none for a row past the list). The notice model holds the selection, and its details.

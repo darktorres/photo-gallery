@@ -334,6 +334,15 @@ ui-folders-unreadable = The folders couldn't be read
 ui-counting = counting…
 ui-dev-reload-failed = The QML did not load. Fix the file and save it, and the window loads again, or quit.
 ui-quit = Quit
+# The window while the app opens, when that takes a while: how long it has taken, what closing the window does, and what is
+# shown once it is closed
+ui-preparing-elapsed = { $text } so far
+ui-preparing-safe = This can take a while. Closing the window is safe: the next start carries on from here.
+ui-closing = Closing…
+# The window when the app did not open: its heading, and what can be done about it
+ui-open-failed = Photo Gallery couldn't open your library
+ui-try-again = Try again
+ui-open-folder = Open folder
 # The selection's status line: the item's info, then its rating symbol
 ui-selection-line = { $text }{ "   " }{ $other }
 # A volume that is not online, as its grid tooltip: the drive's name (when the records know it) is wrapped in isolation marks

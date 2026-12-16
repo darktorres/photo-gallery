@@ -1,5 +1,5 @@
-// FolderPicking, the one folder pick each place declares (the add, the crop and the Yandex save): declared as Main declares it,
-// inside the window's page, its dialog fills that page and sits above it, and it carries its purpose. Run by `just qmltest`.
+// FolderPicking, the one folder pick each place declares (the add, the crop and the Yandex save): declared as GalleryPage
+// declares it, inside the window's page, its dialog fills that page and sits above it, and it carries its purpose. Run by `just qmltest`.
 import QtQuick
 import QtTest
 import pg.gallery
@@ -12,7 +12,7 @@ TestCase {
     width: 800
     height: 700
 
-    // The page the pick is declared in (Main's window content), at the size of the window.
+    // The page the pick is declared in (GalleryPage), at the size of the window.
     Component {
         id: pageC
         Item {

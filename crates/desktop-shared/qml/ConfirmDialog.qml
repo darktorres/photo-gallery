@@ -1,8 +1,8 @@
 // The base of the confirmation dialogs: the cut, remove, discard and delete-view ones are instances that set only their words
 // (`title`, `subject`, `question`, `confirmText`). Each asks before something is lost for good. Cancel has the focus when the
 // dialog opens, so Enter does not confirm; Escape, a click outside and Cancel close it without a choice. Only the confirm
-// button accepts, and `confirmed()` follows that accept, once. The dialog centres on the window (Main declares it under the
-// window, where a dialog has no parent of its own to centre on) and reports as `PanelKind.Confirm` to the shell (Main).
+// button accepts, and `confirmed()` follows that accept, once. The dialog centres on the window, wherever the page declares
+// it (its parent is the window's overlay), and the page reports it as `PanelKind.Confirm` to the shell.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -24,7 +24,7 @@ Dialog {
     // The confirm button's words; the cancel button's are the shared "Cancel".
     property string confirmText: ""
 
-    // The user chose the confirm button: the owner acts on it (Main connects it).
+    // The user chose the confirm button: the owner acts on it (the page connects it).
     signal confirmed
 
     // The texts and the buttons, for the tests.

@@ -28,23 +28,23 @@ the row.
 | 1.5 | A rebuild whose building file is missing starts its copy again | Done (`2d3e1a0e`) | `building_state`, `Run::can_go_on` (`rebuild.rs`). Tests: `a_rebuild_whose_building_file_is_gone_copies_again`, `a_rebuild_stopped_while_it_starts_its_copy_again_finishes_at_the_next_start`, `a_rebuild_killed_inside_a_batch_goes_on_from_the_batch_before`. | — |
 | 1.6 | Small preparation faults (the list in the phase) | Done (`2d3e1a0e`) | `room_left`, `note_kept_copies`, `flush_folder_of` (`rebuild.rs`), `vacuum_has_room` (`lifecycle.rs`), `name_the_build` (`schema.rs`), `root_sets.rs`. Tests: `the_room_asked_for_is_what_is_left_to_do`, `the_kept_copies_are_named_and_an_unfinished_one_removed`, `a_vacuum_needs_room_for_its_temporary_file_and_its_log`. The folder flush after a rename has no test. | The temp drive's room in a rebuild goes with 3.3 |
 | **Phase 2. Schema 6: the lane totals are counted in the background** | | | | |
-| 2.1 | One cursor, `meta.upgrade_root_sets`, and the gated `scope_state` view | Done, uncommitted | `v6_root_sets_gate.sql`. It also fixes the order of the sets' keys, so all ten triggers are made again and every file is counted again (see 2.1). Tests: `root_sets_is_the_recount_after_every_write_of_a_random_sequence` (three batch sizes), `a_migrated_catalogs_lane_totals_are_those_of_a_fresh_one_with_its_rows`, `the_scope_triggers_find_their_rows_by_key`. | — |
-| 2.2 | `Step::RootSets` in the Upgrade service; the fill leaves the open | Done, uncommitted | `upgrade.rs`, `run_upgrades` (`coordinator.rs`). Tests: `a_count_stopped_between_batches_goes_on_after_the_next_start_with_its_totals_unknown_meanwhile`, `the_passes_are_told_before_the_lane_totals_are_counted`. | Its progress on screen is 7.1. Time it on the real catalog |
-| 2.3 | The fill resolves each folder once | Done, uncommitted | `root_sets::FILL`. In memory, 200,000 files: 5.7 to 6.6 us a file against 30 to 42 before, with the same rows. Test: `the_counts_batch_reads_only_its_files` (the query plan). | — |
-| 2.4 | A folder merge applies its difference (the plan's fallback was a recount) | Done, uncommitted | `root_sets::across_a_move`, used by `tree::move_folder` and `tree::merge_folder`. The random sequence has merges, of roots too. | — |
-| 2.5 | A moved folder's files are not held in memory | Done, uncommitted | The same function: a temporary table, on disk. | — |
+| 2.1 | One cursor, `meta.upgrade_root_sets`, and the gated `scope_state` view | Done (`d8940cd4`) | `v6_root_sets_gate.sql`. It also fixes the order of the sets' keys, so all ten triggers are made again and every file is counted again (see 2.1). Tests: `root_sets_is_the_recount_after_every_write_of_a_random_sequence` (three batch sizes), `a_migrated_catalogs_lane_totals_are_those_of_a_fresh_one_with_its_rows`, `the_scope_triggers_find_their_rows_by_key`. | — |
+| 2.2 | `Step::RootSets` in the Upgrade service; the fill leaves the open | Done (`d8940cd4`) | `upgrade.rs`, `run_upgrades` (`coordinator.rs`). Tests: `a_count_stopped_between_batches_goes_on_after_the_next_start_with_its_totals_unknown_meanwhile`, `the_passes_are_told_before_the_lane_totals_are_counted`. | Its progress on screen is 7.1. Time it on the real catalog |
+| 2.3 | The fill resolves each folder once | Done (`d8940cd4`) | `root_sets::FILL`. In memory, 200,000 files: 5.7 to 6.6 us a file against 30 to 42 before, with the same rows. Test: `the_counts_batch_reads_only_its_files` (the query plan). | — |
+| 2.4 | A folder merge applies its difference (the plan's fallback was a recount) | Done (`d8940cd4`) | `root_sets::across_a_move`, used by `tree::move_folder` and `tree::merge_folder`. The random sequence has merges, of roots too. | — |
+| 2.5 | A moved folder's files are not held in memory | Done (`d8940cd4`) | The same function: a temporary table, on disk. | — |
 | **Phase 3. The preparation reports and stops** | | | | |
-| 3.1 | `PreparePhase` and `PrepareProgress` with counts and units | Not started | — | — |
-| 3.2 | `Prepare::stop`, `Error::Cancelled`, `interruptible` | Not started | — | After 1.5 |
-| 3.3 | Each step reports and stops as its table row says | Not started | — | — |
-| 3.4 | The lock wait polls, reports and stops | Not started | — | — |
+| 3.1 | `PreparePhase` and `PrepareWatch` with counts and units | Built, not committed | `catalog/src/progress.rs`, `model/src/progress.rs`. Tests: `a_rebuild_counts_its_phases_to_their_ends` (from the first row, and from a point it goes on from), `a_log_left_behind_is_recovered_and_told`. | Commit |
+| 3.2 | `PrepareWatch::stopped`, `Error::Cancelled`, `interruptible` | Built, not committed | `catalog/src/interrupt.rs`. Tests: `a_stop_before_the_change_begins_changes_nothing` (byte for byte), `a_stop_in_any_phase_is_a_stop_and_the_next_start_goes_on`, `a_rebuild_stopped_at_every_point_resumes_to_the_same_catalog`. | Commit |
+| 3.3 | Each step reports and stops as its table row says | Built, not committed | As 3.1 and 3.2. A stopped safety copy leaves no partial file (the same test). | Commit |
+| 3.4 | The lock wait polls, reports and stops | Built, not committed | `Lock::take_while`. Test: `a_wait_for_another_preparation_is_told_and_can_be_stopped`. Seen in the app, offscreen, with the lock held by another process. | Commit |
 | **Phase 4. The window first** | | | | |
-| 4.1 | `App::open_with`, the `Opening` value, the open on its own thread | Not started | — | — |
-| 4.2 | Root window with a `Loader`; `Page.qml`, `Preparing.qml`, the `Startup` object | Not started | — | Check `screenshot.cpp` against a `Loader` first |
-| 4.3 | A failed open is shown in the window | Not started | — | — |
-| 4.4 | Closing during the preparation | Not started | — | Decided (Q4); after 1.5 |
-| 4.5 | One instance per catalog | Not started | — | Decided (Q3) |
-| 4.6 | Wording | Not started | — | — |
+| 4.1 | `App::open_with`, the `Opening` value, the open on its own thread | Built, not committed | `desktop-core/src/opening.rs` (5 tests, a panic among them), `desktop/src/startup.rs`. The driver prints the steps (`driver/src/main.rs`, `Steps`). | Commit |
+| 4.2 | Root window with a `Loader`; `GalleryPage.qml`, `OpeningView.qml`, `Preparing.qml`, the `Startup` object | Built, not committed | `tst_preparing.qml` (7 tests). The confirmation dialogs, now in the page, still centre on the window (`tst_dialog_placement.qml`, made behind a `Loader`). `findChildren` sees behind the `Loader`: 10 images and 10 timers counted, and the run settled. Debug build, offscreen, 24 files: app open at 109 ms, first frame at 422 ms, ready at 505 ms. | Commit. See it in a real window. Record the two new `just shots` scenarios |
+| 4.3 | A failed open is shown in the window | Built, not committed | `OpenFailed.qml`; `test_a_failed_open_says_why_and_can_be_tried_again`. A screenshot run on a missing catalog folder ends with status 1 in 1.5 s. | Commit. See it in a real window |
+| 4.4 | Closing during the preparation | Built, not committed | `OpeningView.closeRequested`; two tests: it ends with the opening, or after 2 s. Not seen with a real window. | Commit. See it in a real window |
+| 4.5 | One instance per catalog | Built, not committed | `desktop-shared/src/instance.rs`, `cpp/instance.cpp`. Run with real processes, offscreen: a second start ended in 1.2 s; a start after a kill opened; a start while the lock was held waited and opened once it was free. That the first window comes to the front is not seen yet. | Commit. See it in a real window |
+| 4.6 | Wording | Built, not committed | `wording/locales/en/text.ftl`; `a_preparation_says_its_step_and_how_far_it_is`. | Commit |
 | **Phase 5. Nothing else holds the start** | | | | |
 | 5.1 | The first drive read does not block | Not started | — | — |
 | 5.2 | The thumbnail cache opens after the window | Not started | — | — |
@@ -379,6 +379,17 @@ ends the process after 2 s.
 `Lock::take` blocks for good (`crates/dbfile/src/lock.rs:31`). The preparation tries every 50 ms instead, reports `Wait`, and
 checks its stop.
 
+### As built: where Phase 3 differs from the text above
+
+- One trait, `PrepareWatch` (`phase`, `count`, `stopped`), in place of `PrepareProgress` and a separate `Prepare::stop`: the
+  one that shows a step is the one that stops it, and one value is passed instead of two.
+- The room on the drive of SQLite's temporary files is not checked beforehand: the largest index's size is not known, and a
+  refusal that is wrong is worse than a build that stops. When the room runs out, the error names the temporary drive too,
+  if it is another one (`Error::OutOfSpace`).
+- The safety copy's phases were reported in the wrong order: its bytes were told under the log's merge. It is now the merge,
+  the copy, then the flush.
+- A count in rows is shown as a percentage, because the keys' gaps are counted too.
+
 ### Tests for Phase 3
 
 - Each step's counts only go up and end at their total.
@@ -437,6 +448,20 @@ Added: waiting for another copy, recovering after an unexpected stop, stopping, 
 | Counting the lane totals | "Lane" is our word | Counting files per folder |
 | Carrying the catalog's rows into a new layout | Internal | Moving your library to the new format |
 | Copying the catalog aside | Unclear | Making a safety copy of the catalog |
+
+### As built: where Phase 4 differs from the text above
+
+- The app starts opening before Qt does, so the two run side by side. Before, Qt waited for the open.
+- The window reads the progress every 100 ms while it shows it (`Startup.refresh`), in place of updates sent to it. Sent
+  updates held to ten a second can drop the last one before a long quiet step, and the old step would stay on the screen.
+  The end is still delivered (`pump::deliver`).
+- The page is `GalleryPage.qml`, because Qt's controls have a `Page`. What is shown before it is `OpeningView.qml`, apart from
+  `Main.qml`, so the tests can run it with a stub open and without the gallery.
+- The lock is `window.lock` in the catalog's folder, held until the process ends. A `QLocalServer`, named by a hash of the
+  folder's path, answers while the window is open. The second process gives the first the right to take the foreground.
+- A run that gets no answer waits and asks again every 500 ms: the first may be busy, or not listening yet.
+- `--screenshot` runs take no part in the lock. `--opening=preparing` and `--opening=failed` hold a screen for a screenshot.
+- The process can still end while a step is running (after the 2 s). Every step is crash-atomic, so this is what a kill is.
 
 ### Tests for Phase 4
 

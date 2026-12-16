@@ -1,5 +1,5 @@
-//! The cxx-qt bridges of the app's own QML module (`pg.gallery.app`): the shell, and the live reload of debug builds. The
-//! other bridges are in the area crates (`pg-desktop-shared`, `pg-desktop-media`, `pg-desktop-gallery`,
+//! The cxx-qt bridges of the app's own QML module (`pg.gallery.app`): the app's open, the shell, and the live reload of debug
+//! builds. The other bridges are in the area crates (`pg-desktop-shared`, `pg-desktop-media`, `pg-desktop-gallery`,
 //! `pg-desktop-search`, `pg-desktop-library`), each with its own `bridges` module.
 //!
 //! Each `<name>_bridge` is the bridge of `crate::<name>`, and each `<name>_state` is the state that bridge's QObject holds
@@ -11,3 +11,5 @@
 pub mod live_reload;
 pub mod shell_bridge;
 pub mod shell_state;
+pub mod startup_bridge;
+pub mod startup_state;

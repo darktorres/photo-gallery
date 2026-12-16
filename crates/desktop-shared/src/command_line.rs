@@ -52,6 +52,8 @@ pub const OPTIONS: &[&str] = &[
     "lane-rows",
     "inbox",
     "inbox-expand",
+    // The screens of the app's open, which the window shows before its page.
+    "opening",
     // The screenshot, and the window's language.
     "screenshot",
     "wait",
@@ -118,6 +120,15 @@ pub struct StartOptions {
     pub dev_mode: Option<bool>,
 }
 
+/// A screen of the app's open, held for a look at it (`--opening`): nothing is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningPose {
+    /// A preparation half way through a step (`--opening=preparing`).
+    Preparing,
+    /// An open that failed (`--opening=failed`).
+    Failed,
+}
+
 /// The test hooks, typed: what the window does once its first list is shown. The QML reads each through `CommandLine`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hooks {
@@ -147,6 +158,8 @@ pub struct Hooks {
     pub viewer_keys: Vec<String>,
     /// The grid's keys, L, R, U or D (`--grid-keys`).
     pub grid_keys: Vec<String>,
+    /// Hold this screen of the app's open (`--opening`), in place of the app.
+    pub opening: Option<OpeningPose>,
     /// Show every line in the pseudo-locale (`--locale=pseudo`).
     pub pseudo: bool,
     /// The most to wait for the screenshot's window to settle, in seconds (`--wait`), 10 by default.
@@ -172,6 +185,7 @@ impl Default for Hooks {
             inbox_expand: None,
             viewer_keys: Vec::new(),
             grid_keys: Vec::new(),
+            opening: None,
             pseudo: false,
             wait: DEFAULT_WAIT,
         }
@@ -282,6 +296,11 @@ fn read_of(args: &[OsString], dev_env: Parsed) -> Read {
         inbox_expand: text_of(&parsed, "inbox-expand", &mut bad).map(str::to_owned),
         viewer_keys: typed(&parsed, "viewer-keys", &mut bad, viewer_keys).unwrap_or_default(),
         grid_keys: typed(&parsed, "grid-keys", &mut bad, grid_keys).unwrap_or_default(),
+        opening: typed(&parsed, "opening", &mut bad, |t| match t {
+            "preparing" => Ok(OpeningPose::Preparing),
+            "failed" => Ok(OpeningPose::Failed),
+            _ => Err("is not a screen of the open: preparing or failed".to_string()),
+        }),
         pseudo: typed(&parsed, "locale", &mut bad, |t| {
             if t == "pseudo" { Ok(()) } else { Err("is not a locale: pseudo is the only one".to_string()) }
         })
@@ -658,6 +677,14 @@ mod tests {
         let none = read(&[], None).hooks;
         assert_eq!(none, Hooks::default());
         assert_eq!(none.wait, 10.0, "the wait is 10 seconds when not given");
+    }
+
+    #[test]
+    fn the_opening_hook_holds_one_of_its_two_screens() {
+        assert_eq!(read(&["--opening=preparing"], None).hooks.opening, Some(OpeningPose::Preparing));
+        assert_eq!(read(&["--opening=failed"], None).hooks.opening, Some(OpeningPose::Failed));
+        let other = read(&["--opening=half"], None);
+        assert_eq!((other.hooks.opening, bad_names(&other)), (None, vec!["--opening=half"]));
     }
 
     #[test]

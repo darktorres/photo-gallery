@@ -1,7 +1,7 @@
 //! The window's shell: the one object the window reports its events to. Each event goes to the window's controller
 //! (`controller.rs`, `pg_client::controller`), which decides what happens; the shell carries out the commands that come
 //! back. The model's commands (the selection, the steps, ratings, turns, lists, border marks) go to the grid model on its
-//! own lane (`gallery::post`); its signals are what Main.qml presents (the grid's scroll, the viewer, the list shown,
+//! own lane (`gallery::post`); its signals are what GalleryPage.qml presents (the grid's scroll, the viewer, the list shown,
 //! the layout); the session is saved here, and the properties it mirrors
 //! (the folder, the sort, the panels, the sizes) are copied from the controller after each event. The one deadline timer
 //! (`deadline.rs`) is armed to the controller's next pause.
@@ -1017,7 +1017,7 @@ impl qobject::Shell {
         }
     }
 
-    /// Emit a signal after this call. Its handler in Main.qml calls back into the shell (the list, the layout, the
+    /// Emit a signal after this call. Its handler in GalleryPage.qml calls back into the shell (the list, the layout, the
     /// selection), which it cannot do inside the call that emitted the signal; so the emission waits for the event loop.
     /// Its `ui.dispatch` names the call of `later` (`#[track_caller]`), not this one.
     #[track_caller]

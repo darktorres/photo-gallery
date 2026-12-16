@@ -21,7 +21,7 @@ use pg_model::detection::Class;
 use pg_model::media::MediaType;
 use pg_model::notice::Notice;
 use pg_model::player::PlayerError;
-use pg_model::progress::{PassPhase, PreparePhase, Progress, Unlaned, UnlanedRoot};
+use pg_model::progress::{PassPhase, PreparePhase, PrepareUnit, Progress, Unlaned, UnlanedRoot};
 use pg_model::query::{
     BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape, VerdictFilter,
 };
@@ -293,6 +293,7 @@ pub fn info(
     } else {
         render(&Message::InfoNotImported)
     };
+    // In MB however large it is: the size filter beside it is in MB.
     let bytes = pg_model::num::size(bytes);
     let size = if bytes >= 1e6 {
         render(&Message::InfoSizeMb { size: format!("{:.1}", bytes / 1e6) })
@@ -323,16 +324,58 @@ pub fn pass_name(phase: &PassPhase, places: &Places) -> String {
         PassPhase::AccessReprobe => render(&Message::PassAccessReprobe),
         PassPhase::Names => render(&Message::PassNames),
         PassPhase::PreparingCatalog => render(&Message::PreparingCatalog),
-        PassPhase::PreparingPhase { phase } => render(&prepare_step(*phase)),
+        PassPhase::PreparingPhase { phase } => prepare_step(*phase),
     }
 }
 
-/// The wording of a preparation step: one message per phase. A migration's step count is not in its wording.
-fn prepare_step(phase: PreparePhase) -> Message {
+/// A step of the catalog's preparation, as the window that opens and the command line say it ("Making a safety copy of the
+/// catalog").
+pub fn prepare_step(phase: PreparePhase) -> String {
+    render(&prepare_message(phase))
+}
+
+/// How far a step of the catalog's preparation is, beside [`prepare_step`]: "3 of 12", "1.5 GB of 47.1 GB", "34%". Empty when
+/// there is nothing to count. The parts name the one being made, so a step that begins is on its first and none is past the
+/// last.
+pub fn prepare_count(done: u64, total: u64, unit: PrepareUnit) -> String {
+    if total == 0 {
+        return String::new();
+    }
+    let done = done.min(total);
+    render(&match unit {
+        PrepareUnit::Parts => {
+            Message::PreparePart { part: group_digits(done.saturating_add(1).min(total)), parts: group_digits(total) }
+        }
+        PrepareUnit::Bytes => Message::PrepareBytes { done: size_text(done), total: size_text(total) },
+        // Rounded down, so a step that is not over never says 100%.
+        PrepareUnit::Rows => {
+            Message::PreparePercent { percent: (u128::from(done) * 100 / u128::from(total)).to_string() }
+        }
+    })
+}
+
+/// A size, in the unit that reads best: KB, MB (one decimal) or GB (one decimal), in powers of ten as the info line's.
+fn size_text(bytes: u64) -> String {
+    let size = pg_model::num::size(bytes);
+    render(&if size >= 1e9 {
+        Message::SizeGb { size: format!("{:.1}", size / 1e9) }
+    } else if size >= 1e6 {
+        Message::InfoSizeMb { size: format!("{:.1}", size / 1e6) }
+    } else {
+        Message::InfoSizeKb { size: format!("{:.0}", size / 1e3) }
+    })
+}
+
+/// The message of a preparation step: one per phase. A migration's step count is not in its wording.
+fn prepare_message(phase: PreparePhase) -> Message {
     match phase {
+        PreparePhase::Wait => Message::PrepareWait,
         PreparePhase::Check => Message::PrepareCheck,
+        PreparePhase::Recover { bytes } => Message::PrepareRecover { size: size_text(bytes) },
         PreparePhase::Backup => Message::PrepareBackup,
-        PreparePhase::Migrate { .. } => Message::PrepareMigrate,
+        PreparePhase::Migrate { from, to, .. } => {
+            Message::PrepareMigrate { from: from.to_string(), to: to.to_string() }
+        }
         PreparePhase::Carry => Message::PrepareCarry,
         PreparePhase::Index => Message::PrepareIndex,
         PreparePhase::Verify => Message::PrepareVerify,
@@ -687,6 +730,25 @@ mod tests {
     fn offline_and_unavailable_are_worded_apart() {
         assert_ne!(volume_note(VolumeState::Offline, None), volume_note(VolumeState::Unavailable, None));
         assert_ne!(selection_volume_word(VolumeState::Offline), selection_volume_word(VolumeState::Unavailable));
+    }
+
+    #[test]
+    fn a_preparation_says_its_step_and_how_far_it_is() {
+        assert_eq!(prepare_step(PreparePhase::Index), "Building the catalog's indexes");
+        let migrate = PreparePhase::Migrate { from: 5, to: 6, step: 0, steps: 1 };
+        assert_eq!(prepare_step(migrate), "Updating the catalog from version 5 to 6");
+        assert_eq!(
+            prepare_step(PreparePhase::Recover { bytes: 1_530_000_000 }),
+            "Recovering after an unexpected stop (1.5 GB of changes to read)"
+        );
+        // The parts name the one being made: the first as the step begins, and the last, not one past it, as it ends.
+        assert_eq!(prepare_count(0, 12, PrepareUnit::Parts), "1 of 12");
+        assert_eq!(prepare_count(11, 12, PrepareUnit::Parts), "12 of 12");
+        assert_eq!(prepare_count(12, 12, PrepareUnit::Parts), "12 of 12");
+        assert_eq!(prepare_count(1_500_000, 47_100_000_000, PrepareUnit::Bytes), "1.5 MB of 47.1 GB");
+        assert_eq!(prepare_count(999, 1000, PrepareUnit::Rows), "99%", "a step that is not over is not at 100%");
+        assert_eq!(prepare_count(u64::MAX, u64::MAX, PrepareUnit::Rows), "100%");
+        assert_eq!(prepare_count(0, 0, PrepareUnit::Rows), "", "nothing to count");
     }
 
     #[test]

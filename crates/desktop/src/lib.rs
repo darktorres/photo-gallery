@@ -13,6 +13,7 @@
 )]
 mod bridges;
 mod shell;
+mod startup;
 mod test_hooks;
 
 use std::ffi::OsString;
@@ -24,6 +25,7 @@ use cxx_qt_lib::QStringList;
 use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 use pg_desktop_media::{bridges::gpu_device_bridge, gpu_device};
 use pg_desktop_search::{bridges::providers_bridge, providers};
+use pg_desktop_shared::instance::{self, Claim};
 use pg_desktop_shared::{bridges::app_icon, command_line, gui_app, screenshot, trace};
 use pg_log::pipeline::Attach;
 
@@ -38,8 +40,9 @@ impl Drop for LogRun {
     }
 }
 
-/// Attaches the log to the data folder, if the folder exists now (`attach` says no until it does: a first run makes it in
-/// `app::open`). Called after the configuration, around `app::open`, from `fatal` and from the drop guard. Idempotent.
+/// Attaches the log to the data folder, if the folder exists now (`attach` says no until it does: a first run makes it as
+/// the app opens). Called after the configuration, once the app is open (or is not), from `fatal` and from the drop guard.
+/// Idempotent, and from any thread.
 fn attach_log() {
     if let Some(home) = pg_desktop_core::log_place::home() {
         // A folder that is still missing is tried again by the next call; nothing is logged about it.
@@ -147,8 +150,12 @@ pub fn check_live_reload_mapping() -> Vec<String> {
 }
 
 /// Opens the app with the program's arguments (the program's name first). Returns when its window closes, with the
-/// application's exit status (`QGuiApplication::exec`'s: 0, or 1 when a `--screenshot` run found no window to save;
-/// 1 when the application couldn't be made), for the process to exit with.
+/// application's exit status (`QGuiApplication::exec`'s: 0, or 1 when a `--screenshot` run found no window to save, or the
+/// window showed that the app could not open; 1 when the application couldn't be made), for the process to exit with.
+///
+/// The app opens on its own thread (`startup`) while Qt starts and the window loads. A quick start has it open by the time the
+/// window is made, so the window comes up with its page; a slow one (the catalog is being changed) shows the window at once,
+/// and what is being done in it. A second run on the same catalog shows the first one's window and returns.
 #[must_use]
 #[expect(unsafe_code, reason = "FFI: the Qt application and QML engine calls that open the window, through cxx-qt")]
 pub fn run(args: &[OsString]) -> i32 {
@@ -190,54 +197,45 @@ pub fn run(args: &[OsString]) -> i32 {
     let mut gpu: cxx::UniquePtr<gpu_device_bridge::ffi::GpuDevice>;
     // The data folders, from the environment: no folder to keep the data in is an error the window can show, since it
     // is shown before the log exists.
-    let mut config = match pg_app::Config::from_env() {
+    let config = match startup::config() {
         Ok(config) => config,
         Err(e) => return fatal(&e),
     };
-    // The run's file goes under the data folder: attached now if the folder is there (a first run's is made by `app::open`).
+    // The run's file goes under the data folder: attached now if the folder is there (a first run's is made as the app opens).
     pg_desktop_core::log_place::set_home(config.layout.home());
     attach_log();
     pg_desktop_core::panic_log::install();
-    // Meanwhile the catalog opens, Qt starts and the QML loads. Started once the panic hook is in (a panic on this thread
+    // Meanwhile the app opens, Qt starts and the QML loads. Started once the panic hook is in (a panic on this thread
     // is logged, and a recovered one is not shown).
     let gpu_thread = gpu_device::make_in_background();
     // Each option or value the window can't use is logged; it is ignored (the start is the same without it).
     for bad in command_line::bad_options() {
         tracing::warn!("{bad}");
     }
-    // Sets the thumbnail cache's cap, kept in the cache (the app's Library panel sets it too); unset, it stays.
-    // A GUI program has no stderr to show a bad value on, so the reason goes to the log.
-    config.thumb_cap = pg_env::read(pg_env::Var::ThumbCapGib).and_then(|text| {
-        let text = text.to_string_lossy().into_owned();
-        let cap = pg_model::cache::ThumbCap::parse_gib(&text);
-        if cap.is_none() {
-            tracing::warn!(
-                "PG_THUMB_CAP_GIB: {text} isn't a number of GiB above zero; the thumbnail cache keeps its cap"
-            );
-        }
-        cap
-    });
-    config.yandex = command_line::yandex_source();
-    let opened = pg_desktop_core::app::open(config);
-    // The folder the open made, if this run was the first: the log attaches to it now.
-    attach_log();
-    if let Err(e) = opened {
-        let message = match &e {
-            pg_desktop_core::app::Error::App(app) => catalog_refusal_message(app),
-            pg_desktop_core::app::Error::OpenedTwice => None,
-        }
-        .unwrap_or_else(|| pg_wording::Message::CatalogUnopened { error: pg_model::error::chain(&e) });
-        return fatal(&pg_wording::render(&message));
-    }
     // The writes the window makes off its thread (`worker`); without the thread they are made where they are asked for.
     if let Err(e) = pg_desktop_core::worker::start() {
         tracing::warn!("the window's writes stay on the Qt thread: {e:#}");
     }
-    pg_trace::pg_stage_init_done();
+    // The app opens from here on, beside Qt's own start. Unless another run has this catalog in a window: that one is asked
+    // to show it first, which needs the application.
+    let folder = config.layout.catalog_dir().to_path_buf();
+    let other_has_it = startup::is_instance() && instance::claim(&folder) == Claim::Busy;
+    let mut waiting = Some(config);
+    if !other_has_it && let Some(config) = waiting.take() {
+        startup::begin(config);
+    }
 
     // The controls style is Fusion, imported by name in the QML (`QtQuick.Controls.Fusion`): it follows the
     // window's dark palette. The default on Windows, the native style, draws light system buttons regardless.
     let mut app = gui_app::new(args);
+    if let Some(config) = waiting {
+        if instance::show_other(&folder) {
+            tracing::info!("the app is open on this catalog already: its window was shown");
+            return 0;
+        }
+        // No answer: that run is closing. The window says so, and opens the catalog once it is free.
+        startup::begin(config);
+    }
     app_icon::ffi::set_app_icon();
     let mut engine = QQmlApplicationEngine::new();
     if let Some(mut engine) = engine.as_mut() {
@@ -283,6 +281,9 @@ pub fn run(args: &[OsString]) -> i32 {
         screenshot::schedule(engine);
     }
     let status = screenshot::finish(app.as_mut().map_or(1, |app| app.exec()));
+    // Nobody answers a second run from here on: it waits for this one to end.
+    instance::close();
+    startup::end();
     // The window's writes come first: the session and the preferences its close saves are written, then the background
     // work stops (the reader, then the library). Then the engine ends the image providers, and Qt joins their thread
     // pools as they end: the connections those threads hold close with them, before the app closes its own
@@ -310,7 +311,7 @@ fn refusal(bad: &[command_line::BadOption], out: &mut impl Write) -> i32 {
     2
 }
 
-/// The box's message for a catalog file that was refused: worded by its kind, and the file is left as it was. `None` for
+/// What the window says of a catalog file that was refused: worded by its kind, and the file is left as it was. `None` for
 /// any other failure to open the catalog, which keeps its own text.
 fn catalog_refusal_message(e: &pg_app::Error) -> Option<pg_wording::Message> {
     use pg_model::refusal::CatalogRefusal;

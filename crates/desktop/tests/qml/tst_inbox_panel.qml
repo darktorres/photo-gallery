@@ -328,7 +328,7 @@ TestCase {
         tryCompare(p, "selectedPass", 0);
     }
 
-    // The entry to expand is not listed yet: nothing opens; when it appears (Main finds its row then), it opens.
+    // The entry to expand is not listed yet: nothing opens; when it appears (the page finds its row then), it opens.
     function test_an_entry_to_expand_opens_when_it_appears() {
         const p = panel();
         p.expandRow = -1;

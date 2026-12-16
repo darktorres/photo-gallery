@@ -52,6 +52,12 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Whether the app did not open because its open was stopped (`PrepareWatch::stopped`): nothing failed, and the next
+    /// open goes on from there.
+    pub fn is_stop(&self) -> bool {
+        matches!(self, Error::Catalog(e) if e.is_stop())
+    }
 }
 
 /// Why a catalog read gave no result (`crate::reader`): the catalog's error, or one of the reader's own two cases.

@@ -1,5 +1,5 @@
 // The saved views menu (a rating app's bookmarks): the views by name, to apply one; the save of the current view; and
-// the delete. It reports what the user asks for (signals); TopBar passes them on, and Main makes the calls.
+// the delete. It reports what the user asks for (signals); TopBar passes them on, and the page makes the calls.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -16,7 +16,7 @@ Button {
     required property var savedViews
     required property bool hasSavedViews
 
-    // The menu is open (a modal panel: Main reports it, PanelKind.ViewsMenu).
+    // The menu is open (a modal panel: the page reports it, PanelKind.ViewsMenu).
     readonly property bool menuOpen: viewsMenu.visible
 
     signal viewChosen(string name)

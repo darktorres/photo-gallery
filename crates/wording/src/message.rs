@@ -264,6 +264,11 @@ messages! {
         /// The size, as text.
         size: String
     } => "msg-info-size-kb",
+    /// A size in GB (a copy's, a log's).
+    SizeGb {
+        /// The size, as text.
+        size: String
+    } => "msg-size-gb",
     /// The info line that says a file is kept.
     InfoKept => "msg-info-kept",
     /// A file's info line, with its parts.
@@ -341,15 +346,46 @@ messages! {
     PassRebuild => "msg-pass-rebuild",
     /// The catalog's preparation before the app reads it.
     PreparingCatalog => "msg-preparing-catalog",
+    /// A preparation step: waiting for another process that prepares the same catalog.
+    PrepareWait => "msg-prepare-wait",
     /// A preparation step: checking the file.
     PrepareCheck => "msg-prepare-check",
+    /// A preparation step: reading the log a process that ended unexpectedly left.
+    PrepareRecover {
+        /// The log's size, with its unit.
+        size: String
+    } => "msg-prepare-recover",
+    /// How far a preparation step is, in parts done one after the other: the one it is on, and how many there are.
+    PreparePart {
+        /// The part the step is on, from 1, as text.
+        part: String,
+        /// How many parts there are, as text.
+        parts: String
+    } => "msg-prepare-part",
+    /// How far a preparation step is, in bytes.
+    PrepareBytes {
+        /// What is done, with its unit.
+        done: String,
+        /// The whole, with its unit.
+        total: String
+    } => "msg-prepare-bytes",
+    /// How far a preparation step is, in hundredths: for rows, whose number is known only by the place of their keys.
+    PreparePercent {
+        /// The whole percent, as text.
+        percent: String
+    } => "msg-prepare-percent",
     /// A preparation step: copying the catalog aside.
     PrepareBackup => "msg-prepare-backup",
     /// A preparation step: a schema migration.
-    PrepareMigrate => "msg-prepare-migrate",
+    PrepareMigrate {
+        /// The schema version the migration starts from, as text.
+        from: String,
+        /// The schema version it takes the catalog to, as text.
+        to: String
+    } => "msg-prepare-migrate",
     /// A preparation step: carrying rows into a new layout.
     PrepareCarry => "msg-prepare-carry",
-    /// A preparation step: making the new catalog's indexes.
+    /// A preparation step: making the catalog's indexes (a rebuild's, or the ones an earlier start left out).
     PrepareIndex => "msg-prepare-index",
     /// A preparation step: checking the carried rows.
     PrepareVerify => "msg-prepare-verify",
@@ -726,7 +762,11 @@ messages! {
     } => "msg-player-thread-not-started",
     /// An animation's player stopped on a failure, so it is no longer played.
     PlayerCrashed => "msg-player-crashed",
-    /// The catalog couldn't be opened at start, for `error`: the app ends after the box.
+    /// What the window says while the app opens, outside the catalog's preparation.
+    Opening => "msg-opening",
+    /// What the window says while it waits for the app's last run, which is closing, to end.
+    LastSession => "msg-last-session",
+    /// The catalog couldn't be opened at start, for `error`: the window says it in place of its page.
     CatalogUnopened {
         /// The error, as text.
         error: String

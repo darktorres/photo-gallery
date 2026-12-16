@@ -47,6 +47,10 @@ pub use prefs::{PrefStore, Prefs};
 pub use reader::{Failed, FailedItems, Kind, Reading, Session};
 pub use views::{Views, query_from_json, sort_from_json};
 
+/// The one that watches an app's open ([`App::open_with`]): told each step of a catalog's preparation, and asked whether to
+/// stop. The front ends take it from here, as they do not depend on the catalog.
+pub use pg_catalog::{PrepareWatch, Unwatched};
+
 /// Whether the job on this thread caught a panic: the front end's one panic check (`pg_jobs::panics::caught`), which the
 /// app makes available so that the front end need not depend on the job crate.
 pub fn panic_caught() -> bool {
@@ -67,7 +71,7 @@ pub(crate) mod test_support {
         let layout = Layout::in_home(&dir);
         std::fs::create_dir_all(layout.catalog_dir()).unwrap();
         let mounts = std::sync::Arc::new(pg_platform::mounts::MountTable::empty(pg_platform::native::PATH_RULES));
-        drop(pg_library::open_catalog(&layout, mounts).unwrap());
+        drop(pg_library::open_catalog(&layout, mounts, &crate::Unwatched).unwrap());
         (dir, layout)
     }
 }

@@ -4,7 +4,7 @@
 //!
 //! The rows are a pure function of what the library reports (`rows_of`). Nothing here keeps a clock: a lane's row lasts
 //! while the lane had work less than `HOLD` ago, which the library measures (`LaneProgress::since_work`). `settling` says
-//! when a row exists only because of that hold, so the window asks again until it has gone (`Main.qml`'s timer).
+//! when a row exists only because of that hold, so the window asks again until it has gone (`GalleryPage.qml`'s timer).
 //!
 //! A library folder no lane reads has a row too, after the lanes' (`UnlanedRoot`, D-L6): why it has none, in place of a
 //! pass. Its row goes when the folder has its lane. One whose drive is being asked is shown only once it has waited

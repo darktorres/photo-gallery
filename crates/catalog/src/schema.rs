@@ -25,7 +25,7 @@ use rusqlite::{Connection, Transaction};
 
 use crate::convert::Source;
 use crate::error::{Error, Result};
-use crate::progress::{NO_PROGRESS, PrepareProgress};
+use crate::progress::{PrepareWatch, UNWATCHED, go_on};
 use crate::transaction::write_transaction;
 use pg_model::progress::PreparePhase;
 
@@ -114,7 +114,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     // (new columns, NULL in every row, so no row is written), and the paused disks (LANE_TOTALS_PLAN).
     additive(&[Step::Sql(include_str!("migrations/v5_scope_counts.sql"))]),
     // 6: the gate that lets the Upgrade count the lane totals while the catalog is in use (STARTUP_PLAN 2.1): a `meta` key,
-    // two views and three triggers.
+    // two views, and version 5's ten triggers made again. The counts are emptied, to be made again (derived rows).
     additive(&[Step::Sql(include_str!("migrations/v6_root_sets_gate.sql"))]),
 ];
 
@@ -123,23 +123,23 @@ const fn additive(steps: &'static [Step]) -> Migration {
     Migration { steps, rebuilds_tables: false, keeps_copy: false }
 }
 
-/// What a caller watches while a catalog is brought to a version: the progress its steps are reported to. The fault
-/// points come through this same parameter, so the signature of [`bring_to`] changes once.
+/// What a caller watches while a catalog is brought to a version: the one its steps are reported to, which can stop it
+/// between two migrations. The fault points come through this same parameter, so the signature of [`bring_to`] changes once.
 pub(crate) struct Hooks<'a> {
-    pub(crate) progress: &'a dyn PrepareProgress,
+    pub(crate) watch: &'a dyn PrepareWatch,
 }
 
 impl Hooks<'static> {
     /// Watches nothing.
     pub(crate) fn none() -> Self {
-        Hooks { progress: &NO_PROGRESS }
+        Hooks { watch: &UNWATCHED }
     }
 }
 
 impl<'a> Hooks<'a> {
-    /// Reports to `progress`.
-    pub(crate) fn reporting(progress: &'a dyn PrepareProgress) -> Self {
-        Hooks { progress }
+    /// Reports to `watch`, and stops when it says so.
+    pub(crate) fn watched(watch: &'a dyn PrepareWatch) -> Self {
+        Hooks { watch }
     }
 }
 
@@ -225,6 +225,10 @@ pub(crate) fn bring_to(
         // before its transaction begins: the pragma does nothing inside one. It is read again inside it, and when it has
         // moved (another connection migrated meanwhile) this round starts over.
         let advisory = version_of(conn)?.unwrap_or(0);
+        // Between two migrations, each whole with its version: the next start goes on from the one after.
+        if advisory > 0 && advisory < target && !made_here {
+            go_on(hooks.watch)?;
+        }
         let _foreign_keys_off =
             (advisory < target && rebuilds_tables(set, advisory)).then(|| ForeignKeysOff::new(conn)).transpose()?;
         let tx = write_transaction(conn)?;
@@ -264,7 +268,7 @@ pub(crate) fn bring_to(
             let context = || format!("migration to schema version {}", version + 1);
             for (step_index, step) in migration.steps.iter().enumerate() {
                 if !made_here {
-                    hooks.progress.phase(PreparePhase::Migrate {
+                    hooks.watch.phase(PreparePhase::Migrate {
                         from: version,
                         to: version + 1,
                         step: step_index,

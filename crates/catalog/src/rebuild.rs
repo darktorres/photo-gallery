@@ -48,13 +48,14 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, pa
 use crate::convert::{Source, table_columns};
 use crate::counts;
 use crate::error::{Error, Result, volumes_unknown};
-use crate::lifecycle::{in_use, rules_mismatch};
-use crate::progress::{FreeSpace, PrepareProgress};
+use crate::interrupt::interruptible;
+use crate::lifecycle::{in_use, rules_mismatch, temp_on_another_volume};
+use crate::progress::{FreeSpace, Keys, Meter, PrepareWatch, go_on};
 use crate::schema::{Hooks, SchemaSet, Step, bring_to, name_the_build, register, version_in};
 use crate::transaction::checkpoint_truncate;
 use crate::tree;
 use crate::types::{Rebuilt, key_version_text, rules_name};
-use pg_model::progress::PreparePhase;
+use pg_model::progress::{PreparePhase, PrepareUnit};
 use pg_platform::mounts::MountTable;
 
 mod folders;
@@ -118,8 +119,9 @@ pub(crate) fn backup_path(path: &Path, version: i64) -> PathBuf {
 /// Copy the catalog at `path`, at `version`, aside before it is migrated forward (the migrations can't be undone, and an
 /// older build refuses a catalog of a later version: going back to it is putting the copy back). Its `-wal` is merged
 /// into the file first, so the copy is whole; the caller holds the catalog exclusively. The copy is flushed to disk before
-/// it takes its name. A copy already there (from an earlier try of the same migration) is kept: it is the older one.
-pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64, progress: &dyn PrepareProgress) -> Result<()> {
+/// it takes its name. A copy already there (from an earlier try of the same migration) is kept: it is the older one. The
+/// copy can be stopped, and then starts again the next time.
+pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64, watch: &dyn PrepareWatch) -> Result<()> {
     let backup = backup_path(path, version);
     // A copy that can't be checked for is not taken as absent: the copy below would replace it.
     let kept = backup
@@ -128,12 +130,19 @@ pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64, progress: &d
     if kept {
         return Ok(());
     }
-    progress.phase(PreparePhase::Checkpoint);
+    watch.phase(PreparePhase::Checkpoint);
     checkpoint_truncate(conn)?;
+    watch.phase(PreparePhase::Backup);
     let partial = beside(&backup, PARTIAL);
-    copy_flushed(&db_file(path)?, &partial, progress)
-        .and_then(|()| std::fs::rename(&partial, &backup))
-        .map_err(|e| Error::step(format!("copying the catalog to {} before it is migrated", backup.display()), e))?;
+    let copied = copy_flushed(&db_file(path)?, &partial, watch).and_then(|()| Ok(std::fs::rename(&partial, &backup)?));
+    if let Err(Error::Cancelled) = copied {
+        // It is no copy of anything. The next start would remove it too, but its room is the size of the catalog.
+        if let Err(error) = std::fs::remove_file(&partial) {
+            tracing::warn!(copy = %partial.display(), %error, "the copy that was stopped stays until the next start");
+        }
+        return Err(Error::Cancelled);
+    }
+    copied.map_err(|e| Error::step(format!("copying the catalog to {} before it is migrated", backup.display()), e))?;
     flush_folder_of(path, "its copy before a migration");
     Ok(())
 }
@@ -200,9 +209,9 @@ fn kept_copy(catalog: &str, file: &str) -> Option<Kept> {
 }
 
 /// Copy the file `from` to `to` (created, or truncated when a copy of an earlier try is there), in chunks: each chunk's
-/// bytes are reported to `progress` as the copy goes. The copy is flushed to disk (`PreparePhase::Fsync`) before this
-/// returns, so a rename of it after is durable.
-fn copy_flushed(from: &Path, to: &Path, progress: &dyn PrepareProgress) -> std::io::Result<()> {
+/// bytes are reported to `watch` as the copy goes, and it can stop between two. The copy is flushed to disk
+/// (`PreparePhase::Fsync`) before this returns, so a rename of it after is durable.
+fn copy_flushed(from: &Path, to: &Path, watch: &dyn PrepareWatch) -> Result<()> {
     use std::io::Read as _;
     const CHUNK: u64 = 1 << 20;
     let mut src = std::fs::File::open(from)?;
@@ -211,16 +220,17 @@ fn copy_flushed(from: &Path, to: &Path, progress: &dyn PrepareProgress) -> std::
     let mut done: u64 = 0;
     loop {
         pg_span::tick();
+        go_on(watch)?;
         // Up to a chunk per call (std's copy loop does the reads and the writes, retrying an interrupted one).
         let copied = std::io::copy(&mut (&mut src).take(CHUNK), &mut dst)?;
         if copied == 0 {
             break;
         }
         done = done.saturating_add(copied);
-        progress.bytes(done, total);
+        watch.count(done, total, PrepareUnit::Bytes);
     }
-    progress.phase(PreparePhase::Fsync);
-    dst.sync_all()
+    watch.phase(PreparePhase::Fsync);
+    Ok(dst.sync_all()?)
 }
 
 /// The file SQLite opens for the catalog at `path`: the path itself, which the caller gave in a folder SQLite can open
@@ -262,12 +272,12 @@ pub(crate) fn resume(
     set: &SchemaSet<'_>,
     rules: PathRules,
     free_space: Option<&FreeSpace<'_>>,
-    progress: &dyn PrepareProgress,
+    watch: &dyn PrepareWatch,
     mounts: Option<Arc<MountTable>>,
     owed: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<Option<Rebuilt>> {
     let _rebuild = pg_span::pg_span!(tracing::Level::INFO, "catalog.rebuild", resumed = true).entered();
-    let mut run = Run::new(path, set, rules, free_space, progress).mounts(mounts);
+    let mut run = Run::new(path, set, rules, free_space, watch).mounts(mounts);
     if run.give_up_if_unowed(owed)? {
         return Ok(None);
     }
@@ -623,6 +633,31 @@ fn key_columns(conn: &Connection, schema: &str, table: &str) -> rusqlite::Result
         .query_map([table, schema], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(if primary.is_empty() { vec!["rowid".to_string()] } else { primary })
+}
+
+/// The first and the last key of `table` in `schema`, by the first column of its key ([`key_columns`], which is indexed, so
+/// each end is one lookup). `None` for a table with no rows, or whose keys are not numbers. Every key of the catalog that is
+/// a number is an id or a change number, so the two ends say about how many rows there are.
+fn key_span(conn: &Connection, schema: &str, table: &str) -> Result<Option<Keys>> {
+    let keys = key_columns(conn, schema, table)?;
+    let Some(first) = keys.first() else { return Ok(None) };
+    // Two lookups, not one `SELECT min(k), max(k)`, which SQLite answers with a scan.
+    let ends: (Value, Value) = conn.query_row(
+        &format!(
+            "SELECT (SELECT min({first}) FROM {schema}.\"{table}\"), (SELECT max({first}) FROM {schema}.\"{table}\")"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(match ends {
+        (Value::Integer(low), Value::Integer(high)) => Some((low, high)),
+        _ => None,
+    })
+}
+
+/// The name of the step that checks the foreign key `n` of `table`.
+fn verify_step(table: &str, n: usize) -> String {
+    format!("verify:{table}:{n}")
 }
 
 /// The primary key's columns of `table` in `schema`, in order (none for a table without one).
@@ -1127,7 +1162,10 @@ pub(crate) struct Run<'a> {
     set: SchemaSet<'a>,
     rules: PathRules,
     free_space: Option<&'a FreeSpace<'a>>,
-    progress: &'a dyn PrepareProgress,
+    /// Told of each phase and how far it is, and asked at every point whether to stop ([`Run::point`]).
+    watch: &'a dyn PrepareWatch,
+    /// How far the phase under way is, where that can be told.
+    meter: Option<Meter<'a>>,
     /// The rows a copy batch moves at most ([`BATCH_ROWS`]; a test sets it small).
     batch: i64,
     /// The commits, manifest writes and renames made so far.
@@ -1149,14 +1187,15 @@ impl<'a> Run<'a> {
         set: &SchemaSet<'a>,
         rules: PathRules,
         free_space: Option<&'a FreeSpace<'a>>,
-        progress: &'a dyn PrepareProgress,
+        watch: &'a dyn PrepareWatch,
     ) -> Run<'a> {
         Run {
             path,
             set: *set,
             rules,
             free_space,
-            progress,
+            watch,
+            meter: None,
             batch: BATCH_ROWS,
             points: 0,
             mounts: None,
@@ -1173,7 +1212,38 @@ impl<'a> Run<'a> {
         self
     }
 
-    /// A point a rebuild can stop at (a commit, a manifest write, a rename). Counted, and a test's `fail_at` fails it.
+    /// The phase `phase` begins: it is told, with no count yet.
+    fn enter(&mut self, phase: PreparePhase) {
+        self.meter = None;
+        self.watch.phase(phase);
+    }
+
+    /// Counts the phase under way by `steps`.
+    fn measure(&mut self, unit: PrepareUnit, steps: Vec<(String, Keys)>) {
+        self.meter = Some(Meter::new(self.watch, unit, steps));
+    }
+
+    /// The step `step` has done its keys up to `key`, where that is a number.
+    fn got_to(&self, step: &str, key: Option<&Value>) {
+        if let (Some(meter), Some(Value::Integer(key))) = (&self.meter, key) {
+            meter.at(step, *key);
+        }
+    }
+
+    /// The step `step` is done, now or before this run.
+    fn step_done(&mut self, step: &str) {
+        if let Some(meter) = &mut self.meter {
+            meter.done(step);
+        }
+    }
+
+    /// Runs `work`, a long statement on `conn`, interrupted when the rebuild is to stop.
+    fn long<T>(&self, conn: &Connection, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        interruptible(conn, &|| self.watch.stopped(), work)
+    }
+
+    /// A point a rebuild can stop at (a commit, a manifest write, a rename): it goes on from there at the next start. It
+    /// does stop here when the one that watches it says so. Counted, and a test's `fail_at` fails it.
     fn point(&mut self, what: &str) -> Result<()> {
         let _ = what;
         self.points += 1;
@@ -1187,7 +1257,7 @@ impl<'a> Run<'a> {
                 ));
             }
         }
-        Ok(())
+        go_on(self.watch)
     }
 
     /// Start a rebuild of the catalog at the path, from the old connection, and run it to its end.
@@ -1292,7 +1362,7 @@ impl<'a> Run<'a> {
             return Err(Error::RebuildBlocked { path: building.display().to_string() });
         }
         let carry = if readable {
-            self.progress.phase(PreparePhase::Checkpoint);
+            self.enter(PreparePhase::Checkpoint);
             pg_span::note("checkpointing the old catalog's log");
             checkpoint_truncate(&old)?;
             // The old file must have no other connection: rollback-journal mode is only taken when none has it.
@@ -1342,6 +1412,10 @@ impl<'a> Run<'a> {
                 Ok(rebuilt) => return Ok(rebuilt),
                 Err(failure) => failure,
             };
+            // Stopped, not failed: the rebuild is left as it is, for the next start.
+            if failure.is_stop() {
+                return Err(failure);
+            }
             if m.carry == Carry::Rows
                 && m.phase <= Phase::Verify
                 && let Some(reason) = data_error(&failure)
@@ -1372,7 +1446,12 @@ impl<'a> Run<'a> {
     fn settle(&mut self, m: &mut Manifest, failure: Error) -> Error {
         match self.check_kept(m) {
             Err(kept_changed) => kept_changed,
-            Ok(()) if out_of_space(&failure) => Error::OutOfSpace { path: self.path.display().to_string() },
+            // The indexes' sorts write to the temporary files' drive, which may be the one that filled: the error is the
+            // same, and their files are gone by now, so nothing tells which it was.
+            Ok(()) if out_of_space(&failure) => Error::OutOfSpace {
+                path: self.path.display().to_string(),
+                temp: temp_on_another_volume(self.path).map(|temp| temp.display().to_string()),
+            },
             Ok(()) => failure,
         }
     }
@@ -1396,7 +1475,7 @@ impl<'a> Run<'a> {
                     self.advance(m, Phase::Copy)?;
                 }
                 Phase::Copy => {
-                    self.progress.phase(PreparePhase::Carry);
+                    self.enter(PreparePhase::Carry);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
                     self.make_building()?;
@@ -1406,7 +1485,7 @@ impl<'a> Run<'a> {
                     self.advance(m, Phase::Index)?;
                 }
                 Phase::Index => {
-                    self.progress.phase(PreparePhase::Index);
+                    self.enter(PreparePhase::Index);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
                     let mut conn = self.open_building(CACHE_INDEX_KIB)?;
@@ -1415,7 +1494,7 @@ impl<'a> Run<'a> {
                     self.advance(m, Phase::Verify)?;
                 }
                 Phase::Verify => {
-                    self.progress.phase(PreparePhase::Verify);
+                    self.enter(PreparePhase::Verify);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
                     let mut conn = self.open_building(CACHE_COPY_KIB)?;
@@ -1424,7 +1503,7 @@ impl<'a> Run<'a> {
                     self.advance(m, Phase::Derive)?;
                 }
                 Phase::Derive => {
-                    self.progress.phase(PreparePhase::Derive);
+                    self.enter(PreparePhase::Derive);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
                     let mut conn = self.open_building(CACHE_COPY_KIB)?;
@@ -1433,14 +1512,14 @@ impl<'a> Run<'a> {
                     self.advance(m, Phase::Finish)?;
                 }
                 Phase::Finish => {
-                    self.progress.phase(PreparePhase::Finish);
+                    self.enter(PreparePhase::Finish);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
                     let mut conn = self.open_building(CACHE_COPY_KIB)?;
                     self.finish(&mut conn, m)?;
                     self.close(conn)?;
                     let building = building_path(self.path);
-                    self.progress.phase(PreparePhase::Fsync);
+                    self.enter(PreparePhase::Fsync);
                     std::fs::OpenOptions::new().write(true).open(&building)?.sync_all()?;
                     let (size, time) = size_and_time(&std::fs::metadata(&building)?)?;
                     m.built_size = size;
@@ -1564,6 +1643,20 @@ impl<'a> Run<'a> {
                 Ok(())
             })?;
         }
+        // How far the copy is, by the keys of the tables it reads; the folders are gone through twice more.
+        let mut steps = Vec::new();
+        for table in CARRIED {
+            let (source, old) = carry_source(conn, table)?;
+            if !old.is_empty()
+                && let Some(keys) = key_span(conn, "carried", source)?
+            {
+                if *table == "folders" {
+                    steps.extend(["copy:keys", "copy:tree"].map(|step| (step.to_string(), keys)));
+                }
+                steps.push((format!("copy:{table}"), keys));
+            }
+        }
+        self.measure(PrepareUnit::Rows, steps);
         // The first pass: the tables that name no folder or root. Then the folders ([`folders`]): their keys, the folders
         // that share one merged, the key index the tree looks them up by, the tree (`tree::link_carried`), and the merged
         // folders none is in. Then the second pass, the tables that name a folder or a root, through the folders as made.
@@ -1636,6 +1729,7 @@ impl<'a> Run<'a> {
     ) -> Result<()> {
         let step = format!("copy:{table}");
         if is_done(conn, &step)? {
+            self.step_done(&step);
             return Ok(());
         }
         let rules = self.rules;
@@ -1672,6 +1766,7 @@ impl<'a> Run<'a> {
         mut page: impl FnMut(&Transaction<'_>, i64) -> Result<Option<i64>>,
     ) -> Result<()> {
         if is_done(conn, step)? {
+            self.step_done(step);
             return Ok(());
         }
         loop {
@@ -1687,6 +1782,10 @@ impl<'a> Run<'a> {
             }
             note_step(&tx, step, 0, last.is_none())?;
             tx.commit()?;
+            match last {
+                Some(last) => self.got_to(step, Some(&Value::Integer(last))),
+                None => self.step_done(step),
+            }
             self.point(step)?;
             if last.is_none() {
                 return Ok(());
@@ -1702,12 +1801,14 @@ impl<'a> Run<'a> {
         work: impl FnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<()> {
         if is_done(conn, step)? {
+            self.step_done(step);
             return Ok(());
         }
         let tx = conn.transaction()?;
-        work(&tx)?;
+        self.long(&tx, || work(&tx))?;
         note_step(&tx, step, 0, true)?;
         tx.commit()?;
+        self.step_done(step);
         self.point(step)
     }
 
@@ -1791,8 +1892,14 @@ impl<'a> Run<'a> {
                 write_cursor(&tx, step, &last)?;
             }
             let done = inserted < self.batch;
+            let got_to = if done { None } else { read_cursor(&tx, step)?.and_then(|key| key.into_iter().next()) };
             note_step(&tx, step, inserted, done)?;
             tx.commit()?;
+            if done {
+                self.step_done(step);
+            } else {
+                self.got_to(step, got_to.as_ref());
+            }
             self.point(step)?;
             if done {
                 return Ok(());
@@ -1809,6 +1916,7 @@ impl<'a> Run<'a> {
                 stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             rows
         };
+        self.measure(PrepareUnit::Parts, ddl.iter().map(|(name, _)| (format!("index:{name}"), (1, 1))).collect());
         for (name, sql) in ddl {
             self.make_index(conn, &name, &sql)?;
         }
@@ -1817,15 +1925,7 @@ impl<'a> Run<'a> {
 
     /// One saved index, made in its own transaction, unless its step is done (an index the copy made early is skipped here).
     fn make_index(&mut self, conn: &mut Connection, name: &str, sql: &str) -> Result<()> {
-        let step = format!("index:{name}");
-        if is_done(conn, &step)? {
-            return Ok(());
-        }
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
-        note_step(&tx, &step, 0, true)?;
-        tx.commit()?;
-        self.point(&step)
+        self.once(conn, &format!("index:{name}"), |tx| Ok(tx.execute_batch(sql)?))
     }
 
     /// The saved index `name` made during the copy, ahead of the Index phase (which then skips it): an index of a table
@@ -1841,23 +1941,31 @@ impl<'a> Run<'a> {
     /// Verify: every foreign key of every table, checked by a paged keyset read of the child table. A page with an orphan is
     /// a data error, so the rows are not carried.
     fn verify(&mut self, conn: &mut Connection) -> Result<()> {
-        verify_tree(conn, self.rules)?;
         let tables: Vec<String> = {
             let mut stmt = conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
             let rows: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             rows
         };
+        let (mut checks, mut steps) = (Vec::new(), Vec::new());
         for table in tables {
-            for (n, fk) in foreign_keys(conn, &table)?.iter().enumerate() {
-                self.verify_fk(conn, &table, n, fk)?;
+            let keys = key_span(conn, "main", &table)?;
+            for (n, fk) in foreign_keys(conn, &table)?.into_iter().enumerate() {
+                steps.extend(keys.map(|keys| (verify_step(&table, n), keys)));
+                checks.push((table.clone(), n, fk));
             }
+        }
+        self.measure(PrepareUnit::Rows, steps);
+        self.long(conn, || verify_tree(conn, self.rules))?;
+        for (table, n, fk) in checks {
+            self.verify_fk(conn, &table, n, &fk)?;
         }
         Ok(())
     }
 
     fn verify_fk(&mut self, conn: &mut Connection, table: &str, n: usize, fk: &ForeignKey) -> Result<()> {
-        let step = format!("verify:{table}:{n}");
+        let step = verify_step(table, n);
         if is_done(conn, &step)? {
+            self.step_done(&step);
             return Ok(());
         }
         let keys = key_columns(conn, "main", table)?;
@@ -1903,12 +2011,17 @@ impl<'a> Run<'a> {
                 // Nothing was written by this page: the transaction is dropped, and the copy starts again without the rows.
                 return Err(Error::step(format!("checking the foreign keys of {table}"), Orphan(text)));
             }
-            if let Some(last) = last {
-                write_cursor(&tx, &step, &last)?;
+            if let Some(last) = &last {
+                write_cursor(&tx, &step, last)?;
             }
             let done = count < self.batch;
             note_step(&tx, &step, 0, done)?;
             tx.commit()?;
+            if done {
+                self.step_done(&step);
+            } else {
+                self.got_to(&step, last.as_ref().and_then(|key| key.first()));
+            }
             self.point(&step)?;
             if done {
                 return Ok(());
@@ -1919,6 +2032,8 @@ impl<'a> Run<'a> {
     /// Derive: the folders' present counts (in batches of folder ids), the `counts` row (`counts::derive`), and `hash_runs`
     /// per kind, each from the rows. Idempotent per step, so a resume runs it again where it stopped.
     fn derive(&mut self, conn: &mut Connection) -> Result<()> {
+        let parts = ["derive:folders", "derive:root_sets", "derive:counts", "derive:hash_runs:0", "derive:hash_runs:1"];
+        self.measure(PrepareUnit::Parts, parts.map(|step| (step.to_string(), (1, 1))).to_vec());
         let step = "derive:folders";
         loop {
             let tx = conn.transaction()?;
@@ -1937,6 +2052,7 @@ impl<'a> Run<'a> {
             let Some(upto) = upto else {
                 note_step(&tx, step, 0, true)?;
                 tx.commit()?;
+                self.step_done(step);
                 self.point(step)?;
                 break;
             };
@@ -1950,31 +2066,14 @@ impl<'a> Run<'a> {
             tx.commit()?;
             self.point(step)?;
         }
-        if !is_done(conn, "derive:root_sets")? {
-            // The whole recount of the lane totals' rows in one statement (`root_sets::backfill`): nothing is owed after it.
-            let tx = conn.transaction()?;
-            crate::root_sets::backfill(&tx)?;
-            note_step(&tx, "derive:root_sets", 0, true)?;
-            tx.commit()?;
-        }
-        if !is_done(conn, "derive:counts")? {
-            counts::derive(conn)?;
-            let tx = conn.transaction()?;
-            note_step(&tx, "derive:counts", 0, true)?;
-            tx.commit()?;
-            self.point("derive:counts")?;
-        }
+        // The whole recount of the lane totals' rows in one statement (`root_sets::backfill`): nothing is owed after it.
+        self.once(conn, "derive:root_sets", |tx| crate::root_sets::backfill(tx).map(|_| ()))?;
+        self.once(conn, "derive:counts", |tx| Ok(counts::derive(tx)?))?;
         for (kind, column) in [(0_i64, "file_hash"), (1_i64, "pixel_hash")] {
-            let step = format!("derive:hash_runs:{kind}");
-            if is_done(conn, &step)? {
-                continue;
-            }
-            let tx = conn.transaction()?;
-            tx.execute("DELETE FROM hash_runs WHERE kind = ?1", [kind])?;
-            derive_hash_runs_kind(&tx, kind, column)?;
-            note_step(&tx, &step, 0, true)?;
-            tx.commit()?;
-            self.point(&step)?;
+            self.once(conn, &format!("derive:hash_runs:{kind}"), |tx| {
+                tx.execute("DELETE FROM hash_runs WHERE kind = ?1", [kind])?;
+                derive_hash_runs_kind(tx, kind, column)
+            })?;
         }
         Ok(())
     }
@@ -2012,7 +2111,7 @@ impl<'a> Run<'a> {
     /// folder is flushed, and the manifest is removed. On a resume, a path already holding the built file (identity: size
     /// and last write time) is the swap made; any other file there is `RebuildBlocked`.
     fn swap(&mut self, m: &mut Manifest) -> Result<Rebuilt> {
-        self.progress.phase(PreparePhase::Swap);
+        self.enter(PreparePhase::Swap);
         self.check_kept(m)?;
         let path = self.path;
         let building = building_path(path);
@@ -2544,7 +2643,7 @@ mod tests {
     /// A rebuild of the catalog at `path` under this build's schema, with no volume mounted (as the oracle's): an older
     /// layout's full paths are placed by its own files, so the result is not this machine's drives'.
     fn test_run(path: &Path) -> Run<'_> {
-        Run::new(path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS)
+        Run::new(path, &SCHEMA, PATH_RULES, None, &crate::progress::UNWATCHED)
             .mounts(Some(Arc::new(MountTable::empty(PATH_RULES))))
     }
 
@@ -3098,7 +3197,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut run = Run::new(&path, &SCHEMA, rules, None, &crate::progress::NO_PROGRESS)
+        let mut run = Run::new(&path, &SCHEMA, rules, None, &crate::progress::UNWATCHED)
             .mounts(Some(Arc::new(MountTable::empty(rules))));
         run.batch = 2;
         let rebuilt = run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).unwrap();
@@ -3298,6 +3397,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A rebuild counts each phase whose size it can tell: the counts only grow and end at their total, from the first row
+    /// as from a point it goes on from, whose count begins with what was done before.
+    #[test]
+    fn a_rebuild_counts_its_phases_to_their_ends() {
+        let dir = run_folder("scratch_catalog", "rebuild-counts").unwrap();
+        let old = populated_old(&dir, "old.sqlite");
+        let run_of = |path: &Path, watch, fail_at| {
+            let mut run =
+                Run::new(path, &SCHEMA, PATH_RULES, None, watch).mounts(Some(Arc::new(MountTable::empty(PATH_RULES))));
+            (run.batch, run.fail_at) = (7, fail_at);
+            let reached = |run: Run<'_>| run.reached;
+            if pending(path).unwrap() {
+                run.resume().unwrap();
+            } else {
+                let ended = run.rebuild(Connection::open(path).unwrap(), "a test's difference".to_string(), true);
+                assert_eq!(ended.is_err(), fail_at.is_some());
+            }
+            reached(run)
+        };
+        let counted = [
+            (PreparePhase::Carry, PrepareUnit::Rows),
+            (PreparePhase::Index, PrepareUnit::Parts),
+            (PreparePhase::Verify, PrepareUnit::Rows),
+            (PreparePhase::Derive, PrepareUnit::Parts),
+        ];
+        let path = dir.join("whole.sqlite");
+        std::fs::copy(&old, &path).unwrap();
+        let recorder = crate::progress::tests::Recorder::default();
+        let reached = run_of(&path, &recorder, None);
+        assert_eq!(recorder.check_counts(), counted);
+        let carried = recorder.counts.lock().unwrap().iter().filter(|c| c.0 == PreparePhase::Carry).count();
+        assert!(carried > 20, "the batches are told, not the tables alone: {carried} counts");
+
+        let in_links = reached.iter().rposition(|what| what == "copy:links").expect("a batch of links");
+        let path = dir.join("resumed.sqlite");
+        std::fs::copy(&old, &path).unwrap();
+        run_of(&path, &crate::progress::UNWATCHED, Some(u64::try_from(in_links).unwrap()));
+        let recorder = crate::progress::tests::Recorder::default();
+        run_of(&path, &recorder, None);
+        assert_eq!(recorder.check_counts(), counted, "a rebuild that goes on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The manifest of the rebuild of the catalog at `path`.
     fn manifest(path: &Path) -> Manifest {
         Manifest::from_text(&std::fs::read_to_string(manifest_path(path)).unwrap()).unwrap()
@@ -3490,7 +3632,7 @@ mod tests {
             old.execute_batch(r"INSERT INTO roots VALUES ('D:\p', 1);").unwrap();
         }
         // The fixture's paths are Windows paths (`meta.path_rules` is `windows`), so the runs use those rules on every platform.
-        let mut run = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::NO_PROGRESS)
+        let mut run = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::UNWATCHED)
             .mounts(Some(Arc::new(MountTable::empty(PathRules::Windows))));
         run.batch = 7;
         run.fail_at = Some(4);
@@ -3499,7 +3641,7 @@ mod tests {
         let m = Manifest::from_text(&std::fs::read_to_string(manifest_path(&path)).unwrap()).unwrap();
         assert_eq!(m.phase, Phase::Copy, "stopped in the copy, which is where the table is needed");
 
-        let mut unread = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::NO_PROGRESS)
+        let mut unread = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::UNWATCHED)
             .mounts(Some(Arc::new(MountTable::unknown(PathRules::Windows))));
         unread.batch = 7;
         let err = unread.resume().expect_err("a table nobody read places none of the full paths");
@@ -3509,7 +3651,7 @@ mod tests {
         );
         assert!(pending(&path).unwrap(), "the manifest is kept for the next preparation");
 
-        let mut read = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::NO_PROGRESS)
+        let mut read = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::UNWATCHED)
             .mounts(Some(Arc::new(MountTable::empty(PathRules::Windows))));
         read.batch = 7;
         read.resume().unwrap();
@@ -3592,7 +3734,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let conn = made(&path, true);
         std::fs::write(backup_path(&path, 1), b"earlier copy").unwrap();
-        back_up(&conn, &path, 1, &crate::progress::NO_PROGRESS).unwrap();
+        back_up(&conn, &path, 1, &crate::progress::UNWATCHED).unwrap();
         assert_eq!(std::fs::read(backup_path(&path, 1)).unwrap(), b"earlier copy");
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);

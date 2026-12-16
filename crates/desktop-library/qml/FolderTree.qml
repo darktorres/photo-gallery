@@ -1,5 +1,5 @@
-// The merged folder tree on the left of the window: a folder on several drives is one node. A click shows the folder (Main
-// opens it), the arrow or a double click expands or collapses it (Main calls the FolderModel).
+// The merged folder tree on the left of the window: a folder on several drives is one node. A click shows the folder (the
+// page opens it), the arrow or a double click expands or collapses it (the page calls the FolderModel).
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -13,7 +13,7 @@ WheelListView {
     // The folders: the tree's rows.
     required property FolderModel folders
 
-    // Row `row` was clicked: it is the current row here; Main opens its folder.
+    // Row `row` was clicked: it is the current row here; the page opens its folder.
     signal folderOpened(int row)
     // Row `row` was asked to expand or collapse.
     signal toggleRequested(int row)

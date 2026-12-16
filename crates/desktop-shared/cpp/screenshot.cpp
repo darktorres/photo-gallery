@@ -1,7 +1,7 @@
 // The --screenshot test hook. The window's frame as shown is read back (QQuickWindow::grabWindow), popups and menus
 // included, at the screen's device pixel ratio. The frame is taken when the window has settled, not after a fixed
-// delay: QML says it is `ready` (Main.qml: the first list shown and the test hooks run), no image in the window is
-// still loading, no one-shot QML Timer is pending (each one is a change the window has yet to make), no animation runs
+// delay: QML says it is `ready` (Main.qml: its page has the first list shown and the test hooks run, or the screen that
+// `--opening` holds is shown), no image in the window is still loading, no one-shot QML Timer is pending (each one is a change the window has yet to make), no animation runs
 // on a visible item (a busy indicator spins), the library has no job running and no write into the files pending, and
 // no frame has been drawn for a while. `max_ms` is the most the hook waits, from the call: a window that never settles,
 // or never says it is ready, is saved anyway when it runs out, and the report says why; with no window at all by then,
@@ -78,7 +78,8 @@ struct Busy {
 
 Busy busy_of(QQuickWindow* window) {
     Busy busy;
-    // The window's core (Main.qml's `shellCore`): its pending pauses are asked through its invokable.
+    // The window's core (Main.qml's `shellCore`, null before the page is made): its pending pauses are asked through its
+    // invokable.
     if (QObject* core = window->property("shellCore").value<QObject*>()) {
         bool pending = false;
         if (QMetaObject::invokeMethod(core, "pending", Q_RETURN_ARG(bool, pending)) && pending)

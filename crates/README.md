@@ -552,8 +552,8 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
 - Test hooks (for checking the UI without a screen; see `TestHooks.qml`): `--size=<px> --select=<n> --view=<n>
   --viewer-keys=LBNHK+1<>r<n>v<n>e --zoom=<x> --menu=views --apply-view=<name> --query=<json> --sort=<json> --filters=1
   --borders=1 --library=1 --save-view=1 --find-similar=<path> --yandex-preview=<n> --add-folder=<path> --save-crops=<folder>
-  --screenshot=<png> --wait=<s>`. `--query`, `--sort` and `--apply-view` shape the first list; the others act on it
-  once it is shown. `--wait` (10 s by default) counts from the call (the screenshot is scheduled as the window is
+  --opening=<preparing|failed> --screenshot=<png> --wait=<s>`. `--query`, `--sort` and `--apply-view` shape the first list; the
+  others act on it once it is shown. `--opening` holds a screen the window shows before its page, and opens nothing. `--wait` (10 s by default) counts from the call (the screenshot is scheduled as the window is
   shown, before the first list); a window that hasn't settled or isn't ready by then is saved as it is, and a run
   with no window exits with status 1. `--borders=1` shows the borders (B) for the run. `--find-similar` uploads the
   file to Yandex: a path that isn't a still image (a `.txt`) opens the panel on its error without sending anything; `--yandex-preview` then shows result n at full size. With

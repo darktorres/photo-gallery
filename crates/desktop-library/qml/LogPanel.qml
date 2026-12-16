@@ -6,7 +6,7 @@
 // offset of the top row over the file's length, so its position is approximate, and a drag reads the records at its fraction.
 // The view follows the newest record while it is at the end, and stops when the user scrolls away. Above the list: the run
 // selector, delete older runs (asked twice), the session's verbosity, the level filter and the snapshot toggle. Escape or
-// Close dismisses it; Tab stays within it. Made the first time it is opened (Main's logLoader), then kept.
+// Close dismisses it; Tab stays within it. Made the first time it is opened (the page's logLoader), then kept.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -40,8 +40,8 @@ ModalOverlay {
     readonly property list<string> verbosityNames: [words.text("ui-log-verbosity-default"), words.text("ui-log-verbosity-debug"), words.text("ui-log-verbosity-trace")]
     // The last verbosity change's error: empty when it took.
     property string verbosityError: ""
-    // The model's actions. LogPanel asks by signal; Main, which owns the model, makes each call and sets back what it returns
-    // (`pageBase`, `verbosityError`, `topRowOffset`, `runNames`), as InboxPanel's requests are answered.
+    // The model's actions. LogPanel asks by signal; the page, which owns the model, makes each call and sets back what it
+    // returns (`pageBase`, `verbosityError`, `topRowOffset`, `runNames`), as InboxPanel's requests are answered.
     signal homeRequested()
     signal endRequested()
     signal pageRequested(direction: int, base: real)
@@ -54,7 +54,7 @@ ModalOverlay {
     signal selectRequested(offset: real)
     signal selectRowRequested(row: int)
     signal topRowRequested(row: int)
-    // The byte offset of the list's top row, from the model (-1: no row is at the top). Main sets it.
+    // The byte offset of the list's top row, from the model (-1: no row is at the top). The page sets it.
     property real topRowOffset: -1
 
     // The user scrolled (a drag, a flick, the wheel): following again only at the end.

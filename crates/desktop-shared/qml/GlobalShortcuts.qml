@@ -1,7 +1,7 @@
 // The window's shortcuts: keys that work wherever the focus is, the grid, the viewer or a text field. Qt matches a
 // shortcut before the focused item's key handlers see the key, so the grid's and the viewer's letter keys never take
 // them. Each is one Shortcut with its own sequence (from the key map: Qt fires no shortcut whose sequence another one
-// shares). What one does is the controller's: Main passes its code on (Shell.globalAction), which decides which panel
+// shares). What one does is the controller's: the page passes its code on (Shell.globalAction), which decides which panel
 // opens or closes, and when a dialog takes the key instead.
 pragma ComponentBehavior: Bound
 

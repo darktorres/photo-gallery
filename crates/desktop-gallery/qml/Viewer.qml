@@ -11,7 +11,7 @@
 // window has neither, nor Qt Multimedia's audio output, whose device probe runs on threads of its own. Both stay
 // once made. The parts: ImageLayers (the picture, from Rust), MediaView with VideoTransport (the players), Loupe, the
 // frame and borders (here), Hud (the labels and the RatingBar) and RatingPopup. The zoom and pan numbers come from
-// the Viewport facade (`viewportItem`); the gallery's items are the window's (Main.qml), which gives the one shown by the
+// the Viewport facade (`viewportItem`); the gallery's items are the page's (GalleryPage.qml), which gives the one shown by the
 // properties below and does the ratings, turns and border marks asked for (rated(), turned(), borderMarkToggled()).
 // The root keeps the state and the API; the parts report through signals, and the root reads what the media made
 // through its properties (videoStarted, playerError).
@@ -71,12 +71,12 @@ Rectangle {
     required property bool showBorders
     // Real Size (Z): open images at 1:1 instead of fitted.
     required property Settings settings
-    // The full-size image's URL (GalleryModel.viewedFullUrl, given by Main): the loupe's and the 1:1 view's.
+    // The full-size image's URL (GalleryModel.viewedFullUrl, given by the page): the loupe's and the 1:1 view's.
     required property string fullUrl
 
     final property bool loupe: false    // L: 10× loupe under the cursor
     final property bool zen: false      // H or a tap: nothing over the picture
-    // The window's pixel ratio (Main passes the window's, which follows the window to another screen).
+    // The window's pixel ratio (the page passes the window's, which follows the window to another screen).
     required property real dpr
     // A window moved to a screen with another pixel ratio: the view, and the fit's size in device pixels, follow it.
     onDprChanged: pushWindow()
@@ -164,10 +164,10 @@ Rectangle {
     signal bordersToggled
     signal borderMarkToggled(int index)
     // The rating bar's verdict buttons (0 clears a lit one) and fix toggle: the window sets the shown item's verdict, or
-    // toggles its mark (Main.qml, Shell.setVerdict and Shell.toggleFixInViewer).
+    // toggles its mark (GalleryPage.qml, Shell.setVerdict and Shell.toggleFixInViewer).
     signal verdictSet(int index, int verdict)
     signal fixToggled(int index)
-    // The bar's "find similar" button: the photo's file (its id), for the Yandex panel (Main.qml).
+    // The bar's "find similar" button: the photo's file (its id), for the Yandex panel (GalleryPage.qml).
     signal findSimilar(real fileId)
 
     // The view (Rust: pg_client's View, behind the Viewport object): `zoom` device pixels per image pixel, the image's

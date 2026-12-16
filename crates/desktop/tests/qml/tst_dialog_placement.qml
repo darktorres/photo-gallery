@@ -1,6 +1,7 @@
-// The confirmation dialogs Main declares directly under its window (RemoveFolderDialog, DiscardRemovalDialog, CutBordersDialog)
-// open centred on the window's content, as a dialog should. Declared here as Main declares them, under an ApplicationWindow,
-// not under a test item: the test items would centre them by accident. Run by `just qmltest`.
+// The confirmation dialogs of the window's page (RemoveFolderDialog, DiscardRemovalDialog, CutBordersDialog, DeleteViewDialog)
+// open centred on the window's content, as a dialog should. Made here as the app makes them: in a page that a Loader makes in
+// an ApplicationWindow once the app is open (OpeningView, GalleryPage), so a dialog is made before its page is in the window.
+// The page is smaller than the window, so a dialog centred on the page would be seen. Run by `just qmltest`.
 import QtQuick
 import QtQuick.Controls
 import QtTest
@@ -20,18 +21,38 @@ TestCase {
         height: 700
         visible: true
 
-        RemoveFolderDialog {
-            id: removeDialog
-            folder: "D:/Photos"
+        Loader {
+            id: pageLoader
+            width: 500
+            height: 400
+            active: false
+            sourceComponent: Item {
+                property alias removeDialog: removeItem
+                property alias discardDialog: discardItem
+                property alias cutDialog: cutItem
+                property alias deleteViewDialog: deleteViewItem
+                RemoveFolderDialog {
+                    id: removeItem
+                    folder: "D:/Photos"
+                }
+                DiscardRemovalDialog {
+                    id: discardItem
+                    folder: "D:/Photos"
+                }
+                CutBordersDialog {
+                    id: cutItem
+                    count: 3
+                }
+                DeleteViewDialog {
+                    id: deleteViewItem
+                }
+            }
         }
-        DiscardRemovalDialog {
-            id: discardDialog
-            folder: "D:/Photos"
-        }
-        CutBordersDialog {
-            id: cutDialog
-            count: 3
-        }
+    }
+
+    function initTestCase() {
+        pageLoader.active = true;
+        verify(pageLoader.item !== null);
     }
 
     // The dialog's position is the centre of the window's content, to within a pixel.
@@ -41,24 +62,26 @@ TestCase {
         verify(Math.abs(d.y - (host.height - d.height) / 2) < 1, "y is " + d.y + ", the window's centre is " + (host.height - d.height) / 2);
     }
 
+    function verifyOpensCentred(d) {
+        d.open();
+        tryVerify(() => d.opened);
+        verifyCentred(d);
+        d.close();
+    }
+
     function test_remove_folder_dialog_opens_centred() {
-        removeDialog.open();
-        tryVerify(() => removeDialog.opened);
-        verifyCentred(removeDialog);
-        removeDialog.close();
+        verifyOpensCentred(pageLoader.item.removeDialog);
     }
 
     function test_discard_removal_dialog_opens_centred() {
-        discardDialog.open();
-        tryVerify(() => discardDialog.opened);
-        verifyCentred(discardDialog);
-        discardDialog.close();
+        verifyOpensCentred(pageLoader.item.discardDialog);
     }
 
     function test_cut_borders_dialog_opens_centred() {
-        cutDialog.open();
-        tryVerify(() => cutDialog.opened);
-        verifyCentred(cutDialog);
-        cutDialog.close();
+        verifyOpensCentred(pageLoader.item.cutDialog);
+    }
+
+    function test_delete_view_dialog_opens_centred() {
+        verifyOpensCentred(pageLoader.item.deleteViewDialog);
     }
 }

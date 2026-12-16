@@ -1,5 +1,5 @@
 // Names the current view (its folder, subfolders, filters and sort) and saves it under that name. Made the first time it
-// is asked for (Main's saveViewLoader), then kept: each rise of `requests` opens it. Saving is a signal; Main saves.
+// is asked for (the page's saveViewLoader), then kept: each rise of `requests` opens it. Saving is a signal; the page saves.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -12,9 +12,9 @@ Dialog {
     Words {
         id: words
     }
-    // The item the dialog is centred over (Main's page): a Loader doesn't parent a popup to an item.
+    // The item the dialog is centred over (the page's content): a Loader doesn't parent a popup to an item.
     required property Item host
-    // Opens the dialog each time it rises (Main counts the asks).
+    // Opens the dialog each time it rises (the page counts the asks).
     required property int requests
     // The view being saved, as the dialog's line describes it.
     required property string folder

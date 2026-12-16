@@ -21,7 +21,7 @@ use crate::lifecycle::{
     check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,
     try_exclusive, vacuum_if_owed,
 };
-use crate::progress::{FreeSpace, NO_PROGRESS, PrepareProgress};
+use crate::progress::{FreeSpace, PrepareWatch, UNWATCHED, go_on};
 use crate::rebuild::{
     Run, back_up, backup_path, db_file, note_kept_copies, pending, rebuild, resume, stores_full_paths,
 };
@@ -32,7 +32,8 @@ use crate::schema::{
 };
 use crate::seen_count::{SeenCount, register_gauges};
 use crate::types::{PREPARE_CACHE_KIB, Rebuilt, Versions, key_version_text};
-use pg_model::progress::PreparePhase;
+use pg_model::num::count_u64;
+use pg_model::progress::{PreparePhase, PrepareUnit};
 use pg_model::refusal::CatalogRefusal as Refusal;
 
 impl Catalog {
@@ -56,16 +57,16 @@ impl Catalog {
         Catalog::preparing(path, versions, rules).run()
     }
 
-    /// A preparation of the catalog at `path`, to be configured and then run ([`Prepare::run`]): the progress it reports,
-    /// the schema it is brought to, and the free space its volume is taken to have. [`Catalog::prepare`] is this with the
-    /// defaults.
+    /// A preparation of the catalog at `path`, to be configured and then run ([`Prepare::run`]): the one that watches it and
+    /// can stop it, the schema it is brought to, and the free space its volume is taken to have. [`Catalog::prepare`] is
+    /// this with the defaults.
     pub fn preparing(path: &Path, versions: Versions, rules: PathRules) -> Prepare<'_> {
         Prepare {
             path,
             versions,
             rules,
             schemas: None,
-            progress: &NO_PROGRESS,
+            watch: &UNWATCHED,
             free_space: None,
             mounts: None,
             caller: None,
@@ -155,7 +156,7 @@ pub struct Prepare<'a> {
     rules: PathRules,
     /// The schema the catalog is brought to; the build's own when `None`.
     schemas: Option<&'a SchemaSet<'a>>,
-    progress: &'a dyn PrepareProgress,
+    watch: &'a dyn PrepareWatch,
     free_space: Option<&'a FreeSpace<'a>>,
     /// Where the volumes are mounted, for a carry of a layout that stored full paths (`rebuild::Locator`). Such a carry
     /// needs a table that was read (`MountTable::known`); without one it is refused, and the catalog is left as it was.
@@ -178,9 +179,9 @@ impl<'a> Prepare<'a> {
         self
     }
 
-    /// Reports the preparation's progress to `progress` (report only: see [`PrepareProgress`]).
-    pub fn progress(mut self, progress: &'a dyn PrepareProgress) -> Self {
-        self.progress = progress;
+    /// Reports the preparation's progress to `watch`, which can stop it ([`PrepareWatch`]).
+    pub fn watch(mut self, watch: &'a dyn PrepareWatch) -> Self {
+        self.watch = watch;
         self
     }
 
@@ -199,16 +200,26 @@ impl<'a> Prepare<'a> {
         self
     }
 
-    /// Prepares the catalog as [`Catalog::prepare`] describes.
+    /// Prepares the catalog as [`Catalog::prepare`] describes. [`Error::Cancelled`] when the one that watches it stopped it:
+    /// the next preparation goes on from there.
+    ///
+    /// The stop is looked at while another process's lock is waited for, and then only where the catalog is held
+    /// exclusively or nothing is being judged: what decides the change to make reads a failed query as "not there"
+    /// (`meta_text`, `newer_mark`), so an interrupt among those could lead to a wrong decision.
     pub fn run(self) -> Result<Catalog> {
-        let Prepare { path, versions, rules, schemas, progress, free_space, mounts, caller } = self;
+        let watch = self.watch;
+        self.prepare().map_err(|e| if watch.stopped() && e.is_stop() { Error::Cancelled } else { e })
+    }
+
+    fn prepare(self) -> Result<Catalog> {
+        let Prepare { path, versions, rules, schemas, watch, free_space, mounts, caller } = self;
         let caller: &str = match caller {
             Some(caller) => caller,
             None => crate::transaction::caller_here(),
         };
         let role = Role::Prepare.key();
         let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "prepare", role, caller).entered();
-        progress.phase(PreparePhase::Check);
+        watch.phase(PreparePhase::Check);
         pg_span::note("checking the catalog");
         let set = schemas.unwrap_or(&SCHEMA);
         let memory = path == Path::new(":memory:");
@@ -217,7 +228,8 @@ impl<'a> Prepare<'a> {
         if !memory && !pg_platform::sqlite::fits_beside(path, LONGEST_NAME_SUFFIX) {
             return Err(Error::Refused { path: path.display().to_string(), reason: Box::new(Refusal::PathTooLong) });
         }
-        let _lock = if memory { None } else { Some(take_lock(path)?) };
+        let _lock = if memory { None } else { Some(take_lock(path, watch)?) };
+        go_on(watch)?;
         // The temporaries a crash left beside the catalog, swept under its lock (`pg_platform::file::sweep_staged`). A folder
         // that cannot be read is logged; the preparation goes on.
         if let Some(folder) = path.parent().filter(|f| !memory && !f.as_os_str().is_empty())
@@ -249,7 +261,7 @@ impl<'a> Prepare<'a> {
         if !memory && pending(path)? {
             let exclusive = try_exclusive(path)?.ok_or_else(|| in_use(path))?;
             let owed = |old: &Path| rebuild_owed(old, set, rules, current, current_schema);
-            rebuilt = resume(path, set, rules, free_space, progress, mounts.clone(), &owed)?;
+            rebuilt = resume(path, set, rules, free_space, watch, mounts.clone(), &owed)?;
             drop(exclusive);
         }
         pg_dbfile::configure_sqlite();
@@ -262,7 +274,18 @@ impl<'a> Prepare<'a> {
         // The functions before anything reads or writes the links: the name index (`links_mn`) is on one, so the schema's
         // creation, a migration, a key recompute and every write of a link call it.
         register(&conn, rules)?;
+        // A log beside the catalog is one a process left as it ended, or one of a process that has the catalog open. The
+        // first read below replays the first kind (the size of the log is its time); the second costs nothing.
+        let log = if memory { 0 } else { log_bytes(path) };
+        if log > 0 {
+            watch.phase(PreparePhase::Recover { bytes: log });
+            pg_span::note("recovering the catalog's log");
+        }
         let version = version_of(&conn)?;
+        if log > 0 {
+            watch.phase(PreparePhase::Check);
+            pg_span::note("checking the catalog");
+        }
         let drift = drift_of(&conn, version, set, current, current_schema)?;
         // The lock order of a change: the exclusive hold first, kept through the change. Without it a change is refused
         // before anything is moved; a catalog that needs no change is held shared, below, as any open catalog is.
@@ -304,6 +327,7 @@ impl<'a> Prepare<'a> {
         if changes && !memory && exclusive.is_none() {
             return Err(in_use(path));
         }
+        go_on(watch)?;
         if let Some(why) = why {
             // An older layout's full paths are placed through the mount table, so a table that was not read refuses the
             // rebuild here, before the old file is moved aside (`Run::copy` refuses the same case when a rebuild resumes).
@@ -318,7 +342,7 @@ impl<'a> Prepare<'a> {
             // The rebuild checks its room before it moves the old file aside (`NoSpace`), with the manifest kept for the
             // next start where the room is short.
             pg_span::note("rebuilding the catalog");
-            let run = Run::new(path, set, rules, free_space, progress).mounts(mounts.clone());
+            let run = Run::new(path, set, rules, free_space, watch).mounts(mounts.clone());
             rebuilt = Some(rebuild(conn, why, version.is_some(), run)?);
             pg_span::note("reopening the rebuilt catalog");
             conn = Connection::open(db_file(path)?)
@@ -353,15 +377,14 @@ impl<'a> Prepare<'a> {
             let keeps = keeps_copy(set, found);
             ensure_room_to_migrate(path, keeps, free_space)?;
             if keeps {
-                progress.phase(PreparePhase::Backup);
                 pg_span::note("copying the catalog aside before its migration");
-                back_up(&conn, path, found, progress)?;
+                back_up(&conn, path, found, watch)?;
                 copy = Some(backup_path(path, found));
             }
             note_upgrade(found, current, copy.as_deref());
         }
         pg_span::note("bringing the catalog to this build's schema");
-        let brought = bring_to(&conn, set, rules, current, &Hooks::reporting(progress)).map_err(|e| {
+        let brought = bring_to(&conn, set, rules, current, &Hooks::watched(watch)).map_err(|e| {
             let path = path.display();
             let what = match (upgrade, &copy) {
                 (Some(found), Some(copy)) => format!(
@@ -385,11 +408,14 @@ impl<'a> Prepare<'a> {
         // the schema check passes them as owed.
         let owed = !crate::deferred_ddl::orphaned(&conn)?.is_empty();
         if owed && !crate::deferred_ddl::left_to_a_continuation(&conn, rules)? {
-            progress.phase(PreparePhase::Index);
+            watch.phase(PreparePhase::Index);
             pg_span::note("making the indexes a walk set aside");
-            crate::deferred_ddl::build_orphaned(&conn, &|| false).map_err(|e| {
+            let told = |made: usize, of: usize| watch.count(count_u64(made), count_u64(of), PrepareUnit::Parts);
+            crate::deferred_ddl::build_orphaned(&conn, &|| watch.stopped(), &told).map_err(|e| {
                 Error::step(format!("catalog {}: making the indexes a walk set aside", path.display()), e)
             })?;
+            // A stop leaves the indexes that are not made owed, and returns the others as made.
+            go_on(watch)?;
         }
         pg_span::note("checking the schema");
         if let Some(why) = mismatch(&conn, current_schema)? {
@@ -399,7 +425,9 @@ impl<'a> Prepare<'a> {
         // The one-time compaction (incremental auto-vacuum's conversion) only under the exclusive hold: it writes the whole
         // file, and a start that holds it shared must not make every other process wait for it.
         pg_span::note("compacting the catalog after its migration");
-        vacuum_if_owed(&conn, (!memory).then_some(path), exclusive.is_some() || memory, progress)?;
+        vacuum_if_owed(&conn, (!memory).then_some(path), exclusive.is_some() || memory, watch)?;
+        // The last point to stop at: from here on the marks and the run are this start's.
+        go_on(watch)?;
         // The marks are this build's or older (a later build's were refused above, before anything was written). Each mark
         // that moved starts its Upgrade step (`upgrade`), whose batches make the rows follow: the keys' algorithm (under
         // the exclusive hold taken above, a copy carried the old file's mark), the missing files (`held_exts`), the taken
@@ -435,6 +463,12 @@ impl<'a> Prepare<'a> {
             indexes_built: std::cell::Cell::new(0),
         })
     }
+}
+
+/// The size of the write-ahead log beside the catalog at `path`: 0 when there is none, or it can't be told (this is for
+/// the progress shown alone).
+fn log_bytes(path: &Path) -> u64 {
+    std::fs::metadata(pg_platform::file::beside(path, "-wal")).map_or(0, |m| m.len())
 }
 
 /// The error for a file `prepare` refuses (`classify`'s reason). A newer schema or mark names the build that last changed

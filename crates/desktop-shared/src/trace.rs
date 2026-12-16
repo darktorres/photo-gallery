@@ -1,5 +1,5 @@
-//! The startup stages as the QML sees them: Main.qml calls `Stages.firstFrame()` and `Stages.ready()`. The stages themselves are
-//! `pg-trace`'s: this module is the bridge. `ready` is the last stage, and it emits the `startup` report (the stage times from
+//! The startup stages as the QML sees them: GalleryPage.qml calls `Stages.firstFrame()` (the first frame with the page in it)
+//! and `Stages.ready()`. The stages themselves are `pg-trace`'s: this module is the bridge. `ready` is the last stage, and it emits the `startup` report (the stage times from
 //! process creation, in the log).
 
 use crate::bridges::trace_bridge::qobject;

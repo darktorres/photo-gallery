@@ -112,7 +112,7 @@ impl Catalog {
     /// walk of that folder is asked for again, and once the lease has expired and it begins, it takes them over or makes
     /// them. So are the rows of a walk stopped before its builds whose next walk is another folder's. The names made.
     pub fn build_orphaned(&self, stop: &(dyn Fn() -> bool + Sync)) -> Result<Vec<String>> {
-        let built = deferred_ddl::build_orphaned(&self.conn, stop)?;
+        let built = deferred_ddl::build_orphaned(&self.conn, stop, &|_, _| {})?;
         self.indexes_built.set(self.indexes_built.get() + pg_model::num::count_u64(built.len()));
         Ok(built)
     }

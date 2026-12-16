@@ -19,7 +19,7 @@ pub mod qobject {
         #[cxx_name = "firstFrame"]
         fn first_frame(self: &Stages);
 
-        /// The start is done: the list and the tree are in (Main.qml `started`, before it selects the last file
+        /// The start is done: the list and the tree are in (GalleryPage.qml `started`, before it selects the last file
         /// and runs the test hooks).
         #[qinvokable]
         fn ready(self: &Stages);

@@ -11,6 +11,7 @@ pub mod command_line;
 pub mod controller;
 pub mod deadline;
 pub mod gui_app;
+pub mod instance;
 pub mod keymap;
 pub mod picker;
 pub mod screenshot;

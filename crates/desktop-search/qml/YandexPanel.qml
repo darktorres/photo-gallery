@@ -20,7 +20,7 @@ Rectangle {
 
     signal closed
 
-    // A result is shown at full size (a modal panel over this one: Main reports it, PanelKind.YandexPreview).
+    // A result is shown at full size (a modal panel over this one: the page reports it, PanelKind.YandexPreview).
     readonly property bool previewOpen: preview.visible
 
     // The window's pixel ratio, for the preview (YandexPreview).

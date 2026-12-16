@@ -50,6 +50,7 @@ msg-info-not-imported = not imported
 msg-info-dims = { $width } × { $height }
 msg-info-size-mb = { $size } MB
 msg-info-size-kb = { $size } KB
+msg-size-gb = { $size } GB
 msg-info-kept = { "   " }rating kept in the catalog
 msg-info-line = { $path }   { $dims }   { $size }{ $kept }{ $borders }
 
@@ -76,18 +77,25 @@ msg-pass-removing = Removing a folder from the library
 msg-pass-upgrade = Upgrading the catalog
 msg-pass-rebuild = Rebuilding the catalog
 msg-preparing-catalog = Preparing the catalog
+# The steps of that preparation, which the window shows while it opens
+msg-prepare-wait = Waiting for another copy of the app to finish with the catalog
 msg-prepare-check = Checking the catalog
-msg-prepare-backup = Copying the catalog aside
-msg-prepare-migrate = Migrating the catalog
-msg-prepare-carry = Carrying the catalog's rows into a new layout
-msg-prepare-index = Making the new catalog's indexes
-msg-prepare-verify = Checking the carried rows
-msg-prepare-derive = Recomputing the catalog's counts
+msg-prepare-recover = Recovering after an unexpected stop ({ $size } of changes to read)
+msg-prepare-backup = Making a safety copy of the catalog
+msg-prepare-migrate = Updating the catalog from version { $from } to { $to }
+msg-prepare-carry = Moving your library to the new format
+msg-prepare-index = Building the catalog's indexes
+msg-prepare-verify = Checking the moved library
+msg-prepare-derive = Counting files per folder
 msg-prepare-finish = Finishing the new catalog
-msg-prepare-checkpoint = Merging the catalog's log
+msg-prepare-checkpoint = Merging the catalog's recent changes
 msg-prepare-fsync = Writing the catalog to disk
 msg-prepare-swap = Putting the new catalog in place
 msg-prepare-vacuum = Compacting the catalog
+# How far a step is: the part it is on, its bytes, or a share of it
+msg-prepare-part = { $part } of { $parts }
+msg-prepare-bytes = { $done } of { $total }
+msg-prepare-percent = { $percent }%
 msg-pass-scan-journal = Reading the drive's change journal
 msg-pass-access-reprobe = Checking file access
 msg-pass-names = Indexing file names
@@ -233,6 +241,8 @@ msg-player-crashed = the animation stopped: its player failed
 
 # The boxes the app shows before it ends: the catalog that can't be opened, and a panic (`text::internal_error`: the
 # first line, the panic's message, then where its details are)
+msg-opening = Opening your library
+msg-last-session = Finishing the last session…
 msg-catalog-unopened = Can't open the catalog: { $error }
 msg-catalog-newer-schema = The catalog at { $path } was made by a later build (its schema is version { $found }; this build's is { $current }){ $built_by }. Open it with that build, or restore a backup by hand (rename it over catalog.sqlite).
 msg-catalog-newer-mark = The catalog at { $path } was marked by a later build ({ $mark } is { $found }; this build knows up to { $current }){ $built_by }. Open it with that build, or restore a backup by hand (rename it over catalog.sqlite).

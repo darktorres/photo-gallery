@@ -1,5 +1,5 @@
 // The grid of the open list: the justified rows of the gallery model in a WheelListView, with its own scrollbar and the
-// drag readout, and the message when the list is empty. Main owns the model and the start; this reports the clicks, the
+// drag readout, and the message when the list is empty. The page owns the model and the start; this reports the clicks, the
 // keys and the size steps (signals) and takes the calls it is asked for (settling, positionAt, takeFocus).
 pragma ComponentBehavior: Bound
 
@@ -13,7 +13,7 @@ Item {
     Words {
         id: words
     }
-    // The gallery model (made by Main, which also gives it the thumbnail height), the selection and the borders. The gap
+    // The gallery model (made by the page, which also gives it the thumbnail height), the selection and the borders. The gap
     // between the cells is the model's constant (`GalleryModel.gap`).
     required property GalleryModel gallery
     readonly property real gap: root.gallery.gap
@@ -29,7 +29,7 @@ Item {
     // The rejected files the hide leaves out of the list (R): an empty list that hides some offers to show them.
     required property int hidden
 
-    // True while the list is reloaded, laid out again or positioned (set by Main.qml): its rows are made without their
+    // True while the list is reloaded, laid out again or positioned (set by GalleryPage.qml): its rows are made without their
     // cells until it is where it is going (see GridRow). Scrolling does not set it.
     property bool settling: false
     // Whether animated images may play at all. The screenshots turn this off: a playing animation draws a frame every

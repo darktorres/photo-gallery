@@ -89,7 +89,7 @@ TestCase {
         signalName: "dismissed"
     }
 
-    // The panel's requests answered as Main answers them (crates/desktop/qml/Main.qml): each call goes to the model, and a
+    // The panel's requests answered as the page answers them (crates/desktop/qml/GalleryPage.qml): each call goes to the model, and a
     // call's result goes back on the panel. The model is the stub, which keeps what it was asked for.
     function answer(p) {
         p.homeRequested.connect(() => logRecords.showHead());

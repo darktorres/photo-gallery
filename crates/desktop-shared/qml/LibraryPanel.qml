@@ -1,5 +1,5 @@
 // The library's folders over the window: added, removed and rescanned here; the background job imports them. Made the
-// first time it is opened (Main's libraryLoader), then kept. Its actions are signals: Main makes the library calls.
+// first time it is opened (the page's libraryLoader), then kept. Its actions are signals: the page makes the library calls.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -28,15 +28,15 @@ ModalOverlay {
     // How many pictures are hidden as unavailable in Yandex searches (the settings' count; 0 hides the button).
     required property int yandexMarkCount
 
-    // Add a folder (Main asks the picker, then the library takes what it chose).
+    // Add a folder (the page asks the picker, then the library takes what it chose).
     signal addRequested
-    // Open the folder of the pictures marked unavailable in Yandex searches (Main opens it in the file manager).
+    // Open the folder of the pictures marked unavailable in Yandex searches (the page opens it in the file manager).
     signal openUnavailableFolderRequested
     signal removeRequested(int row)
     // The kept removal to be given up, by its row of keptRemovals (the library finds it by that row's exact path).
     signal discardRequested(int row)
     signal rescanRequested
-    // Scan the folder at this row of roots again (Main calls the library; the library finds it by its id).
+    // Scan the folder at this row of roots again (the page calls the library; the library finds it by its id).
     signal rescanRootRequested(int row)
     signal writeBackToggled(bool on)
     signal detectBordersToggled(bool on)

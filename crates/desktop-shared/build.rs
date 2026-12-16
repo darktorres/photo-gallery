@@ -45,6 +45,8 @@ fn main() -> Result<(), String> {
                 "qml/LaneRow.qml",
                 "qml/FolderPickerDialog.qml",
                 "qml/ModalOverlay.qml",
+                "qml/OpenFailed.qml",
+                "qml/Preparing.qml",
                 "qml/TurnedVideoOutput.qml",
                 "qml/ConfirmDialog.qml",
                 "qml/DeleteViewDialog.qml",
@@ -75,12 +77,15 @@ fn main() -> Result<(), String> {
     .content_key_env("PG_DESKTOP_SHARED_CONTENT_KEY")
     .qt_module("Quick")
     .qt_module("Multimedia")
+    // The local socket a second start of the app reaches the first by (cpp/instance.cpp).
+    .qt_module("Network")
     .files([
         "src/bridges/app_icon.rs",
         "src/bridges/clipboard.rs",
         "src/bridges/command_line_bridge.rs",
         "src/bridges/deadline_bridge.rs",
         "src/bridges/gui_app_bridge.rs",
+        "src/bridges/instance_bridge.rs",
         "src/bridges/keymap_bridge.rs",
         "src/bridges/mascots_bridge.rs",
         "src/bridges/picker_bridge.rs",
@@ -95,6 +100,7 @@ fn main() -> Result<(), String> {
     .cpp_file("cpp/picker.cpp")
     .cpp_file("cpp/screenshot.cpp")
     .cpp_file("cpp/gui_app.cpp")
+    .cpp_file("cpp/instance.cpp")
     // The window icon, set in app_icon.cpp (drawn by tools/make_icon.py), and the mascots Mascot.qml picks from.
     .qrc_resources(resources);
     // A static Qt (PG_QT_STATIC set): the modules the QML uses, the plugins' registration (cpp/static_qt.cpp), and the

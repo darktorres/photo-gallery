@@ -66,6 +66,14 @@ pub enum PreparePhase {
     Swap,
     /// Rewriting the file to reclaim its free pages (the compaction an earlier change owes).
     Vacuum,
+    /// Filling the lane totals' counts from the rows, one commit per chunk of files (the migration to schema 5 owes it). The
+    /// catalog is not opened until it is done.
+    Totals {
+        /// The files filled so far.
+        done: i64,
+        /// The files there are to fill.
+        of: i64,
+    },
 }
 
 /// The phase a pass is in, and what it works on.

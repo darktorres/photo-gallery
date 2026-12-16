@@ -365,6 +365,8 @@ messages! {
     PrepareSwap => "msg-prepare-swap",
     /// A preparation step: compacting the catalog.
     PrepareVacuum => "msg-prepare-vacuum",
+    /// A preparation step: filling the lane totals' counts, a chunk of files at a time.
+    PrepareTotals => "msg-prepare-totals",
     /// The change journal scan's name.
     PassScanJournal => "msg-pass-scan-journal",
     /// The access reprobe's name.

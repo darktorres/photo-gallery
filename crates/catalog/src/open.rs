@@ -287,7 +287,10 @@ impl<'a> Prepare<'a> {
         };
         let key_stale =
             version.is_some_and(|found| found > 0) && stored_key_version.as_deref() != Some(key_text.as_str());
-        let changes = why.is_some() || key_stale || version.is_some_and(|found| found != current);
+        // A fill the migration owes is a change too: it writes the lane totals, under the exclusive hold like a migration.
+        // A new file has no `meta` yet (version 0): nothing is owed by it.
+        let fill_owed = version.is_some_and(|found| found > 0) && crate::root_sets::owed(&conn)?;
+        let changes = why.is_some() || key_stale || fill_owed || version.is_some_and(|found| found != current);
         // A catalog marked read-only is not changed: refused by name before the hold is taken (the lock file may be made
         // beside it, but nothing of the catalog is).
         if changes && !memory && std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
@@ -364,6 +367,13 @@ impl<'a> Prepare<'a> {
         });
         drop(migrate);
         brought?;
+        // The lane totals' rows the migration owes, filled in commits of files before the catalog opens (the exclusive hold
+        // taken above, as the migration's): a reader must not see the rows unfilled.
+        if crate::root_sets::owed(&conn)? {
+            pg_span::note("filling the lane totals after the migration");
+            crate::root_sets::fill_owed(&conn, progress)
+                .map_err(|e| Error::step(format!("catalog {}: filling its lane totals", path.display()), e))?;
+        }
         // The indexes a first import's walk set aside and did not make again, its lease gone (a crash, or a walk stopped
         // before its builds): made now, before the catalog opens (D4). A live walk's are left to it, and so are those a
         // walk asked for will take over as it continues the first import (`deferred_ddl::left_to_a_continuation`, R6):

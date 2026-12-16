@@ -273,9 +273,12 @@ pub(crate) fn move_folder(conn: &Connection, rules: PathRules, old: i64, new: &L
             rules.display_location(new)
         )));
     }
-    if let Some((stale, _)) = row_of(conn, rules, new)?
-        && stale != old
-    {
+    // The files under `old` may change their root sets (LANE_TOTALS_PLAN D17). A plain move touches no link, so their sets are
+    // updated by the delta (`root_sets::rescope`). A merge re-points links and moves folders outside the triggers' view of the
+    // tree, so it recounts the sets (`root_sets::backfill`).
+    let stale = row_of(conn, rules, new)?.map(|(id, _)| id).filter(|&id| id != old);
+    let before = if stale.is_none() { crate::root_sets::under(conn, old)? } else { Vec::new() };
+    if let Some(stale) = stale {
         merge_folder(conn, rules, old, stale)?;
     }
     let (parent, _) = ensure_place(conn, rules, &parent_of(new))?;
@@ -283,6 +286,11 @@ pub(crate) fn move_folder(conn: &Connection, rules: PathRules, old: i64, new: &L
     conn.prepare_cached("UPDATE folders SET parent_id = ?2, name = ?3, name_key = ?4 WHERE id = ?1")?
         .execute(params![old, parent, v.name, v.name_key])?;
     let mid = rekey(conn, rules, old, new)?;
+    if stale.is_some() {
+        crate::root_sets::backfill(conn)?;
+    } else {
+        crate::root_sets::rescope(conn, &before)?;
+    }
     Ok((old, mid))
 }
 

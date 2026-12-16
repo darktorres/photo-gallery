@@ -340,6 +340,7 @@ fn prepare_step(phase: PreparePhase) -> Message {
         PreparePhase::Fsync => Message::PrepareFsync,
         PreparePhase::Swap => Message::PrepareSwap,
         PreparePhase::Vacuum => Message::PrepareVacuum,
+        PreparePhase::Totals { .. } => Message::PrepareTotals,
     }
 }
 

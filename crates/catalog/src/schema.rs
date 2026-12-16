@@ -37,6 +37,12 @@ pub(crate) const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 #[derive(Clone, Copy)]
 pub(crate) enum Step {
     Sql(&'static str),
+    /// A data conversion in Rust. No shipped migration uses one now (migration 5's fill runs after it, see
+    /// `root_sets::fill_owed`), so outside the tests it is kept for the next conversion, and is not built.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no shipped migration converts rows in Rust now; kept for the next")
+    )]
     Rust(fn(&Transaction<'_>, Source, PathRules) -> Result<()>),
 }
 
@@ -98,14 +104,9 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration { steps: &[Step::Sql(include_str!("migrations/v3_deferred_ddl.sql"))], rebuilds_tables: false },
     // 4: the link triggers with no sort and the unparking ones guarded (FAST_FIRST_IMPORT_PLAN step T), triggers only.
     Migration { steps: &[Step::Sql(include_str!("migrations/v4_link_triggers_unsorted.sql"))], rebuilds_tables: false },
-    // 5: the lane totals' counts (`root_sets`), the unreadable marks of the passes, and the paused disks (LANE_TOTALS_PLAN).
-    Migration {
-        steps: &[
-            Step::Sql(include_str!("migrations/v5_scope_counts.sql")),
-            Step::Rust(crate::root_sets::backfill_step),
-        ],
-        rebuilds_tables: false,
-    },
+    // 5: the lane totals' counts (`root_sets`, filled after this migration by the open: `root_sets::fill_owed`), the
+    // unreadable marks of the passes, and the paused disks (LANE_TOTALS_PLAN).
+    Migration { steps: &[Step::Sql(include_str!("migrations/v5_scope_counts.sql"))], rebuilds_tables: false },
 ];
 
 /// What a caller watches while a catalog is brought to a version: the progress its steps are reported to. The fault

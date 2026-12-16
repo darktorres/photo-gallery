@@ -706,8 +706,10 @@ mod linux {
         drive_of_disks(label, &disks)
     }
 
-    /// The whole disks under the block device at `dir`: a partition's disk, each slave of a device-mapper or md device,
-    /// or the device itself, when it is a disk. A virtual device with no slaves is opaque.
+    /// The whole disks under the block device at `dir`: a partition's disk, or the device itself, when it is a disk. A
+    /// device-mapper device over one disk or partition (LUKS, LVM on one disk) reads that disk, so it is followed to it
+    /// (D-L10, amended 2026-12-16). An md device (RAID), or a device over several slaves, is virtual: opaque, not followed.
+    /// A virtual device with no slaves is opaque too.
     fn facts_in(dir: &Path, depth: u8, udev: &Path, out: &mut Vec<DiskFact>) -> io::Result<()> {
         if depth > MAX_DEPTH {
             return Err(io::Error::other("the device stack is too deep"));
@@ -715,12 +717,22 @@ mod linux {
         let real = fs::canonicalize(dir)?;
         let slaves = real.join("slaves");
         if slaves.is_dir() {
-            let mut any = false;
-            for entry in fs::read_dir(&slaves)? {
-                any = true;
-                facts_in(&entry?.path(), depth + 1, udev, out)?;
+            let members: Vec<PathBuf> =
+                fs::read_dir(&slaves)?.map(|entry| entry.map(|e| e.path())).collect::<io::Result<_>>()?;
+            if let [only] = members.as_slice()
+                && !real.join("md").is_dir()
+            {
+                return facts_in(only, depth + 1, udev, out);
             }
-            if any {
+            if !members.is_empty() {
+                out.push(DiskFact {
+                    disk: read_dev(&real)?,
+                    opaque: true,
+                    kind: Kind::Unknown,
+                    identity: None,
+                    table: None,
+                    volumes: BTreeSet::new(),
+                });
                 return Ok(());
             }
         }
@@ -885,6 +897,15 @@ mod linux {
                 root.join("devices/virtual/block/dm-0/slaves/sda1"),
             )
             .unwrap();
+            // An md device (RAID) with one member: its `md` folder marks it, and it stays virtual (D-L10).
+            write("devices/virtual/block/md0/dev", "9:0\n");
+            write("devices/virtual/block/md0/md/level", "raid1\n");
+            fs::create_dir_all(root.join("devices/virtual/block/md0/slaves")).unwrap();
+            std::os::unix::fs::symlink(
+                root.join("devices/pci/block/sda/sda1"),
+                root.join("devices/virtual/block/md0/slaves/sda1"),
+            )
+            .unwrap();
             write("devices/virtual/block/loop0/dev", "7:0\n");
             write("devices/pci/usb1/1-1/block/sdb/dev", "8:16\n");
             write("devices/pci/usb1/1-1/block/sdb/queue/rotational", "0\n");
@@ -919,6 +940,7 @@ mod linux {
                 ("8:0", "devices/pci/block/sda"),
                 ("8:1", "devices/pci/block/sda/sda1"),
                 ("253:0", "devices/virtual/block/dm-0"),
+                ("9:0", "devices/virtual/block/md0"),
                 ("7:0", "devices/virtual/block/loop0"),
                 ("8:16", "devices/pci/usb1/1-1/block/sdb"),
                 ("8:32", "devices/pci/block/sdc"),
@@ -977,14 +999,14 @@ mod linux {
         }
 
         // A disk's serial identity is its vendor, model and serial (its wwid, with no serial), the same through a partition
-        // and a device-mapper device over it. A disk with no serial has no serial identity; its key is its table's.
+        // and a device-mapper device over one disk. A disk with no serial has no serial identity; its key is its table's.
         #[test]
         fn a_disk_with_a_wwid_has_an_identity_and_one_without_has_none() {
             let expected = super::super::types::disk_identity("ATA", "ST8000NM", "naa.5000c500a1b2c3d4");
             assert!(expected.is_some());
             assert_eq!(of_dev(makedev(8, 0)).unwrap().identity, expected);
             assert_eq!(of_dev(makedev(8, 1)).unwrap().identity, expected, "through the partition");
-            assert_eq!(of_dev(makedev(253, 0)).unwrap().identity, expected, "through device-mapper");
+            assert_eq!(of_dev(makedev(253, 0)).unwrap().identity, expected, "through device-mapper over one disk");
             assert_eq!(of_dev(makedev(8, 16)).unwrap().identity, None);
         }
 
@@ -997,11 +1019,19 @@ mod linux {
         }
 
         #[test]
-        fn a_device_mapper_device_is_on_the_disks_under_it() {
+        fn a_device_mapper_device_over_one_disk_is_on_that_disk() {
+            // D-L10 (amended): LUKS or LVM over one disk reads that disk, so it is followed to it.
             let drive = of_dev(makedev(253, 0)).unwrap();
             assert_eq!(drive.key, sda());
             assert_eq!(drive.kind, Kind::Rotational);
             assert_eq!(drive.label, "dm-0");
+        }
+
+        #[test]
+        fn an_md_device_is_virtual_even_over_one_disk() {
+            let drive = of_dev(makedev(9, 0)).unwrap();
+            assert!(matches!(drive.key, DriveKey::Unsupported(_)), "{:?}", drive.key);
+            assert_eq!(drive.label, "md0");
         }
 
         #[test]
@@ -1031,11 +1061,10 @@ mod linux {
         }
 
         #[test]
-        fn a_device_mapper_over_two_disks_is_on_both_by_their_table_identities() {
+        fn a_device_mapper_over_two_disks_is_unsupported_and_neither_disk_is_its_drive() {
+            // D-L10: a device over several disks is virtual (RAID, spanned LVM); its members are not its drive.
             let drive = of_dev(makedev(253, 1)).unwrap();
-            let expected = [gpt(GPT_GUID), DiskId::Signature(SIGNATURE)];
-            assert_eq!(drive.key, DriveKey::Disks(expected.into_iter().collect()));
-            assert_eq!(drive.kind, Kind::Rotational, "the spinning disk makes the volume spinning");
+            assert!(matches!(drive.key, DriveKey::Unsupported(_)), "{:?}", drive.key);
             assert_eq!(drive.label, "dm-1");
         }
 

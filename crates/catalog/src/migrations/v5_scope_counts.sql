@@ -4,6 +4,10 @@
 -- the mark was made in, and a mark counts only in that run. D20: a change of a file's content clears its marks
 -- (`scope_files_clear_marks`); a run start clears nothing.
 --
+-- The rows of `root_sets` are filled from the library after this migration, not by it: `meta.root_sets_owed` is 1 until the
+-- fill (`root_sets::fill_owed`, run by the open that migrates, in commits of files, `meta.root_sets_after` the last file in)
+-- is done. The catalog is not opened until then, so no reader sees the rows unfilled.
+--
 -- `root_sets` holds one row per distinct set of roots that a file's present links reach (D17). A file is counted once
 -- in each set it reaches, so a lane's total is the sum of the rows whose set contains one of the lane's roots (D18). The
 -- key `roots` is the set's root ids, ascending and comma-separated (`2,9,10`); NULL is no set (no present link under a
@@ -19,9 +23,8 @@
 -- trigger reads the row before it changes, and an AFTER trigger the row after.
 --
 -- Root membership changes are not in these triggers: `root_sets::remap` rewrites the keys in the same transaction as the
--- roots change (a removal, or an add that replaces roots), after the roots row has changed. The backfill that fills
--- `root_sets` from the rows is `root_sets::backfill`, a Rust step of this migration, and the rebuild's derive calls the
--- same function.
+-- roots change (a removal, or an add that replaces roots), after the roots row has changed. The fill that makes the rows
+-- from the library is `root_sets::fill_owed`; the rebuild's derive makes them in one statement, `root_sets::backfill`.
 --
 -- No trigger sorts (FAST_FIRST_IMPORT_PLAN row T, `schema::a_links_write_sorts_nothing_in_its_triggers`): a key is built by
 -- a scan of `roots` in its id order (the primary key), testing each root against the file's present links, so the ids
@@ -31,6 +34,7 @@ ALTER TABLE files ADD COLUMN unreadable_run INTEGER;
 ALTER TABLE files ADD COLUMN borders_unreadable_run INTEGER;
 ALTER TABLE files ADD COLUMN hashes_unreadable_run INTEGER;
 INSERT INTO meta(key, value) VALUES ('run', 0);
+INSERT INTO meta(key, value) VALUES ('root_sets_owed', 1), ('root_sets_after', 0), ('root_sets_done', 0);
 
 -- The disks whose lanes the user paused (D-L27). A disk is the text the platform crate names it by, stored as given.
 CREATE TABLE paused_disks(disk TEXT PRIMARY KEY) WITHOUT ROWID;

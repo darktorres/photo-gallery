@@ -1617,7 +1617,7 @@ impl<'a> Run<'a> {
             tx.execute(
                 &format!(
                     "INSERT OR REPLACE INTO main.meta ({list}) SELECT {list} FROM carried.meta \
-                     WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version')"
+                     WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'root_sets_owed', 'root_sets_after', 'root_sets_done')"
                 ),
                 [],
             )?;
@@ -1845,7 +1845,7 @@ impl<'a> Run<'a> {
             self.point(step)?;
         }
         if !is_done(conn, "derive:root_sets")? {
-            // The same backfill the migration runs (`root_sets::backfill`): one definition for both.
+            // The whole recount of the lane totals' rows in one statement (`root_sets::backfill`): nothing is owed after it.
             let tx = conn.transaction()?;
             crate::root_sets::backfill(&tx)?;
             note_step(&tx, "derive:root_sets", 0, true)?;
@@ -2296,7 +2296,7 @@ mod oracle {
                 tx.execute(
                     &format!(
                         "INSERT OR REPLACE INTO main.meta ({0}) SELECT {0} FROM carried.meta \
-                         WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version')",
+                         WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'root_sets_owed', 'root_sets_after', 'root_sets_done')",
                         columns.join(", ")
                     ),
                     [],
@@ -2832,6 +2832,8 @@ mod tests {
         {
             let mut oracle = made(&oracle_path, true);
             oracle::carry_rows_oracle(&mut oracle, &oracle_source, &SCHEMA, PATH_RULES).unwrap();
+            // The derived state the rebuild makes after its carry (the same backfill), so the dumps compare whole.
+            crate::root_sets::backfill(&oracle).unwrap();
         }
         let expected = dump(&oracle_path);
         for batch in [1, 2, 7, BATCH_ROWS] {

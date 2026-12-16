@@ -1,0 +1,597 @@
+# Startup plan: the window comes first, and every long step is visible
+
+> Record: content as of commit `449a1b0a`, 2026-12-16.
+
+**Goal.** The window is on screen about a second after launch, whatever the catalog needs. Work that takes longer than a
+moment is shown in the window, with real progress where it can be measured, and can be stopped. Work that does not have to
+finish before the app is usable does not hold the app back.
+
+**The user's words (2026-12-16):** "having the app process things while the GUI is not shown is very bad UX. [...] other
+users would think its not working at all".
+
+This plan covers the time from launch to a usable window, the background work that starts with it, and the close. It was
+written from six read-only investigations of the code and of the run logs. Claims are marked *measured* (a log or a query),
+*read* (the code says so), or *inferred* (neither run nor reproduced).
+
+## Status
+
+One row per task. A row changes state only when its evidence (a commit, a file and line, a log, or a test) is recorded in
+the row.
+
+| ID | Task | State | Evidence | Next |
+|---|---|---|---|---|
+| **Phase 1. Fixes that need no new screen and no new schema** | | | | |
+| 1.1 | Folder tree reads `folders.present` | Not started | — | — |
+| 1.2 | Grid total from `folders.present`; hidden count from `verdicts_rejected` | Not started | — | — |
+| 1.3 | `show_list` maps only the entries with queued turns | Not started | — | — |
+| 1.4 | No whole-file copy before an additive migration (`keeps_copy`) | Not started | — | Decided (Q1) |
+| 1.5 | A rebuild whose building file is missing starts its copy again | Not started | — | — |
+| 1.6 | Small preparation faults (the list in the phase) | Not started | — | — |
+| **Phase 2. Schema 6: the lane totals are counted in the background** | | | | |
+| 2.1 | One cursor, `meta.upgrade_root_sets`, and the gated `scope_state` view | Not started | — | After 1.4 |
+| 2.2 | `Step::RootSets` in the Upgrade service; the fill leaves the open | Not started | — | — |
+| 2.3 | The fill resolves each folder once | Not started | — | — |
+| 2.4 | A folder merge owes a recount instead of making one | Not started | — | — |
+| 2.5 | A moved folder's files are not held in memory | Not started | — | — |
+| **Phase 3. The preparation reports and stops** | | | | |
+| 3.1 | `PreparePhase` and `PrepareProgress` with counts and units | Not started | — | — |
+| 3.2 | `Prepare::stop`, `Error::Cancelled`, `interruptible` | Not started | — | After 1.5 |
+| 3.3 | Each step reports and stops as its table row says | Not started | — | — |
+| 3.4 | The lock wait polls, reports and stops | Not started | — | — |
+| **Phase 4. The window first** | | | | |
+| 4.1 | `App::open_with`, the `Opening` value, the open on its own thread | Not started | — | — |
+| 4.2 | Root window with a `Loader`; `Page.qml`, `Preparing.qml`, the `Startup` object | Not started | — | Check `screenshot.cpp` against a `Loader` first |
+| 4.3 | A failed open is shown in the window | Not started | — | — |
+| 4.4 | Closing during the preparation | Not started | — | Decided (Q4); after 1.5 |
+| 4.5 | One instance per catalog | Not started | — | Decided (Q3) |
+| 4.6 | Wording | Not started | — | — |
+| **Phase 5. Nothing else holds the start** | | | | |
+| 5.1 | The first drive read does not block | Not started | — | — |
+| 5.2 | The thumbnail cache opens after the window | Not started | — | — |
+| 5.3 | The window does not wait for the graphics device | Not started | — | — |
+| 5.4 | Catalog folder checks, the log's attach, and the PipeWire probe | Not started | — | — |
+| 5.5 | The start reads are delivered, not waited for | Not started | — | — |
+| **Phase 6. The first pictures** | | | | |
+| 6.1 | First page before the full list | Not started | — | Decided (Q2) |
+| 6.2 | The start gate is split: library after the first page, saves after the full list | Not started | — | After 6.1 and 6.3 |
+| 6.3 | A background refresh never cancels the user's read | Not started | — | `LIVE_SCAN_VIEW_PLAN` steps 6 and 7 |
+| 6.4 | The window says what it is reading | Not started | — | — |
+| 6.5 | Saved list on disk, window over it | Not started | — | `BOUNDED_MEMORY_PLAN` Phase 7 |
+| **Phase 7. Background work is visible** | | | | |
+| 7.1 | Status rows for upgrade, removal, hide and the startup sweep | Not started | — | — |
+| 7.2 | The startup sweep stops on quit and reports | Not started | — | — |
+| 7.3 | The library's start has its own thread and can be stopped | Not started | — | — |
+| 7.4 | Set-aside indexes built after the open | Not started | — | Decided (Q5); after C6, C11 and C13 of `FIRST_IMPORT_FOLLOWUPS_PLAN` |
+| 7.5 | `VACUUM` leaves the open and becomes an action | Not started | — | — |
+| **Phase 8. Closing** | | | | |
+| 8.1 | The window stays until the user's writes are saved | Not started | — | `GUI_THREAD_PLAN`, section Shutdown |
+| 8.2 | Everything else stops under one deadline | Not started | — | Decided (Q6): 5 s |
+| 8.3 | Windows ending the session saves the last state | Not started | — | `GUI_THREAD_PLAN`, section Shutdown |
+| 8.4 | Spans for the parts of the close that have none | Not started | — | — |
+| **Phase 9. Measure and tidy** | | | | |
+| 9.1 | Start budget in the `startup` record | Not started | — | — |
+| 9.2 | Stale statements in other plans corrected | Not started | — | — |
+
+## The user's decisions
+
+The user answered yes to all six on 2026-12-16. The same day: the plan is updated, and no work on it starts until the user
+says so.
+
+| ID | Question | Decided |
+|---|---|---|
+| Q1 | May a migration that only adds things run without first copying the whole catalog? | **Yes.** A crash cannot damage the catalog, since each migration commits with its version number. What is lost is going back to an older build. A migration that rewrites the user's rows keeps its copy |
+| Q2 | Build the first page now, or go straight to `BOUNDED_MEMORY_PLAN` Phase 7? | **Build it now.** Phase 7 is large and not started. The query and the gate split carry over; only the model's handling of a partial list is thrown away |
+| Q3 | What does a second launch do? | **It brings the open window forward.** If the first one is closing, the new one says so and waits. Today both run |
+| Q4 | What does closing the window during the preparation do? | **It stops at the next safe point, then exits.** After 2 s the process ends anyway: every step resumes or repeats (after 1.5) |
+| Q5 | May the indexes a stopped import left out be built after the open? (`FIRST_IMPORT_FOLLOWUPS_PLAN` D13; reverses the user's decision of 2026-12-09) | **Yes, but later,** once that plan's C6, C11 and C13 are built. Until then they are built on the preparing screen |
+| Q6 | How long may the process live after its window has gone? | **5 s.** Logged closes took 0.6 to 4.8 s; the limits in the code add up to about 82 s |
+
+## What happens today
+
+### Before the window
+
+`desktop::run` (`crates/desktop/src/lib.rs:154`) calls `app::open` on the main thread at line 221, before it makes the Qt
+application. `Main.qml` is loaded hidden and shown at line 282. So everything the open does happens with nothing on
+screen, and `pg_library::open_catalog` (`crates/library/src/lib.rs:94`) passes no progress listener: the steps report to
+nobody.
+
+| # | Step | How long | Can it stop? | Goes to |
+|---|---|---|---|---|
+| 1 | Waiting for another copy of the app to finish its own preparation | No limit (read) | No | 3.4, 4.5 |
+| 2 | Finishing an interrupted rebuild | Minutes to hours at this size (inferred) | No | Preparing screen |
+| 3 | Rebuilding the catalog | Minutes to hours at this size (inferred) | No | Preparing screen |
+| 4 | Copying the catalog aside (47 GB) | Minutes. One run died after about 14 minutes of copy and migration (measured) | No | Gone for additive migrations (1.4) |
+| 5 | Migration SQL | Short for versions 2 to 5: none touches library rows (read) | No | Preparing screen |
+| 6 | Counting the lane totals | About 30 minutes for 97.6 million files (measured, 2026-12-16) | No | Background (2.2) |
+| 7 | Building indexes an interrupted import left out | 1.5 to 2.5 minutes for both (estimate, `FIRST_IMPORT_FOLLOWUPS_PLAN` D13) | No | Preparing screen, then background (7.4) |
+| 8 | `VACUUM`, when owed | Minutes (inferred); almost never owed | No | An action (7.5) |
+| 9 | Replaying SQLite's log after a crash | Depends on its size | No | Preparing screen |
+| 10 | Catalog folder checks | Under 5 ms; no limit on a sleeping or network drive | No | 5.4 |
+| 11 | First drive read | 3 to 45 ms; 10 s at worst (5 s + 5 s) | No | 5.1 |
+| 12 | Thumbnail cache open | 6 to 17 ms; no limit on its lock | No | 5.2 |
+| 13 | QML load and graphics device | Most of the 0.6 to 1.5 s to the first frame; no limit if the driver hangs | No | 5.3 |
+
+With nothing owed, the whole of `app.open` took 37 to 89 ms in nine runs (measured). The window is late only when there
+is work to do, which is when the user most needs to see it.
+
+### After the window
+
+From the `startup` record of nine runs, 10 to 15 December (measured):
+
+| | First frame | Tree shown | First pictures |
+|---|---|---|---|
+| Empty library (one run) | 1.3 s | 1.3 s | 1.3 s |
+| 55.8 million entries (one run) | 0.7 s | 49 s | 8.6 min |
+| 97.6 million entries (seven runs) | 0.6 to 1.5 s | 21 to 103 s | 18 to 24 min |
+
+- **The tree** counts every present link (`FOLDER_COUNTS`, `crates/catalog/src/browse/read/tree.rs:11`), though
+  `folders.present` already holds each folder's count, kept exact by triggers (`baseline.sql:856`). Nothing reads it.
+- **The grid** waits for the tree, since one reader thread runs both. It then counts the scope's links, which took about
+  200 s, and reads every row into memory: 97.6 million entries of 80 bytes, 7.8 GB.
+- **The window freezes** when the list arrives (1.7 to 6.5 s, measured). Replacing the big list froze it for 28.5 s once and
+  41.9 s once.
+- **The library waits for all of it.** Scans, imports, removals and upgrades start only after the first list is shown
+  (`StartGate`, `crates/client/src/controller/start.rs`), and nothing on screen says so.
+- **The startup sweep** of orphaned thumbnails ran 7 to 182 s in most runs, with no status row.
+
+### After the close
+
+The process lived 0.6 to 4.8 s after its first service ended (measured, nine runs; the true time is longer, since the close
+itself is not logged). The stated limits add up to about 82 s, and five waits have none.
+
+## Decisions
+
+Ids are this plan's own. These follow from the code; the user's own decisions are Q1 to Q6 above.
+
+- **ST-D1. One window with a `Loader`.** `GUI_THREAD_PLAN` (section Startup) and `BOUNDED_MEMORY_PLAN` (D36, 2.7) describe two
+  different designs, neither built. This plan takes the first: a root window that loads the page once the app is open. The
+  second needs two engines and a handover between two windows. D36's separate preparing window is superseded.
+- **ST-D2. A normal start looks as it does today.** If the open has ended when the root window is ready, the page is loaded
+  before the window is shown. No preparing screen flashes past.
+- **ST-D3. The preparing screen has its own progress value, not `Control`.** `BOUNDED_MEMORY_PLAN` 1.8.5 planned an adapter to
+  `Control`. It does not fit: its `PhaseGuard` holds a span entered on one thread (`crates/jobs/src/control.rs:924`), and each
+  `begin` starts the clock and the rate again (`:724`), so a step that reports thousands of times never shows a rate.
+- **ST-D4. A step leaves the preparation only if the app is correct without it.** The migrations and a rebuild stay: this
+  build's queries cannot read an older layout. The lane totals, the left-out indexes and `VACUUM` can leave.
+- **ST-D5. A number that is not ready is shown as unknown, never as zero or a partial sum.** An import whose total reads 0
+  ends at once as complete (`crates/import/src/lib.rs:352`).
+- **ST-D6. This plan owns schema 6.** It is the gate of 2.1. It comes after 1.4: today any migration copies the catalog and
+  asks for twice its size free.
+- **ST-D7. No memory caps, and nothing held in memory grows with the library.** 6.1 does not meet the second half: the full
+  list still follows the first page. 6.5 does.
+
+## Phase 1. Fixes that need no new screen and no new schema
+
+Each is independent of the others.
+
+### 1.1 Folder tree
+
+Read `fo.id, fo.path, fo.present, v.serial` from `folders` joined to `volumes`, where `present > 0`. Same rows, same numbers.
+Reading the folder rows alone was measured at 0.38 s for 559,138 folders, so the tree should take about a second instead of
+21 to 103 s (inferred). The comment on `FOLDER_SIZES` ("a few thousand rows") is corrected.
+
+`LIVE_SCAN_VIEW_PLAN` step 3 says this lands "with step 2, never before it". That rule protects the hiding of unsettled
+rows. Reading the stored count changes no number, so this part is taken out of step 3.
+
+### 1.2 Grid total
+
+The count in `read_grid` (`crates/catalog/src/browse/read/grid.rs:200`) becomes `sum(folders.present)` over the scope's merged
+folders (`folders_mid` serves it). The hidden count is driven from the rejected files (`verdicts_rejected`) instead of from
+every link of the scope. Together these took about 200 s (measured), and the total can be shown at once.
+
+### 1.3 The freeze when a big list is replaced
+
+`show_list` copies every entry shown into a `BTreeMap` (`crates/desktop-gallery/src/gallery/model.rs:239`). Its only reader
+tests `prior.turns_queued > entry.turns_queued` (`gallery_state.rs:370`), which an entry with no queued turns can never pass.
+So filter the map to `turns_queued > 0`. That the map is the main cost of the 28 to 42 s freezes is inferred from the memory
+jump beside them (to 23.6 and 26.6 GB). The 1.7 to 6.5 s of layout and copying stays until 6.5.
+
+### 1.4 The copy before a migration
+
+`Migration` gains `keeps_copy: bool`, beside `rebuilds_tables` (`crates/catalog/src/schema.rs:68`). It is false for versions 2
+to 5 and for 6.
+
+- With it false: no `back_up`, and `ensure_room_to_migrate` asks for what the migration writes, not twice the file.
+- The failure text names a kept copy only when one was made (`open.rs:357`).
+- Nothing deletes old `.pre-vN.bak` files today. The preparation logs the ones it finds, with their size. Deleting them stays
+  the user's act.
+
+### 1.5 The rebuild that can get stuck
+
+`restart_copy` deletes the building file, then writes the manifest (`crates/catalog/src/rebuild.rs:1962`). A process killed
+between the two leaves a manifest that says Index or Verify and no building file.
+
+Two of its three callers repair themselves at the next start: another build's digest, and a changed kept file, are both found
+again. The third, `restart_without_rows`, is not: the next start opens an empty building file, fails with "no such table", and
+does so at every start after that (read, not reproduced).
+
+**Fix:** in `phases`, a missing or unready building file at Index, Verify, Derive or Finish sends the manifest back to Copy.
+This comes before 3.2 and 4.4, which make a kill in the middle of a rebuild an ordinary event.
+
+### 1.6 Small preparation faults
+
+- `fill_owed_in` runs `count(*)` over all files before its first report: 62 s (measured). `counts.files` has the number.
+- A leftover `.partial` copy can make the room check refuse the retry that would replace it. Remove it before the check.
+- `check_room` asks for three times the file plus 1 GiB at every rebuild phase, including the ones that write little. Ask for
+  what is left to do.
+- The rename that finishes a copy is not followed by `sync_folder` (`rebuild.rs:132`).
+- A stop between a change and `written_by` (`open.rs:409`) leaves the older build's name there. Write it with the change.
+- The room check for `VACUUM` ignores its temporary file.
+- The comment at `lifecycle.rs:423` says a rebuild owes a `VACUUM`. It does not.
+
+### Tests for Phase 1
+
+- The tree from `folders.present` equals the old query after inserts, moves, removals and a rebuild, under both path rules.
+- The new total equals the old count for every scope. The hidden count equals the old pass, with files at two links.
+- `settle_turns` gives the same list with the filtered map as with the full one.
+- An additive migration makes no copy and passes with little room; a `keeps_copy` one still copies; a failed one leaves the
+  version it found.
+- A rebuild killed inside `restart_without_rows`, between the delete and the manifest, finishes at the next start.
+
+## Phase 2. Schema 6: the lane totals are counted in the background
+
+**Why, when this catalog's count is nearly done.** Two cases bring it back:
+
+- any catalog that comes from version 4;
+- **a folder merge, today.** `move_folder` recounts the whole library inside the scan's transaction when the folder's new place
+  already has a row (`crates/catalog/src/tree.rs:290`). At this size that holds the write lock for many minutes (inferred from
+  the fill's speed), while every other writer gives up after 5 s. Version 5 brought this in, so the user's catalog has it now.
+
+This phase does not depend on the window work, and the second case is the reason it comes early.
+
+### 2.1 The gate
+
+`counts` already works this way (`crates/catalog/src/counts.rs:1`): a row below the cursor is counted and kept by the
+triggers; a row at or above it is left alone until the count reaches it.
+
+- **One key, `meta.upgrade_root_sets`.** It is both the Upgrade step's progress and the gate. The migration sets it to 2^62
+  ("all counted") when nothing is owed, else to `root_sets_after + 1`, so a partly made count is kept.
+- **The gate goes in the `scope_state` view** (`WHERE f.id < cursor`). Every link and file trigger, and `leave` and `join`, read
+  the file's state through it, so they fall silent above the cursor without being recreated. The fill and `BACKFILL` read an
+  ungated copy of the view.
+- **Only the three `scope_thumbs_*` triggers are recreated:** they read `files` directly.
+- **`scope_files_before_change` is not recreated by itself.** It has to be older than `scope_files_clear_marks`
+  (`v5_scope_counts.sql:340`); recreating it gave a count of -1 in the probe.
+- **The end sets 2^62,** not the last file id, or later files would never be counted.
+
+Why it is exact: a batch adds its files and moves the cursor in one write transaction, so any other writer sees each file as
+either counted or not. `files.id` is never reused, and new files land above the cursor.
+
+A probe ran 300 random sequences of writes against an interrupted fill and matched the recount at every step
+(`C:\Users\Torres\AppData\Local\Temp\claude\s\315319662046\scratchpad\fill_probe.py`). It covered new and deleted files, link
+changes, moves between roots, import marks and thumbnail failures. It did not cover adding or removing roots, folder merges or
+border marks, and it used Python's SQLite, not the bundled one. The same probe run with today's triggers and no gate gave wrong
+counts for every kind of write, so the fill cannot simply be moved as it is.
+
+### 2.2 The host
+
+`Step::RootSets`, last in the Upgrade service (`crates/catalog/src/upgrade.rs`, `coordinator.rs:2120`). The service has the
+lease, the batches, the stop between batches and the retry. The fill leaves `Prepare::run` (`open.rs:370`), and `fill_owed` no
+longer counts as a change there (`:292`).
+
+While the count is owed, `root_set_total` (`crates/catalog/src/cursors.rs:745`) returns `None`. The import and the borders
+pass already handle an unknown total. No `Need` waits for this step.
+
+### 2.3 The fill's query
+
+It walks from each link's folder up to the volume's root, twice. Resolving each distinct folder once per batch gave the same
+rows for 2.5 to 6 times less time, depending on folder depth (measured in memory, 200,000 files, depths 3 to 10). The run of
+2026-12-16 used about 0.7 of a core, so the disk also costs something: the gain on the real catalog is not known.
+
+### 2.4 Folder merges
+
+A merge empties `root_sets` and sets the cursor to 0 in its transaction, and the service counts again afterwards. The totals
+read as unknown meanwhile. The keys step merges folders with no recount at all (`upgrade.rs:665`), which leaves stale sets when
+a merged folder is itself a root (inferred); it does the same.
+
+A count that starts over for one merge is a lot of work for a small change. An exact delta for a merge is better if one can be
+shown to be right; the test below is written so that either passes.
+
+### 2.5 Moved folders
+
+`root_sets::under` collects every file below a moved folder in a `Vec` (`root_sets.rs:213`). It becomes a temporary table, which
+is on disk.
+
+### Tests for Phase 2
+
+- `root_sets_is_the_recount_after_every_write_of_a_random_sequence` (`cursors.rs`, uncommitted), with fill batches interleaved
+  at sizes 1, 7 and 100,000, roots added and removed, merges, and border marks. It fails today on a zero count whose run number
+  differs from the recount's: readers ignore that value, so the comparison has to as well. That reading is unconfirmed, and is
+  settled first.
+- Version 5 to 6 from a catalog whose count is owed, partly made, done and empty.
+- A kill between two batches; an owed total reads as unknown and the import still runs.
+- No scan transaction recounts the library after a merge.
+
+## Phase 3. The preparation reports and stops
+
+### 3.1 What a step reports
+
+- `PreparePhase` gains `Wait` (another copy holds the catalog) and `Recover` (SQLite's log is replayed). `Migrate` names its
+  versions.
+- `PrepareProgress` gets `phase(..)` for a new step and `count(done, total)` within one, with a unit: files, bytes, or "i of n".
+  A phase per batch, as `Totals` does today, would be thousands of them.
+- `open_catalog` takes the listener and passes it on.
+
+### 3.2 How a step stops
+
+- `Prepare::stop(&dyn Fn() -> bool)` is checked between batches. A long single statement runs under
+  `interruptible(conn, stop, work)`, made from the watcher thread of `deferred_ddl.rs:200`. SQLite's progress handler is not
+  enough: it is not called during a bare `count(*)`, a checkpoint, or the second half of a `VACUUM` (read in SQLite 3.55).
+- A stop becomes `Error::Cancelled` in one place, around `run()`.
+- Nothing is interrupted before the exclusive hold (`open.rs:299`): `meta_text` and `newer_mark` read an error as "absent", so an
+  interrupt there could lead to a wrong decision. The last stop is before `begin_marks`.
+
+### 3.3 Step by step
+
+| Step | Shows | Stops | After a stop |
+|---|---|---|---|
+| Waiting for another copy | Elapsed time | At once | — |
+| Replaying the log | Its size, no fraction | No | — |
+| Copy aside (only `keeps_copy`) | Bytes of bytes | Between chunks | Starts again; the partial file is removed |
+| Migration | Version from and to | Between migrations | Goes on from the last one |
+| Rebuild: rows | Rows, by key position | Between batches | Goes on |
+| Rebuild: indexes | "i of n" and the elapsed time | Interrupts the index | Repeats that index |
+| Rebuild: checking rows | Rows, by key position | Between batches | Goes on |
+| Rebuild: counts | Step i of n | Between steps | Goes on |
+| Rebuild: finish, flush, swap | Name only; short | No | — |
+| Left-out indexes | "i of n" | Interrupts the index | Repeats that index |
+| `VACUUM` (until 7.5) | Elapsed time, no fraction | First half only | Repeats |
+
+`BOUNDED_MEMORY_PLAN` 2.7 asks that a cancel exit within 100 ms. The steps marked "No" cannot promise that, which is why 4.4
+ends the process after 2 s.
+
+### 3.4 The lock
+
+`Lock::take` blocks for good (`crates/dbfile/src/lock.rs:31`). The preparation tries every 50 ms instead, reports `Wait`, and
+checks its stop.
+
+### Tests for Phase 3
+
+- Each step's counts only go up and end at their total.
+- A stop at every `point` of a rebuild, then a resume, gives the same catalog as an unbroken run.
+- A stop raised before the exclusive hold changes nothing on disk.
+- A held lock: `Wait` is reported, and a stop ends it.
+
+## Phase 4. The window first
+
+### 4.1 The open on its own thread
+
+- `App::open_with(config, &progress, &stop)`; `App::open(config)` stays for the driver and the tests, and the driver prints the
+  steps to stderr.
+- `crates/desktop-core/src/opening.rs` (new) holds an `Opening`: the latest progress, the stop flag and the outcome. Updates go
+  to the Qt thread through `pump::deliver`, at most ten a second.
+- `App` is `Send + Sync`, and no step of `App::open` was found to need the main thread (read).
+- A panic on the open's thread is caught and reported as a failed open.
+
+### 4.2 The window
+
+- `Main.qml` keeps only the root window, the `Startup` object and a `Loader`. Its content moves to `Page.qml`. `Preparing.qml` is
+  the screen shown meanwhile.
+- The page loads only once the app is open. So the roughly 80 calls to `app::get()`, which panics before that, are not touched.
+- **Fast start:** the open ends before the root is ready; the page is loaded, then the window is shown, as today.
+- **Slow start:** the window is shown at once in the app's background colour. After 300 ms the preparing screen appears: the
+  step in plain words, a bar (moving without a fraction where there is none), the count, the elapsed time, and one line saying
+  that closing the window is safe.
+- **What has to move with care:** the title, `current`, `ready` and `shellCore` (read by `cpp/screenshot.cpp`), `onClosing`,
+  `onActiveChanged`, and the `firstFrame` stage, which must go on timing the page and not the preparing screen.
+- **Check first:** that `findChildren` in `screenshot.cpp:87` still finds the objects behind a `Loader`.
+
+### 4.3 A failed open
+
+Shown in the window, with **Try again**, **Open folder** and **Quit**. Trying again needs the `Config` made anew. A failure before
+Qt exists keeps its native box. On Linux that box does nothing today (`message.rs:18`), so there the window is the first time the
+user sees the reason.
+
+### 4.4 Closing meanwhile (Q4)
+
+The screen says "Closing…" and the stop is raised. If the open has not ended after 2 s, the process ends. An open that ends late
+drops its `App`.
+
+### 4.5 One instance (Q3)
+
+A lock per catalog folder, and a way to reach the instance that holds it. A second launch activates the open window and exits.
+If the first is closing, the second shows "Finishing the last session…" and waits. The command-line driver is not an instance:
+it goes on sharing the catalog as now.
+
+### 4.6 Words
+
+Added: waiting for another copy, recovering after an unexpected stop, stopping, a form with bytes, a form "i of n". Changed:
+
+| Now | Why | Instead |
+|---|---|---|
+| Making the new catalog's indexes | Also shown when there is no new catalog | Building the catalog's indexes |
+| Counting the lane totals | "Lane" is our word | Counting files per folder |
+| Carrying the catalog's rows into a new layout | Internal | Moving your library to the new format |
+| Copying the catalog aside | Unclear | Making a safety copy of the catalog |
+
+### Tests for Phase 4
+
+- A stub open that takes 5 s: the window is shown first, the text after 300 ms, then the page.
+- A fast open never shows the preparing screen.
+- A failed open, then Try again; a panic in the open; a close during the open.
+- A live reload during the preparation. `deadline.rs:67`, which pins text of `Main.qml`, follows the move.
+- `tst_preparing.qml`, and a `just shots` scenario for the preparing screen.
+
+## Phase 5. Nothing else holds the start
+
+### 5.1 Drives
+
+Start with `MountTable::unknown()` and read on the worker. Only the carry of an old full-path layout needs a known table
+(`open.rs:310`, `rebuild.rs:1439`); it waits for one, and says so. One deadline covers the listing and the identities.
+
+Two faults have to be fixed first, or a late first read would leave drives offline (both read):
+
+- A late listing raises only `REBUILD` (`crates/app/src/mount_watch.rs:90`). That reads without relisting, so a volume never
+  identified stays unready (`crates/platform/src/mounts/reader.rs:141`), and the read still counts as a success.
+- `SystemReader::due`, the retry for unready volumes, is called only by tests.
+
+### 5.2 Thumbnail cache
+
+Start with `ThumbCache::disabled()` and put the opened cache in a slot once it is ready. The thumbnail pass waits for the slot. A
+stale cache is renamed, a new one is made, and the old one is deleted in the background.
+
+### 5.3 Graphics device
+
+The window does not join the device's thread without a limit (`desktop/src/lib.rs:267`). If the device is not ready, Qt makes its
+own, which `keep_qt_device` already allows. A hung driver probably hangs Qt's too (inferred), so the wait is logged by name.
+On Linux, `choose_video_decoding` sets an environment variable, which must not race the new threads.
+
+### 5.4 Folders, the log, and PipeWire
+
+- The catalog folder's checks move into the open, so a sleeping or network drive shows the window with "Opening your library…".
+- The log attaches off the main thread; its records already wait in memory.
+- On Linux the PipeWire probe must run before any thread starts, and a hang there blocks `main`. It runs in a child process with
+  a time limit.
+
+### 5.5 Start reads
+
+`Point::call` waits on `recv()` with no limit, behind the lane's own open of the catalog. The three start reads run in the open's
+thread and are handed over with it.
+
+### Tests for Phase 5
+
+- A listing that never returns, and an identity that never returns: the open ends, and a late answer brings the drive online.
+- A cache lock held elsewhere: the app opens without thumbnails, then has them.
+- A graphics device that never comes: the window is shown.
+
+## Phase 6. The first pictures
+
+### 6.1 First page first (Q2)
+
+The same query in name order with a `LIMIT`, around the last file where there is one, shown before the full read begins.
+`mfolders.key` and `links_mn` serve it with no sort, so it should take seconds (inferred; measured on a synthetic catalog before
+any figure is promised). The other orders have no index, so they show the name-order page marked as still sorting, or wait with
+progress. The full list then replaces the page without moving what is on screen.
+
+### 6.2 The start gate
+
+Split in two:
+
+- `StartLibrary`, after the tree and the first page: scans, imports, removals and upgrades begin.
+- `Started`, after the full list: the session's saves and the last file's selection, as today.
+
+It cannot simply be opened earlier. Each pass that changes something lists the library again, and a new listing cancels the one
+being read (`crates/app/src/reader.rs:300`). A read of 20 minutes would start over each time and never land. Hence 6.3 first.
+
+Two effects of today's gate go away with it: a folder or sort chosen before `Started` is lost if the window closes, and the library
+panel says there are no folders until the library starts.
+
+### 6.3 Refreshes
+
+Background reads get their own reader threads, and a scheduler that never cancels the user's read: `LIVE_SCAN_VIEW_PLAN` steps 6
+and 7, brought forward. They are tracked in that plan; this row only records the order.
+
+One more cost is known: the full read is one transaction, so SQLite's log cannot be trimmed while it runs. Its backlog rose from
+895 to 47,390 frames during one refresh (measured). With imports running beside the first read this matters more, and 6.5 ends it.
+
+### 6.4 What the window says
+
+| Place | Today | Then |
+|---|---|---|
+| Top bar | "Loading…" and a small spinner | "97,582,067 files · reading 12%" |
+| Grid | Nothing | "Reading your library: X of Y files", then the first page |
+| Tree | "All folders" with 0 (inferred) | "Reading folders…", no number |
+| Library panel | The text for an empty library | The folders, read at the open |
+
+### 6.5 The lasting fix
+
+`BOUNDED_MEMORY_PLAN` Phase 7: the list is a file on disk, kept between runs, and the window holds only the rows near the view. An
+ordinary start opens the saved list and applies what changed. It ends the 8 GB, the freezes and the long transaction.
+
+It needs three additions there: the name order also shows its first step at once; the first page is sought around the last file;
+and the saved list is shown before its refresh ends. Its estimate of 20 to 30 minutes for a billion files should be made again: at
+today's row rate it is about 2.7 hours (inferred).
+
+### Tests for Phase 6
+
+- The first page equals the start of the full list, in both directions and with filters; its query plan has no sort.
+- The library starts after the tree and a partial list; saves wait for the full one; a last file outside the page is still found.
+- A `Scanned` event during the user's read does not cancel it.
+
+## Phase 7. Background work is visible
+
+- **7.1 Rows.** `rows_of` (`crates/library/src/lane_model.rs:106`) makes rows only for crops and lanes. The upgrade, the hide job,
+  the delete job and the startup sweep get rows, with counts where the work has them. The comment at `coordinator.rs:2472` already
+  claims one for deletes.
+- **7.2 The startup sweep** checks for quit and reports what it has examined. Whether it must run at every start, or only when
+  something was removed while the app was closed, is looked at with it.
+- **7.3 The library's start.** It runs on the thread that also saves ratings, preferences and the session
+  (`crates/desktop-library/src/library.rs:258`), so a slow `keys_first`, which may wait 10 minutes for another process, holds all of
+  them up. It gets its own thread, a stop and a row. `LibraryService::stop` sees only a start that has finished
+  (`crates/app/src/library.rs:883`), so a close during one can leave the job running: a start that ends after a stop stops itself.
+- **7.4 Left-out indexes (Q5).** After C6, C11 and C13 of `FIRST_IMPORT_FOLLOWUPS_PLAN`, they are built after the open. The import
+  list, pairing, placeholders and thumbnails wait for them, and the row says so. Browsing does not.
+- **7.5 `VACUUM`.** It holds the write lock throughout, so it does not belong in idle time either. It becomes "Compact the catalog"
+  in the Library panel, with the passes parked.
+
+### Tests for Phase 7
+
+- Each job shows its row while it runs, and none after.
+- The sweep stops on quit. A close during `keys_first` starts no service afterwards. A rating is saved while `keys_first` waits.
+- An owed `VACUUM` does not delay the open.
+
+## Phase 8. Closing
+
+1. **The window stays until the user's own writes are saved.** After 200 ms it says "Saving…", with "Quit anyway" and "Keep
+   working". `GUI_THREAD_PLAN` (section Shutdown) has the full design. Today `worker::stop` waits 2 s
+   (`crates/desktop-core/src/worker.rs:67`) while a write may wait 5 s for the lock, so a rating made just before the close can be
+   lost (read).
+2. **Then the window goes, and everything else stops under one 5 s deadline** (Q6), in the order of that plan's steps, on a
+   worker while the event loop still answers Windows. At the deadline the log names what was left, and the process ends. Merges,
+   sweeps and the cache all resume.
+3. **Windows ending the session** is not handled: neither `commitDataRequest` nor `aboutToQuit` is. The last state is lost (read).
+   Also designed in that plan.
+4. **Spans** for the point lane's join, the engine's drop, Qt and the graphics device: in six of nine closes more than half the time
+   was in or around them, unnamed.
+
+Waits with no limit today, each to be covered by the deadline: the catalog reader's join, the point lane's join
+(`crates/app/src/point.rs:190`), `waitForDone` (`crates/desktop/cpp/providers.cpp:174`), the thumbnail cache's queue, and the Qt and
+graphics teardown. Pooled connections are dropped without a merge; only the keeper merges.
+
+### Tests for Phase 8
+
+- A stuck point read, image job and drive worker together: the process ends within the deadline and names them.
+- A rating queued behind a lock held for 4 s is saved.
+- A second launch during the close waits, then opens.
+
+## Phase 9. Measure and tidy
+
+**9.1** The `startup` record gains the time to the window, whether the preparing screen was shown, each step's time, and the first
+page. Targets, to be checked against the same catalog:
+
+| | Today | Target |
+|---|---|---|
+| Window on screen, nothing owed | 0.6 to 1.5 s | No slower |
+| Window on screen, work owed | When the work ends | The same as with nothing owed |
+| Folder tree | 21 to 103 s | About 1 s (inferred) |
+| First pictures | 9 to 24 min | Seconds (inferred) |
+| Longest freeze, replacing the big list | 42 s | 1.7 to 6.5 s after 1.3; none after 6.5 |
+| Process gone after the window | 0.6 to 4.8 s | 5 s at most |
+
+**9.2** Other plans to correct:
+
+- `BOUNDED_MEMORY_PLAN`: D36 and 2.7 superseded by ST-D1; 1.8.5 by ST-D3. It also says the migration list is empty (line 410) and
+  that the cache's heal runs in the open (396, 566, 1940). Both are out of date.
+- `GUI_THREAD_PLAN`: marked not started, though the point lane, the start reads and the window's write thread exist.
+- `LIVE_SCAN_VIEW_PLAN` step 3: 1.1 is taken out of it.
+- `LANE_TOTALS_PLAN`: the fill moves out of the open; merges owe a recount.
+- `FIRST_IMPORT_FOLLOWUPS_PLAN` D13: decided, option B (Q5, 2026-12-16). `FAST_FIRST_IMPORT_PLAN` D4, which it reverses, says
+  so too.
+- "Edit the baseline, there are no migrations" in `FAST_FIRST_IMPORT_PLAN`, `NTFS_MFT_SCAN_PLAN` and the other plans that repeat it.
+
+## Order of work
+
+1. **Phase 1.** It removes most of the waiting for the tree, the long freezes and the 47 GB copy, with small changes.
+2. **Phase 2,** for the folder merges. It can also wait until after Phase 4; nothing there depends on it.
+3. **Phases 3 and 4 together.** The screen needs the progress, and the progress needs the screen. This is what the user asked for.
+4. **Phase 5,** then **7.1 to 7.3** and **Phase 8.**
+5. **Phase 6** can start after Phase 1 and run beside the others: 6.3, 6.1, 6.2, 6.4. 6.5 follows its own plan.
+6. **7.4** and **7.5** last. **Phase 9** as each part lands.
+
+## Not checked
+
+- The stuck rebuild (1.5) and the lost rating (Phase 8) come from reading the code. Neither was reproduced.
+- The query plans on the real catalog, and whether it has rejected files.
+- The time of a first page from a cold disk.
+- How long a folder merge's recount really takes at this size.
+- How Windows treats the process if it ends the session after the window has closed.

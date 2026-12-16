@@ -212,10 +212,17 @@ impl Home {
             ..Config::from_layout(layout.clone())
         };
         let app = App::open_with(config, watch)?;
+        // The app is handed out before its drives are read and its thumbnail cache is open. A run works on both from its first
+        // call, so it waits for them here.
+        app.mount_watch().known(Some(Instant::now() + DRIVES_WAIT), &|| watch.stopped());
+        app.thumbs().wait_opened();
         app.library().set_features(setup.features);
         Ok(Headless { app, layout, writer: setup.writer, default_passes: setup.passes })
     }
 }
+
+/// How long a run waits for the drives to be read before it goes on without them: they are then taken as they come.
+const DRIVES_WAIT: Duration = Duration::from_secs(30);
 
 /// A started run: the app's service over a home folder, with its job started on the first call that needs it.
 pub struct Headless {

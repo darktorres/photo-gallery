@@ -92,7 +92,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   drive (`lanes` decides the lanes from the roots' drives and `run_each` runs a command over them, `coordinator` routes
   requests and turned files to them, `lane` is one drive's thread, and `passes` is the sequence each lane runs), the data folder's
   layout (`layout::Layout`, which names every file the app keeps: the catalog, the cache, the preferences, the log and
-  SQLite's aliases), how a catalog folder is opened for the passes (`open_catalog`, `open_thumbs`, `versions`), and
+  SQLite's aliases), how a catalog folder is opened for the passes (`open_catalog`, `thumbs_of`, `open_thumbs`, `versions`), and
   what both front ends do around them, once:
   adding a folder (`folders::add_folder`: its real path, the scanner's check, the catalog's row) and what follows a scan
   (`scans`: the replaced files' thumbnails forgotten, the notices its result carries). Each pass is its own crate, so its manifest
@@ -406,9 +406,11 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
   - Its layout version is 1. Before the first release a layout change edits the schema in place (no version is bumped
     then: `crates/model/src/versions.rs`), and the cache is
     never migrated: it holds derived data only. A file of another version, layout or catalog is started over (its
-    cap kept); one that is not a database, or that SQLite finds damaged (at the open, or at the day's check of the
-    totals), is moved aside to `thumbs.sqlite.bad` (`pg_dbfile::move_aside`) and made anew; a database that is not
-    a cache is refused and left alone. A cache that can't be opened only means thumbnails aren't kept.
+    cap kept): it is moved aside to `thumbs.sqlite.stale`, and deleted once the new one is open.
+    One that is not a database, or that SQLite finds damaged (at the open, or at the day's check of the totals), is moved
+    aside to `thumbs.sqlite.bad` (`pg_dbfile::move_aside`) and made anew; a database that is not a cache is refused and
+    left alone. A cache that can't be opened only means thumbnails aren't kept. The app opens the file on a thread of its
+    own (`ThumbCache::opening`, `fill`), and the passes that need it wait until it is open.
   - A stored JPEG that doesn't decode (bad bytes, which SQLite can't see, so no check finds it; the day's check of the
     totals reads only the entries): the read path finds it. The desktop decodes a cache hit as it is (`providers.rs`,
     `thumbnail`). When that fails, the hit is dropped (`ThumbCache::forget_height`, which also forgets that height's

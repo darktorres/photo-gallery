@@ -220,6 +220,27 @@ TestCase {
         tryCompare(findChild(cell, "failed"), "visible", true);
     }
 
+    // The drives are not read yet (the app's first moments): the cell says nothing of its drive and nothing of a thumbnail that
+    // failed meanwhile, and asks for it again once they are read.
+    function test_a_drive_not_read_yet_says_nothing_and_asks_again_once_it_is() {
+        const cell = createTemporaryObject(cellC, tc, {
+            volumeStates: [3, 3, 3, 3],
+            volumeNotes: ["", "", "", ""],
+            itemThumbUrl: "image://thumb/broken/100"
+        });
+        verify(cell !== null);
+        const thumb = findChild(cell, "thumb");
+        tryCompare(thumb, "status", Image.Error);
+        compare(findChild(cell, "volumeMark").active, false);
+        compare(findChild(cell, "failed").visible, false);
+        compare(cell.Accessible.description, "");
+        const statuses = spyOn(thumb, "statusChanged");
+        wait(1500);
+        compare(statuses.count, 0, "no ask while the drives are unread");
+        cell.volumeStates = [0, 0, 0, 2];
+        tryVerify(() => statuses.count > 0, 5000, "the thumbnail is asked again");
+    }
+
     // Hovering the mark reports its note and the file, once; leaving it withdraws the report.
     function test_hovering_the_mark_reports_its_note() {
         const cell = createTemporaryObject(cellC, tc);

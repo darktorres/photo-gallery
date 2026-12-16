@@ -102,6 +102,8 @@ pub enum PreparePhase {
         /// The size of the log, in bytes.
         bytes: u64,
     },
+    /// Waiting for the drives to be read: an old layout's folders are placed by where the volumes are mounted.
+    Drives,
     /// Copying the catalog aside before a migration changes it.
     Backup,
     /// Step `step` (0-based) of `steps` of the migration that takes the catalog from `from` to `to`.

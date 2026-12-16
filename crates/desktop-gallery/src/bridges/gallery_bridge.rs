@@ -125,8 +125,9 @@ pub mod qobject {
         /// Why the viewer's item's fit failed (`refresh_viewed`, `fit_outcome`): 0 none, 1 the original is unavailable,
         /// 2 it doesn't decode, 3 it was being rewritten past the wait. The viewer's HUD words it.
         #[qproperty(i32, viewed_fit_error, cxx_name = "viewedFitError", READ, WRITE, NOTIFY, FINAL)]
-        /// Each volume's state code by its catalog id (0 online, 1 offline, 2 unavailable): the legend the cells look their
-        /// item's volume up in (`ROLE_VOLUME_IDS`). Set when a mount change changes it (`volumes_changed`); no row changes.
+        /// Each volume's state code by its catalog id (0 online, 1 offline, 2 unavailable, 3 not read yet): the legend the
+        /// cells look their item's volume up in (`ROLE_VOLUME_IDS`). Set when a mount change changes it (`volumes_changed`);
+        /// no row changes.
         #[qproperty(QList_i32, volume_states, cxx_name = "volumeStates", READ, WRITE, NOTIFY, FINAL)]
         /// Each volume's tooltip by its catalog id, empty for an online volume.
         #[qproperty(QStringList, volume_notes, cxx_name = "volumeNotes", READ, WRITE, NOTIFY, FINAL)]

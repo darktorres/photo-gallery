@@ -16,6 +16,7 @@ use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
 use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};
 use crate::convert::table_columns;
 use crate::core::{Catalog, register_wal_gauge};
+use crate::drives::{DriveSource, Drives};
 use crate::error::{Error, Result, volumes_unknown};
 use crate::lifecycle::{
     check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,
@@ -52,7 +53,7 @@ impl Catalog {
     /// change to the file (a rebuild, or a migration) needs no other process or connection to have it open: otherwise
     /// it fails with the catalog untouched, and the one that has it open is left as it is. An older layout that stored
     /// full paths needs a mount table that was read: `prepare` has none, so it refuses that layout (use
-    /// [`Catalog::preparing`] with [`Prepare::mounts`]).
+    /// [`Catalog::preparing`] with [`Prepare::mounts`] or [`Prepare::drives`]).
     pub fn prepare(path: &Path, versions: Versions, rules: PathRules) -> Result<Catalog> {
         Catalog::preparing(path, versions, rules).run()
     }
@@ -68,7 +69,7 @@ impl Catalog {
             schemas: None,
             watch: &UNWATCHED,
             free_space: None,
-            mounts: None,
+            drives: Drives::Unset,
             caller: None,
         }
     }
@@ -160,7 +161,7 @@ pub struct Prepare<'a> {
     free_space: Option<&'a FreeSpace<'a>>,
     /// Where the volumes are mounted, for a carry of a layout that stored full paths (`rebuild::Locator`). Such a carry
     /// needs a table that was read (`MountTable::known`); without one it is refused, and the catalog is left as it was.
-    mounts: Option<Arc<MountTable>>,
+    drives: Drives<'a>,
     /// The code that prepares the catalog, for the `caller` field of its span `catalog.open`; the current span's name when
     /// `None`.
     caller: Option<&'a str>,
@@ -175,7 +176,14 @@ impl<'a> Prepare<'a> {
 
     /// Locates an older layout's full paths through `table`, the volumes' mount table as the app reads it.
     pub fn mounts(mut self, table: Arc<MountTable>) -> Self {
-        self.mounts = Some(table);
+        self.drives = Drives::Table(table);
+        self
+    }
+
+    /// Locates an older layout's full paths through `source`'s table, which is asked for (and waited for, as
+    /// [`PreparePhase::Drives`]) only when the catalog has such a layout.
+    pub fn drives(mut self, source: &'a dyn DriveSource) -> Self {
+        self.drives = Drives::Source(source);
         self
     }
 
@@ -212,7 +220,7 @@ impl<'a> Prepare<'a> {
     }
 
     fn prepare(self) -> Result<Catalog> {
-        let Prepare { path, versions, rules, schemas, watch, free_space, mounts, caller } = self;
+        let Prepare { path, versions, rules, schemas, watch, free_space, mut drives, caller } = self;
         let caller: &str = match caller {
             Some(caller) => caller,
             None => crate::transaction::caller_here(),
@@ -261,7 +269,7 @@ impl<'a> Prepare<'a> {
         if !memory && pending(path)? {
             let exclusive = try_exclusive(path)?.ok_or_else(|| in_use(path))?;
             let owed = |old: &Path| rebuild_owed(old, set, rules, current, current_schema);
-            rebuilt = resume(path, set, rules, free_space, watch, mounts.clone(), &owed)?;
+            rebuilt = resume(path, set, rules, free_space, watch, drives.clone(), &owed)?;
             drop(exclusive);
         }
         pg_dbfile::configure_sqlite();
@@ -335,14 +343,15 @@ impl<'a> Prepare<'a> {
             // its folders table can't be queried.
             if matches!(action, Action::RebuildCarry { .. }) {
                 let full_paths = stores_full_paths(&table_columns(&conn, "main", "folders")?);
-                if full_paths && !mounts.as_ref().is_some_and(|t| t.known()) {
-                    return Err(volumes_unknown(path));
+                if full_paths {
+                    let table = drives.known(watch, PreparePhase::Check)?.ok_or_else(|| volumes_unknown(path))?;
+                    drives = Drives::Table(table);
                 }
             }
             // The rebuild checks its room before it moves the old file aside (`NoSpace`), with the manifest kept for the
             // next start where the room is short.
             pg_span::note("rebuilding the catalog");
-            let run = Run::new(path, set, rules, free_space, watch).mounts(mounts.clone());
+            let run = Run::new(path, set, rules, free_space, watch).drives(drives);
             rebuilt = Some(rebuild(conn, why, version.is_some(), run)?);
             pg_span::note("reopening the rebuilt catalog");
             conn = Connection::open(db_file(path)?)

@@ -11,9 +11,9 @@ use pg_platform::mounts::{MountSource, MountTable, Mounts, SystemReader};
 use crate::library::StartConfig;
 use crate::yandex::YandexSource;
 
-/// Where the volumes are mounted, for the app: the system's table, read when the app opens and followed as drives come and
-/// go; a source and reader a caller made (a test's fake drives, a platform's own); or a holder a caller made, which nothing
-/// changes.
+/// Where the volumes are mounted, for the app: the system's table, which the watch's thread reads as the app opens (the open
+/// does not wait for it) and follows as drives come and go; a source and reader a caller made (a test's fake drives, a
+/// platform's own); or a holder a caller made, which nothing changes.
 pub enum MountsSource {
     /// The system's mounted volumes, read with the platform's listing and identity read, and followed through the platform's
     /// source of volume events (`pg_platform::mounts::system_source`). Where the platform has none, the drives are read when
@@ -72,7 +72,7 @@ impl Config {
     }
 
     /// The configuration of a resolved layout, with the thumbnail cache's cap unset, the live Yandex search and the
-    /// system's mounts (read when the app opens, not here).
+    /// system's mounts (read as the app opens, not here).
     pub fn from_layout(layout: Layout) -> Config {
         Config::with_mounts(layout, MountsSource::System)
     }

@@ -40,9 +40,11 @@ Item {
     required property bool fix
     // A line about the item, from the gallery.
     required property string info
-    // The item's drive state (0 online, 1 offline, 2 unavailable) and its note: the mark in the line, and its tooltip.
+    // The item's drive state (0 online, 1 offline, 2 unavailable, 3 not read yet) and its note: the mark in the line, while
+    // the drive is known to be away, and its tooltip.
     required property int volumeState
     required property string volumeNote
+    readonly property bool volumeAway: hud.volumeState === 1 || hud.volumeState === 2
     required property string playerError
     required property Settings settings
     required property Viewport viewport
@@ -217,14 +219,14 @@ Item {
         // tooltip (a plain-text one, since the note holds the drive's label) and its accessible description, so a keyboard
         // user tells offline from unavailable.
         InfoText {
-            visible: hud.volumeState !== 0 && (infoText.text !== "" || hud.rating > 0 || hud.verdict > 0 || hud.fix)
+            visible: hud.volumeAway && (infoText.text !== "" || hud.rating > 0 || hud.verdict > 0 || hud.fix)
             text: " · "
             Layout.fillWidth: false
         }
         VolumeOfflineMark {
             id: volumeMark
             objectName: "hudVolumeMark"
-            visible: hud.volumeState !== 0
+            visible: hud.volumeAway
             Layout.fillWidth: false
             Layout.alignment: Qt.AlignVCenter
             Accessible.role: Accessible.Graphic
@@ -247,7 +249,7 @@ Item {
     // The drive mark's tooltip: the note, as plain text (the note holds the drive's label).
     ToolTip {
         parent: volumeMark
-        visible: volumeHover.hovered && hud.volumeState !== 0
+        visible: volumeHover.hovered && hud.volumeAway
         contentItem: Label {
             textFormat: Text.PlainText
             text: hud.volumeNote

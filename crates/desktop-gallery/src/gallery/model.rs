@@ -606,9 +606,12 @@ mod tests {
     }
 
     #[test]
-    fn a_legend_the_model_has_not_read_yet_stays_unset_while_the_table_is_unknown() {
-        let unknown = MountTable::unknown(pg_platform::native::PATH_RULES);
-        assert_eq!(changed_legend(&Legend::default(), legend(unknown, &[(1, 7, "Photos")])), None);
+    fn an_unknown_table_is_a_legend_of_unread_volumes_and_the_first_read_changes_it() {
+        let unknown = || MountTable::unknown(pg_platform::native::PATH_RULES);
+        assert_eq!(changed_legend(&Legend::default(), legend(unknown(), &[])), None, "no volume, nothing to set");
+        let held = legend(unknown(), &[(1, 7, "Photos")]);
+        let read = legend(table(&[], &[]), &[(1, 7, "Photos")]);
+        assert_eq!(changed_legend(&held, read.clone()), Some(read), "the cells ask again for what failed meanwhile");
     }
 
     #[test]

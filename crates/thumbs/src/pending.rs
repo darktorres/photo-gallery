@@ -940,6 +940,8 @@ mod tests {
             ],
         )
         .unwrap();
+        // The walk reads the volumes the roots are on.
+        state::files_on_their_folders_volume(&c).unwrap();
         state::stub_analysis_of_all(&c).unwrap();
         c
     }

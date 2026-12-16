@@ -2,8 +2,10 @@
 //!
 //! A source of device events (`MountSource`) tells the watch what changed; the mounts worker reads the system's table
 //! (`SystemReader`), overlays the catalog's records on it, and replaces the holder's table (`MountsWriter`). A read is asked
-//! for by an event, by a ticket (`request_read`), or by a late identity answer; events that arrive together are read once.
-//! The records worker loads the catalog's volume rows and writes the names the drives carry into them (`name_volume`).
+//! for by the start, by an event, by a ticket (`request_read`), by an unready volume's retry, or by a late answer; events
+//! that arrive together are read once. The first read is the worker's too, so the app opens without waiting for the drives:
+//! until it has finished the table is an unknown one (`MountTable::known`), and a part that can't do without it waits
+//! ([`MountWatch::known`]). The records worker loads the catalog's volume rows and writes the names the drives carry into them (`name_volume`).
 //!
 //! Each part waits on its own service, so a catalog write (which can wait on SQLite's lock for seconds) never holds up a
 //! read of the drives, and a hung identity read holds up only its own volume.
@@ -31,9 +33,14 @@ use crate::inbox::Inbox;
 /// ten seconds) is one read, and the events in the gap are taken by the next.
 pub(crate) const MIN_READ_GAP: Duration = Duration::from_millis(250);
 
-/// How long `stop` waits for each worker to end. A worker is bounded by its read's deadlines (2 x 5 s), so this allows
-/// both reads a worker's iteration can wait for.
+/// How long `stop` waits for each worker to end. A worker's iteration can make two reads (what came late, then a fresh
+/// listing), each bounded by its deadline (5 s).
 pub(crate) const MOUNT_STOP_WAIT: Duration = Duration::from_secs(11);
+
+/// How long the catalog's preparation waits for the drives to be read, when an old layout needs them: past the first read's
+/// deadline and the retries after it, so a drive that takes long to wake is waited for, and a listing that never returns
+/// is not.
+const DRIVES_WAIT: Duration = Duration::from_secs(30);
 
 /// How often a ticket's waiter checks that the worker is still running, between the completions it is woken by.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
@@ -42,8 +49,9 @@ const WAIT_SLICE: Duration = Duration::from_millis(100);
 const KEPT: usize = 64;
 
 /// What a read is for, as the events and requests raised it. The bits are OR-ed together.
-/// `RELIST`: list the table again (and read the keys named). `REBUILD`: rebuild from the kept listing (a late identity
-/// answer is in the cache). `REMERGE`: apply the records' overlay to the kept table, without reading anything.
+/// `RELIST`: list the table again (and read the keys named). `REBUILD`: read from the kept listing (a late listing, or a
+/// late identity answer, is in it). `REMERGE`: apply the records' overlay to the kept table, without reading anything. Keys
+/// with no reason are volumes to identify again from the kept listing (their retry is due).
 const RELIST: u8 = 1;
 const REBUILD: u8 = 2;
 const REMERGE: u8 = 4;
@@ -84,7 +92,7 @@ impl Hint {
         self.wake("event");
     }
 
-    /// A late identity answer: the table is rebuilt from the kept listing.
+    /// A late listing or identity answer: the table is read from the kept listing.
     pub(crate) fn note_late(&self) {
         tracing::debug!(kind = "late", "mounts.event");
         lock(&self.state).reasons |= REBUILD;
@@ -131,6 +139,16 @@ impl Hint {
         self.wake("retry");
     }
 
+    /// The first read is owed, with nothing to wake yet: the worker makes it as it starts.
+    fn owe_first(&self) {
+        lock(&self.state).reasons |= RELIST;
+    }
+
+    /// The retry of the unready volumes `keys` is due: they are identified again. By the worker, for its next read.
+    fn due(&self, keys: BTreeSet<ReadKey>) {
+        lock(&self.state).identify.extend(keys);
+    }
+
     /// Whether a read is pending.
     fn pending(&self) -> bool {
         let state = lock(&self.state);
@@ -151,6 +169,9 @@ impl Hint {
 
 /// The reasons of a read, as the log names them (`mounts.read`'s `reasons`).
 fn reason_names(reasons: u8) -> String {
+    if reasons == 0 {
+        return "retry".to_string();
+    }
     let names: Vec<&str> = [(RELIST, "relist"), (REBUILD, "rebuild"), (REMERGE, "remerge")]
         .into_iter()
         .filter(|(bit, _)| reasons & bit != 0)
@@ -267,6 +288,25 @@ impl Tickets {
         outcome
     }
 
+    /// Waits until `done` holds, which a read can make so: no longer than `deadline`, than the worker runs (`alive`) or than
+    /// `stopped` allows.
+    fn wait_until(
+        &self,
+        done: impl Fn() -> bool,
+        deadline: Option<Instant>,
+        alive: impl Fn() -> bool,
+        stopped: &dyn Fn() -> bool,
+    ) {
+        let _parked = pg_span::parked_for("mounts_known");
+        let mut state = lock(&self.done);
+        while !done() && !state.stopped && alive() && !stopped() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return;
+            }
+            state = self.changed.wait_timeout(state, WAIT_SLICE).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
     /// [`Tickets::wait`]'s wait, with the thread's mark held by the caller.
     fn wait_parked(&self, ticket: Ticket, deadline: Instant, alive: impl Fn() -> bool) -> Wait {
         let mut done = lock(&self.done);
@@ -362,8 +402,8 @@ pub struct Snapshot {
 }
 
 /// Each volume's state and, for one that is not online, its name (the drive, or the serial while none is known): the
-/// grid's legend, indexed by the catalog's volume id (`volumes.id`). Built from one snapshot, so it is pure. Empty while the
-/// table is unknown (before the first read), and then every volume reads online.
+/// grid's legend, indexed by the catalog's volume id (`volumes.id`). Built from one snapshot, so it is pure. While the table
+/// is unknown (before the first read) every volume the records hold is unread, with no name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Legend {
     states: Vec<VolumeState>,
@@ -374,9 +414,7 @@ impl Legend {
     /// The legend of `snapshot`: one entry per id up to the largest the records hold (volume ids are row numbers, so the
     /// list is as long as the volumes ever made).
     pub fn of(snapshot: &Snapshot) -> Legend {
-        if !snapshot.table.known() {
-            return Legend::default();
-        }
+        let known = snapshot.table.known();
         let rows = snapshot.records.rows();
         let len = rows.iter().filter_map(|r| usize::try_from(r.id).ok()).max().map_or(0, |max| max + 1);
         let mut states = vec![VolumeState::Online; len];
@@ -384,6 +422,10 @@ impl Legend {
         for row in rows {
             let Ok(index) = usize::try_from(row.id) else { continue };
             let (Some(slot), Some(name)) = (states.get_mut(index), names.get_mut(index)) else { continue };
+            if !known {
+                *slot = VolumeState::Unread;
+                continue;
+            }
             let state = match snapshot.table.status_of(row.serial) {
                 Status::Online => VolumeState::Online,
                 Status::Offline => VolumeState::Offline,
@@ -540,20 +582,31 @@ struct MountWorker {
 impl MountWorker {
     fn run(mut self, waker: &Waker) {
         loop {
-            let idle = self.retry_at.map(|at| at.saturating_duration_since(Instant::now()));
-            match waker.wait_for(idle, if self.retry_at.is_some() { "retry" } else { "wake" }) {
+            // The next retry: of a read or a registration that failed, or of a volume that is unready.
+            let next = [self.retry_at, self.reader.next_due()].into_iter().flatten().min();
+            let idle = next.map(|at| at.saturating_duration_since(Instant::now()));
+            match waker.wait_for(idle, if next.is_some() { "retry" } else { "wake" }) {
                 Woke::Quit => break,
                 Woke::Work => {}
-                // A retry is due: the table is listed again.
-                Woke::Idle => {
-                    self.retry_at = None;
-                    self.shared.hint.retry();
-                }
+                Woke::Idle => self.retries_due(Instant::now()),
             }
             if waker.quitting() || self.shared.stopping.load(Ordering::SeqCst) {
                 break;
             }
             self.iterate();
+        }
+    }
+
+    /// Asks for the retries that are due at `now`: the listing again after a failure, and the unready volumes' identities.
+    fn retries_due(&mut self, now: Instant) {
+        if self.retry_at.is_some_and(|at| at <= now) {
+            self.retry_at = None;
+            self.shared.hint.retry();
+        }
+        let due = self.reader.due(now);
+        if !due.is_empty() {
+            tracing::debug!(kind = "unready", volumes = due.len(), "mounts.event");
+            self.shared.hint.due(due);
         }
     }
 
@@ -574,7 +627,8 @@ impl MountWorker {
             return;
         }
         let relist = reasons & RELIST != 0;
-        if !relist && reasons & REBUILD == 0 && identify.is_empty() {
+        let rebuild = reasons & REBUILD != 0;
+        if !relist && !rebuild && identify.is_empty() {
             // Only the records changed: the overlay is applied to the table kept, and nothing is read.
             let visible = self.apply();
             self.shared.tickets.complete(requested, true);
@@ -586,6 +640,17 @@ impl MountWorker {
         // The read is a `mounts.read` span: why it was made, the keys it identifies, the ticket it covers, and what it found.
         let span = read_span(reasons, identify.len(), requested);
         let _read = span.enter();
+        // What came late is used before the drives are listed again: that listing may be late too, and the table would then
+        // never have an answer. A late listing that failed says nothing here, as the fresh one is what counts.
+        if rebuild
+            && relist
+            && let Ok(raw) = self.reader.read(&BTreeSet::new(), false)
+        {
+            self.raw = raw;
+            if self.apply() {
+                self.shared.publish();
+            }
+        }
         let read = self.reader.read(&identify, relist);
         if let Ok(raw) = &read {
             record_table(&span, raw);
@@ -593,14 +658,17 @@ impl MountWorker {
         match read {
             Ok(raw) => {
                 self.raw = raw;
-                self.failures = 0;
-                // A registration still failing keeps its retry: this read does not cancel it.
-                if !self.shared.registration_failed.load(Ordering::SeqCst) {
-                    self.retry_at = None;
-                }
-                // The failure is over: its notice is cleared (a success with the devices notifying clears it too).
-                if std::mem::replace(&mut self.failing, false) && !self.shared.devices_down() {
-                    self.shared.note(Note::Resolve(Trigger::Op(Op::Mounts)));
+                // A volume's retry from the kept listing says nothing about a listing that failed.
+                if relist || rebuild {
+                    self.failures = 0;
+                    // A registration still failing keeps its retry: this read does not cancel it.
+                    if !self.shared.registration_failed.load(Ordering::SeqCst) {
+                        self.retry_at = None;
+                    }
+                    // The failure is over: its notice is cleared (a success with the devices notifying clears it too).
+                    if std::mem::replace(&mut self.failing, false) && !self.shared.devices_down() {
+                        self.shared.note(Note::Resolve(Trigger::Op(Op::Mounts)));
+                    }
                 }
                 let visible = self.apply();
                 span.record("visible", visible);
@@ -611,10 +679,20 @@ impl MountWorker {
             }
             Err(e) => {
                 span.record("read_failed", true);
-                // What the read was given is still owed: the next read does it, after the backoff.
-                self.shared.hint.merge_back(identify, reasons);
                 self.failures = self.failures.saturating_add(1);
-                self.retry_at = Some(Instant::now() + self.backoff.delay(self.failures - 1));
+                // What the read was given is still owed. A listing that still runs wakes this worker when it answers, so
+                // nothing is tried before that: its own answer is the one this read asked for, and one that began before
+                // this read is followed by a listing of its own. Any other failure is tried again after the backoff.
+                let running = relist && self.reader.is_listing();
+                let own = running && e.kind() == io::ErrorKind::TimedOut;
+                self.shared.hint.merge_back(identify, if own { 0 } else { RELIST });
+                if !running {
+                    self.retry_at = Some(Instant::now() + self.backoff.delay(self.failures - 1));
+                }
+                // The records may have changed meanwhile: the kept table has them all the same.
+                if self.apply() {
+                    self.shared.publish();
+                }
                 tracing::warn!(error = %e, failures = self.failures, "the drives could not be read");
                 // The notice is queued before the tickets are completed, so a waiter that sees the failure sees the notice too.
                 if !self.failing {
@@ -813,9 +891,10 @@ pub struct MountWatch {
 }
 
 impl MountWatch {
-    /// The watch of a source and the reader of its volumes: the first read is made now (its table is what the holder starts
-    /// with), the source registered, and the mounts worker started. The failures of that start are kept as notices and
-    /// posted by [`MountWatch::attach`], once the inbox exists. The source's registration error is returned for the log;
+    /// The watch of a source and the reader of its volumes: the source registered, and the mounts worker started, which
+    /// makes the first read. The holder starts with an unknown table, so nothing here waits for a drive. The failures of the
+    /// start are kept as notices and posted by [`MountWatch::attach`], once the inbox exists. The source's registration
+    /// error is returned for the log;
     /// an [`io::ErrorKind::Unsupported`] one (a source with no notifications at all) posts nothing.
     pub fn start(source: Box<dyn MountSource>, reader: SystemReader) -> (MountWatch, Option<io::Error>) {
         let hint = Arc::new(Hint::default());
@@ -825,31 +904,16 @@ impl MountWatch {
             Ok(watch) => (Some(watch), None),
             Err(e) => (None, Some(e)),
         };
-        // A late identity answer rebuilds the table from the kept listing. The reader holds the hook weakly, so the worker
-        // keeps it; it is registered before the first read, which can be late too.
+        // A late answer has the table read from the kept listing. The reader holds the hook weakly, so the worker keeps it; it
+        // is registered before the first read, which can be late too.
         let late: Arc<dyn Fn() + Send + Sync> = {
             let hint = Arc::clone(&hint);
             Arc::new(move || hint.note_late())
         };
         reader.on_late(Arc::downgrade(&late));
+        hint.owe_first();
         let mut pending = Vec::new();
-        let mut read_failed = false;
-        // The first read, on the caller's thread before the catalog opens (inside `app.open`): a `mounts.read` span too.
-        let first = read_span(RELIST, 0, 0);
-        let read = first.in_scope(|| reader.read(&BTreeSet::new(), true));
-        if let Ok(table) = &read {
-            record_table(&first, table);
-        }
-        drop(first);
-        let raw = match read {
-            Ok(table) => table,
-            Err(e) => {
-                tracing::warn!(error = %e, "the drives could not be read at start");
-                read_failed = true;
-                pending.push(Note::Post(Notice::MountsUnreadable { fault: MountsFault::ReadFailed }));
-                MountTable::unknown(pg_platform::native::PATH_RULES)
-            }
-        };
+        let raw = MountTable::unknown(pg_platform::native::PATH_RULES);
         // An unsupported source has no notifications at all, which is the stub's state and not a failure to show.
         let devices_failed = registration.as_ref().is_some_and(|e| e.kind() != io::ErrorKind::Unsupported);
         if devices_failed {
@@ -881,7 +945,7 @@ impl MountWatch {
             writer,
             raw,
             failures: 0,
-            failing: read_failed,
+            failing: false,
             registrations: 0,
             // A registration that failed is tried again after the first backoff step.
             retry_at: devices_failed.then(|| Instant::now() + Backoff::default().delay(1)),
@@ -900,7 +964,9 @@ impl MountWatch {
                 *lock(&watch.mounts_svc) = Some(svc);
             }
             Err(e) => {
+                // Nothing will read the drives, so it is said as a read that failed.
                 tracing::error!(error = %e, "the mounts worker could not start");
+                watch.shared.note(Note::Post(Notice::MountsUnreadable { fault: MountsFault::ReadFailed }));
                 watch.shared.tickets.stop();
                 watch.live = false;
             }
@@ -1008,6 +1074,15 @@ impl MountWatch {
         self.shared.tickets.wait(ticket, deadline, || self.alive())
     }
 
+    /// The table once the drives have been read, waited for until `deadline` (`None`: for as long as the watch runs), or
+    /// until `stopped` says to give up. An unknown table when no read has succeeded by then, and at once when none will (a
+    /// fixed holder, or a watch that has stopped).
+    pub fn known(&self, deadline: Option<Instant>, stopped: &dyn Fn() -> bool) -> Arc<MountTable> {
+        let mounts = self.mounts();
+        self.shared.tickets.wait_until(|| mounts.table().known(), deadline, || self.alive(), stopped);
+        mounts.table()
+    }
+
     /// Whether the mounts worker is running.
     fn alive(&self) -> bool {
         lock(&self.mounts_svc).as_ref().is_some_and(|svc| svc.is_running())
@@ -1053,6 +1128,17 @@ impl MountWatch {
             }
         }
         *lock(&self.shared.bus) = None;
+    }
+}
+
+/// The drives as the catalog's preparation asks for them: waited for only when an old layout's folders must be placed.
+impl pg_catalog::DriveSource for MountWatch {
+    fn now(&self) -> Arc<MountTable> {
+        self.mounts().table()
+    }
+
+    fn wait(&self, stopped: &dyn Fn() -> bool) -> Arc<MountTable> {
+        self.known(Some(Instant::now() + DRIVES_WAIT), stopped)
     }
 }
 
@@ -1316,6 +1402,100 @@ mod tests {
         Instant::now() + Duration::from_secs(10)
     }
 
+    /// A started watch whose first read has finished.
+    fn started(source: Box<dyn MountSource>, reader: SystemReader) -> MountWatch {
+        let (watch, _) = MountWatch::start(source, reader);
+        assert!(watch.known(Some(soon()), &|| false).known(), "the first read finishes");
+        watch
+    }
+
+    /// What every volume of the tests is: its number, taken from its GUID path.
+    fn identity_of(l: &Listed) -> pg_platform::mounts::Probe {
+        let volume = l.guid_path.trim_start_matches(r"\\?\Volume{").trim_end_matches("}\\").parse().unwrap_or(0);
+        pg_platform::mounts::Probe::Identified(pg_platform::mounts::Identity { volume, device: None, label: None })
+    }
+
+    // A listing that does not come in time holds up nothing: the watch starts, the table stays unknown past the read's
+    // deadline, and the late listing brings its volume online by itself, with no event and no request.
+    #[test]
+    fn a_late_listing_brings_its_drives_online() {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Mutex::new(hold);
+        let listing: pg_platform::mounts::Listing = Arc::new(move || {
+            let _ = lock(&hold).recv();
+            Ok(vec![listed_volume(1)])
+        });
+        let reader = SystemReader::new(listing, Arc::new(|l: &Listed| Ok(identity_of(l))))
+            .with_deadline(Duration::from_millis(100));
+        let began = Instant::now();
+        let (watch, _) = MountWatch::start(Box::new(NoNotifications), reader);
+        assert!(began.elapsed() < Duration::from_secs(2), "the start waits for no drive");
+        assert!(!watch.known(Some(Instant::now() + Duration::from_millis(400)), &|| false).known(), "not read yet");
+        assert!(
+            lock(&watch.shared.pending)
+                .iter()
+                .any(|n| matches!(n, Note::Post(Notice::MountsUnreadable { fault: MountsFault::ReadFailed }))),
+            "the late read is said"
+        );
+        // The listings after this one answer at once: a closed channel does not block.
+        drop(release);
+        let table = watch.known(Some(soon()), &|| false);
+        assert_eq!(table.status_of(1), Status::Online);
+        pg_testkit::wait_until(
+            Duration::from_secs(10),
+            || "the notice to be cleared",
+            || lock(&watch.shared.pending).iter().any(|n| matches!(n, Note::Resolve(Trigger::Op(Op::Mounts)))),
+        );
+        watch.stop();
+    }
+
+    // An identity that does not come in time leaves its volume unready in a table that is known, and brings it online when it
+    // comes.
+    #[test]
+    fn a_late_identity_brings_its_drive_online() {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Mutex::new(hold);
+        let reader = SystemReader::new(
+            Arc::new(|| Ok(vec![listed_volume(1)])),
+            Arc::new(move |l: &Listed| {
+                let _ = lock(&hold).recv();
+                Ok(identity_of(l))
+            }),
+        )
+        .with_deadline(Duration::from_millis(100));
+        let watch = started(Box::new(NoNotifications), reader);
+        assert_eq!(watch.mounts().table().unready().len(), 1);
+        drop(release);
+        pg_testkit::wait_until(
+            Duration::from_secs(10),
+            || "the volume to come online",
+            || watch.mounts().table().status_of(1) == Status::Online,
+        );
+        watch.stop();
+    }
+
+    // A wait for the drives ends when it is given up, and a watch that has stopped is not waited for.
+    #[test]
+    fn a_wait_for_the_drives_can_be_given_up() {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Mutex::new(hold);
+        let listing: pg_platform::mounts::Listing = Arc::new(move || {
+            let _ = lock(&hold).recv();
+            Ok(Vec::new())
+        });
+        let reader = SystemReader::new(listing, Arc::new(|l: &Listed| Ok(identity_of(l))))
+            .with_deadline(Duration::from_millis(100));
+        let (watch, _) = MountWatch::start(Box::new(NoNotifications), reader);
+        let began = Instant::now();
+        let asked = AtomicUsize::new(0);
+        let table = watch.known(None, &|| asked.fetch_add(1, Ordering::SeqCst) > 1);
+        assert!(!table.known());
+        watch.stop();
+        assert!(!watch.known(None, &|| false).known());
+        assert!(began.elapsed() < Duration::from_secs(5), "neither waited for its deadline");
+        drop(release);
+    }
+
     #[test]
     fn a_started_watch_reads_once_and_a_ticket_is_answered_by_a_read_after_it() {
         let slot = Arc::new(Mutex::new(None));
@@ -1324,8 +1504,8 @@ mod tests {
         let reader = reader_of(2, Arc::clone(&listings), fail);
         let (watch, registration) = MountWatch::start(Box::new(Fake { sink: slot, registration: None }), reader);
         assert!(registration.is_none());
+        assert_eq!(watch.known(Some(soon()), &|| false).mounts().len(), 2, "the worker's first read");
         assert_eq!(listings.load(Ordering::SeqCst), 1, "the start's one read");
-        assert_eq!(watch.mounts().table().mounts().len(), 2, "the holder starts with the drives read");
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(listings.load(Ordering::SeqCst), 1, "nothing asks for a read, so none is made");
         let ticket = watch.request_read();
@@ -1339,7 +1519,7 @@ mod tests {
         let slot = Arc::new(Mutex::new(None));
         let listings = Arc::new(AtomicUsize::new(0));
         let reader = reader_of(1, Arc::clone(&listings), Arc::new(AtomicBool::new(false)));
-        let (watch, _) = MountWatch::start(Box::new(Fake { sink: Arc::clone(&slot), registration: None }), reader);
+        let watch = started(Box::new(Fake { sink: Arc::clone(&slot), registration: None }), reader);
         let before = listings.load(Ordering::SeqCst);
         for _ in 0..5 {
             report(&slot, EventKind::Arrival);
@@ -1358,7 +1538,7 @@ mod tests {
         let listings = Arc::new(AtomicUsize::new(0));
         let fail = Arc::new(AtomicBool::new(false));
         let reader = reader_of(1, Arc::clone(&listings), Arc::clone(&fail));
-        let (watch, _) = MountWatch::start(Box::new(Fake { sink: slot, registration: None }), reader);
+        let watch = started(Box::new(Fake { sink: slot, registration: None }), reader);
         fail.store(true, Ordering::SeqCst);
         let ticket = watch.request_read();
         assert_eq!(watch.wait_for(ticket, soon()), Wait::Failed);
@@ -1412,13 +1592,14 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_table_gives_an_empty_legend_and_a_replug_changes_the_next_one() {
+    fn an_unknown_table_gives_an_unread_legend_and_a_replug_changes_the_next_one() {
         let rules = pg_model::rules::PathRules::Windows;
         let records = Arc::new(VolumeRecords::new(vec![record(1, 7, "Photos"), record(2, 9, "Backup")]));
         let unknown =
             Legend::of(&Snapshot { table: Arc::new(MountTable::unknown(rules)), records: Arc::clone(&records) });
-        assert_eq!(unknown, Legend::default(), "before the first read every volume reads online");
-        assert_eq!(unknown.state(2), VolumeState::Online);
+        assert_eq!(unknown.state(2), VolumeState::Unread, "before the first read nothing is known of a volume");
+        assert_eq!(unknown.name(2), None);
+        assert_eq!(unknown.state(0), VolumeState::Online, "an id the records lack reads online");
 
         let away = Arc::new(MountTable::new(rules, vec![mounted_at(7, "D:")]));
         let back = Arc::new(MountTable::new(rules, vec![mounted_at(7, "D:"), mounted_at(9, "E:")]));
@@ -1555,7 +1736,7 @@ mod tests {
     #[test]
     fn a_listener_that_calls_back_into_the_watch_does_not_deadlock() {
         let count = Arc::new(AtomicU64::new(1));
-        let (watch, _) = MountWatch::start(Box::new(NoNotifications), counting_reader(Arc::clone(&count)));
+        let watch = started(Box::new(NoNotifications), counting_reader(Arc::clone(&count)));
         // The listener holds the watch weakly, as the app's does, so it can call the watch's methods on the worker's thread.
         let watch = Arc::new(watch);
         let calls = Arc::new(AtomicUsize::new(0));

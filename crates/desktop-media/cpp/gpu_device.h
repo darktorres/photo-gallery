@@ -27,8 +27,12 @@ struct GpuDevice {
 // Never null: a device that can't be made, or that Qt Quick can't use, leaves only the AV1 answer.
 std::unique_ptr<GpuDevice> make_gpu_device();
 
+// What there is when no device was made in time: no device, and no AV1 decoder known. Never null.
+std::unique_ptr<GpuDevice> no_gpu_device();
+
 // Sets QT_FFMPEG_DECODING_HW_DEVICE_TYPES for this GPU, and QT_FFMPEG_ENCODING_HW_DEVICE_TYPES to none; a value
-// already set is kept. Call it on the main thread before Qt Multimedia is first used.
+// already set is kept. Call it on the main thread before Qt Multimedia is first used. Off Windows it does nothing: both are
+// set before the app's threads start (pg_platform::qt_env).
 void choose_video_decoding(const GpuDevice& gpu);
 
 // Show the engine's windows (declared `visible: false`), rendering with the device when Qt Quick would make a D3D11

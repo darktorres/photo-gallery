@@ -128,6 +128,10 @@ const SEEDS: &[(&str, &str)] = &[("limits", "one"), ("totals", "one")];
 pub(crate) const CONNECTION_PRAGMAS: &str =
     "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA recursive_triggers = ON;";
 
+/// What a file this build can't use is moved aside as, until it is deleted: `<name>.stale`, or the first free
+/// `<name>.stale.<n>`.
+pub(crate) const STALE_MARK: &str = ".stale";
+
 /// Why a file is started over, inside the cache: the reason, and the technical account of it ([`Event::StartedOver`](crate::Event::StartedOver)).
 pub(crate) struct Why {
     pub(crate) reason: StartOverReason,
@@ -334,23 +338,27 @@ enum Attempt {
 }
 
 /// The writer's connection to a cache of catalog `catalog_id`, with the cap set if one is given ([`OpenedWriter`]). A file
-/// this build can't use (of another catalog or layout) is deleted with its sidecars and made anew, keeping its cap:
-/// that needs the exclusive hold, so no other program or connection has the file open (a start over is refused
-/// otherwise, and nothing is deleted). A file that is not a database, or one SQLite finds damaged when it is judged or
+/// this build can't use (of another catalog or layout) is moved aside with its sidecars ([`STALE_MARK`]) and made anew,
+/// keeping its cap: that needs the exclusive hold, so no other program or connection has the file open (a start over is
+/// refused otherwise, and nothing is moved). The move costs the same at any size; the old file is deleted later
+/// ([`ThumbCache::remove_stale`](crate::ThumbCache::remove_stale)). A file that is not a database, or one SQLite finds damaged when it is judged or
 /// opened (its header and layout; the entries are not read here), or whose check recorded damage in the entries' pages
 /// at an earlier open ([`record_damage`]), is moved aside to `<name>.bad` with its sidecars
 /// (`pg_dbfile::move_aside`, which overwrites nothing) and made anew once; it holds derived data only. A database
 /// that is not a thumbnail cache is refused and left alone, and any other failure (busy, no permission, a full disk)
 /// stays an error. The lock beside the file is held while it is judged, checked and changed, so another process
-/// opening it finds the result.
+/// opening it finds the result. While another process has it, `wait` is asked whether to go on waiting; an error once it
+/// says no.
 pub(crate) fn open_writer(
     path: &Path,
     catalog_id: &str,
     cap_bytes: Option<i64>,
     thumbs_version: i64,
+    wait: &dyn Fn() -> bool,
 ) -> Result<OpenedWriter> {
-    let _lock =
-        pg_dbfile::Lock::take(path).map_err(|e| Error::step(format!("{}: its lock file", path.display()), e))?;
+    let _lock = pg_dbfile::Lock::take_while(path, wait)
+        .map_err(|e| Error::step(format!("{}: its lock file", path.display()), e))?
+        .ok_or_else(|| Error::invalid("thumbnail cache closed while it waited for another program to let go"))?;
     let why = match open_once(path, catalog_id, cap_bytes, thumbs_version)? {
         Attempt::Opened(writing) => return Ok(writing),
         Attempt::Damaged(why) => why,
@@ -406,8 +414,9 @@ fn open_once(path: &Path, catalog_id: &str, cap_bytes: Option<i64>, thumbs_versi
         None
     };
     if why.is_some() {
-        // With its sidecars, the sidecars first: a `-wal` left beside a new file would be replayed into it.
-        pg_dbfile::remove_database(path).map_err(|e| {
+        // With its sidecars, the sidecars first: a `-wal` left beside a new file would be replayed into it. Moved, not
+        // deleted: deleting tens of gigabytes takes a while, and the new file needs only the name.
+        pg_dbfile::move_aside(path, STALE_MARK).map_err(|e| {
             Error::invalid(format!(
                 "{}: made for another catalog or layout, and can't be started over while another program has it open: \
                  {e}",

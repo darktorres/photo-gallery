@@ -18,6 +18,8 @@ mod test_hooks;
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use cxx_qt::casting::Upcast;
 #[cfg(debug_assertions)]
@@ -25,8 +27,7 @@ use cxx_qt_lib::QStringList;
 use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 use pg_desktop_media::{bridges::gpu_device_bridge, gpu_device};
 use pg_desktop_search::{bridges::providers_bridge, providers};
-use pg_desktop_shared::instance::{self, Claim};
-use pg_desktop_shared::{bridges::app_icon, command_line, gui_app, screenshot, trace};
+use pg_desktop_shared::{bridges::app_icon, command_line, gui_app, instance, screenshot, trace};
 use pg_log::pipeline::Attach;
 
 /// Ends the log's run when `run` returns, on any path. It is declared first in `run`, so it is dropped last: after the
@@ -35,19 +36,37 @@ struct LogRun;
 
 impl Drop for LogRun {
     fn drop(&mut self) {
-        attach_log();
+        // A log with no file yet gets one more try, and not for long: without it the warnings go to the fallback file.
+        if let Some(attached) = attach_log_meanwhile() {
+            let _ = attached.recv_timeout(LOG_WAIT);
+        }
         pg_log::pipeline::shutdown();
     }
 }
 
+/// How long the end of a run waits for a log that has no file yet.
+const LOG_WAIT: Duration = Duration::from_secs(2);
+
 /// Attaches the log to the data folder, if the folder exists now (`attach` says no until it does: a first run makes it as
-/// the app opens). Called after the configuration, once the app is open (or is not), from `fatal` and from the drop guard.
-/// Idempotent, and from any thread.
+/// the app opens). Idempotent. Not on the GUI thread, as the folder's drive can be slow to answer: the opening calls it once
+/// the app is open (or is not), and [`attach_log_meanwhile`] at the start and the end.
 fn attach_log() {
     if let Some(home) = pg_desktop_core::log_place::home() {
         // A folder that is still missing is tried again by the next call; nothing is logged about it.
         let _ = pg_log::pipeline::attach(home);
     }
+}
+
+/// [`attach_log`] on a thread of its own: the receiver hears when it is over. `None` when the data folder isn't known, or no
+/// thread can be started. What is logged meanwhile waits in memory.
+fn attach_log_meanwhile() -> Option<mpsc::Receiver<()>> {
+    pg_desktop_core::log_place::home()?;
+    let (done, attached) = mpsc::channel();
+    let started = std::thread::Builder::new().name("log-attach".into()).spawn(move || {
+        attach_log();
+        let _ = done.send(());
+    });
+    started.ok().map(|_| attached)
 }
 
 // The bridges the window's own code names come in here, by their path under `bridges`. The files that name a bridge
@@ -159,15 +178,17 @@ pub fn check_live_reload_mapping() -> Vec<String> {
 #[must_use]
 #[expect(unsafe_code, reason = "FFI: the Qt application and QML engine calls that open the window, through cxx-qt")]
 pub fn run(args: &[OsString]) -> i32 {
-    // Qt uses PipeWire for audio when its library is installed, and crashes when PipeWire cannot start: then the app asks
-    // Qt for PulseAudio instead (pg_platform::audio). Qt reads the variable when it makes the audio devices, so it is set
-    // here, first, before any thread of the app's own starts.
+    // What Qt reads from the environment later: the audio backend where PipeWire can't start (Qt would crash on it), and
+    // the video devices off Windows (pg_platform::qt_env). Set here, first, before any thread of the app's own starts.
     // SAFETY: no other thread is running yet: this is the first thing `run` does.
-    unsafe { pg_platform::audio::prefer_pulseaudio_if_pipewire_fails() };
+    let no_pipewire = unsafe { pg_platform::qt_env::prepare() };
     // The log's subscriber comes next, before the stage trace and any record: it holds what is logged until the run file can
-    // be made (`attach_log`). Its watchdog thread starts here, so it comes after the audio call above, which needs none.
+    // be made (`attach_log`). Its watchdog thread starts here, so it comes after the environment's writes, which need none.
     pg_log::pipeline::install(&format!("gallery {}", env!("CARGO_PKG_VERSION")), Attach::Now);
     let _run = LogRun;
+    if no_pipewire {
+        tracing::warn!("PipeWire can't start here, or doesn't answer: the sound goes through PulseAudio");
+    }
     // The crate's and the QML module's C++ initializers. A static library keeps them only where they are called.
     cxx_qt::init_crate!(pg_desktop);
     cxx_qt::init_qml_module!("pg.gallery.app");
@@ -201,13 +222,14 @@ pub fn run(args: &[OsString]) -> i32 {
         Ok(config) => config,
         Err(e) => return fatal(&e),
     };
-    // The run's file goes under the data folder: attached now if the folder is there (a first run's is made as the app opens).
     pg_desktop_core::log_place::set_home(config.layout.home());
-    attach_log();
     pg_desktop_core::panic_log::install();
+    // From here on nothing on this thread waits for a drive: the folders are looked at by the threads started below. The
+    // run's file goes under the data folder, if the folder is there (a first run's is made as the app opens).
+    drop(attach_log_meanwhile());
     // Meanwhile the app opens, Qt starts and the QML loads. Started once the panic hook is in (a panic on this thread
     // is logged, and a recovered one is not shown).
-    let gpu_thread = gpu_device::make_in_background();
+    let gpu_making = gpu_device::make_in_background();
     // Each option or value the window can't use is logged; it is ignored (the start is the same without it).
     for bad in command_line::bad_options() {
         tracing::warn!("{bad}");
@@ -216,25 +238,16 @@ pub fn run(args: &[OsString]) -> i32 {
     if let Err(e) = pg_desktop_core::worker::start() {
         tracing::warn!("the window's writes stay on the Qt thread: {e:#}");
     }
-    // The app opens from here on, beside Qt's own start. Unless another run has this catalog in a window: that one is asked
-    // to show it first, which needs the application.
-    let folder = config.layout.catalog_dir().to_path_buf();
-    let other_has_it = startup::is_instance() && instance::claim(&folder) == Claim::Busy;
-    let mut waiting = Some(config);
-    if !other_has_it && let Some(config) = waiting.take() {
-        startup::begin(config);
-    }
+    // The app opens from here on, beside Qt's own start. If another run has this catalog in a window, that one is asked to
+    // show it first, once there is an application to ask with.
+    startup::begin(config);
 
     // The controls style is Fusion, imported by name in the QML (`QtQuick.Controls.Fusion`): it follows the
     // window's dark palette. The default on Windows, the native style, draws light system buttons regardless.
     let mut app = gui_app::new(args);
-    if let Some(config) = waiting {
-        if instance::show_other(&folder) {
-            tracing::info!("the app is open on this catalog already: its window was shown");
-            return 0;
-        }
-        // No answer: that run is closing. The window says so, and opens the catalog once it is free.
-        startup::begin(config);
+    if startup::shown_elsewhere() {
+        tracing::info!("the app is open on this catalog already: its window was shown");
+        return 0;
     }
     app_icon::ffi::set_app_icon();
     let mut engine = QQmlApplicationEngine::new();
@@ -261,15 +274,8 @@ pub fn run(args: &[OsString]) -> i32 {
         pg_trace::pg_stage_qml_loaded();
         // Only now: the device is made meanwhile. Qt Multimedia reads the decoding choice when the QML makes the
         // first player, which the load doesn't (the viewer's media Loader makes them with the first video).
-        // Made here instead when its thread couldn't be made, or ended without one.
-        let made = match gpu_thread {
-            Ok(thread) => thread.join().ok().flatten(),
-            Err(e) => {
-                pg_platform::diag::failure("gpu_thread_not_started", &e.to_string());
-                None
-            }
-        };
-        gpu = made.unwrap_or_else(gpu_device_bridge::ffi::make_gpu_device);
+        // It is waited for a moment, and no more: without it Qt makes its own.
+        gpu = gpu_making.finish();
         gpu_device_bridge::ffi::choose_video_decoding(&gpu);
         #[cfg(debug_assertions)]
         // SAFETY: `gpu` is dropped after the engine.
@@ -363,10 +369,9 @@ fn catalog_refusal_message(e: &pg_app::Error) -> Option<pg_wording::Message> {
 /// A GUI program has nowhere to print: log the error, show it, then quit. The log comes first, so the record is there
 /// even when the box is missed. Before the log has its file (a bad command line, no data folder) the record waits in the
 /// log's buffer and goes to the fallback file at exit; the box is then the only record it has here.
-/// The status the caller returns: `run` returns it, so the destructors run (the log, the GPU thread), and the heap
-/// profile is written, where `process::exit` would have skipped them.
+/// The status the caller returns: `run` returns it, so the destructors run (the log's end, which gives it its file if it can
+/// have one), and the heap profile is written, where `process::exit` would have skipped them.
 fn fatal(message: &str) -> i32 {
-    attach_log();
     // Logged and printed: `error_box` is a no-op off Windows, so the message would otherwise be lost there.
     tracing::error!("{message}");
     // A console that can't take the line is no reason to skip the error box below.

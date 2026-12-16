@@ -3,6 +3,7 @@
 //! once when it is over ([`Opening::on_end`]). What is opened is the caller's (`A`: the window's `pg_app::App`, a test's own).
 
 use std::any::Any;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use crate::panic_log;
 /// What an opening is doing now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// The quick steps: the drives, the thumbnail cache, the preferences. Every opening begins here.
+    /// The quick steps: the catalog's folder, its connections, the preferences. Every opening begins here.
     Services,
     /// The app's last run has its catalog still, as it has not ended yet.
     LastRun,
@@ -39,8 +40,14 @@ pub enum Unopened {
     Stopped,
     /// Another window of the app has this catalog open, and it was brought to the front.
     ShownElsewhere,
-    /// It failed: why, in the words the window shows.
-    Failed(String),
+    /// It failed.
+    Failed {
+        /// Why, in the words the window shows.
+        why: String,
+        /// The catalog's folder, when it is there to be looked at. The opening looks for it, as its drive can be slow to
+        /// answer and the window's thread must not wait for one.
+        folder: Option<PathBuf>,
+    },
 }
 
 /// The end of an opening: what it opened, or why it didn't.
@@ -139,10 +146,11 @@ impl<A: Send + 'static> Opening<A> {
                 }
                 outcome => outcome,
             });
-            watch.0.end(outcome.unwrap_or_else(|panic| Err(Unopened::Failed(panicked(&*panic)))));
+            let failed = |why| Err(Unopened::Failed { why, folder: None });
+            watch.0.end(outcome.unwrap_or_else(|panic| failed(panicked(&*panic))));
         });
         if let Err(e) = started {
-            shared.end(Err(Unopened::Failed(e.to_string())));
+            shared.end(Err(Unopened::Failed { why: e.to_string(), folder: None }));
         }
         Opening { shared, began: Instant::now() }
     }
@@ -280,7 +288,7 @@ mod tests {
     #[test]
     fn a_panic_is_a_failure_that_names_it() {
         let opening = Opening::<()>::start(|_| panic!("the open broke"));
-        let Err(Unopened::Failed(why)) = ended(&opening) else { panic!("not a failure") };
+        let Err(Unopened::Failed { why, .. }) = ended(&opening) else { panic!("not a failure") };
         assert!(why.contains("the open broke"), "{why}");
     }
 }

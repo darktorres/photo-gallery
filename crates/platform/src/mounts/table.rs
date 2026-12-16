@@ -109,8 +109,8 @@ impl MountTable {
     }
 
     /// The table before any read has succeeded, under `rules`: no volume is known to be mounted, and the table says so
-    /// ([`MountTable::known`] is `false`). The app's fallback when the system's table can't be read, and a headless
-    /// run's default: the catalog's full paths are not placed by a table that is not known.
+    /// ([`MountTable::known`] is `false`). What the app has until its first read ends, or while the system's table can't
+    /// be read, and a headless run's default: the catalog's full paths are not placed by a table that is not known.
     pub fn unknown(rules: PathRules) -> MountTable {
         MountTable::blank(rules, false)
     }

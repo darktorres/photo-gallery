@@ -34,23 +34,23 @@ the row.
 | 2.4 | A folder merge applies its difference (the plan's fallback was a recount) | Done (`d8940cd4`) | `root_sets::across_a_move`, used by `tree::move_folder` and `tree::merge_folder`. The random sequence has merges, of roots too. | — |
 | 2.5 | A moved folder's files are not held in memory | Done (`d8940cd4`) | The same function: a temporary table, on disk. | — |
 | **Phase 3. The preparation reports and stops** | | | | |
-| 3.1 | `PreparePhase` and `PrepareWatch` with counts and units | Built, not committed | `catalog/src/progress.rs`, `model/src/progress.rs`. Tests: `a_rebuild_counts_its_phases_to_their_ends` (from the first row, and from a point it goes on from), `a_log_left_behind_is_recovered_and_told`. | Commit |
-| 3.2 | `PrepareWatch::stopped`, `Error::Cancelled`, `interruptible` | Built, not committed | `catalog/src/interrupt.rs`. Tests: `a_stop_before_the_change_begins_changes_nothing` (byte for byte), `a_stop_in_any_phase_is_a_stop_and_the_next_start_goes_on`, `a_rebuild_stopped_at_every_point_resumes_to_the_same_catalog`. | Commit |
-| 3.3 | Each step reports and stops as its table row says | Built, not committed | As 3.1 and 3.2. A stopped safety copy leaves no partial file (the same test). | Commit |
-| 3.4 | The lock wait polls, reports and stops | Built, not committed | `Lock::take_while`. Test: `a_wait_for_another_preparation_is_told_and_can_be_stopped`. Seen in the app, offscreen, with the lock held by another process. | Commit |
+| 3.1 | `PreparePhase` and `PrepareWatch` with counts and units | Done (`6f1300d8`) | `catalog/src/progress.rs`, `model/src/progress.rs`. Tests: `a_rebuild_counts_its_phases_to_their_ends` (from the first row, and from a point it goes on from), `a_log_left_behind_is_recovered_and_told`. | — |
+| 3.2 | `PrepareWatch::stopped`, `Error::Cancelled`, `interruptible` | Done (`6f1300d8`) | `catalog/src/interrupt.rs`. Tests: `a_stop_before_the_change_begins_changes_nothing` (byte for byte), `a_stop_in_any_phase_is_a_stop_and_the_next_start_goes_on`, `a_rebuild_stopped_at_every_point_resumes_to_the_same_catalog`. | — |
+| 3.3 | Each step reports and stops as its table row says | Done (`6f1300d8`) | As 3.1 and 3.2. A stopped safety copy leaves no partial file (the same test). | — |
+| 3.4 | The lock wait polls, reports and stops | Done (`6f1300d8`) | `Lock::take_while`. Test: `a_wait_for_another_preparation_is_told_and_can_be_stopped`. Seen in the app, offscreen, with the lock held by another process. | — |
 | **Phase 4. The window first** | | | | |
-| 4.1 | `App::open_with`, the `Opening` value, the open on its own thread | Built, not committed | `desktop-core/src/opening.rs` (5 tests, a panic among them), `desktop/src/startup.rs`. The driver prints the steps (`driver/src/main.rs`, `Steps`). | Commit |
-| 4.2 | Root window with a `Loader`; `GalleryPage.qml`, `OpeningView.qml`, `Preparing.qml`, the `Startup` object | Built, not committed | `tst_preparing.qml` (7 tests). The confirmation dialogs, now in the page, still centre on the window (`tst_dialog_placement.qml`, made behind a `Loader`). `findChildren` sees behind the `Loader`: 10 images and 10 timers counted, and the run settled. Debug build, offscreen, 24 files: app open at 109 ms, first frame at 422 ms, ready at 505 ms. | Commit. See it in a real window. Record the two new `just shots` scenarios |
-| 4.3 | A failed open is shown in the window | Built, not committed | `OpenFailed.qml`; `test_a_failed_open_says_why_and_can_be_tried_again`. A screenshot run on a missing catalog folder ends with status 1 in 1.5 s. | Commit. See it in a real window |
-| 4.4 | Closing during the preparation | Built, not committed | `OpeningView.closeRequested`; two tests: it ends with the opening, or after 2 s. Not seen with a real window. | Commit. See it in a real window |
-| 4.5 | One instance per catalog | Built, not committed | `desktop-shared/src/instance.rs`, `cpp/instance.cpp`. Run with real processes, offscreen: a second start ended in 1.2 s; a start after a kill opened; a start while the lock was held waited and opened once it was free. That the first window comes to the front is not seen yet. | Commit. See it in a real window |
-| 4.6 | Wording | Built, not committed | `wording/locales/en/text.ftl`; `a_preparation_says_its_step_and_how_far_it_is`. | Commit |
+| 4.1 | `App::open_with`, the `Opening` value, the open on its own thread | Done (`6f1300d8`) | `desktop-core/src/opening.rs` (5 tests, a panic among them), `desktop/src/startup.rs`. The driver prints the steps (`driver/src/main.rs`, `Steps`). | — |
+| 4.2 | Root window with a `Loader`; `GalleryPage.qml`, `OpeningView.qml`, `Preparing.qml`, the `Startup` object | Done (`6f1300d8`) | `tst_preparing.qml` (7 tests). The confirmation dialogs, now in the page, still centre on the window (`tst_dialog_placement.qml`, made behind a `Loader`). `findChildren` sees behind the `Loader`: 10 images and 10 timers counted, and the run settled. Debug build, offscreen, 24 files: app open at 109 ms, first frame at 422 ms, ready at 505 ms. | See it in a real window. Record the two new `just shots` scenarios |
+| 4.3 | A failed open is shown in the window | Done (`6f1300d8`) | `OpenFailed.qml`; `test_a_failed_open_says_why_and_can_be_tried_again`. A screenshot run on a missing catalog folder ends with status 1 in 1.5 s. | See it in a real window |
+| 4.4 | Closing during the preparation | Done (`6f1300d8`) | `OpeningView.closeRequested`; two tests: it ends with the opening, or after 2 s. Not seen with a real window. | See it in a real window |
+| 4.5 | One instance per catalog | Done (`6f1300d8`) | `desktop-shared/src/instance.rs`, `cpp/instance.cpp`. Run with real processes, offscreen: a second start ended in 1.2 s; a start after a kill opened; a start while the lock was held waited and opened once it was free. That the first window comes to the front is not seen yet. | See it in a real window |
+| 4.6 | Wording | Done (`6f1300d8`) | `wording/locales/en/text.ftl`; `a_preparation_says_its_step_and_how_far_it_is`. | — |
 | **Phase 5. Nothing else holds the start** | | | | |
-| 5.1 | The first drive read does not block | Not started | — | — |
-| 5.2 | The thumbnail cache opens after the window | Not started | — | — |
-| 5.3 | The window does not wait for the graphics device | Not started | — | — |
-| 5.4 | Catalog folder checks, the log's attach, and the PipeWire probe | Not started | — | — |
-| 5.5 | The start reads are delivered, not waited for | Not started | — | — |
+| 5.1 | The first drive read does not block | Built, not committed | `catalog/src/drives.rs`, `platform/src/mounts/reader.rs`, `app/src/mount_watch.rs`. Tests: `the_app_opens_while_the_drives_do_not_answer`, `a_late_listing_brings_its_drives_online`, `a_late_identity_brings_its_drive_online`, `a_wait_for_the_drives_can_be_given_up`. Not seen with a drive that sleeps. | Commit |
+| 5.2 | The thumbnail cache opens after the window | Built, not committed | `thumbcache/src/lib.rs`, `app/src/library.rs`. Tests: `the_app_opens_while_the_thumbnail_cache_is_locked`, `a_cache_is_handed_out_before_its_file_is_open`, `a_stale_cache_is_moved_aside_and_deleted_later`. | Commit |
+| 5.3 | The window does not wait for the graphics device | Built, not committed | `desktop-media/src/gpu_device.rs`. Test: `a_device_that_never_comes_is_given_up`. Not seen with a driver that hangs. | Commit. See it in a real window |
+| 5.4 | Catalog folder checks, the log's attach, and the PipeWire probe | Built, not committed | `platform/src/{qt_env,audio}.rs`, `log/src/pipeline/install.rs`, `desktop/src/startup.rs`. Test: `the_window_waits_a_moment_for_another_run`. The Linux code (the PipeWire child, `qt_env`) is not compiled yet. | Commit. `just check-linux` |
+| 5.5 | The start reads are delivered, not waited for | Built, not committed | `App::open_with`; `Point::call` is gone. | Commit. Measure the first frame on a quiet machine |
 | **Phase 6. The first pictures** | | | | |
 | 6.1 | First page before the full list | Not started | — | Decided (Q2) |
 | 6.2 | The start gate is split: library after the first page, saves after the full list | Not started | — | After 6.1 and 6.3 |
@@ -506,6 +506,56 @@ On Linux, `choose_video_decoding` sets an environment variable, which must not r
 
 `Point::call` waits on `recv()` with no limit, behind the lane's own open of the catalog. The three start reads run in the open's
 thread and are handed over with it.
+
+### As built: where Phase 5 differs from the text above
+
+**Drives (5.1)**
+- A catalog asks for the drives through `DriveSource` (`catalog/src/drives.rs`): the table as it is, or a wait of at most 30 s.
+  Only the carry of a full-path layout waits. The window then says "Waiting for your drives to be read".
+- A volume of a table nobody has read is `VolumeState::Unread`, not offline: no mark, no failed picture, no retry timer. Its
+  pictures are asked for again when the volume comes online.
+- What would have taken an unread table for unplugged drives waits for the first read: the lanes' probes, the writer (it would
+  have parked every change, with an error), the temp files left behind (tried on a thread of their own), and an added folder.
+- A listing that outlives its read is used when it answers. An unready volume is identified again after 5 s, then at doubling
+  intervals up to 15 minutes. With a kept listing and a new one both wanted, the kept one is read and shown first, so a listing
+  that is always slow still gives a table.
+
+**Thumbnail cache (5.2)**
+- The cache is the slot: `ThumbCache::opening` makes it and `ThumbCache::fill` opens its file on the `thumbs-open` thread. Until
+  then it serves and keeps nothing. The thumbnail and placeholder passes and the startup sweep are owed until it is open, and
+  the job is not quiet before that.
+- What the rows miss meanwhile does no harm. An entry of other content is never served, as its source differs, and the sweep
+  drops the entries of deleted files.
+- A thumbnail asked for on screen waits for the cache until 1 s after the cache was made. The usual open takes a few
+  milliseconds, and making the first screen from the originals takes far longer.
+- A stale cache is moved to `thumbs.sqlite.stale`. It is deleted on a thread nobody waits for, or by the next start.
+
+**Graphics device (5.3)**
+- The window waits at most 2 s after its QML has loaded. Without the device, Qt makes its own, and videos decode on the CPU in
+  that run. A device that comes later is let go, and both are logged (`gpu.device_missing`, `gpu.device_late`).
+- A device whose thread could not start, or panicked, is no longer made on the window's thread: that had no limit either.
+- Off Windows the two decoding lists are set before any thread starts (`platform/src/qt_env.rs`).
+
+**Folders, log, PipeWire (5.4)**
+- The opening's thread claims the catalog's folder and asks the other run to show its window. The window's thread waits up to
+  500 ms for the folder and 1.5 s for that run, so a second launch normally ends without a window of its own.
+- The log made its file while holding the lock that every record takes, so a slow drive would have stopped every thread that
+  logs. The file is now made with the lock free. A run's end waits at most 2 s for a log that has no file yet.
+- The PipeWire question is asked in a forked child that has 2 s. A child that hangs or crashes counts as a PipeWire that can't
+  be used.
+
+**Start reads (5.5)**: made on a pooled connection in the open's thread. `Point::call` is gone.
+
+**Measured** (debug build, offscreen, 24 pictures, 2026-12-16)
+- With `thumbs.sqlite.lock` held by another process for the whole run the app opens in 101 ms, the first frame is at 552 ms, and
+  every picture is shown (made from the originals). A second start on the same catalog ends in 1.7 s, `cargo run` included.
+- A normal start's first frame is at 438–617 ms, with one at 915 ms and the first run after the build at 995 ms. Phase 4 had
+  417–432 ms in most runs. The machine was 37–71% busy with other programs this time, and the time before `main` grew too, so
+  the two can't be compared: measure again on a quiet machine.
+
+**Found by the tests, not caused by this phase**: 7 tests of `thumbs/src/pending.rs` had failed on Windows since `8bc76645`. Their
+files were on volume 1 while their root was on `D:`, and the walk reads the volumes of the roots. A scan can't make such rows. The
+fixture is corrected (`files_on_their_folders_volume`).
 
 ### Tests for Phase 5
 

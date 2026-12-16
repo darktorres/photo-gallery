@@ -2,7 +2,7 @@
 //! sort, and the filter bar's query), and the saved views (a rating app's bookmarks). The listing is remembered for the
 //! next start; a view is a listing with a name.
 //!
-//! The saved views are held in memory: the app reads them once, when it opens (on the point lane), and a save or a delete
+//! The saved views are held in memory: the app reads them once, as it opens, and a save or a delete
 //! updates what is held as it writes the catalog. Reading a view is a lookup in memory, so the window never reads the
 //! catalog for one. A read that failed is held as its text: no view is then held, and the views say so.
 

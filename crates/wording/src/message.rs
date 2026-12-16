@@ -350,6 +350,8 @@ messages! {
     PrepareWait => "msg-prepare-wait",
     /// A preparation step: checking the file.
     PrepareCheck => "msg-prepare-check",
+    /// A preparation step: waiting for the drives to be read.
+    PrepareDrives => "msg-prepare-drives",
     /// A preparation step: reading the log a process that ended unexpectedly left.
     PrepareRecover {
         /// The log's size, with its unit.

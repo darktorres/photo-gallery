@@ -4,8 +4,9 @@
 //! The state is one `Mutex<Option<State>>` with three phases. `Buffering` holds records until [`attach`] (or, with
 //! [`Attach::Later`], a 60-second deadline, or 10 000 records). `Attached` writes each record to the run file as it comes.
 //! `Detached` (after the buffer's deadline or overflow, or [`Attach::Never`]) drops info and debug records and sends
-//! warnings and errors to the fallback file. A record submitted while the state lock is held by an attach waits for it,
-//! so the buffer is flushed before any later record is written. Once attached, a record goes straight to the writer's
+//! warnings and errors to the fallback file. A record submitted while an attach makes the run file is buffered like the ones
+//! before it (the state is free meanwhile); one submitted while the attach writes the buffer out waits for the state lock, so
+//! the buffer is flushed before any later record is written. Once attached, a record goes straight to the writer's
 //! queue without the state lock (the `ATTACHED` flag is set last, under the lock, so nothing overtakes the buffer). Nothing
 //! inside `attach` or `shutdown` emits a `tracing` event: their records are made directly and written.
 
@@ -93,6 +94,10 @@ enum Out {
 /// The install's state. `None` until [`install_with_stderr`] runs; records before it are dropped (nothing logs there).
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 
+/// Held by an [`attach`] from its first look at the state to its end. Taken before [`STATE`], which is free while the run
+/// file is made.
+static ATTACHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Installs the global subscriber once, under `Once`: the layer stack, the panic hook, the watchdog thread and the
 /// `log` bridge. A second call does nothing.
 static INSTALL: Once = Once::new();
@@ -173,17 +178,23 @@ where
 /// log returns `Ok` at once. An error (no home, or the file can't be made) leaves the buffer as it was, so a later attach
 /// can still flush it. The first successful attach also starts the background pass (the retention sweep and the restart
 /// story) on its own thread, so the pass does not wait for the watchdog's tick.
+///
+/// The file is made with the state free: a data folder on a drive that is slow to answer holds up the attach, and no thread
+/// that logs meanwhile. Two attaches at once go one after the other.
 pub(super) fn attach(home: &Path) -> io::Result<()> {
-    let mut guard = lock(&STATE);
-    let Some(state) = guard.as_mut() else {
-        return Err(io::Error::other("the log is not installed"));
-    };
-    if matches!(state.phase, Phase::Attached) {
-        return Ok(());
+    let _attaching = lock(&ATTACHING);
+    match lock(&STATE).as_ref() {
+        None => return Err(io::Error::other("the log is not installed")),
+        Some(state) if matches!(state.phase, Phase::Attached) => return Ok(()),
+        Some(_) => {}
     }
     let start_ms = file::process_start_ms();
     let pid = std::process::id();
     let run = file::create(home, start_ms, pid)?;
+    let mut guard = lock(&STATE);
+    let Some(state) = guard.as_mut() else {
+        return Err(io::Error::other("the log is not installed"));
+    };
     let previous = std::mem::replace(&mut state.phase, Phase::Attached);
     let (buffered, dropped) = match previous {
         Phase::Buffering { buf, .. } => (buf, 0),

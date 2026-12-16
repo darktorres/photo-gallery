@@ -43,13 +43,15 @@ Item {
     required property bool showBorders
     required property int current
     // The drive the file is on (its volume id; 0 for none), and the legend of the drives from the model: each drive's state
-    // (0 online, 1 offline, 2 unavailable) and its note (empty when online). The cell reads its own by id, so an id the
-    // legend does not hold reads online (the first paint, before the records are in).
+    // (0 online, 1 offline, 2 unavailable, 3 not read yet) and its note (empty when online or not read yet). The cell reads
+    // its own by id, so an id the legend does not hold reads online (the first paint, before the records are in).
     required property int itemVolumeId
     required property list<int> volumeStates
     required property list<string> volumeNotes
     // The drive state of the cell's file, and its note.
     readonly property int volumeState: cell.volumeStates[cell.itemVolumeId] ?? 0
+    // Whether the drive is known to be away: the mark says so. A drive not read yet (the app's first moments) has no mark.
+    readonly property bool volumeAway: cell.volumeState === 1 || cell.volumeState === 2
     readonly property string volumeNote: cell.volumeNotes[cell.itemVolumeId] ?? ""
     // Whether the cell's pictures may be asked for now (GridRow.loadStarted). Until they may, the images have no source, so
     // the loader's queue is not filled from the bottom of the grid up.
@@ -125,8 +127,8 @@ Item {
                 retryTimer.stop();
             } else if (status === Image.Error) {
                 shown = false;
-                // A drive that isn't connected is not asked again until it is back (see volumeState): the timer would ask every 1 to
-                // 15 s, and log each time.
+                // A drive that isn't connected, or isn't read yet, is not asked again until it is online (see volumeState): the
+                // timer would ask every 1 to 15 s, and log each time.
                 if (cell.volumeState === 0)
                     retryTimer.restart();
             } else if (status === Image.Null) {
@@ -220,7 +222,7 @@ Item {
         thumb.source = cell.thumbSource();
         cell.retrying = false;
     }
-    // The drive came back: a thumbnail that failed while it was away is asked for at once, and its retries start over. Away
+    // The drive came back, or was read: a thumbnail that failed before is asked for at once, and its retries start over. Away
     // again, the retries stop (see thumb's status).
     onVolumeStateChanged: {
         if (cell.volumeState === 0) {
@@ -246,7 +248,8 @@ Item {
     Item {
         objectName: "failed"
         anchors.centerIn: parent
-        // Not for a drive that isn't connected: the file isn't broken, it is away (the cell's mark says so).
+        // Not for a drive that isn't connected: the file isn't broken, it is away (the cell's mark says so). Nor for one that
+        // isn't read yet.
         visible: thumb.status === Image.Error && cell.volumeState === 0
         width: Math.round(Math.min(cell.width, cell.height) / 3)
         height: width
@@ -389,7 +392,7 @@ Item {
         id: volumeMark
         objectName: "volumeMark"
         asynchronous: true
-        active: cell.volumeState !== 0 && cell.width >= 48
+        active: cell.volumeAway && cell.width >= 48
         // The mark's size (VolumeOfflineMark: a 22 px picture in its scrim), fixed here so the room the badges leave does not wait
         // for the mark to load.
         width: 26

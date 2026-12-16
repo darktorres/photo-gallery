@@ -76,6 +76,17 @@ pub fn add_folder(c: &Catalog, id: i64, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Puts every file on its folder's volume, where a scan records it. [`super::insert`] puts each on volume 1, whatever the
+/// drive of its folder, so a test of a list that reads the volumes its roots are on (`Catalog::root_volumes`) calls this.
+pub fn files_on_their_folders_volume(c: &Catalog) -> Result<()> {
+    c.conn.execute(
+        "UPDATE files SET volume = (SELECT fo.volume FROM links l JOIN folders fo ON fo.id = l.folder_id
+                                    WHERE l.file_id = files.id ORDER BY l.id LIMIT 1)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// An analysis row at this build's import version for every file, with no pixel data: a stub for the tests that only need
 /// the row (the thumbnail pass reads its size, mtime, rotation and kind). At the registry's version, so the import doesn't
 /// find it owed.

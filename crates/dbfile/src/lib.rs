@@ -4,7 +4,7 @@
 //! - what a file is before anything is written to it, and whose it is ([`judge_conn`], [`Found`], [`Damage`], [`Expected`]);
 //! - the lock that orders the processes changing a file's layout, and the holds on an open file ([`Lock`], [`Live`]);
 //! - moving a file aside, replacing it and deleting it, with its sidecars ([`move_aside`], [`replace_database`],
-//!   [`remove_database`]);
+//!   [`remove_database`], [`aside_files`]);
 //! - the checkpoints of the write-ahead log, with their result rows, and the busy timeout every connection sets
 //!   ([`checkpoint`], [`merge_wal`], [`BUSY_TIMEOUT`]);
 //! - the progress handler every connection installs, with the cancel check, the statement ticks, the statement profile
@@ -41,7 +41,7 @@ pub use progress::progress_calls;
 pub use progress::{
     DEFAULT_WAL_AUTOCHECKPOINT, install_progress, set_wal_autocheckpoint, wal_high_water, wal_lag_frames,
 };
-pub use remove::{move_aside, remove_database, replace_database};
+pub use remove::{aside_files, move_aside, remove_database, replace_database};
 pub use schema::{Difference, Schema, application_id, canonical, user_version};
 pub use wal::{Checkpoint, CheckpointMode, Merge, checkpoint, merge_wal, wal_bytes};
 #[cfg(feature = "instrumented")]

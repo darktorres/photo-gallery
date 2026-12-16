@@ -71,7 +71,7 @@ pub(crate) mod test_support {
         let layout = Layout::in_home(&dir);
         std::fs::create_dir_all(layout.catalog_dir()).unwrap();
         let mounts = std::sync::Arc::new(pg_platform::mounts::MountTable::empty(pg_platform::native::PATH_RULES));
-        drop(pg_library::open_catalog(&layout, mounts, &crate::Unwatched).unwrap());
+        drop(pg_library::open_catalog(&layout, &mounts, &crate::Unwatched).unwrap());
         (dir, layout)
     }
 }

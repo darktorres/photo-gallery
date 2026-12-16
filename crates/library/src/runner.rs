@@ -275,6 +275,12 @@ impl Runner {
         self.lanes.mounts_changed();
     }
 
+    /// The thumbnail cache the job was started with has been opened (`ThumbCache::fill`), or is not going to be: the passes
+    /// that waited for it run now.
+    pub fn cache_opened(&self) {
+        self.lanes.cache_opened();
+    }
+
     /// The lanes the job has now: one per physical drive its roots are on (`coordinator`), or one when they collapse.
     pub fn lanes(&self) -> usize {
         self.lanes.all().len()
@@ -291,8 +297,11 @@ impl Runner {
     /// pass left out does, and is not a reason to wait here. A root with no lane (its drive is not there) keeps the job busy
     /// while its walk is asked for, so a run waiting for it times out rather than finishing early; but not a root refused where
     /// it is (its folder missing from its mounted volume, or its drive one no lane reads), which the folder ledger has. `false`
-    /// when the catalog can't be read.
+    /// when the catalog can't be read, and while the thumbnail cache is being opened, if the thumbnail pass runs.
     pub fn quiescent(&self) -> bool {
+        if self.passes().contains(PassKind::Thumbs) && self.lanes.shared.thumbs.is_opening() {
+            return false;
+        }
         let scans = self.passes().contains(PassKind::Scans);
         let retiring = self.lanes.retiring();
         let lanes_quiet = self.lanes.all().iter().chain(&retiring).all(|lane| {

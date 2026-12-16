@@ -89,30 +89,35 @@ impl From<Error> for pg_jobs::failure::Failed {
 
 /// The catalog of `layout` (one as SQLite opens it, `Layout::for_sqlite`), prepared for this build (`Catalog::preparing`
 /// with [`versions`], under the native rules). A catalog this build can't use is moved aside and rebuilt;
-/// [`pg_catalog::Catalog::rebuilt`] says so. `mounts` is the volumes' table as it was read: an older layout's full paths
-/// are placed by it, so it must be known (`MountTable::known`). `watch` is told each step of a preparation that changes the
-/// file, and can stop it (`pg_catalog::Error::Cancelled`); [`pg_catalog::Unwatched`] does neither.
+/// [`pg_catalog::Catalog::rebuilt`] says so. `drives` is the one that reads the drives (a table will do): an older layout's
+/// full paths are placed by its table, which is waited for then, and only then. `watch` is told each step of a preparation
+/// that changes the file, and can stop it (`pg_catalog::Error::Cancelled`); [`pg_catalog::Unwatched`] does neither.
 pub fn open_catalog(
     layout: &layout::Layout,
-    mounts: std::sync::Arc<pg_platform::mounts::MountTable>,
+    drives: &dyn pg_catalog::DriveSource,
     watch: &dyn pg_catalog::PrepareWatch,
 ) -> pg_catalog::Result<pg_catalog::Catalog> {
     pg_catalog::Catalog::preparing(&layout.catalog_path(), versions(), pg_platform::native::PATH_RULES)
-        .mounts(mounts)
+        .drives(drives)
         .watch(watch)
         .run()
 }
 
-/// The thumbnail cache of `layout` (as SQLite opens it) for the catalog `catalog_id`, holding at most `cap` bytes
-/// (`None`: the cache's own cap), for this build's thumbnails (`pg_model::versions::THUMBS_VERSION`). Its events go to `events`.
+/// The thumbnail cache of `layout` (as SQLite opens it), not open yet: [`open_thumbs`] opens its file.
+pub fn thumbs_of(layout: &layout::Layout) -> pg_thumbcache::ThumbCache {
+    pg_thumbcache::ThumbCache::opening(&layout.thumbs_path())
+}
+
+/// Opens the file of `thumbs` ([`thumbs_of`]) for the catalog `catalog_id`, holding at most `cap` bytes (`None`: the cache's
+/// own cap), for this build's thumbnails (`pg_model::versions::THUMBS_VERSION`). Its events go to `events`. It can wait for
+/// another program for as long as that one has the file locked; `ThumbCache::close` ends the wait.
 pub fn open_thumbs(
-    layout: &layout::Layout,
+    thumbs: &pg_thumbcache::ThumbCache,
     catalog_id: &str,
     cap: Option<pg_model::cache::ThumbCap>,
     events: std::sync::Arc<pg_jobs::events::Bus<pg_thumbcache::Event>>,
-) -> Result<pg_thumbcache::ThumbCache> {
-    pg_thumbcache::ThumbCache::open(&layout.thumbs_path(), catalog_id, cap, pg_model::versions::THUMBS_VERSION, events)
-        .map_err(Error::from)
+) -> Result<()> {
+    thumbs.fill(catalog_id, cap, pg_model::versions::THUMBS_VERSION, events).map_err(Error::from)
 }
 
 /// The versions of the analyses this build makes, for `Catalog::prepare`: the library passes them when it prepares a

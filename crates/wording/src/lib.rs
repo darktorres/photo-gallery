@@ -372,6 +372,7 @@ fn prepare_message(phase: PreparePhase) -> Message {
         PreparePhase::Wait => Message::PrepareWait,
         PreparePhase::Check => Message::PrepareCheck,
         PreparePhase::Recover { bytes } => Message::PrepareRecover { size: size_text(bytes) },
+        PreparePhase::Drives => Message::PrepareDrives,
         PreparePhase::Backup => Message::PrepareBackup,
         PreparePhase::Migrate { from, to, .. } => {
             Message::PrepareMigrate { from: from.to_string(), to: to.to_string() }
@@ -535,10 +536,10 @@ pub const SELECTION_OFFLINE: &str = "ui-selection-offline";
 pub const SELECTION_UNAVAILABLE: &str = "ui-selection-unavailable";
 
 /// The grid's tooltip for a volume: why its items can't be opened, naming the drive when `name` is known. Empty for an
-/// online volume, which has no note.
+/// online volume, which has no note, and for one whose drives are still to be read.
 pub fn volume_note(state: VolumeState, name: Option<&str>) -> String {
     let (plain, named) = match state {
-        VolumeState::Online => return String::new(),
+        VolumeState::Online | VolumeState::Unread => return String::new(),
         VolumeState::Offline => (VOLUME_OFFLINE, VOLUME_OFFLINE_NAMED),
         VolumeState::Unavailable => (VOLUME_UNAVAILABLE, VOLUME_UNAVAILABLE_NAMED),
     };
@@ -548,10 +549,10 @@ pub fn volume_note(state: VolumeState, name: Option<&str>) -> String {
     }
 }
 
-/// The status bar's word for a selected item whose volume is not online, `None` for an online one.
+/// The status bar's word for a selected item whose volume is away, `None` for an online one, or one not known yet.
 pub fn selection_volume_word(state: VolumeState) -> Option<String> {
     match state {
-        VolumeState::Online => None,
+        VolumeState::Online | VolumeState::Unread => None,
         VolumeState::Offline => Some(ui(SELECTION_OFFLINE, 0.0, "", "")),
         VolumeState::Unavailable => Some(ui(SELECTION_UNAVAILABLE, 0.0, "", "")),
     }
@@ -709,6 +710,7 @@ mod tests {
     fn a_volume_that_is_not_online_has_a_note_naming_its_drive_when_it_is_known() {
         assert_eq!(volume_note(VolumeState::Online, Some("D:")), "", "an online volume has no note");
         assert_eq!(volume_note(VolumeState::Online, None), "");
+        assert_eq!(volume_note(VolumeState::Unread, Some("Photos")), "", "nothing is said of a drive not read yet");
         assert_eq!(volume_note(VolumeState::Offline, None), "Its drive isn't connected");
         assert_eq!(volume_note(VolumeState::Offline, Some("D:")), "\u{2068}D:\u{2069} isn't connected");
         assert_eq!(volume_note(VolumeState::Unavailable, None), "Its drive is locked or unreadable");

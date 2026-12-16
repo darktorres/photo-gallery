@@ -47,6 +47,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, pa
 
 use crate::convert::{Source, table_columns};
 use crate::counts;
+use crate::drives::Drives;
 use crate::error::{Error, Result, volumes_unknown};
 use crate::interrupt::interruptible;
 use crate::lifecycle::{in_use, rules_mismatch, temp_on_another_volume};
@@ -56,6 +57,7 @@ use crate::transaction::checkpoint_truncate;
 use crate::tree;
 use crate::types::{Rebuilt, key_version_text, rules_name};
 use pg_model::progress::{PreparePhase, PrepareUnit};
+#[cfg(test)]
 use pg_platform::mounts::MountTable;
 
 mod folders;
@@ -273,11 +275,11 @@ pub(crate) fn resume(
     rules: PathRules,
     free_space: Option<&FreeSpace<'_>>,
     watch: &dyn PrepareWatch,
-    mounts: Option<Arc<MountTable>>,
+    drives: Drives<'_>,
     owed: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<Option<Rebuilt>> {
     let _rebuild = pg_span::pg_span!(tracing::Level::INFO, "catalog.rebuild", resumed = true).entered();
-    let mut run = Run::new(path, set, rules, free_space, watch).mounts(mounts);
+    let mut run = Run::new(path, set, rules, free_space, watch).drives(drives);
     if run.give_up_if_unowed(owed)? {
         return Ok(None);
     }
@@ -1172,7 +1174,7 @@ pub(crate) struct Run<'a> {
     points: u64,
     /// Where the volumes are mounted, for a carry of a layout that stored full paths ([`Locator`]). Such a carry needs a
     /// table that was read (`MountTable::known`); with none, the copy is refused.
-    mounts: Option<Arc<MountTable>>,
+    drives: Drives<'a>,
     /// A test's injected failure: the point that fails.
     #[cfg(test)]
     fail_at: Option<u64>,
@@ -1198,7 +1200,7 @@ impl<'a> Run<'a> {
             meter: None,
             batch: BATCH_ROWS,
             points: 0,
-            mounts: None,
+            drives: Drives::Unset,
             #[cfg(test)]
             fail_at: None,
             #[cfg(test)]
@@ -1206,10 +1208,16 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Locates an older layout's full paths through `table` (a table that was read; see the field).
-    pub(crate) fn mounts(mut self, table: Option<Arc<MountTable>>) -> Run<'a> {
-        self.mounts = table;
+    /// Locates an older layout's full paths through `drives` (a table that was read; see the field).
+    pub(crate) fn drives(mut self, drives: Drives<'a>) -> Run<'a> {
+        self.drives = drives;
         self
+    }
+
+    /// [`Run::drives`], of a table a test has.
+    #[cfg(test)]
+    pub(crate) fn mounts(self, table: Option<Arc<MountTable>>) -> Run<'a> {
+        self.drives(table.into())
     }
 
     /// The phase `phase` begins: it is told, with no count yet.
@@ -1621,7 +1629,8 @@ impl<'a> Run<'a> {
             // The table places the full paths, so it must be one that was read: an unknown one would place none, and the
             // copy would drop their rows. Refused before the locator is installed; the manifest stays at this phase, and a
             // later preparation resumes it once a table is known.
-            let mounts = self.mounts.clone().filter(|t| t.known()).ok_or_else(|| volumes_unknown(self.path))?;
+            let mounts =
+                self.drives.known(self.watch, PreparePhase::Carry)?.ok_or_else(|| volumes_unknown(self.path))?;
             let locator = Arc::new(Locator::new(conn, self.rules, mounts)?);
             locator.install(conn)?;
             Some(locator)

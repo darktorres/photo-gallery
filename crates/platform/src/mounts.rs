@@ -9,9 +9,10 @@
 //! read yet is unready, and is refused the same way until it is. This is also the mounted-volumes listing of
 //! `docs/plans/MOUNT_POINTS_PLAN.md` (work package 7).
 //!
-//! A table is a value: the system's ([`read_system`], read at start and again when a device comes or goes), or one a test
-//! makes ([`MountTable::new`]). [`Mounts`] holds the table the app reads, and [`MountsWriter`] is the only way to replace
-//! it when the drives change, so every reader sees the new one.
+//! A table is a value: the system's ([`read_system`], read in the background from the start on, and again when a device
+//! comes or goes: until the first read ends the table is [`MountTable::unknown`]), or one a test makes
+//! ([`MountTable::new`]). [`Mounts`] holds the table the app reads, and [`MountsWriter`] is the only way to replace it when
+//! the drives change, so every reader sees the new one.
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows volume enumeration calls"))]
 

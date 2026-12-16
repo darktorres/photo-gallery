@@ -81,6 +81,7 @@ msg-preparing-catalog = Preparing the catalog
 msg-prepare-wait = Waiting for another copy of the app to finish with the catalog
 msg-prepare-check = Checking the catalog
 msg-prepare-recover = Recovering after an unexpected stop ({ $size } of changes to read)
+msg-prepare-drives = Waiting for your drives to be read
 msg-prepare-backup = Making a safety copy of the catalog
 msg-prepare-migrate = Updating the catalog from version { $from } to { $to }
 msg-prepare-carry = Moving your library to the new format

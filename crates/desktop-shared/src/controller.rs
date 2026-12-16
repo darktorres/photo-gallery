@@ -39,7 +39,7 @@ thread_local! {
 
 impl Core {
     fn new() -> Core {
-        // The reads are the app's, made when it opened (on the point lane); `start_state` decides from what they give. A
+        // The reads are the app's, made as it opened; `start_state` decides from what they give. A
         // read that failed is said, and the start goes on without what it gave.
         let options = command_line::start_options();
         let reads = app::get().start_reads();

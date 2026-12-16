@@ -106,12 +106,13 @@ fn verdict_arg(code: i32) -> Option<Option<Verdict>> {
 
 /// Find similar's gate for a photo whose volume is in `state` (`None`: the photo is not in the list, and is searched as it
 /// was; its read says why). A photo on an offline or unavailable drive is refused with its notice, and `open` (the panel
-/// opening and clearing its results) does not run.
+/// opening and clearing its results) does not run. One whose drive isn't read yet is not refused: it isn't known to be away.
 fn find_similar_gate<T>(state: Option<VolumeState>, open: impl FnOnce() -> T) -> Result<T, Notice> {
-    if state.is_none_or(|state| state == VolumeState::Online) {
-        Ok(open())
-    } else {
-        Err(Notice::NothingToDo { what: NothingKind::SimilarOffline })
+    match state {
+        Some(VolumeState::Offline | VolumeState::Unavailable) => {
+            Err(Notice::NothingToDo { what: NothingKind::SimilarOffline })
+        }
+        Some(VolumeState::Online | VolumeState::Unread) | None => Ok(open()),
     }
 }
 
@@ -1325,7 +1326,7 @@ mod tests {
             assert!(!opened.get(), "{state:?}: the panel is neither opened nor cleared");
             assert!(matches!(refused, Err(Notice::NothingToDo { what: NothingKind::SimilarOffline })), "{state:?}");
         }
-        for state in [Some(VolumeState::Online), None] {
+        for state in [Some(VolumeState::Online), Some(VolumeState::Unread), None] {
             let opened = Cell::new(false);
             assert!(find_similar_gate(state, || opened.set(true)).is_ok(), "{state:?}");
             assert!(opened.get(), "{state:?}: searched");

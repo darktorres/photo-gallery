@@ -537,6 +537,11 @@ impl Pass<Cx<'_>> for Thumbs {
             cx.inner.cache_room();
             return Ok(Step::Done);
         }
+        if cx.inner.shared.thumbs.is_opening() {
+            // There is nowhere to keep them yet. The lanes are woken once the cache is open (`Runner::cache_opened`).
+            tracing::debug!(pass = "thumbs", reason = "cache_opening", height = height.get(), "pass.skipped");
+            return Ok(Step::Done);
+        }
         let heights = cx.inner.shared.heights.clone();
         let opts = cx.inner.options(TunedPass::Thumbs);
         let roots = cx.inner.roots();
@@ -609,6 +614,11 @@ impl Pass<Cx<'_>> for Placeholders {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
         if cx.inner.shared.thumbs.suspended() {
             tracing::debug!(pass = "placeholders", reason = "cache_off", "pass.skipped");
+            return Ok(Step::Done);
+        }
+        if cx.inner.shared.thumbs.is_opening() {
+            // They are made from the kept thumbnails: without the cache every original would be read instead.
+            tracing::debug!(pass = "placeholders", reason = "cache_opening", "pass.skipped");
             return Ok(Step::Done);
         }
         // Its failures (the files that don't decode) are the Thumbs ledger's rows, which the pass writes in its batches.

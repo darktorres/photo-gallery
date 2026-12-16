@@ -22,6 +22,7 @@ pub mod native;
 pub mod picker;
 pub mod priority;
 pub mod process;
+pub mod qt_env;
 pub mod readers;
 pub mod sampler;
 pub mod sqlite;

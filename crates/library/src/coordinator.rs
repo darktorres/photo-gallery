@@ -904,6 +904,15 @@ impl Lanes {
         }
     }
 
+    /// The thumbnail cache is open, or is not going to be: the lanes make what its passes left while it was being opened, and
+    /// the delete job makes the sweep it owes ([`Lanes::startup_sweep`]).
+    pub(crate) fn cache_opened(&self) {
+        self.wake_all(false, "cache_opened");
+        if let Some(service) = self.deletes.get() {
+            service.wake_by("cache_opened");
+        }
+    }
+
     /// Folders to walk: each goes to the lane of its root, once the coordinator has routed it.
     pub(crate) fn request_scans(&self, roots: Vec<Location>) {
         {
@@ -1094,7 +1103,9 @@ impl Lanes {
                 let fresh = reg.fresh.iter().any(|path| rules.location_under(path, root));
                 let cur = table.fingerprint(root);
                 let probe = reg.probes.entry(key.clone()).or_default();
-                if probe.wanted(&cur, now, fresh) {
+                // Before the drives are read (the app's first moments) no root is asked: every one would look unplugged. The
+                // table's first read wakes the coordinator, which asks then.
+                if table.known() && probe.wanted(&cur, now, fresh) {
                     probe.running = Some(now);
                     probe.retry_at = None;
                     let attempts = probe.attempts;
@@ -2610,8 +2621,12 @@ impl Lanes {
     }
 
     /// The sweep of the cache's orphans at the removal job's start, on its connection (opened if it has none): what a command
-    /// removed with the app closed. Whether it succeeded; a failure is said, and the sweep is tried again at the recheck.
+    /// removed with the app closed, and what was removed before the cache was open. Whether it succeeded; a failure is said,
+    /// and the sweep is tried again at the recheck. While the cache is being opened the sweep is owed, and nothing is said.
     fn startup_sweep(&self, conn: &mut Option<Catalog>) -> bool {
+        if self.shared.thumbs.is_opening() {
+            return false;
+        }
         let path = &self.shared.catalog_path;
         let catalog = match conn.take() {
             Some(c) => c,

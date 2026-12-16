@@ -28,7 +28,7 @@ use pg_model::refusal::RefusedReason;
 use pg_model::removal::Begun;
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::SystemDrives;
-use pg_platform::mounts::Mounts;
+use pg_platform::mounts::{MountTable, Mounts};
 use pg_thumbcache::ThumbCache;
 use pg_writeback::{WriteStatus, Writer};
 
@@ -437,6 +437,24 @@ pub(crate) fn watch_walks(changes: &Bus<Change>, watch: Weak<MountWatch>) {
     }
 }
 
+/// [`LibraryService::unlink_leftover`], where `mounts` puts the temp.
+fn unlink_leftover(catalogs: &Catalogs, mounts: &MountTable, temp: &Location) -> Option<Location> {
+    match pg_writeback::discard_temps(mounts, std::slice::from_ref(temp)).into_iter().next() {
+        Some((at, e)) => {
+            tracing::warn!("{}: the temp file wasn't deleted: {e:#}", mounts.show(&at));
+            Some(at)
+        }
+        None => {
+            // Its record is dropped. One that can't be is logged, and kept: the next start deletes the temp (again) and tries
+            // the record once more.
+            if let Err(e) = catalogs.with_catalog(|c| c.clear_temp_leftover(temp)) {
+                tracing::warn!("a temp file's record wasn't cleared: {}", pg_model::error::chain(&e));
+            }
+            None
+        }
+    }
+}
+
 /// The library's service: the job and the writer, started on first use, and the folder operations, which work on the catalog
 /// whether or not the job has started.
 pub struct LibraryService {
@@ -538,6 +556,7 @@ impl LibraryService {
             tally_scope = true
         );
         let _start = span.enter();
+        let cache_opening = self.thumbs.is_opening();
         let library = Library::start(
             self.catalog_path.clone(),
             self.thumbs.clone(),
@@ -580,8 +599,14 @@ impl LibraryService {
         }
         span.record("outcome", "started");
         let running = self.cell.get_or_init(|| library);
-        // A table change that came before the job was in its cell was not heard: the coordinator compares its lanes again now.
+        // A table change that came before the job was in its cell was not heard (the first read of the drives among them): the
+        // coordinator compares its lanes again now, and the writer looks at the drives again.
         running.runner.mounts_changed();
+        running.writer_mounts_changed();
+        // Nor was the cache's opening, if it came in between: the passes may have found it still being opened.
+        if cache_opening && !self.thumbs.is_opening() {
+            running.runner.cache_opened();
+        }
         watch_walks(&running.changes, Arc::downgrade(&self.mount_watch));
         Ok(running)
     }
@@ -592,6 +617,14 @@ impl LibraryService {
         if let Some(library) = self.cell.get() {
             library.runner.mounts_changed();
             library.writer_mounts_changed();
+        }
+    }
+
+    /// The thumbnail cache is open, or is not going to be: the running job's passes that waited for it run. A cache opened
+    /// before the job is running is not lost: `start` looks at it once the job is in its cell.
+    pub(crate) fn cache_opened(&self) {
+        if let Some(library) = self.cell.get() {
+            library.runner.cache_opened();
         }
     }
 
@@ -632,7 +665,8 @@ impl LibraryService {
     /// Add a folder to the library, at the path given (exact): normalized, located on its volume, and scanned. Returns
     /// the folder (its location and its real path) and whether it was new; a folder already in the library is
     /// rescanned. A folder whose volume the table doesn't know may be on a drive that came since the drives were read: the
-    /// drives are read again and the add tried once more (the wait is for that read, not for the catalog).
+    /// drives are read again and the add tried once more (the wait is for that read, not for the catalog). An add made
+    /// before the drives were first read waits for that read.
     ///
     /// The add is one span (`library.add_folder`, info, owning its transactions' tallies), with whether it waited for a read
     /// of the drives (`reread`) and whether it finished removals first (`finished_removals`).
@@ -646,6 +680,7 @@ impl LibraryService {
             tally_scope = true
         );
         let _add = span.enter();
+        self.mount_watch.known(Some(Instant::now() + ADD_WAIT), &|| false);
         let add = || -> Result<Added> {
             let mounts = self.mounts().table();
             self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, &mounts, path)))?.map_err(
@@ -719,37 +754,33 @@ impl LibraryService {
     /// when it can't be deleted (its drive isn't connected, or it is in use) the record stays for the next start, and its
     /// location is returned so the caller says so.
     fn unlink_leftover(&self, temp: &Location) -> Option<Location> {
-        let mounts = self.mounts().table();
-        match pg_writeback::discard_temps(&mounts, std::slice::from_ref(temp)).into_iter().next() {
-            Some((at, e)) => {
-                tracing::warn!("{}: the temp file wasn't deleted: {e:#}", mounts.show(&at));
-                Some(at)
-            }
-            None => {
-                self.forget_leftover(temp);
-                None
-            }
-        }
-    }
-
-    /// Drops the record of a leftover that is gone. A record that can't be dropped is logged, and kept: the next start
-    /// deletes the temp (again) and tries the record once more.
-    fn forget_leftover(&self, temp: &Location) {
-        if let Err(e) = self.catalogs.with_catalog(|c| c.clear_temp_leftover(temp)) {
-            tracing::warn!("a temp file's record wasn't cleared: {}", pg_model::error::chain(&e));
-        }
+        unlink_leftover(&self.catalogs, &self.mounts().table(), temp)
     }
 
     /// Tries again the temp files that earlier discards and removals left behind (`temp_leftovers`), at the start: a temp
-    /// that was in use then is deleted once it is not. A failure stays recorded; the discard that left it said so.
+    /// that was in use then is deleted once it is not. A failure stays recorded; the discard that left it said so. They are
+    /// deleted on a thread of their own, once the drives have been read: the start waits for neither.
     fn retry_leftovers(&self) {
-        match self.catalogs.with_catalog(|c| c.temp_leftovers()) {
-            Ok(leftovers) => {
+        let leftovers = match self.catalogs.with_catalog(|c| c.temp_leftovers()) {
+            Ok(leftovers) if leftovers.is_empty() => return,
+            Ok(leftovers) => leftovers,
+            Err(e) => {
+                tracing::warn!("the temp files left behind weren't listed: {}", pg_model::error::chain(&e));
+                return;
+            }
+        };
+        let (catalogs, watch) = (Arc::clone(&self.catalogs), Arc::clone(&self.mount_watch));
+        let spawned = std::thread::Builder::new().name("temp-leftovers".into()).spawn(move || {
+            // Ends with the watch when the app closes first: the records stay for the next start.
+            let mounts = watch.known(None, &|| false);
+            if mounts.known() {
                 for temp in &leftovers {
-                    self.unlink_leftover(temp);
+                    unlink_leftover(&catalogs, &mounts, temp);
                 }
             }
-            Err(e) => tracing::warn!("the temp files left behind weren't listed: {}", pg_model::error::chain(&e)),
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "the thread that deletes the temp files left behind could not start");
         }
     }
 

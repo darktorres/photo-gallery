@@ -18,8 +18,13 @@ pub mod ffi {
         #[namespace = "pg"]
         fn make_gpu_device() -> UniquePtr<GpuDevice>;
 
+        /// The device there is when none could be made in time: none, and no AV1 decoder known.
+        #[namespace = "pg"]
+        fn no_gpu_device() -> UniquePtr<GpuDevice>;
+
         /// Sets `QT_FFMPEG_DECODING_HW_DEVICE_TYPES` for this GPU, and `QT_FFMPEG_ENCODING_HW_DEVICE_TYPES` to none.
-        /// Call it on the main thread, before Qt Multimedia is first used.
+        /// Call it on the main thread, before Qt Multimedia is first used. It does nothing off Windows
+        /// (`pg_platform::qt_env` sets them there).
         #[namespace = "pg"]
         fn choose_video_decoding(gpu: &GpuDevice);
 

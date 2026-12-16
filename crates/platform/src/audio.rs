@@ -1,64 +1,122 @@
 //! Qt's PipeWire audio output, and whether PipeWire can start here. Qt 6.12 uses PipeWire for audio when its library is
 //! installed, and then dereferences a NULL PipeWire context if PipeWire cannot make one. A PipeWire install without its
 //! client configuration (`client.conf`, which the `pipewire` package ships, not the libraries) is one such case: its
-//! `pw_context_new` returns NULL. The app asks Qt for PulseAudio in that case: [`prefer_pulseaudio_if_pipewire_fails`],
-//! called first by the desktop's `run`.
+//! `pw_context_new` returns NULL. The app asks Qt for PulseAudio in that case ([`crate::qt_env::prepare`]).
+//!
+//! The question is asked in a child process, with a time limit: it is asked before the app has a window or a log, so a
+//! PipeWire that hangs, or crashes, must not take the app with it.
 
-#![expect(
-    unsafe_code,
-    reason = "FFI: the PipeWire calls that ask whether a context can be made, on Linux; the environment write on every target"
+#![cfg_attr(
+    target_os = "linux",
+    expect(unsafe_code, reason = "FFI: the child process, and the PipeWire calls it makes, on Linux")
 )]
 
 #[cfg(target_os = "linux")]
 use std::ffi::{c_char, c_int, c_void};
 #[cfg(target_os = "linux")]
+use std::io;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::ptr;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use libloading::Library;
 
-/// Asks Qt for PulseAudio when PipeWire cannot make a context here, unless the environment already chooses a Qt audio
-/// backend (`QT_AUDIO_BACKEND`, which a user's own choice keeps). It does nothing off Linux and where PipeWire works.
-///
-/// # Safety
-/// No other thread may be running, nor reading or writing the environment: call it first thing, before the app starts
-/// its threads. Qt reads the variable when it makes the audio devices, so it must be set before then.
-pub unsafe fn prefer_pulseaudio_if_pipewire_fails() {
-    if pg_env::process("QT_AUDIO_BACKEND").is_none() && pipewire_context_fails() {
-        // SAFETY: the caller's contract above: no other thread is running.
-        unsafe { set_env("QT_AUDIO_BACKEND", "pulseaudio") };
-    }
-}
-
-/// Sets `name` in the process's environment to `value`, the one write of the environment the app makes: Qt reads the
-/// variable when it makes its audio devices, so it is set before the app's threads start.
-///
-/// # Safety
-/// No other thread may be running, nor reading or writing the environment, while this runs.
-unsafe fn set_env(name: &str, value: &str) {
-    // SAFETY: the caller's contract above: no other thread is running.
-    unsafe { std::env::set_var(name, value) };
-}
+/// How long the child has to answer. PipeWire makes a context in a few milliseconds.
+#[cfg(target_os = "linux")]
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether PipeWire's library is installed and cannot make a context, the way Qt's startup makes one: a thread loop
-/// started, then a context on its loop (no daemon is needed). False where the library is absent (Qt does not use PipeWire
-/// then), where PipeWire works, and off Linux.
+/// started, then a context on its loop (no daemon is needed). True as well when it does not answer in time
+/// ([`ANSWER_WAIT`]), or crashes. False where the library is absent (Qt does not use PipeWire then), where PipeWire works,
+/// where no child could be made to ask, and off Linux.
+///
+/// Call it while the process has one thread: the child is a fork, which has only the calling one.
 #[must_use]
 pub fn pipewire_context_fails() -> bool {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: loading PipeWire's library runs its initializers, as Qt's own load of it does.
-        let Ok(lib) = (unsafe { crate::dll::load(Path::new("libpipewire-0.3.so.0")) }) else {
-            return false;
-        };
-        symbols_fail(&lib).unwrap_or(false)
+        in_child(context_fails, ANSWER_WAIT).unwrap_or(false)
     }
     #[cfg(not(target_os = "linux"))]
     {
         false
     }
+}
+
+/// What `ask` says, asked in a forked child that has `limit` to answer: true as well for a child that does not end in time
+/// (it is killed), or that ends any other way than by answering. An error when there is no child.
+#[cfg(target_os = "linux")]
+fn in_child(ask: fn() -> bool, limit: Duration) -> io::Result<bool> {
+    const NO: c_int = 0;
+    const YES: c_int = 1;
+    let mut ends: [c_int; 2] = [-1; 2];
+    // SAFETY: `ends` has room for the pipe's two descriptors.
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let [read, write] = ends;
+    // SAFETY: the child only asks and exits. It has the calling thread alone, which is every thread the process has.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        let answer = std::panic::catch_unwind(ask).map_or(YES, |fails| if fails { YES } else { NO });
+        // SAFETY: ends the child at once: no destructor and no exit handler of the parent's runs in it.
+        unsafe { libc::_exit(answer) };
+    }
+    let failed = (child < 0).then(io::Error::last_os_error);
+    // SAFETY: this process's copy of the write end, used by nobody here. The child's own copy is then the last one, and the
+    // read end reports the hang-up when the child ends, however it ends.
+    unsafe { libc::close(write) };
+    if let Some(e) = failed {
+        // SAFETY: the read end, used by nobody after this.
+        unsafe { libc::close(read) };
+        return Err(e);
+    }
+    let ended = ends_within(read, limit);
+    // SAFETY: as above.
+    unsafe { libc::close(read) };
+    if !ended {
+        // SAFETY: a signal to the child, which has not been waited for, so its number is still its own.
+        unsafe { libc::kill(child, libc::SIGKILL) };
+    }
+    let mut status: c_int = 0;
+    // A killed child ends at once, unless the kernel holds it: then it is left as it is, rather than waited for.
+    let flags = if ended { 0 } else { libc::WNOHANG };
+    // SAFETY: `status` is this call's to write, and the child is this process's.
+    let waited = unsafe { libc::waitpid(child, &raw mut status, flags) };
+    Ok(!(ended && waited == child && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == NO))
+}
+
+/// Whether the pipe's other end, whose reading end is `read`, is closed within `limit`.
+#[cfg(target_os = "linux")]
+fn ends_within(read: c_int, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut poll = libc::pollfd { fd: read, events: libc::POLLIN, revents: 0 };
+        let wait = c_int::try_from(left.as_millis()).unwrap_or(c_int::MAX);
+        // SAFETY: one descriptor, described by `poll`, which outlives the call.
+        match unsafe { libc::poll(&raw mut poll, 1, wait) } {
+            0 => return false,
+            n if n > 0 => return true,
+            // Interrupted by a signal: what is left of the time is waited for.
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            _ => return false,
+        }
+    }
+}
+
+/// The question itself, asked of this process's own PipeWire library.
+#[cfg(target_os = "linux")]
+fn context_fails() -> bool {
+    // SAFETY: loading PipeWire's library runs its initializers, as Qt's own load of it does.
+    let Ok(lib) = (unsafe { crate::dll::load(Path::new("libpipewire-0.3.so.0")) }) else {
+        return false;
+    };
+    symbols_fail(&lib).unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -143,5 +201,25 @@ mod tests {
         // The answer depends on the machine (a PipeWire install with its configuration gives false); the check itself must
         // return either way.
         let _ = pipewire_context_fails();
+    }
+
+    // The child's answer comes back, and a child that hangs, or dies, is one whose PipeWire can't be used. The limit holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_hangs_or_dies_is_a_failure() {
+        use std::time::{Duration, Instant};
+
+        let long = Duration::from_secs(20);
+        assert!(!super::in_child(|| false, long).unwrap());
+        assert!(super::in_child(|| true, long).unwrap());
+        assert!(super::in_child(|| std::process::abort(), long).unwrap());
+        fn hangs() -> bool {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        let began = Instant::now();
+        assert!(super::in_child(hangs, Duration::from_millis(100)).unwrap());
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
     }
 }

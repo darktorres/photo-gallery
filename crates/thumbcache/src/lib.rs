@@ -54,7 +54,8 @@ use std::path::{Path, PathBuf};
 
 use pg_model::cache::ThumbCap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use pg_jobs::events::Bus;
 use pg_jobs::service::Service;
@@ -80,10 +81,23 @@ use pg_platform::clock::unix_now;
 /// every time they are shown. Suspended (the user turned the cache off), it keeps nothing new and serves nothing
 /// either, but the file stays open and consistent: its rows still follow files (`retag`, `forget`), and turning it
 /// back on serves what it held.
+///
+/// A cache may be handed out before its file is open ([`ThumbCache::opening`], then [`ThumbCache::fill`] on another
+/// thread). Until then it serves and keeps nothing, as a disabled one, and [`ThumbCache::is_opening`] says so: work that
+/// would be wasted without the file (a thumbnail pass) waits for it. What the rows miss meanwhile is harmless: an entry
+/// made from another content is never served (its source differs), and an entry of a deleted file is dropped by the sweep
+/// that its owner makes once the file is open.
 pub struct ThumbCache {
-    store: Option<Store>,
+    /// The open file. Unset while it is being opened; `None` when there is none.
+    store: OnceLock<Option<Store>>,
     /// The cache file's path, as `open` was given it (`None` when disabled): [`ThumbCache::path`].
     path: Option<PathBuf>,
+    /// When the cache was made: what a read waits for an opening file from ([`OPENING_WAIT`]).
+    made_at: Instant,
+    /// Woken when the file is open, or is not going to be (`store` is set), and at a close.
+    settled: (Mutex<()>, Condvar),
+    /// [`ThumbCache::close`] was called.
+    closed: AtomicBool,
     suspended: AtomicBool,
     /// The bus the cache's events go to (the reads' events here; the writer's on its own thread). `None` when disabled,
     /// and taken by [`ThumbCache::close`]: a cache that is closed holds no bus, so the bus's subscribers see it end.
@@ -92,6 +106,11 @@ pub struct ThumbCache {
     /// says it is over.
     read_failing: AtomicBool,
 }
+
+/// How long after the cache was made a read on demand still waits for its file to be open. Opening a good file takes a few
+/// milliseconds, and making the first screen's thumbnails from the originals takes far longer; a file that is not open by
+/// then is held up, and the thumbnails are made.
+const OPENING_WAIT: Duration = Duration::from_secs(1);
 
 /// The part of the nearest-thumbnail query that picks the entry, which `get_nearest_into` and `nearest_height` share (each
 /// selects its own columns): the file's entries made from the source, with their JPEG (`EXISTS`: an entry without its
@@ -132,8 +151,9 @@ const ENTRIES_OF_HEIGHT: &str =
 
 impl ThumbCache {
     /// Open (or create) the cache in the catalog folder `dir` for the catalog `catalog_id` (`Catalog::catalog_id`)
-    /// and start its writer. A cache of another catalog is deleted and made anew (its cap kept); one another process
-    /// has open can't be, and fails (as does a writer thread that can't be spawned). With `cap_bytes`, that is the
+    /// and start its writer. A cache of another catalog is made anew (its cap kept): the old file is moved aside and deleted
+    /// once the new one is open ([`ThumbCache::remove_stale`]). One another process has open can't be, and fails (as does
+    /// a writer thread that can't be spawned). With `cap_bytes`, that is the
     /// cache's cap from now on, for every process (one far over it comes down at the next write); without, the cap
     /// stays as it is ([`default_cap_bytes`] for a new cache). The totals are checked against the entries once a day
     /// (`HEAL_INTERVAL`): an open that finds the check due queues it, and the writer runs it in chunks between its other
@@ -154,8 +174,114 @@ impl ThumbCache {
         thumbs_version: i64,
         events: Arc<Bus<Event>>,
     ) -> Result<ThumbCache> {
+        let cache = ThumbCache::opening(path);
+        cache.fill(catalog_id, cap, thumbs_version, events)?;
+        ThumbCache::remove_stale(&ThumbCache::stale_files(path));
+        Ok(cache)
+    }
+
+    /// The cache of the file at `path`, which is not open yet: [`ThumbCache::fill`] opens it.
+    pub fn opening(path: &Path) -> ThumbCache {
+        ThumbCache {
+            store: OnceLock::new(),
+            path: Some(path.to_path_buf()),
+            made_at: Instant::now(),
+            settled: (Mutex::new(()), Condvar::new()),
+            closed: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            events: Mutex::new(None),
+            read_failing: AtomicBool::new(false),
+        }
+    }
+
+    /// Opens the file of a cache made by [`ThumbCache::opening`], as [`ThumbCache::open`] does, and serves it from then on.
+    /// It waits for another process that holds the file's lock, however long that takes; a close ends the wait. A failure
+    /// leaves the cache as a disabled one. The file a start over moved aside is the caller's to delete, when it likes
+    /// ([`ThumbCache::remove_stale`]). Called once; a cache whose file is settled is refused.
+    pub fn fill(
+        &self,
+        catalog_id: &str,
+        cap: Option<ThumbCap>,
+        thumbs_version: i64,
+        events: Arc<Bus<Event>>,
+    ) -> Result<()> {
+        let path = match &self.path {
+            Some(path) if self.is_opening() => path,
+            _ => return Err(Error::invalid("thumbnail cache already opened")),
+        };
+        let opened = self.open_store(path, catalog_id, cap, thumbs_version, events);
+        let (store, result) = match opened {
+            Ok((store, heal_due)) => (Some(store), Ok(heal_due)),
+            Err(e) => (None, Err(e)),
+        };
+        let unused = self.store.set(store).is_err();
+        {
+            let _settled = self.settled.0.lock().unwrap_or_else(PoisonError::into_inner);
+            self.settled.1.notify_all();
+        }
+        let heal_due = result?;
+        if unused {
+            // Two fills at once: the first one's file is served.
+            return Err(Error::invalid("thumbnail cache already opened"));
+        }
+        // What the cache runs with, once per open (C14): its cap and totals as the file has them, and its limits.
+        let cap_now = self.cap().unwrap_or(-1);
+        let (bytes, entries) = self.totals().unwrap_or((-1, -1));
+        tracing::info!(
+            cap_bytes = cap_now,
+            bytes,
+            entries,
+            heal_due,
+            thumbs_version,
+            evict_slice = writer::EVICT_SLICE,
+            forget_chunk = pg_model::num::count_u64(writer::FORGET_CHUNK),
+            put_ones_max = pg_model::num::count_u64(writer::PUT_ONES_MAX),
+            put_one_bytes_max = pg_model::num::count_u64(writer::PUT_ONE_BYTES_MAX),
+            touch_age_s = TOUCH_AGE.as_secs(),
+            heal_interval_s = config::HEAL_INTERVAL.as_secs(),
+            "thumbcache.config"
+        );
+        // A close that came while the file was being opened found nothing to close: it is closed here.
+        if self.closed.load(Ordering::SeqCst) {
+            self.close();
+        }
+        Ok(())
+    }
+
+    /// The files a start over moved aside, beside the cache at `path`: this run's, and an earlier run's that ended before its
+    /// own were deleted. For [`ThumbCache::remove_stale`].
+    pub fn stale_files(path: &Path) -> Vec<PathBuf> {
+        pg_dbfile::aside_files(path, schema::STALE_MARK).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "thumbcache.stale_unlisted: old cache files are looked for at the next open");
+            Vec::new()
+        })
+    }
+
+    /// Deletes `files` ([`ThumbCache::stale_files`]). It can take long, as such a file can be tens of gigabytes. One that
+    /// can't be deleted is logged, and tried again at the next open.
+    pub fn remove_stale(files: &[PathBuf]) {
+        for file in files {
+            match std::fs::remove_file(file) {
+                Ok(()) => tracing::info!(file = %file.display(), "thumbcache.stale_removed"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(file = %file.display(), error = %e, "thumbcache.stale_kept"),
+            }
+        }
+    }
+
+    /// The file's writer and its readers, for [`ThumbCache::fill`], and whether the day's check is due.
+    fn open_store(
+        &self,
+        path: &Path,
+        catalog_id: &str,
+        cap: Option<ThumbCap>,
+        thumbs_version: i64,
+        events: Arc<Bus<Event>>,
+    ) -> Result<(Store, bool)> {
         let OpenedWriter { conn, started_over, heal_due, live } =
-            open_writer(path, catalog_id, cap.map(ThumbCap::bytes), thumbs_version)?;
+            open_writer(path, catalog_id, cap.map(ThumbCap::bytes), thumbs_version, &|| {
+                !self.closed.load(Ordering::SeqCst)
+            })?;
         if let Some((why, old)) = started_over {
             events.publish(Event::StartedOver { reason: why.reason, path: old, detail: why.detail });
         }
@@ -174,39 +300,56 @@ impl ThumbCache {
         // The ops waiting for the writers, read by the watchdog at each snapshot: a queue that grows is a writer that falls
         // behind its callers. Registered once for the process (the first registration of a name stays).
         pg_span::gauge("thumbcache.queue", writer::queued);
-        let cache = ThumbCache {
-            store: Some(Store { readers: ReaderPool::new(path), inbox, writer, _live: live }),
-            path: Some(path.to_path_buf()),
-            suspended: AtomicBool::new(false),
-            events: Mutex::new(Some(read_events)),
-            read_failing: AtomicBool::new(false),
-        };
-        // What the cache runs with, once per open (C14): its cap and totals as the file has them, and its limits.
-        let cap_now = cache.cap().unwrap_or(-1);
-        let (bytes, entries) = cache.totals().unwrap_or((-1, -1));
-        tracing::info!(
-            cap_bytes = cap_now,
-            bytes,
-            entries,
-            heal_due,
-            thumbs_version,
-            evict_slice = writer::EVICT_SLICE,
-            forget_chunk = pg_model::num::count_u64(writer::FORGET_CHUNK),
-            put_ones_max = pg_model::num::count_u64(writer::PUT_ONES_MAX),
-            put_one_bytes_max = pg_model::num::count_u64(writer::PUT_ONE_BYTES_MAX),
-            touch_age_s = TOUCH_AGE.as_secs(),
-            heal_interval_s = config::HEAL_INTERVAL.as_secs(),
-            "thumbcache.config"
-        );
-        Ok(cache)
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(read_events);
+        Ok((Store { readers: ReaderPool::new(path), inbox, writer, _live: live }, heal_due))
+    }
+
+    /// The open file, when there is one now.
+    fn store(&self) -> Option<&Store> {
+        self.store.get()?.as_ref()
+    }
+
+    /// Whether the file is still being opened: it serves and keeps nothing yet, and will (or the open will fail).
+    pub fn is_opening(&self) -> bool {
+        self.store.get().is_none()
+    }
+
+    /// Whether the cache was closed ([`ThumbCache::close`]): an open that fails then is no failure to tell.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the file is open or is not going to be, or the cache is closed: for a caller that has nothing to do
+    /// without it (a run of the command line).
+    pub fn wait_opened(&self) {
+        self.wait_opened_until(None);
+    }
+
+    /// [`ThumbCache::wait_opened`], until `deadline` at the latest.
+    fn wait_opened_until(&self, deadline: Option<Instant>) {
+        if !self.is_opening() {
+            return;
+        }
+        let _idle = pg_span::idle_for("thumbnail cache");
+        let mut held = self.settled.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while self.is_opening() && !self.closed.load(Ordering::SeqCst) {
+            held = match deadline.map(|at| at.saturating_duration_since(Instant::now())) {
+                Some(Duration::ZERO) => return,
+                Some(left) => self.settled.1.wait_timeout(held, left).unwrap_or_else(PoisonError::into_inner).0,
+                None => self.settled.1.wait(held).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
     }
 
     /// A cache that keeps nothing, for when the file can't be opened: a cache must never keep the app from
     /// starting.
     pub fn disabled() -> ThumbCache {
         ThumbCache {
-            store: None,
+            store: OnceLock::from(None),
             path: None,
+            made_at: Instant::now(),
+            settled: (Mutex::new(()), Condvar::new()),
+            closed: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             events: Mutex::new(None),
             read_failing: AtomicBool::new(false),
@@ -231,7 +374,7 @@ impl ThumbCache {
     }
 
     fn send(&self, op: Op) -> Result<()> {
-        let store = self.store.as_ref().ok_or_else(|| Error::invalid("thumbnail cache not open"))?;
+        let store = self.store().ok_or_else(|| Error::invalid("thumbnail cache not open"))?;
         if !store.inbox.push(op) {
             return Err(Error::invalid("thumbnail cache closed"));
         }
@@ -264,7 +407,7 @@ impl ThumbCache {
         if self.suspended() {
             return Ok(None);
         }
-        let Some(store) = &self.store else { return Ok(None) };
+        let Some(store) = self.store() else { return Ok(None) };
         let found = store.readers.with(|conn| {
             Ok(conn
                 .prepare_cached(concat!(
@@ -326,7 +469,7 @@ impl ThumbCache {
         if self.suspended() {
             return Ok(None);
         }
-        let Some(store) = &self.store else { return Ok(None) };
+        let Some(store) = self.store() else { return Ok(None) };
         let found: Option<u32> = store.readers.with(|conn| {
             Ok(conn
                 .prepare_cached(concat!("SELECT e.height ", nearest_from!()))?
@@ -342,7 +485,8 @@ impl ThumbCache {
     /// The cached thumbnail nearest `height` for an on-demand read (what a grid or viewer shows while the file's own
     /// thumbnail is not at hand): [`ThumbCache::get_nearest_into`], where a read that fails is a miss, so the caller shows
     /// the file itself. The first failure is published as [`Event::NotRead`] and the next good read as [`Event::Read`]:
-    /// one notice for a run of failures, whichever way the reads go.
+    /// one notice for a run of failures, whichever way the reads go. A read made while the file is being opened waits for it,
+    /// for [`OPENING_WAIT`] from when the cache was made.
     pub fn show_nearest_into(
         &self,
         file_id: FileId,
@@ -350,6 +494,9 @@ impl ThumbCache {
         source: Source,
         jpeg: &mut Vec<u8>,
     ) -> Option<ThumbHeight> {
+        if !self.suspended() {
+            self.wait_opened_until(Some(self.made_at + OPENING_WAIT));
+        }
         match self.get_nearest_into(file_id, height, source, jpeg) {
             Ok(found) => {
                 if self.read_failing.swap(false, Ordering::SeqCst) {
@@ -390,7 +537,7 @@ impl ThumbCache {
     /// height if needed. A failure is published as an [`Event::NotStored`]: the thumbnail was shown anyway. Nothing
     /// is stored while the cache is suspended.
     pub fn put(&self, thumb: Thumb) {
-        if self.store.is_none() || self.suspended() {
+        if self.store().is_none() || self.suspended() {
             return;
         }
         if let Err(e) = self.send(Op::PutOne(thumb)) {
@@ -403,7 +550,7 @@ impl ThumbCache {
     /// room. A disabled or suspended cache stores nothing either (false: the task stops). The batch comes back as it
     /// went, so that its `Vec` and its thumbnails' buffers are reused rather than made anew for the next one.
     pub fn put_batch(&self, thumbs: &mut Vec<Thumb>, keep_height: Option<ThumbHeight>) -> Result<bool> {
-        if self.store.is_none() || self.suspended() {
+        if self.store().is_none() || self.suspended() {
             return Ok(false);
         }
         let (stored, back) =
@@ -416,7 +563,7 @@ impl ThumbCache {
     /// show it, so they follow it from the mtime and content generation they were made at (`old`) to the new ones
     /// (`new`). Waits for it.
     pub fn retag(&self, file_id: FileId, old: Made, new: Made) -> Result<()> {
-        if self.store.is_none() {
+        if self.store().is_none() {
             return Ok(());
         }
         self.call(WAIT_RETAG, |reply| Op::Retag { file_id, old, new, reply })?
@@ -424,7 +571,7 @@ impl ThumbCache {
 
     /// Drop the thumbnails of a file whose content was replaced under its id (the catalog's pairing says which). Waits.
     pub fn forget(&self, file_id: FileId) -> Result<()> {
-        if self.store.is_none() {
+        if self.store().is_none() {
             return Ok(());
         }
         self.call(WAIT_FORGET, |reply| Op::Forget { file_id, reply })?
@@ -433,7 +580,7 @@ impl ThumbCache {
     /// Drops the thumbnails of `file_ids` (a removed folder's files), in short writes of a few hundred files each, so no
     /// other write waits for the whole batch. Waits.
     pub fn forget_many(&self, file_ids: &[FileId]) -> Result<()> {
-        if self.store.is_none() || file_ids.is_empty() {
+        if self.store().is_none() || file_ids.is_empty() {
             return Ok(());
         }
         self.call(WAIT_FORGET_MANY, |reply| Op::ForgetMany { file_ids: file_ids.to_vec(), reply })?
@@ -443,7 +590,7 @@ impl ThumbCache {
     /// checked (as an eviction does): the next pass at that height looks at every file again, and makes it anew from
     /// the original. Waits.
     pub fn forget_height(&self, file_id: FileId, height: ThumbHeight) -> Result<()> {
-        if self.store.is_none() {
+        if self.store().is_none() {
             return Ok(());
         }
         self.call(WAIT_FORGET_HEIGHT, |reply| Op::ForgetHeight { file_id, height, reply })?
@@ -471,13 +618,13 @@ impl ThumbCache {
 
     /// The cap, as the file has it now (another process may have changed it).
     pub fn cap(&self) -> Result<i64> {
-        let Some(store) = &self.store else { return Ok(0) };
+        let Some(store) = self.store() else { return Ok(0) };
         store.readers.with(|conn| Ok(conn.query_row("SELECT cap FROM limits", [], |r| r.get(0))?))
     }
 
     /// Bytes and entries in the cache.
     pub fn totals(&self) -> Result<(i64, i64)> {
-        let Some(store) = &self.store else { return Ok((0, 0)) };
+        let Some(store) = self.store() else { return Ok((0, 0)) };
         store
             .readers
             .with(|conn| Ok(conn.query_row("SELECT bytes, count FROM totals", [], |r| Ok((r.get(0)?, r.get(1)?)))?))
@@ -488,7 +635,7 @@ impl ThumbCache {
     /// volume), the height's evictions, and the walks of those volumes that stopped before they finished. Nothing is read
     /// from the catalog.
     pub fn pending_marks(&self, height: ThumbHeight, volumes: &[i64]) -> Result<Marks> {
-        let Some(store) = &self.store else { return Ok(Marks { since: None, evictions: 0, walks: Vec::new() }) };
+        let Some(store) = self.store() else { return Ok(Marks { since: None, evictions: 0, walks: Vec::new() }) };
         store.readers.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let evictions: i64 = tx
@@ -506,7 +653,7 @@ impl ThumbCache {
     /// given: a current entry as [`EntryRow::Current`], an entry whose stored values don't read as [`EntryRow::Bad`] (a
     /// miss for its file), and `None` for no entry. A walk's page is probed with this.
     pub fn entries_at(&self, height: ThumbHeight, ids: &[FileId]) -> Result<Vec<Option<EntryRow>>> {
-        let Some(store) = &self.store else { return Ok(vec![None; ids.len()]) };
+        let Some(store) = self.store() else { return Ok(vec![None; ids.len()]) };
         store.readers.with(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT mtime, rotation, content_gen FROM entries WHERE height = ?1 AND file_id = ?2",
@@ -535,7 +682,7 @@ impl ThumbCache {
     /// Whether the memo of a batch rejected for want of room (`record_full`) is `digest`'s, and the cache's state is the one
     /// it was made in: then the batch would be rejected again, and is not to be decoded. Reads only.
     pub fn full_memo_matches(&self, digest: u64) -> Result<bool> {
-        let Some(store) = &self.store else { return Ok(false) };
+        let Some(store) = self.store() else { return Ok(false) };
         store.readers.with(|conn| {
             let stored: Option<String> =
                 conn.query_row("SELECT value FROM meta WHERE key = 'full_memo'", [], |r| r.get(0)).optional()?;
@@ -547,7 +694,7 @@ impl ThumbCache {
     /// Memoizes a batch the cache rejected for want of room, all of whose thumbnails were made, under the cache's state now
     /// (`digest`: see [`ThumbCache::full_memo_matches`]). Waits for it.
     pub fn record_full(&self, digest: u64) -> Result<()> {
-        if self.store.is_none() {
+        if self.store().is_none() {
             return Ok(());
         }
         self.call(WAIT_RECORD_FULL, |reply| Op::RecordFull { digest, reply })?
@@ -557,7 +704,7 @@ impl ThumbCache {
     /// next pass to resume from. Stored only while no eviction happened since the snapshot was read (as a checkpoint is),
     /// and a walk that has no row yet starts at the snapshot's change number. Waits for it.
     pub fn save_walks(&self, snapshot: &Snapshot, walks: &[(i64, WalkKey)]) -> Result<()> {
-        if self.store.is_none() || walks.is_empty() {
+        if self.store().is_none() || walks.is_empty() {
             return Ok(());
         }
         self.call(WAIT_WALKS, |reply| Op::Walks {
@@ -578,7 +725,7 @@ impl ThumbCache {
         height: ThumbHeight,
         f: impl FnOnce(&mut dyn FnMut() -> Result<Option<EntryRow>>) -> R,
     ) -> Result<R> {
-        let Some(store) = &self.store else { return Ok(f(&mut || Ok(None))) };
+        let Some(store) = self.store() else { return Ok(f(&mut || Ok(None))) };
         store.readers.with(|conn| {
             let mut stmt = conn.prepare_cached(ENTRIES_OF_HEIGHT)?;
             let mut rows = stmt.query([height.get()])?;
@@ -606,7 +753,7 @@ impl ThumbCache {
         upto: i64,
         f: impl FnOnce(&mut dyn FnMut() -> Result<Option<FileId>>) -> R,
     ) -> Result<R> {
-        let Some(store) = &self.store else { return Ok(f(&mut || Ok(None))) };
+        let Some(store) = self.store() else { return Ok(f(&mut || Ok(None))) };
         store.readers.with(|conn| {
             let mut stmt =
                 conn.prepare_cached("SELECT DISTINCT file_id FROM entries WHERE file_id <= ?1 ORDER BY file_id")?;
@@ -624,7 +771,7 @@ impl ThumbCache {
     /// file changed or gone, a drive offline), keeps those in it. Not stored if entries of that height were evicted
     /// meanwhile (they may be among the files counted as done). Waits for it.
     pub fn checked(&self, snapshot: &Snapshot, first_failed: Option<i64>) -> Result<()> {
-        if self.store.is_none() {
+        if self.store().is_none() {
             return Ok(());
         }
         let through = first_failed.map_or(snapshot.seq, |seq| snapshot.seq.min(seq - 1));
@@ -633,7 +780,7 @@ impl ThumbCache {
 
     /// Give back free pages to the file system, a bounded amount (the task does this at idle).
     pub fn shrink(&self) -> Result<()> {
-        if self.store.is_none() {
+        if self.store().is_none() {
             return Ok(());
         }
         self.call(WAIT_SHRINK, Op::Shrink)?.map(drop)
@@ -643,7 +790,7 @@ impl ThumbCache {
     /// thumbnails can be most of the file, more than one pass returns. Each pass is one step of the writer, so its other
     /// work goes between them. Stops when a pass gives nothing back.
     pub fn shrink_all(&self) -> Result<()> {
-        if self.store.is_none() {
+        if self.store().is_none() {
             return Ok(());
         }
         let mut before = i64::MAX;
@@ -678,8 +825,17 @@ impl ThumbCache {
     /// The read connections close too, on any thread: a read in progress finishes first, then the writer stops (so its
     /// checkpoint does not race a read), then the idle connections close, and the last one to close merges the WAL. A
     /// read after this one opens a connection of its own, which closes when it returns.
+    ///
+    /// A cache still being opened ([`ThumbCache::fill`]) is given up: a wait for the file's lock ends, and a file opened all
+    /// the same is closed by the one that opened it.
     pub fn close(&self) {
-        if let Some(store) = &self.store {
+        // Before the store is looked at: `fill` sets the store first and then looks at this, so one of the two closes it.
+        self.closed.store(true, Ordering::SeqCst);
+        {
+            let _settled = self.settled.0.lock().unwrap_or_else(PoisonError::into_inner);
+            self.settled.1.notify_all();
+        }
+        if let Some(store) = self.store() {
             store.readers.shut();
             store.inbox.close();
             store.writer.stop();
@@ -991,6 +1147,73 @@ mod tests {
             cache.get_nearest(FileId::new(1), ThumbHeight::of::<300>(), src(5)).unwrap().unwrap().0,
             ThumbHeight::of::<300>()
         );
+    }
+
+    /// A cache handed out before its file is open serves and keeps nothing, and refuses no call; once another process lets the
+    /// file's lock go it is open, and a waiting caller goes on. A close while it waits ends the open with an error.
+    #[test]
+    fn a_cache_is_handed_out_before_its_file_is_open() {
+        let dir = run_folder(SCRATCH, "opening").unwrap();
+        let path = cache_path(&dir);
+        let version = pg_model::versions::THUMBS_VERSION;
+        let lock = pg_dbfile::Lock::take(&path).unwrap();
+        let cache = Arc::new(ThumbCache::opening(&path));
+        let (events, _watch) = Quiet::bus();
+        let opener = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || cache.fill(CATALOG_ID, None, version, events))
+        };
+        assert!(cache.is_opening());
+        assert!(!cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap());
+        cache.put(thumb(1, 100, 5, 10));
+        cache.forget(FileId::new(1)).unwrap();
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_none());
+        drop(lock);
+        cache.wait_opened();
+        opener.join().unwrap().unwrap();
+        assert!(!cache.is_opening());
+        assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
+        let (events, _again) = Quiet::bus();
+        assert!(cache.fill(CATALOG_ID, None, version, events).is_err(), "it is open already");
+        cache.close();
+
+        let lock = pg_dbfile::Lock::take(&path).unwrap();
+        let closed = Arc::new(ThumbCache::opening(&path));
+        let (events, _closed) = Quiet::bus();
+        let opener = {
+            let cache = Arc::clone(&closed);
+            std::thread::spawn(move || cache.fill(CATALOG_ID, None, version, events))
+        };
+        closed.close();
+        closed.wait_opened();
+        assert!(opener.join().unwrap().is_err(), "the wait was given up, with the lock still held");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file of another catalog is moved aside, not deleted, before the new one is made; the caller then deletes it, and one
+    /// an earlier run left.
+    #[test]
+    fn a_stale_cache_is_moved_aside_and_deleted_later() {
+        let dir = run_folder(SCRATCH, "stale-aside").unwrap();
+        let path = cache_path(&dir);
+        let first = open(&dir, 1 << 30);
+        assert!(first.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap());
+        drop(first);
+        std::fs::write(dir.join("thumbs.sqlite.stale"), b"an earlier run's").unwrap();
+        let bus = Arc::new(Bus::new(8));
+        let cache = ThumbCache::opening(&path);
+        cache.fill("another-catalog", None, pg_model::versions::THUMBS_VERSION, bus).unwrap();
+        assert_eq!(cache.totals().unwrap(), (0, 0), "made anew");
+        assert_eq!(cache.cap().unwrap(), 1 << 30, "with the cap it had");
+        let mut stale = ThumbCache::stale_files(&path);
+        stale.sort();
+        assert_eq!(stale, [dir.join("thumbs.sqlite.stale"), dir.join("thumbs.sqlite.stale.1")]);
+        ThumbCache::remove_stale(&stale);
+        assert!(ThumbCache::stale_files(&path).is_empty());
+        cache.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A batch comes back as it went, its thumbnails' buffers with it, for the next batch; one put alone is stored

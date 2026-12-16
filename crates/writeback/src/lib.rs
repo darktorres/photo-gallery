@@ -427,6 +427,16 @@ impl Inner {
             // generation is read first, so a table replaced after it is read again on the next pass.
             let generation = self.mounts.generation();
             let drives = self.mounts.table();
+            // Before the drives are read (the app's first moments) nothing is written and nothing is said to be away: every
+            // change would be parked, with an error. The table's first read wakes the writer (`Writer::mounts_changed`).
+            if !drives.known() {
+                let queued = catalog.left_to_write()?;
+                self.update_status(|s| s.queued = queued);
+                if waker.wait_for(None, "the drives to be read") == Woke::Quit {
+                    return Ok(());
+                }
+                continue;
+            }
             if seen != Some(generation) {
                 online = online_serials(&drives);
                 seen = Some(generation);

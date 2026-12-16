@@ -55,9 +55,11 @@ pub enum Waited {
 
 /// Claims the catalog folder `dir` for this run's window, without waiting. A folder that isn't there, or takes no file, is
 /// not refused here: the open says what is wrong with it, better than a lock can.
+///
+/// The folder's drive can be slow to answer, so this is not called on the GUI thread, and what is held is not locked
+/// meanwhile: the GUI thread looks at it ([`serve`]). One claim is made at a time (the opening's).
 pub fn claim(dir: &Path) -> Claim {
-    let mut held = held();
-    if held.is_some() {
+    if held().is_some() {
         return Claim::Held;
     }
     let file = match OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(LOCK_FILE)) {
@@ -69,7 +71,8 @@ pub fn claim(dir: &Path) -> Claim {
     };
     match file.try_lock() {
         Ok(()) => {
-            *held = Some((file, name_of(dir)));
+            let name = name_of(dir);
+            *held() = Some((file, name));
             Claim::Held
         }
         Err(TryLockError::WouldBlock) => Claim::Busy,
@@ -100,15 +103,23 @@ pub fn close() {
     ffi::instance_close();
 }
 
-/// Asks the run that has the folder `dir` to show its window. `false` when it doesn't answer.
-pub fn show_other(dir: &Path) -> bool {
+/// Asks the run that has the folder `dir` to show its window. `false` when it doesn't answer. Needs the Qt application.
+fn show_other(dir: &Path) -> bool {
     ffi::instance_show_other(&QString::from(&name_of(dir)), ANSWER_MS)
 }
 
 /// Claims the catalog folder `dir`, waiting while another run has it: until it lets go, or shows its window after all, or
-/// `stopped` says to give up. `waiting` is called once, when there is a wait.
-pub fn wait(dir: &Path, stopped: impl Fn() -> bool, waiting: impl FnOnce()) -> Waited {
-    wait_with(|| claim(dir), || show_other(dir), stopped, waiting)
+/// `stopped` says to give up. `waiting` is called once, when there is a wait, and before the other run is asked anything;
+/// `unanswered` each time it was asked and didn't answer.
+pub fn wait(dir: &Path, stopped: impl Fn() -> bool, waiting: impl FnOnce(), unanswered: impl Fn()) -> Waited {
+    let ask = || {
+        let shown = show_other(dir);
+        if !shown {
+            unanswered();
+        }
+        shown
+    };
+    wait_with(|| claim(dir), ask, stopped, waiting)
 }
 
 fn wait_with(

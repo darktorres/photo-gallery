@@ -1875,6 +1875,7 @@ dependencies = [
  "pg-model",
  "pg-platform",
  "pg-render",
+ "pg-span",
  "pg-wording",
  "tracing",
 ]

@@ -43,6 +43,8 @@ mod current;
 mod cursors;
 mod deferred;
 mod deferred_ddl;
+mod drives;
+pub use drives::DriveSource;
 mod interrupt;
 mod keyset;
 mod lease;

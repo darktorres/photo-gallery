@@ -22,6 +22,8 @@ pg-desktop-core = { path = "../desktop-core" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-render = { path = "../render" }
+# The watchdog is told what the window's thread waits for (the graphics device).
+pg-span = { path = "../span" }
 pg-wording = { path = "../wording" }
 cxx.workspace = true
 cxx-qt.workspace = true

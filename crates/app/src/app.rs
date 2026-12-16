@@ -9,8 +9,8 @@
 //! [`App::reading`], [`App::point`], [`App::views`], [`App::edit`], [`App::thumbs`], [`App::library`] and [`App::yandex`].
 //! Each service holds `Arc` handles to the services below it, never to the `App`.
 //!
-//! The reads the window starts from (the session's listing, the remembered file) are made on the point lane when the app
-//! opens, and kept as [`StartReads`]; the saved views are read then too, and held by [`Views`].
+//! The reads the window starts from (the session's listing, the remembered file) are made as part of the app's open, on its
+//! thread, and kept as [`StartReads`]; the saved views are read then too, and held by [`Views`].
 //!
 //! The library prints nothing (its crates deny printing); what happens that the user should hear about is a
 //! [`pg_model::notice::Notice`] posted to the inbox, which the front end words and shows.
@@ -40,7 +40,7 @@ use crate::yandex::Yandex;
 use pg_model::notice::{Notice, error_text};
 use pg_model::view::Listing;
 
-/// What the window starts from, read on the point lane when the app opens (before any window exists): the session's
+/// What the window starts from, read by the app's open on its own thread: the session's
 /// listing, and the file the last session remembered, found in the catalog now. A read that failed is held as its text,
 /// for the window to say; it gives the window's default for that start, and nothing is written.
 pub struct StartReads {
@@ -53,8 +53,9 @@ pub struct StartReads {
 /// The app's services, opened by [`App::open`].
 pub struct App {
     inbox: Arc<Inbox>,
-    /// The thread that posts the thumbnail cache's events; it ends when the cache closes, and is joined at shutdown.
-    forwarder: Mutex<Option<JoinHandle<()>>>,
+    /// The threads that open the thumbnail cache and post its events ([`open_cache`]); they end when the cache closes, and
+    /// are joined at shutdown.
+    cache_threads: Mutex<Vec<JoinHandle<()>>>,
     /// The thumbnail cache, shared with the library's threads and closed at shutdown (`shutdown` closes it, and the
     /// last clone to go closes it too).
     thumbs: Arc<ThumbCache>,
@@ -117,12 +118,13 @@ fn open_stage(name: &'static str) -> tracing::span::EnteredSpan {
 }
 
 impl App {
-    /// Open (and migrate) the catalog, the thumbnail cache, and the preferences. A cache that can't be opened only means
-    /// thumbnails aren't kept (a notice says why). The library starts on first use ([`LibraryService::start`]).
+    /// Open (and migrate) the catalog and the preferences. The drives are read and the thumbnail cache is opened meanwhile,
+    /// on their own threads: the app is handed out without waiting for either ([`MountWatch::known`] and
+    /// [`ThumbCache::wait_opened`] wait for them). The library starts on first use ([`LibraryService::start`]).
     ///
-    /// The open is an `app.open` span, with a child for each step that can wait on a drive or the catalog (`app.mounts`,
-    /// with the first `mounts.read` in it; `app.catalog`; `app.point`; `app.inbox`; `app.thumbs`; `app.prefs`;
-    /// `app.start_reads`; `app.reading`), so a slow start says which step it was in.
+    /// The open is an `app.open` span, with a child for each step that can wait on the catalog's drive (`app.mounts`, the
+    /// watch's start; `app.catalog`; `app.point`; `app.inbox`; `app.prefs`; `app.start_reads`; `app.reading`), so a slow
+    /// start says which step it was in. The first `mounts.read` and the cache's `app.thumbs` are spans of their own threads.
     pub fn open(config: Config) -> Result<App> {
         App::open_with(config, &pg_catalog::Unwatched)
     }
@@ -152,8 +154,8 @@ impl App {
         let layout = config.layout.for_sqlite().map_err(|e| Error::Failed(format!("{}: {e}", shown.display())))?;
         let catalog_path = layout.catalog_path();
         // Where the volumes are mounted: the one holder every part of the app opens the catalog's locations by, kept current by
-        // the mount watch. The first read is made here, before the catalog opens, so the catalog's locations are placed by
-        // the drives as they are; a test's holder has no source and no workers.
+        // the mount watch. The watch's worker reads the drives for the first time while the app goes on opening: a drive that
+        // doesn't answer holds up nothing but what is on it. A test's holder has no source and no workers.
         let mounts_stage = open_stage("app.mounts");
         let (mount_watch, registration) = match config.mounts {
             MountsSource::System => MountWatch::start(pg_platform::mounts::system_source(), SystemReader::system()),
@@ -167,7 +169,8 @@ impl App {
         let mount_watch = Arc::new(mount_watch);
         let mounts = mount_watch.mounts().clone();
         let catalog_stage = open_stage("app.catalog");
-        let keeper = pg_library::open_catalog(&layout, mounts.table(), watch)?;
+        // Only a catalog of an older layout, whose full paths are placed by the drives, waits for them to be read, and says so.
+        let keeper = pg_library::open_catalog(&layout, &*mount_watch, watch)?;
         if watch.stopped() {
             return Err(pg_catalog::Error::Cancelled.into());
         }
@@ -188,33 +191,25 @@ impl App {
             inbox.post(r.notice());
         }
         drop(inbox_stage);
-        let thumbs_stage = open_stage("app.thumbs");
-        let thumb_events = Arc::new(Bus::new(64));
-        let forwarder = forward_thumb_events(thumb_events.clone(), inbox.clone())?;
-        let thumbs =
-            pg_library::open_thumbs(&layout, &catalog_id, config.thumb_cap, thumb_events).unwrap_or_else(|e| {
-                inbox.post(Notice::CacheDisabled { error: error_text(&e) });
-                ThumbCache::disabled()
-            });
-        let thumbs = Arc::new(thumbs);
-        drop(thumbs_stage);
+        // The cache is handed out before its file is open: `open_cache` opens it below, on a thread of its own.
+        let thumbs = Arc::new(pg_library::thumbs_of(&layout));
         let prefs = {
             let _prefs = open_stage("app.prefs");
             Arc::new(PrefStore::open(config.layout.prefs().to_path_buf(), inbox.clone()))
         };
         thumbs.set_suspended(!prefs.get().thumb_cache);
-        // The reads the window starts from, made now on the point lane: the saved views (held by `Views` from here on),
-        // the session's listing, and the remembered file. The lane answers each with its result or its error; a failure
-        // is kept as its text, for the window to say.
+        // The reads the window starts from, made here on a pooled connection: the saved views (held by `Views` from here on),
+        // the session's listing, and the remembered file. They are handed over with the app, so the window waits for no read
+        // of its own. A failure is kept as its text, for the window to say.
         let reads_stage = open_stage("app.start_reads");
-        let saved = point.call(pg_catalog::Catalog::views).map_err(|e| error_text(&e));
+        let saved = catalogs.with_catalog(pg_catalog::Catalog::views).map_err(|e| error_text(&e));
         let start_reads = StartReads {
-            session: point
-                .call(|c| c.session_listing())
+            session: catalogs
+                .with_catalog(|c| c.session_listing())
                 .map(|listing| listing.unwrap_or_default())
                 .map_err(|e| error_text(&e)),
             last_file: match prefs.get().last_file {
-                Some(stamp) => point.call(move |c| c.find_by_stamp(stamp)).map_err(|e| error_text(&e)),
+                Some(stamp) => catalogs.with_catalog(|c| c.find_by_stamp(stamp)).map_err(|e| error_text(&e)),
                 None => Ok(None),
             },
         };
@@ -256,9 +251,10 @@ impl App {
         let marks_dir = config.layout.marks_dir().to_path_buf();
         let yandex = Yandex::new(&config.yandex, prefs.clone(), makers.clone(), inbox.clone(), marks_dir);
         let images = Images::new(catalogs.clone(), makers, thumbs.clone(), inbox.clone());
+        let cache_threads = open_cache(&thumbs, catalog_id, config.thumb_cap, &inbox, &library)?;
         Ok(App {
             inbox,
-            forwarder: Mutex::new(Some(forwarder)),
+            cache_threads: Mutex::new(cache_threads),
             thumbs,
             mount_watch,
             images,
@@ -393,11 +389,12 @@ impl App {
         self.mount_watch.stop();
         pg_span::note("app.shutdown: the thumbnail cache");
         self.thumbs.close();
-        // The cache's last events are posted before the inbox writes what it has queued and stops.
-        if let Some(forwarder) = self.forwarder.lock().unwrap_or_else(PoisonError::into_inner).take()
-            && forwarder.join().is_err()
-        {
-            tracing::error!("the thumbnail events' thread panicked");
+        // The cache's last events are posted before the inbox writes what it has queued and stops. A cache still waiting for
+        // its file's lock has given up (`ThumbCache::close`).
+        for thread in std::mem::take(&mut *self.cache_threads.lock().unwrap_or_else(PoisonError::into_inner)) {
+            if thread.join().is_err() {
+                tracing::error!("a thread of the thumbnail cache panicked");
+            }
         }
         pg_span::note("app.shutdown: the inbox");
         self.inbox.close();
@@ -426,6 +423,50 @@ impl Drop for App {
         }
         self.shutdown();
     }
+}
+
+/// Opens the file of `thumbs` for the catalog `catalog_id` on a thread of its own (the `app.thumbs` span), so a cache that
+/// another program has locked, or one to be made anew, keeps nothing waiting; `library` then runs the passes that waited for
+/// it. A cache that can't be opened only means thumbnails aren't kept (a notice says why). Returns that thread and the one
+/// that posts the cache's events. An error when a thread can't be started.
+///
+/// The old file of a cache made anew can be tens of gigabytes: it is deleted on a thread nobody joins, and one that a quit
+/// cuts short is deleted by the next start.
+fn open_cache(
+    thumbs: &Arc<ThumbCache>,
+    catalog_id: String,
+    cap: Option<pg_model::cache::ThumbCap>,
+    inbox: &Arc<Inbox>,
+    library: &Arc<LibraryService>,
+) -> Result<Vec<JoinHandle<()>>> {
+    let events = Arc::new(Bus::new(64));
+    let forwarder = forward_thumb_events(events.clone(), inbox.clone())?;
+    let (thumbs, inbox, library) = (Arc::clone(thumbs), Arc::clone(inbox), Arc::downgrade(library));
+    let opener = std::thread::Builder::new()
+        .name("thumbs-open".into())
+        .spawn(move || {
+            let stage = open_stage("app.thumbs");
+            let opened = pg_library::open_thumbs(&thumbs, &catalog_id, cap, events);
+            drop(stage);
+            if let Err(e) = &opened
+                && !thumbs.is_closed()
+            {
+                inbox.post(Notice::CacheDisabled { error: error_text(e) });
+            }
+            if let Some(library) = library.upgrade() {
+                library.cache_opened();
+            }
+            let stale = if opened.is_ok() { thumbs.path().map(ThumbCache::stale_files) } else { None };
+            if let Some(stale) = stale.filter(|stale| !stale.is_empty())
+                && let Err(e) = std::thread::Builder::new()
+                    .name("thumbs-stale".into())
+                    .spawn(move || ThumbCache::remove_stale(&stale))
+            {
+                tracing::warn!(error = %e, "the thread that deletes an old thumbnail cache could not start");
+            }
+        })
+        .map_err(|e| Error::Failed(format!("can't start the thread that opens the thumbnail cache: {e}")))?;
+    Ok(vec![opener, forwarder])
 }
 
 /// Apply the thumbnail cache's events to the inbox, on a thread that ends when the cache's bus is dropped: a failure is
@@ -606,7 +647,10 @@ mod tests {
         let parts = MountParts { source: Box::new(NoNotifications), reader: SystemReader::new(listing, identify) };
         let app = App::open(Config { mounts: MountsSource::Injected(parts), ..Config::in_home(&dir) }).unwrap();
 
-        // The drive is there now, but the table is only replaced by a read, which the add asks for.
+        // The first read is over, and found no drive. The drive is there now, but the table is only replaced by a read, which
+        // the add asks for.
+        let soon = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        assert!(app.mount_watch().known(Some(soon), &|| false).known(), "the first read finishes");
         present.store(true, Ordering::SeqCst);
         let added = app.library().add_folder(&folder).expect("the add waits for the read and locates the folder");
         assert_eq!(added.location.volume(), 77, "the folder is on the drive the read found");
@@ -689,6 +733,91 @@ mod tests {
         app.shutdown();
         drop(app);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Drives whose listing does not come hold up nothing: the app opens, its library starts, and the late listing makes the
+    // drives known by itself. The shutdown waits for a listing that never comes no more than the open did.
+    #[test]
+    fn the_app_opens_while_the_drives_do_not_answer() {
+        use std::time::{Duration, Instant};
+
+        use pg_platform::mounts::{Identity, Listing, Probe, SystemReader};
+
+        use crate::config::MountParts;
+
+        for answers in [true, false] {
+            let dir = pg_testkit::run_folder("scratch_app", "drives-late").unwrap();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let hold = Mutex::new(hold);
+            let listing: Listing = Arc::new(move || {
+                let _ = hold.lock().unwrap().recv();
+                Ok(Vec::new())
+            });
+            let reader = SystemReader::new(
+                listing,
+                Arc::new(|_| Ok(Probe::Identified(Identity { volume: 77, device: None, label: None }))),
+            );
+            let parts = MountParts { source: Box::new(crate::mount_watch::NoNotifications), reader };
+            let began = Instant::now();
+            let app = App::open(Config { mounts: MountsSource::Injected(parts), ..Config::in_home(&dir) }).unwrap();
+            app.library().start().unwrap();
+            assert!(began.elapsed() < Duration::from_secs(5), "the open waited: {:?}", began.elapsed());
+            assert!(!app.library().mounts().table().known(), "the drives are not read yet");
+            if answers {
+                // The listings after this one answer at once: a closed channel does not block.
+                drop(release);
+                let soon = Instant::now() + Duration::from_secs(20);
+                assert!(app.mount_watch().known(Some(soon), &|| false).known(), "the late listing is used");
+                app.stop().unwrap();
+                app.shutdown();
+            } else {
+                let began = Instant::now();
+                app.stop().unwrap();
+                app.shutdown();
+                assert!(began.elapsed() < Duration::from_secs(10), "the shutdown waited: {:?}", began.elapsed());
+                drop(release);
+            }
+            drop(app);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    // A thumbnail cache another program has locked holds up nothing: the app opens without it, says nothing, and has it once
+    // the lock is let go. An app closed while it still waits closes at once, and says nothing either.
+    #[test]
+    fn the_app_opens_while_the_thumbnail_cache_is_locked() {
+        use std::time::{Duration, Instant};
+
+        for lets_go in [true, false] {
+            let dir = pg_testkit::run_folder("scratch_app", "cache-locked").unwrap();
+            let config = Config::in_home(&dir);
+            std::fs::create_dir_all(config.layout.catalog_dir()).unwrap();
+            let lock = std::fs::File::create(pg_platform::file::beside(
+                &config.layout.thumbs_path(),
+                pg_platform::file::LOCK_SUFFIX,
+            ))
+            .unwrap();
+            lock.lock().unwrap();
+            let app = App::open(config).unwrap();
+            app.library().start().unwrap();
+            assert!(app.thumbs().is_opening(), "the app is open before its cache");
+            assert!(!app.library().quiescent(), "the thumbnail pass is still owed");
+            if lets_go {
+                drop(lock);
+                app.thumbs().wait_opened();
+                assert!(app.thumbs().cap().unwrap() > 0, "the cache is open");
+                app.stop().unwrap();
+                app.shutdown();
+            } else {
+                let began = Instant::now();
+                app.stop().unwrap();
+                app.shutdown();
+                assert!(began.elapsed() < Duration::from_secs(10), "the shutdown waited: {:?}", began.elapsed());
+                drop(lock);
+            }
+            drop(app);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     // A borrow of the catalog that starts after the close is refused: it would open the catalog again, and the connection it

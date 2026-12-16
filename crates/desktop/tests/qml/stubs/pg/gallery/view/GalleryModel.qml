@@ -38,7 +38,7 @@ ListModel {
     property bool viewedFix: false
     // Why the viewed item's fit failed (the window's FitError codes: 0 none).
     property int viewedFitError: 0
-    // The viewed item's drive: its state (0 online, 1 offline, 2 unavailable) and its note (empty when online).
+    // The viewed item's drive: its state (0 online, 1 offline, 2 unavailable, 3 not read yet) and its note (empty when online).
     property int viewedVolumeState: 0
     property string viewedVolumeNote: ""
     // The drives' legend, by volume id: each drive's state and note (the real ones are the model's volumeStates and volumeNotes).

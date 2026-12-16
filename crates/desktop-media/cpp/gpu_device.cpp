@@ -30,10 +30,10 @@ namespace pg {
 
 namespace {
 
+#ifdef Q_OS_WIN
 // Off unless asked for, e.g. QT_LOGGING_RULES="pg.gpu.info=true".
 Q_STATIC_LOGGING_CATEGORY(lc, "pg.gpu", QtWarningMsg)
 
-#ifdef Q_OS_WIN
 using Microsoft::WRL::ComPtr;
 
 // D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0. The SDK declares it with DEFINE_GUID, which needs dxguid.lib or INITGUID.
@@ -120,22 +120,23 @@ std::unique_ptr<GpuDevice> make_gpu_device() {
 #endif
 }
 
+std::unique_ptr<GpuDevice> no_gpu_device() { return std::make_unique<GpuDevice>(); }
+
 void choose_video_decoding(const GpuDevice& gpu) {
+#ifdef Q_OS_WIN
     // An empty list (Qt documents it as ","): none.
     constexpr const char* decoding = "QT_FFMPEG_DECODING_HW_DEVICE_TYPES";
     constexpr const char* encoding = "QT_FFMPEG_ENCODING_HW_DEVICE_TYPES";
     if (!qEnvironmentVariableIsSet(decoding)) {
         qputenv(decoding, gpu.decodes_av1 ? "d3d11va" : ",");
-#ifdef Q_OS_WIN
         qCInfo(lc, gpu.decodes_av1 ? "the GPU decodes AV1: videos decode on the GPU"
-                                   : "the GPU doesn't decode AV1: videos decode on the CPU");
-#else
-        // No GPU is probed off Windows, so no decoder is chosen there.
-        qCInfo(lc, "no GPU decoding on this platform: videos decode on the CPU");
-#endif
+                                   : "no AV1 decoder was found on the GPU: videos decode on the CPU");
     }
     // Nothing is encoded through Qt Multimedia.
     if (!qEnvironmentVariableIsSet(encoding)) qputenv(encoding, ",");
+#else
+    Q_UNUSED(gpu)
+#endif
 }
 
 void show_windows(QQmlApplicationEngine& engine, GpuDevice& gpu) {

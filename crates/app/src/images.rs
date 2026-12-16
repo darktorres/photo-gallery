@@ -546,12 +546,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An app on a test folder whose catalog holds file `id`, `name` in the folder `images` (made), size 10 and mtime 0.
+    /// An app on a test folder whose catalog holds file `id`, `name` in the folder `images` (made), size 10 and mtime 0. Its
+    /// thumbnail cache is open: the app opens it in the background, and a thumbnail given to it before that is not kept.
     fn app_with(name: &str, id: i64, file: &'static str) -> (App, std::path::PathBuf, std::path::PathBuf) {
         let dir = pg_testkit::run_folder("scratch_app", name).unwrap();
         let images = dir.join("images");
         std::fs::create_dir_all(&images).unwrap();
         let app = open_app(&dir);
+        app.thumbs().wait_opened();
         let folder = images.to_str().unwrap();
         app.catalogs()
             .with_catalog(|c| {

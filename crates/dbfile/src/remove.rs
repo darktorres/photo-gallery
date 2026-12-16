@@ -105,9 +105,65 @@ pub fn remove_database(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The files of every database [`move_aside`] moved to a `mark` name beside `path` (`<name><mark>`, `<name><mark>.1`, and so
+/// on), each part of it. No other name is among them, whatever it begins with.
+pub fn aside_files(path: &Path, mark: &str) -> io::Result<Vec<PathBuf>> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let moved = beside(path, mark);
+    let Some(moved) = moved.file_name() else { return Ok(Vec::new()) };
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().strip_prefix(moved.as_encoded_bytes()).is_some_and(is_aside_suffix) {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
+}
+
+/// Whether `rest` is what follows the mark in a name [`move_aside`] makes: an optional `.<n>`, then one of [`PARTS`].
+fn is_aside_suffix(rest: &[u8]) -> bool {
+    let rest = match rest.strip_prefix(b".") {
+        Some(numbered) => {
+            let digits = numbered.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits == 0 {
+                return false;
+            }
+            numbered.get(digits..).unwrap_or_default()
+        }
+        None => rest,
+    };
+    PARTS.iter().any(|part| part.as_bytes() == rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every file moved aside under the mark is found, with its sidecars; the database itself, another mark's files and names
+    /// that only begin alike are not.
+    #[test]
+    fn the_files_moved_aside_are_found_and_no_other_name_is() {
+        let dir = pg_testkit::run_folder("scratch_dbfile", "dbfile-aside-files").unwrap();
+        let path = dir.join("db.sqlite");
+        for round in 0..2 {
+            std::fs::write(&path, [round]).unwrap();
+            std::fs::write(dir.join("db.sqlite-wal"), b"wal").unwrap();
+            move_aside(&path, ".stale").unwrap();
+        }
+        for name in ["db.sqlite", "db.sqlite.bad", "db.sqlite.stale.old", "db.sqlite.stale2"] {
+            std::fs::write(dir.join(name), b"another's").unwrap();
+        }
+        let mut found = aside_files(&path, ".stale").unwrap();
+        found.sort();
+        let moved = ["db.sqlite.stale", "db.sqlite.stale-wal", "db.sqlite.stale.1", "db.sqlite.stale.1-wal"];
+        assert_eq!(found, moved.map(|name| dir.join(name)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The main file and its sidecars move together to the first free name, and nothing already there is overwritten.
     #[test]

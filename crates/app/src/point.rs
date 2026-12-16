@@ -14,7 +14,6 @@
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -168,21 +167,6 @@ impl Point {
         queue.jobs.push_back((Instant::now(), job));
         drop(queue);
         self.shared.wake.notify_one();
-    }
-
-    /// The read's result, waited for. For the app's open, which runs before the window exists: the window never waits on
-    /// the lane.
-    pub(crate) fn call<T: Send + 'static>(
-        &self,
-        read: impl FnOnce(&Catalog) -> pg_catalog::Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (answer, received) = mpsc::channel();
-        self.query(read, move |result| {
-            let _ = answer.send(result);
-        });
-        // Parked: the caller waits for the lane by design (the app's open, before the window exists).
-        let _parked = pg_span::parked_for("point_call");
-        received.recv().unwrap_or_else(|_| Err(Error::Failed(STOPPED.to_string())))
     }
 
     /// Stop the lane. Every request still waiting is answered with an error, and the thread ends after the request it is

@@ -56,7 +56,7 @@ Rectangle {
     // The file (its catalog id), for the players and the Yandex search; a line about it for the bar.
     readonly property real fileId: gallery.viewedFileId
     readonly property string info: gallery.viewedInfo
-    // The shown file's drive: its state (0 online, 1 offline, 2 unavailable) and its note, for the Hud's mark.
+    // The shown file's drive: its state (0 online, 1 offline, 2 unavailable, 3 not read yet) and its note, for the Hud's mark.
     readonly property int volumeState: gallery.viewedVolumeState
     readonly property string volumeNote: gallery.viewedVolumeNote
     // Its borders: what is left without them, as fractions of the image as shown (empty: none found); where a
@@ -104,7 +104,7 @@ Rectangle {
         viewer.noteVolume();
     }
 
-    // The item whose drive is away (its state is not online), while it is shown: when its drive comes back, its pictures are asked
+    // The item whose drive is away or not read yet (its state is not online), while it is shown: once it is online, its pictures are asked
     // for again (recoverPictures). The state and the key are set in either order by the gallery, so each change notes the
     // pair as it is; a stale state for the old item can only ask for an item again, which is harmless.
     property string awayKey: ""

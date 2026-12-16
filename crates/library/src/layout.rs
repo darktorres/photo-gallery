@@ -243,7 +243,7 @@ mod tests {
         let sqlite = layout.for_sqlite().unwrap();
         assert!(sqlite.catalog_dir().starts_with(layout.sqlite_aliases()), "{}", sqlite.catalog_dir().display());
         let mounts = std::sync::Arc::new(pg_platform::mounts::MountTable::empty(pg_platform::native::PATH_RULES));
-        let catalog = crate::open_catalog(&sqlite, mounts, &pg_catalog::Unwatched).unwrap();
+        let catalog = crate::open_catalog(&sqlite, &mounts, &pg_catalog::Unwatched).unwrap();
         drop(catalog);
         assert!(layout.catalog_path().exists(), "the catalog is in its own folder, through the alias");
         let _ = std::fs::remove_dir_all(&home);

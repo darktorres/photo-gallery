@@ -21,12 +21,12 @@ the row.
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
 | **Phase 1. Fixes that need no new screen and no new schema** | | | | |
-| 1.1 | Folder tree reads `folders.present` | Not started | — | — |
-| 1.2 | Grid total from `folders.present`; hidden count from `verdicts_rejected` | Not started | — | — |
-| 1.3 | `show_list` maps only the entries with queued turns | Not started | — | — |
-| 1.4 | No whole-file copy before an additive migration (`keeps_copy`) | Not started | — | Decided (Q1) |
-| 1.5 | A rebuild whose building file is missing starts its copy again | Not started | — | — |
-| 1.6 | Small preparation faults (the list in the phase) | Not started | — | — |
+| 1.1 | Folder tree reads `folders.present` | Done, uncommitted | `FOLDER_COUNTS` (`browse/read/tree.rs`). Tests: `the_stored_counts_are_the_links_after_every_write` (both path rules), `lists_read_the_order_index` (the query plan). | Time it on the real catalog |
+| 1.2 | Grid total from `folders.present`; hidden count from `verdicts_rejected` | Done, uncommitted | `total_sql` and `hidden_sql` (`browse/read/grid.rs`). The same two tests. | Time it on the real catalog |
+| 1.3 | `show_list` maps only the entries with queued turns | Done, uncommitted | `turned_entries` (`gallery_state.rs`). Test: `the_turned_entries_settle_a_read_as_all_the_shown_ones_do`. | See the freeze gone in the app: that the map causes it is inferred |
+| 1.4 | No whole-file copy before an additive migration (`keeps_copy`) | Done, uncommitted | `Migration::keeps_copy` (`schema.rs`), `ensure_room_to_migrate` (`lifecycle.rs`). Tests: `an_additive_migration_makes_no_copy_and_needs_little_room`, `a_failed_migration_leaves_the_version_it_found`, `a_migration_needs_twice_the_file_only_to_keep_a_copy`. | — |
+| 1.5 | A rebuild whose building file is missing starts its copy again | Done, uncommitted | `building_state`, `Run::can_go_on` (`rebuild.rs`). Tests: `a_rebuild_whose_building_file_is_gone_copies_again`, `a_rebuild_stopped_while_it_starts_its_copy_again_finishes_at_the_next_start`, `a_rebuild_killed_inside_a_batch_goes_on_from_the_batch_before`. | — |
+| 1.6 | Small preparation faults (the list in the phase) | Done, uncommitted | `room_left`, `note_kept_copies`, `flush_folder_of` (`rebuild.rs`), `vacuum_has_room` (`lifecycle.rs`), `name_the_build` (`schema.rs`), `root_sets.rs`. Tests: `the_room_asked_for_is_what_is_left_to_do`, `the_kept_copies_are_named_and_an_unfinished_one_removed`, `a_vacuum_needs_room_for_its_temporary_file_and_its_log`. The folder flush after a rename has no test. | The temp drive's room in a rebuild goes with 3.3 |
 | **Phase 2. Schema 6: the lane totals are counted in the background** | | | | |
 | 2.1 | One cursor, `meta.upgrade_root_sets`, and the gated `scope_state` view | Not started | — | After 1.4 |
 | 2.2 | `Step::RootSets` in the Upgrade service; the fill leaves the open | Not started | — | — |
@@ -74,8 +74,8 @@ the row.
 
 ## The user's decisions
 
-The user answered yes to all six on 2026-12-16. The same day: the plan is updated, and no work on it starts until the user
-says so.
+The user answered yes to all six on 2026-12-16. Work started the same day, with Phase 1, once the lane plans were committed
+(`f04370f2`).
 
 | ID | Question | Decided |
 |---|---|---|
@@ -208,6 +208,11 @@ does so at every start after that (read, not reproduced).
 **Fix:** in `phases`, a missing or unready building file at Index, Verify, Derive or Finish sends the manifest back to Copy.
 This comes before 3.2 and 4.4, which make a kill in the middle of a rebuild an ordinary event.
 
+**Found while fixing it:** a kill inside a copy batch threw the whole copy away. It leaves the batch's journal beside the
+building file, and the check of that file opened it read-only, which can't roll a journal back. The failed read was taken for
+"no building file", and the copy started from the first row. The check now opens the file for writing, and an error that says
+nothing of its contents is returned instead of guessed at.
+
 ### 1.6 Small preparation faults
 
 - `fill_owed_in` runs `count(*)` over all files before its first report: 62 s (measured). `counts.files` has the number.
@@ -218,6 +223,10 @@ This comes before 3.2 and 4.4, which make a kill in the middle of a rebuild an o
 - A stop between a change and `written_by` (`open.rs:409`) leaves the older build's name there. Write it with the change.
 - The room check for `VACUUM` ignores its temporary file.
 - The comment at `lifecycle.rs:423` says a rebuild owes a `VACUUM`. It does not.
+
+**Found, not fixed:** a rebuild's index sorts write to the temp folder, which is often on another drive, but the room check asks
+for all of it on the catalog's drive and does not look at the temp one. With a full temp drive the rebuild stops with "the disk
+filled" and names the wrong drive. It belongs with 3.3, where each step's room is known.
 
 ### Tests for Phase 1
 

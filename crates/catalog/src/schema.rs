@@ -69,10 +69,16 @@ const _: () = assert!(pg_model::versions::PAIRING_VERSION == 1);
 /// with foreign keys on, which cascades into its children (their analyses, ratings, queued writes), so such a migration
 /// runs with foreign keys off and `legacy_alter_table` on (see [`ForeignKeysOff`]), and checks that they are off before
 /// its first step. The pragma is a no-op inside a transaction, so it is set around the migration, not in it.
+/// `keeps_copy`: the migration rewrites the user's rows, so the whole catalog is copied aside before it
+/// (`rebuild::back_up`), which needs twice its size free. A migration that only adds objects, or replaces triggers, views
+/// and indexes, leaves every row as it was: it makes no copy (STARTUP_PLAN Q1), and what is lost is only the way back to an
+/// older build. A crash damages nothing either way: the migration commits with its version. What it writes must fit in
+/// `lifecycle::ADDITIVE_ROOM`, so one that builds an index over the library's rows raises that.
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
     pub(crate) steps: &'static [Step],
     pub(crate) rebuilds_tables: bool,
+    pub(crate) keeps_copy: bool,
 }
 
 /// This build's schema with `more` migrations after its own: the layout a later build makes, for a test of a migration.
@@ -99,15 +105,21 @@ pub(crate) const SCHEMA: SchemaSet<'static> = SchemaSet { baseline: BASELINE, mi
 /// one's SQL is a file of `migrations/`, named for the version it makes.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     // 2: the placeholders pass's marks (D-6), a new table.
-    Migration { steps: &[Step::Sql(include_str!("migrations/v2_placeholder_marks.sql"))], rebuilds_tables: false },
+    additive(&[Step::Sql(include_str!("migrations/v2_placeholder_marks.sql"))]),
     // 3: the objects a walk set aside (FAST_FIRST_IMPORT_PLAN step 1), a new table.
-    Migration { steps: &[Step::Sql(include_str!("migrations/v3_deferred_ddl.sql"))], rebuilds_tables: false },
+    additive(&[Step::Sql(include_str!("migrations/v3_deferred_ddl.sql"))]),
     // 4: the link triggers with no sort and the unparking ones guarded (FAST_FIRST_IMPORT_PLAN step T), triggers only.
-    Migration { steps: &[Step::Sql(include_str!("migrations/v4_link_triggers_unsorted.sql"))], rebuilds_tables: false },
+    additive(&[Step::Sql(include_str!("migrations/v4_link_triggers_unsorted.sql"))]),
     // 5: the lane totals' counts (`root_sets`, filled after this migration by the open: `root_sets::fill_owed`), the
-    // unreadable marks of the passes, and the paused disks (LANE_TOTALS_PLAN).
-    Migration { steps: &[Step::Sql(include_str!("migrations/v5_scope_counts.sql"))], rebuilds_tables: false },
+    // unreadable marks of the passes (new columns, NULL in every row, so no row is written), and the paused disks
+    // (LANE_TOTALS_PLAN).
+    additive(&[Step::Sql(include_str!("migrations/v5_scope_counts.sql"))]),
 ];
+
+/// A migration that rewrites no row of the user's: no table rebuilt, and no copy of the catalog kept.
+const fn additive(steps: &'static [Step]) -> Migration {
+    Migration { steps, rebuilds_tables: false, keeps_copy: false }
+}
 
 /// What a caller watches while a catalog is brought to a version: the progress its steps are reported to. The fault
 /// points come through this same parameter, so the signature of [`bring_to`] changes once.
@@ -264,6 +276,7 @@ pub(crate) fn bring_to(
             }
             tx.pragma_update(None, "user_version", version + 1)?;
         }
+        name_the_build(&tx)?;
         tx.commit()?;
     }
 }
@@ -309,6 +322,21 @@ fn rebuilds_tables(set: &SchemaSet<'_>, version: i64) -> bool {
         .ok()
         .and_then(|index| set.migrations.get(index))
         .is_some_and(|migration| migration.rebuilds_tables)
+}
+
+/// Whether one of the migrations that take `version` to the schema `set` makes keeps a copy of the catalog first
+/// ([`Migration::keeps_copy`]).
+pub(crate) fn keeps_copy(set: &SchemaSet<'_>, version: i64) -> bool {
+    let made = usize::try_from(version - BASELINE_SCHEMA).unwrap_or(0);
+    set.migrations.iter().skip(made).any(|migration| migration.keeps_copy)
+}
+
+/// Names this build in the catalog as the one that last changed it (`meta.written_by`), so a later refusal can say which
+/// build to open it with. Each change writes it in its own transaction: a stop between the two would leave the name of
+/// the build before.
+pub(crate) fn name_the_build(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")])?;
+    Ok(())
 }
 
 /// Refuse a migration that needs foreign keys off when they are on (the guard did not take): nothing is changed.
@@ -580,12 +608,12 @@ mod tests {
 
     /// A migration that drops nothing with dependants.
     const fn plain(steps: &'static [Step]) -> Migration {
-        Migration { steps, rebuilds_tables: false }
+        additive(steps)
     }
 
     /// A migration that drops tables with dependants: it runs with foreign keys off ([`Migration::rebuilds_tables`]).
     const fn rebuilds(steps: &'static [Step]) -> Migration {
-        Migration { steps, rebuilds_tables: true }
+        Migration { steps, rebuilds_tables: true, keeps_copy: true }
     }
 
     fn count(conn: &Connection, table: &str) -> i64 {

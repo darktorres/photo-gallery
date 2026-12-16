@@ -360,6 +360,9 @@ fn a_stop_while_the_removal_waits_keeps_the_folder_parked() -> Result<()> {
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("c", disk(1))]), hooks)?;
     let _release = Release(held.clone());
     let _hide_release = Release(hiding.clone());
+    // The hide job's first pass runs at its start. The removal begins only after it: a first pass that came late would take
+    // the removal as its own try, and the wake's would be a second one, which clears the stop and finishes the removal.
+    pg_testkit::wait_until(WAIT, || "the hide job's first pass", || runner.hide_passes() >= 1);
     runner.scan(vec![a.clone()]);
     pg_testkit::wait_until(WAIT, || "the lane is in its round", || held.entered());
     let (path, volumes) = begin(&catalog_path, &a)?;

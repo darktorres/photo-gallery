@@ -1382,9 +1382,25 @@ mod tests {
             .unwrap();
         crate::root_sets::backfill(&c.conn).unwrap();
         let recount = root_set_rows(&c);
+        /// Keeps the fill's last report: the files filled, and of how many.
+        #[derive(Default)]
+        struct Last(std::sync::Mutex<Option<(i64, i64)>>);
+        impl crate::progress::PrepareProgress for Last {
+            fn phase(&self, phase: pg_model::progress::PreparePhase) {
+                if let pg_model::progress::PreparePhase::Totals { done, of } = phase {
+                    *self.0.lock().unwrap() = Some((done, of));
+                }
+            }
+        }
         for files in [1, 2, 4, 100] {
             owe_the_fill(&c);
-            crate::root_sets::fill_owed_in(&c.conn, &crate::progress::NO_PROGRESS, files).unwrap();
+            c.conn.execute("UPDATE meta SET value = 'an-older-build' WHERE key = 'written_by'", []).unwrap();
+            let last = Last::default();
+            crate::root_sets::fill_owed_in(&c.conn, &last, files).unwrap();
+            assert_eq!(*last.0.lock().unwrap(), Some((6, 6)), "reported to its end, of the library's files");
+            let build: String =
+                c.conn.query_row("SELECT value FROM meta WHERE key = 'written_by'", [], |r| r.get(0)).unwrap();
+            assert_eq!(build, env!("CARGO_PKG_VERSION"), "the fill names the build that made it");
             assert_eq!(root_set_rows(&c), recount, "a fill in commits of {files} files is the recount");
             assert!(!crate::root_sets::owed(&c.conn).unwrap(), "a finished fill owes nothing");
             let done: i64 =

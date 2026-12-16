@@ -31,6 +31,9 @@ struct Wakes {
     count: u32,
     /// What the body's last wait took: the first tag and the count. `None` when it took no wake (the idle time passed).
     taken: Option<(&'static str, u32)>,
+    /// Whether the body is in its wait now. Set and cleared under the lock the wakes are taken under, so a wake is never
+    /// seen as neither pending nor being worked on.
+    waiting: bool,
 }
 
 impl Wakes {
@@ -140,6 +143,7 @@ impl Waker<'_> {
         // wait ends at the wake, the quit, or the time, and never early.
         let deadline = idle.map(|timeout| Instant::now() + timeout);
         let mut woken = self.shared.wakes();
+        woken.waiting = true;
         while !woken.pending && !self.quitting() {
             let _idle = pg_span::idle_for(reason);
             woken = match deadline {
@@ -150,6 +154,7 @@ impl Waker<'_> {
                 }
             };
         }
+        woken.waiting = false;
         if self.quitting() {
             woken.taken = None;
             return Woke::Quit;
@@ -190,7 +195,7 @@ impl Service {
     ) -> std::io::Result<Service> {
         // Woken from the start: the body's first wait returns at once, so a new service does its first pass.
         let shared = Arc::new(Shared {
-            woken: Mutex::new(Wakes { pending: true, by: START, count: 1, taken: None }),
+            woken: Mutex::new(Wakes { pending: true, by: START, count: 1, taken: None, waiting: false }),
             ready: Condvar::new(),
             quit: AtomicBool::new(false),
             exited: Mutex::new(false),
@@ -221,6 +226,13 @@ impl Service {
     /// writer whose own loop panicked), so that whoever waits for its work can stop waiting.
     pub fn is_running(&self) -> bool {
         !*self.shared.exited.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the body waits with nothing asked of it: every wake so far was taken, and the work it started has ended.
+    /// `false` before the body's first wait, and from a wake until the body is back in its wait.
+    pub fn is_idle(&self) -> bool {
+        let woken = self.shared.wakes();
+        woken.waiting && !woken.pending
     }
 
     /// Ask the body to return at its next wait (or as soon as it checks [`Waker::quitting`]).
@@ -294,6 +306,35 @@ mod tests {
         service.wake();
         assert!(service.stop_within(Duration::from_secs(5)));
         assert!(runs.load(Ordering::SeqCst) >= 1);
+    }
+
+    /// A service is idle only once its body is back in its wait: not from a wake on, however long the work it starts takes.
+    #[test]
+    fn a_service_is_idle_only_while_its_body_waits_with_no_wake_pending() {
+        let (begun_tx, begun_rx) = mpsc::channel();
+        let (end_tx, end_rx) = mpsc::channel::<()>();
+        let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
+            while waker.wait(None) == Woke::Work {
+                let _ = begun_tx.send(());
+                let _ = end_rx.recv();
+            }
+        })
+        .unwrap();
+        let wait = Duration::from_secs(5);
+        begun_rx.recv_timeout(wait).unwrap();
+        assert!(!service.is_idle(), "the body works on the start's wake");
+        service.wake();
+        end_tx.send(()).unwrap();
+        // The wake asked for during the work is taken next, so the body is not idle between the two.
+        begun_rx.recv_timeout(wait).unwrap();
+        assert!(!service.is_idle(), "the body works on the second wake");
+        end_tx.send(()).unwrap();
+        pg_testkit::wait_until(wait, || "the body to wait again", || service.is_idle());
+        service.wake();
+        assert!(!service.is_idle(), "a wake ends the idle time at once, taken or not");
+        begun_rx.recv_timeout(wait).unwrap();
+        drop(end_tx);
+        assert!(service.stop_within(wait));
     }
 
     /// A notifier wakes the body's wait from another thread, as a probe that answers does; and a wake through it is

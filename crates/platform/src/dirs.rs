@@ -49,11 +49,12 @@ fn home_for(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Result<Pat
 }
 
 /// The platform's temp folder, where the log's fallback file goes when the log's own folder can't be written. It is a
-/// different volume from the data folder in the common case, which is why it is used at all. It is not for scratch files:
-/// the tests' folders go through `testing::run_folder`, which owns them.
+/// different volume from the data folder in the common case, which is why it is used at all. SQLite's temporary files go
+/// there too (`sqlite::temp_folder`). It is not for scratch files: the tests' folders go through `testing::run_folder`,
+/// which owns them.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the single reader of the platform temp folder for the log's fallback file, which is not test scratch"
+    reason = "the single reader of the platform temp folder, for the log's fallback file and SQLite's, not test scratch"
 )]
 pub fn temp_folder() -> PathBuf {
     std::env::temp_dir()

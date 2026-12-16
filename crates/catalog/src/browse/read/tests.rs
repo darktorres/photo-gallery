@@ -1,4 +1,4 @@
-use super::grid::{FILE_JOINS, grid_sql};
+use super::grid::{FILE_JOINS, grid_sql, hidden_sql, total_sql};
 use super::tree::FOLDER_COUNTS;
 use crate::browse::fixtures::{
     by, folder_of, ids, library, merged_folder, mixed_library, sorted_by_sqlite, spelled, under_both_rules,
@@ -7,7 +7,7 @@ use crate::fixture;
 use crate::fixture::raw;
 use crate::queue;
 use pg_model::facets::Facets;
-use pg_query::condition;
+use pg_query::{Counted, condition, condition_without};
 use rusqlite::types::Value;
 
 use super::scope::{SCOPE_FROM, scope};
@@ -764,6 +764,123 @@ under_both_rules!(
     the_hidden_count_is_the_rejects_the_list_leaves_out_posix
 );
 
+/// The tree's counts, a scope's total and its hidden count as they were read before `folders.present` was: from every
+/// present link. The oracles of [`the_stored_counts_are_the_links_after_every_write`].
+const TREE_FROM_LINKS: &str = "SELECT c.folder_id, fo.path, c.n, v.serial
+    FROM (SELECT folder_id, count(*) AS n FROM links WHERE missing = 0 GROUP BY folder_id) c
+    JOIN folders fo ON fo.id = c.folder_id JOIN volumes v ON v.id = fo.volume ORDER BY c.folder_id";
+
+/// The tree's rows, each scope's total and its hidden counts are the ones the links give, after each write of a
+/// deterministic random sequence: files and links made and deleted (a file at two links among them), links gone missing,
+/// back, and moved, verdicts set and cleared, and a folder moved to a free place and onto a folder that is there.
+fn the_stored_counts_are_the_links_after_every_write(rules: PathRules) {
+    let c = library(rules);
+    let place = |windows: &str| spelled(rules, windows);
+    let mut rng = Rng::new(0x1F0D_35C1_77AB_9E21);
+    let pick = |rng: &mut Rng, from: &[i64]| from[rng.below(from.len())];
+    let mut next: i64 = 100;
+    let mut seen_hidden = 0;
+    for step in 0..150 {
+        next += 1;
+        let ids = |sql: &str| raw::rows_of(&c, sql, [], |r| r.get::<_, i64>(0));
+        let folders = ids("SELECT id FROM folders WHERE parent_id IS NOT NULL ORDER BY id");
+        let (links, files) = (ids("SELECT id FROM links ORDER BY id"), ids("SELECT id FROM files ORDER BY id"));
+        let folder = pick(&mut rng, &folders);
+        let run = |sql: &str, values: &[i64]| c.conn.execute(sql, params_from_iter(values.iter())).unwrap();
+        match rng.below(if links.is_empty() { 1 } else { 9 }) {
+            0 | 1 => {
+                let name = format!("n{next}.jpg").leak();
+                fixture::insert(&c, &[fixture::File::new(FileId::new(next), FolderId::new(folder), name, 1, 1)])
+                    .unwrap();
+            }
+            2 => {
+                run(
+                    "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                     SELECT file_id, ?2, (SELECT mid FROM folders WHERE id = ?2), CAST('l' || ?1 AS BLOB), ext, size, mtime,
+                         0, changed FROM links WHERE id = ?3",
+                    &[next, folder, pick(&mut rng, &links)],
+                );
+            }
+            3 => {
+                run("UPDATE links SET missing = 1 - missing WHERE id = ?1", &[pick(&mut rng, &links)]);
+            }
+            4 => {
+                run(
+                    "UPDATE links SET folder_id = ?2, mid = (SELECT mid FROM folders WHERE id = ?2) WHERE id = ?1",
+                    &[pick(&mut rng, &links), folder],
+                );
+            }
+            5 if rng.below(2) == 0 => {
+                run("DELETE FROM links WHERE id = ?1", &[pick(&mut rng, &links)]);
+            }
+            5 => {
+                run("DELETE FROM files WHERE id = ?1", &[pick(&mut rng, &files)]);
+            }
+            6 | 7 => {
+                let verdict = i64::try_from(rng.below(4)).unwrap();
+                let file = pick(&mut rng, &files);
+                run("DELETE FROM verdicts WHERE file_id = ?1", &[file]);
+                if verdict > 0 {
+                    run("INSERT INTO verdicts(file_id, verdict, updated) VALUES (?1, ?2, 0)", &[file, verdict]);
+                }
+            }
+            _ => {
+                // The subfolder moves between two places; every other time a folder with files of its own is at the target.
+                let sub = ids("SELECT id FROM folders WHERE name_key = (SELECT name_key FROM folders WHERE id = 3)")[0];
+                let here = crate::tree::location_of(&c.conn, rules, sub).unwrap();
+                let (p, q) = (place(r"D:\p\sub"), place(r"D:\q\sub"));
+                let target = if here == fixture::location(rules, &p).unwrap() { q } else { p };
+                if rng.below(2) == 0 {
+                    crate::fixture::state::add_folder(&c, next, &target).unwrap();
+                    let name = format!("m{next}.jpg").leak();
+                    fixture::insert(&c, &[fixture::File::new(FileId::new(next), FolderId::new(next), name, 1, 1)])
+                        .unwrap();
+                }
+                crate::tree::move_folder(&c.conn, rules, sub, &fixture::location(rules, &target).unwrap()).unwrap();
+            }
+        }
+        let tree = |sql: &str| {
+            raw::rows_of(&c, sql, [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+            })
+        };
+        assert_eq!(tree(FOLDER_COUNTS), tree(TREE_FROM_LINKS), "step {step}: the tree");
+        for (text, recursive) in [("", true), ("", false), (r"D:\p", true), (r"D:\p", false), (r"D:\q", true)] {
+            let folder = if text.is_empty() { folder_of(&c, "") } else { folder_of(&c, &place(text)) };
+            let (scope, values) = scope(rules, &folder, recursive);
+            let count = |sql: &str, values: Vec<Value>| -> i64 {
+                c.conn.query_row(sql, params_from_iter(values), |r| r.get(0)).unwrap()
+            };
+            let links = format!("SELECT count(*) FROM {SCOPE_FROM} WHERE l.missing = 0 AND {scope}");
+            assert_eq!(
+                count(&total_sql(&scope), values.clone()),
+                count(&links, values.clone()),
+                "step {step}: the total of {text:?}, recursive {recursive}"
+            );
+            for query in [Query::default(), Query { ratings: vec![RatingFilter::Unrated], ..Query::default() }] {
+                let hide = condition_without(&query, Some(Counted::Verdicts));
+                let bound: Vec<Value> = values.clone().into_iter().chain(hide.params).collect();
+                let passed = format!(
+                    "SELECT count(*) FROM {SCOPE_FROM} {FILE_JOINS} WHERE l.missing = 0 AND {scope} AND {} AND EXISTS
+                     (SELECT 1 FROM verdicts vf WHERE vf.file_id = f.id AND vf.verdict = {})",
+                    hide.sql,
+                    pg_model::verdict_reject!()
+                );
+                let hidden = count(&hidden_sql(&scope, &hide.sql), bound.clone());
+                assert_eq!(hidden, count(&passed, bound), "step {step}: the hidden of {text:?}, recursive {recursive}");
+                seen_hidden = seen_hidden.max(hidden);
+            }
+        }
+    }
+    assert!(seen_hidden > 1, "the sequence hides more than one link");
+}
+
+under_both_rules!(
+    the_stored_counts_are_the_links_after_every_write,
+    the_stored_counts_are_the_links_after_every_write_windows,
+    the_stored_counts_are_the_links_after_every_write_posix
+);
+
 fn lists_read_the_order_index(rules: PathRules) {
     let c = library(rules);
     for (text, recursive) in [("p", true), ("p", false), ("", true)] {
@@ -788,20 +905,24 @@ fn lists_read_the_order_index(rules: PathRules) {
                 assert!(!plan.contains("TEMP B-TREE"), "sorted: {plan}");
             }
         }
-        // The list's size, from the indexes alone.
+        // The list's size, from the scope's folders: no link is read.
         let (scope, values) = scope(c.rules(), &folder_of(&c, text), recursive);
+        let plan = raw::query_plan(&c, &total_sql(&scope), params_from_iter(values.clone()));
+        assert!(plan.contains("SEARCH fo USING INDEX folders_mid") && !plan.contains("links"), "{plan}");
+        // The hidden count, from the rejected files: neither the scope's links nor its files are passed.
+        let hide = condition_without(&Query::default(), Some(Counted::Verdicts));
         let plan = raw::query_plan(
             &c,
-            &format!(
-                "SELECT count(*) FROM mfolders mf CROSS JOIN links l INDEXED BY links_mn ON l.mid = mf.id
-                 WHERE l.missing = 0 AND {scope}"
-            ),
-            params_from_iter(values),
+            &hidden_sql(&scope, &hide.sql),
+            params_from_iter(values.into_iter().chain(hide.params)),
         );
-        assert!(plan.contains("COVERING INDEX links_mn"), "{plan}");
+        assert!(plan.contains("SCAN vf USING COVERING INDEX verdicts_rejected"), "{plan}");
+        assert!(plan.contains("SEARCH l USING INDEX links_file") && !plan.contains("SCAN l"), "{plan}");
     }
+    // The tree's counts: one pass over the folders, and no link.
     let plan = raw::query_plan(&c, FOLDER_COUNTS, []);
-    assert!(plan.contains("COVERING INDEX links_fm") && !plan.contains("TEMP B-TREE"), "{plan}");
+    assert!(plan.contains("SCAN fo") && !plan.contains("SCAN v"), "{plan}");
+    assert!(!plan.contains("links") && !plan.contains("TEMP B-TREE"), "{plan}");
 }
 
 under_both_rules!(lists_read_the_order_index, lists_read_the_order_index_windows, lists_read_the_order_index_posix);

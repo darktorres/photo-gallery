@@ -196,6 +196,10 @@ impl Inner {
                 if blocked && park_key.borrow().is_none() {
                     *park_key.borrow_mut() = key;
                 }
+                #[cfg(test)]
+                if blocked {
+                    self.shared.hooks.count_parked_round();
+                }
                 blocked
             };
             let Some(round) = self.ctl.begin_round(&blocked, &|| waker.quitting()) else {

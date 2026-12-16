@@ -28,6 +28,21 @@ pub fn openable_folder(folder: &Path, aliases: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// The folder SQLite makes its temporary files in (a sort's, a `VACUUM`'s), for a check of its volume's room: the
+/// platform's temp folder, except that on Unix SQLite looks for `/var/tmp` before `/tmp` when `TMPDIR` names none.
+/// (`SQLITE_TMPDIR`, which SQLite reads first on Unix, is not read here.)
+pub fn temp_folder() -> PathBuf {
+    let platform = crate::dirs::temp_folder();
+    #[cfg(unix)]
+    {
+        let before = Path::new("/var/tmp");
+        if platform == Path::new("/tmp") && before.is_dir() {
+            return before.to_path_buf();
+        }
+    }
+    platform
+}
+
 /// The most UTF-16 units a path may have on Windows, the terminating NUL included (`MAX_PATH`). SQLite takes a Windows path
 /// as it is, without the `\\?\` prefix that lifts this limit for the standard library, so the files it makes beside a
 /// catalog must fit under it too.

@@ -172,15 +172,15 @@ impl Catalog {
     /// folders' key index and the `links_mn` index, so SQLite never sorts. Another order is a stable sort here on that
     /// key alone, entries without it last: entries with the same key stay in name order.
     ///
-    /// The list is sized by a count of the scope's links, read from the same indexes alone in the same read transaction
-    /// (the background job writes meanwhile): exact when nothing is left out, an upper bound otherwise. The default
-    /// query leaves out the rejected files, so the list is then an upper bound too.
+    /// The list is sized by the scope's present links (`total_sql`), read in the same read transaction (the background job
+    /// writes meanwhile): exact when nothing is left out, an upper bound otherwise. The default query leaves out the
+    /// rejected files, so the list is then an upper bound too.
     pub fn list_grid(&self, folder: &Merged, recursive: bool, query: &Query, sort: Sort) -> Result<Vec<Entry>> {
         Ok(self.read_grid(folder, recursive, query, sort, false)?.entries)
     }
 
     /// `list_grid` with the hidden count R (`ListedGrid::hidden`), read in the same transaction as the list, so the two
-    /// agree. R is a second pass over the scope's links, made only while the hide is in force and a file is rejected.
+    /// agree. R is read from the rejected files (`hidden_sql`), and only while the hide is in force.
     pub fn listed_grid(&self, folder: &Merged, recursive: bool, query: &Query, sort: Sort) -> Result<ListedGrid> {
         self.read_grid(folder, recursive, query, sort, true)
     }
@@ -197,39 +197,14 @@ impl Catalog {
         let conn = &self.conn;
         let (scope, mut values) = scope(self.rules(), folder, recursive);
         let tx = conn.unchecked_transaction()?;
-        let bound: usize = tx.query_row(
-            &format!(
-                "SELECT count(*) FROM mfolders mf CROSS JOIN links l INDEXED BY links_mn ON l.mid = mf.id
-                 WHERE l.missing = 0 AND {scope}"
-            ),
-            params_from_iter(&values),
-            |r| r.get(0),
-        )?;
+        let bound: usize = tx.query_row(&total_sql(&scope), params_from_iter(&values), |r| r.get(0))?;
         // R: the rejected links the list leaves out, under the same scope and other filters. Zero while the hide is off
-        // or a verdict filter is set (the list then shows the rejects or narrows to them anyway). The probe on the
-        // partial index `verdicts_rejected` spares the pass when no file is rejected.
-        let hidden: usize = if count_hidden
-            && query.hide_rejected
-            && query.verdicts.is_empty()
-            && tx.query_row(
-                concat!("SELECT EXISTS (SELECT 1 FROM verdicts WHERE verdict = ", pg_model::verdict_reject!(), ")"),
-                [],
-                |r| r.get(0),
-            )? {
+        // or a verdict filter is set (the list then shows the rejects or narrows to them anyway).
+        let hidden: usize = if count_hidden && query.hide_rejected && query.verdicts.is_empty() {
             let hide = condition_without(query, Some(Counted::Verdicts));
             let mut hidden_values = values.clone();
             hidden_values.extend(hide.params);
-            tx.query_row(
-                &format!(
-                    "SELECT count(*) FROM {SCOPE_FROM} {FILE_JOINS}
-                     WHERE l.missing = 0 AND {scope} AND {} AND EXISTS (SELECT 1 FROM verdicts vf
-                     WHERE vf.file_id = f.id AND vf.verdict = {})",
-                    hide.sql,
-                    pg_model::verdict_reject!(),
-                ),
-                params_from_iter(hidden_values),
-                |r| r.get(0),
-            )?
+            tx.query_row(&hidden_sql(&scope, &hide.sql), params_from_iter(hidden_values), |r| r.get(0))?
         } else {
             0
         };
@@ -263,6 +238,28 @@ impl Catalog {
         tx.commit()?;
         Ok(ListedGrid { entries, hidden })
     }
+}
+
+/// The present links of a scope: the sum of its folders' own counts (`folders.present`, kept exact by the
+/// `folders_present_*` triggers; a link's merged folder is its folder's), so no link is read.
+pub(crate) fn total_sql(scope: &str) -> String {
+    format!(
+        "SELECT coalesce(sum(fo.present), 0)
+         FROM mfolders mf CROSS JOIN folders fo INDEXED BY folders_mid ON fo.mid = mf.id WHERE {scope}"
+    )
+}
+
+/// The rejected files' present links under a scope and a condition: from the rejected files (the partial index
+/// `verdicts_rejected`) to each one's links and their merged folders, so it costs what is rejected, not what the scope
+/// holds, and nothing when no file is rejected.
+pub(crate) fn hidden_sql(scope: &str, cond: &str) -> String {
+    format!(
+        "SELECT count(*) FROM verdicts vf INDEXED BY verdicts_rejected CROSS JOIN files f ON f.id = vf.file_id
+         CROSS JOIN links l INDEXED BY links_file ON l.file_id = f.id CROSS JOIN mfolders mf ON mf.id = l.mid
+         {FILE_JOINS}
+         WHERE vf.verdict = {} AND l.missing = 0 AND {scope} AND {cond}",
+        pg_model::verdict_reject!(),
+    )
 }
 
 /// `list_grid`'s query: the entries in name order, then the sort key if it isn't the name.

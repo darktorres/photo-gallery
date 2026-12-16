@@ -22,8 +22,9 @@
 //!
 //! The manifest `<catalog>.rebuild` is written by `Staged` at each phase boundary. A process that stops at any point is
 //! resumed by [`resume`] (`Catalog::prepare` calls it before it judges the file); a different build's digest restarts the
-//! copy. The kept file is protected by its change counter, size and sidecars, checked at every resume, phase boundary and
-//! error, and before the swap: a change is `KeptChanged`, and the copy starts again from the file as it is then.
+//! copy, and so does a building file that is not there to go on from. The kept file is protected by its change counter,
+//! size and sidecars, checked at every resume, phase boundary and error, and before the swap: a change is `KeptChanged`,
+//! and the copy starts again from the file as it is then.
 //!
 //! Errors: environmental ones (a full disk, I/O, a busy file, an interrupt, a changed kept file) return with the manifest
 //! kept. Data errors (a UNIQUE, CHECK or NOT NULL constraint, an orphan) carry no rows: the copy starts again without them,
@@ -49,7 +50,7 @@ use crate::counts;
 use crate::error::{Error, Result, volumes_unknown};
 use crate::lifecycle::{in_use, rules_mismatch};
 use crate::progress::{FreeSpace, PrepareProgress};
-use crate::schema::{Hooks, SchemaSet, Step, bring_to, register, version_in};
+use crate::schema::{Hooks, SchemaSet, Step, bring_to, name_the_build, register, version_in};
 use crate::transaction::checkpoint_truncate;
 use crate::tree;
 use crate::types::{Rebuilt, key_version_text, rules_name};
@@ -82,6 +83,8 @@ const COPY_SHAPE: u32 = 2;
 const MANIFEST: &str = ".rebuild";
 /// The suffix of the replacement beside the catalog.
 const BUILDING: &str = ".building";
+/// The suffix of a migration's copy aside while it is made ([`back_up`]).
+const PARTIAL: &str = ".partial";
 /// The mark the kept old catalog takes beside the name (`.replaced`, or `.replaced.1` and so on).
 const KEPT_MARK: &str = ".replaced";
 /// The sidecars of a database file, and the file itself last: the order a file is moved in.
@@ -127,11 +130,73 @@ pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64, progress: &d
     }
     progress.phase(PreparePhase::Checkpoint);
     checkpoint_truncate(conn)?;
-    let partial = beside(&backup, ".partial");
+    let partial = beside(&backup, PARTIAL);
     copy_flushed(&db_file(path)?, &partial, progress)
         .and_then(|()| std::fs::rename(&partial, &backup))
         .map_err(|e| Error::step(format!("copying the catalog to {} before it is migrated", backup.display()), e))?;
+    flush_folder_of(path, "its copy before a migration");
     Ok(())
+}
+
+/// Flushes the entries of the folder of the catalog at `path`, so a rename made in it (`after` what) is durable. A folder
+/// that can't be flushed undoes nothing, so it is logged.
+fn flush_folder_of(path: &Path, after: &str) {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if let Err(e) = sync_folder(dir) {
+        tracing::warn!(path = %path.display(), error = %e, "catalog folder not flushed after {after}");
+    }
+}
+
+/// Says in the log which copies of the catalog at `path` earlier migrations kept beside it ([`backup_path`]), each with its
+/// size: they are the user's to delete, and nothing here does. A copy that was never finished ([`PARTIAL`]) is no copy of
+/// anything, so it is removed; nobody is writing it, since only a preparation makes one, under the lock the caller holds.
+/// A folder or a file that can't be read is logged, and the preparation goes on.
+pub(crate) fn note_kept_copies(path: &Path) {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(folder = %dir.display(), %error, "the catalog's folder can't be read for its kept copies");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let Some(kept) = file.to_str().and_then(|file| kept_copy(name, file)) else { continue };
+        let copy = entry.path();
+        match kept {
+            Kept::Whole => {
+                let bytes = entry.metadata().map_or(0, |m| m.len());
+                tracing::info!(copy = %copy.display(), bytes, "a copy of the catalog, kept before a migration");
+            }
+            Kept::Unfinished => match std::fs::remove_file(&copy) {
+                Ok(()) => tracing::info!(copy = %copy.display(), "an unfinished copy of the catalog is removed"),
+                Err(error) => {
+                    tracing::warn!(copy = %copy.display(), %error, "an unfinished copy of the catalog stays");
+                }
+            },
+        }
+    }
+}
+
+/// A file a migration's copy aside made: the copy, or one that was not finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    Whole,
+    Unfinished,
+}
+
+/// What `file` is of the catalog named `catalog`: exactly the names [`back_up`] gives (`<catalog>.pre-v<N>.bak`, and that
+/// with [`PARTIAL`]), or `None`.
+fn kept_copy(catalog: &str, file: &str) -> Option<Kept> {
+    let rest = file.strip_prefix(catalog)?.strip_prefix(".pre-v")?;
+    let (rest, kept) = match rest.strip_suffix(PARTIAL) {
+        Some(rest) => (rest, Kept::Unfinished),
+        None => (rest, Kept::Whole),
+    };
+    let version = rest.strip_suffix(".bak")?;
+    (!version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())).then_some(kept)
 }
 
 /// Copy the file `from` to `to` (created, or truncated when a copy of an earlier try is there), in chunks: each chunk's
@@ -440,19 +505,54 @@ fn kept_change(kept: &Path, m: &Manifest) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Whether the file `building` is a replacement a copy began: it holds the rebuild's own tables. A file that is not (none,
-/// or a part made before its schema was set down) is made again.
-fn building_ready(building: &Path) -> Result<bool> {
+/// What the file at the building name is to a rebuild that goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Building {
+    /// No replacement to go on from: no file, an empty one, a part made before its schema was set down, or a damaged one.
+    None,
+    /// A replacement a copy began: it holds the rebuild's own tables.
+    Begun,
+    /// A replacement whose finish was made: it has the schema, and the rebuild's own tables are gone.
+    Finished,
+}
+
+/// What the file `building` is ([`Building`]). It is opened for writing: a process that died inside a batch leaves the
+/// batch's journal beside the file, which the first read rolls back, and which a read-only open can't (it fails, and
+/// taking that for "no replacement" would throw the whole copy away). An error that says nothing of the file's contents
+/// (it is held, the disk failed) is returned, not taken for a file to make again.
+fn building_state(building: &Path) -> Result<Building> {
     if !building.try_exists()? {
-        return Ok(false);
+        return Ok(Building::None);
     }
     pg_dbfile::configure_sqlite();
-    let Ok(conn) = Connection::open_with_flags(building, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return Ok(false);
+    let read = || -> Result<(i64, i64)> {
+        let conn =
+            Connection::open_with_flags(building, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
+        Ok(conn.query_row(
+            "SELECT coalesce(sum(name = 'rebuild_ddl'), 0), coalesce(sum(name = 'meta'), 0) FROM sqlite_schema
+             WHERE type = 'table'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     };
-    let found: i64 =
-        conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'rebuild_ddl'", [], |r| r.get(0)).unwrap_or(0);
-    Ok(found == 1)
+    match read() {
+        Ok((1, _)) => Ok(Building::Begun),
+        Ok((_, 1)) => Ok(Building::Finished),
+        Ok(_) => Ok(Building::None),
+        Err(e) if corrupt(&e) => Ok(Building::None),
+        Err(e) => Err(Error::step(format!("looking at the rebuild's file {}", building.display()), e)),
+    }
+}
+
+/// The free bytes of the catalog's volume that what is left of a rebuild needs, from `phase` on: `kept` is the kept file's
+/// size and `built` the building file's now. The replacement grows to at most the kept file's size, so what it still lacks
+/// of that is asked for at every phase; until the indexes are made, the largest of them is asked for twice (its sort and
+/// itself, each bounded by the same size); and a GiB more. So a rebuild that goes on is not refused for room its own file
+/// already holds, and a phase that writes little (the checks, the counts, the triggers) asks for little.
+fn room_left(phase: Phase, kept: u64, built: u64) -> u64 {
+    let indexes = if phase <= Phase::Index { kept.saturating_mul(2) } else { 0 };
+    kept.saturating_sub(built).saturating_add(indexes).saturating_add(GIB)
 }
 
 /// The one step of a rebuild that a failure is classified by ([`data_error`], [`corrupt`], [`out_of_space`]).
@@ -1151,11 +1251,7 @@ impl<'a> Run<'a> {
             })?;
             self.point("the move back")?;
         }
-        if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty())
-            && let Err(e) = sync_folder(dir)
-        {
-            tracing::warn!(path = %self.path.display(), error = %e, "catalog folder not flushed after a rebuild given up");
-        }
+        flush_folder_of(self.path, "a rebuild given up");
         std::fs::remove_file(manifest_path(self.path))
             .map_err(|e| Error::step(format!("catalog {}: removing its rebuild's manifest", self.path.display()), e))?;
         tracing::info!(
@@ -1215,7 +1311,7 @@ impl<'a> Run<'a> {
         };
         drop(old);
         let (counter, size) = kept_identity(path)?;
-        self.check_room(size)?;
+        self.check_room(Phase::Start, size)?;
         let kept = free_mark(path, &PARTS, KEPT_MARK)?;
         let mut m = Manifest {
             digest: digest(&self.set, self.rules)?,
@@ -1281,8 +1377,18 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// The phases from the manifest's, to the swap's.
+    /// The phases from the manifest's, to the swap's. A phase that needs the building file and finds none to go on from goes
+    /// back to the copy: a process died while it started the copy again ([`Run::restart_copy`]), or the file was deleted.
+    /// Asked once, where the run starts or goes on after a failure: within a run each phase leaves the file to the next.
     fn phases(&mut self, m: &mut Manifest) -> Result<Rebuilt> {
+        if !self.can_go_on(m.phase)? {
+            tracing::warn!(
+                path = %self.path.display(),
+                phase = ?m.phase,
+                "the rebuild's file is not there to go on from; the copy starts again"
+            );
+            self.restart_copy(m)?;
+        }
         loop {
             match m.phase {
                 Phase::Start => {
@@ -1292,7 +1398,7 @@ impl<'a> Run<'a> {
                 Phase::Copy => {
                     self.progress.phase(PreparePhase::Carry);
                     self.check_kept(m)?;
-                    self.check_room(m.kept_size)?;
+                    self.check_room(m.phase, m.kept_size)?;
                     self.make_building()?;
                     let mut conn = self.open_building(CACHE_COPY_KIB)?;
                     self.copy(&mut conn, m)?;
@@ -1302,7 +1408,7 @@ impl<'a> Run<'a> {
                 Phase::Index => {
                     self.progress.phase(PreparePhase::Index);
                     self.check_kept(m)?;
-                    self.check_room(m.kept_size)?;
+                    self.check_room(m.phase, m.kept_size)?;
                     let mut conn = self.open_building(CACHE_INDEX_KIB)?;
                     self.index(&mut conn)?;
                     self.close(conn)?;
@@ -1311,7 +1417,7 @@ impl<'a> Run<'a> {
                 Phase::Verify => {
                     self.progress.phase(PreparePhase::Verify);
                     self.check_kept(m)?;
-                    self.check_room(m.kept_size)?;
+                    self.check_room(m.phase, m.kept_size)?;
                     let mut conn = self.open_building(CACHE_COPY_KIB)?;
                     self.verify(&mut conn)?;
                     self.close(conn)?;
@@ -1320,7 +1426,7 @@ impl<'a> Run<'a> {
                 Phase::Derive => {
                     self.progress.phase(PreparePhase::Derive);
                     self.check_kept(m)?;
-                    self.check_room(m.kept_size)?;
+                    self.check_room(m.phase, m.kept_size)?;
                     let mut conn = self.open_building(CACHE_COPY_KIB)?;
                     self.derive(&mut conn)?;
                     self.close(conn)?;
@@ -1329,7 +1435,7 @@ impl<'a> Run<'a> {
                 Phase::Finish => {
                     self.progress.phase(PreparePhase::Finish);
                     self.check_kept(m)?;
-                    self.check_room(m.kept_size)?;
+                    self.check_room(m.phase, m.kept_size)?;
                     let mut conn = self.open_building(CACHE_COPY_KIB)?;
                     self.finish(&mut conn, m)?;
                     self.close(conn)?;
@@ -1361,7 +1467,7 @@ impl<'a> Run<'a> {
     /// Makes the building file with the build's schema, its triggers and indexes set aside, unless one a copy began is there.
     fn make_building(&mut self) -> Result<()> {
         let building = building_path(self.path);
-        if building_ready(&building)? {
+        if building_state(&building)? == Building::Begun {
             return Ok(());
         }
         pg_dbfile::remove_database(&building)?;
@@ -1888,7 +1994,7 @@ impl<'a> Run<'a> {
                 tx.execute_batch(sql)?;
             }
             tx.execute_batch(DROP_REBUILD_TABLES)?;
-            tx.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")])?;
+            name_the_build(&tx)?;
             tx.commit()?;
             self.point("the finish")?;
         }
@@ -1929,13 +2035,7 @@ impl<'a> Run<'a> {
             }
             Err(e) => return Err(Error::Io(e)),
         }
-        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            if let Err(e) = sync_folder(dir) {
-                tracing::warn!(path = %path.display(), error = %e, "catalog folder not flushed after its rebuild");
-            }
-        } else if let Err(e) = sync_folder(Path::new(".")) {
-            tracing::warn!(path = %path.display(), error = %e, "catalog folder not flushed after its rebuild");
-        }
+        flush_folder_of(path, "its rebuild");
         std::fs::remove_file(manifest_path(path))
             .map_err(|e| Error::step(format!("catalog {}: removing its rebuild's manifest", path.display()), e))?;
         let carried = match &m.carry {
@@ -1958,11 +2058,28 @@ impl<'a> Run<'a> {
         self.write_manifest(m)
     }
 
-    /// The copy starts again: the building file is removed, and the manifest says so.
+    /// The copy starts again: the building file is removed, and the manifest says so. In this order, since a manifest at Copy
+    /// beside the old building file would go on from it. A process that dies between the two leaves a manifest at a later
+    /// phase with no building file, which the next run sends back to the copy (`phases`).
     fn restart_copy(&mut self, m: &mut Manifest) -> Result<()> {
         m.phase = Phase::Copy;
         pg_dbfile::remove_database(&building_path(self.path))?;
+        self.point("the building file removed for a new copy")?;
         self.write_manifest(m)
+    }
+
+    /// Whether the phase the manifest names can go on from the building file. The phases from Index to Finish read what
+    /// Copy wrote, so they need the file a copy made (Finish may find its own work done); Copy makes the file itself, and
+    /// Start and Swap check their own files.
+    fn can_go_on(&self, phase: Phase) -> Result<bool> {
+        if !(Phase::Index..=Phase::Finish).contains(&phase) {
+            return Ok(true);
+        }
+        Ok(match building_state(&building_path(self.path))? {
+            Building::Begun => true,
+            Building::Finished => phase == Phase::Finish,
+            Building::None => false,
+        })
     }
 
     /// The copy starts again without the rows, for the reason given (a data error, or corruption).
@@ -1988,10 +2105,12 @@ impl<'a> Run<'a> {
         Err(Error::KeptChanged { path: self.path.display().to_string(), kept: kept.display().to_string(), why })
     }
 
-    /// The room a phase needs: the rows it writes (at most the kept file's size), twice that for the largest index (bounded
-    /// by the same size), and a GiB. Refused with both values named when the volume has less.
-    fn check_room(&self, kept_size: u64) -> Result<()> {
-        let needed = kept_size.saturating_mul(3).saturating_add(GIB);
+    /// Refuses to go on from `phase` when the catalog's volume has less free than what is left needs ([`room_left`]), with
+    /// both values named.
+    fn check_room(&self, phase: Phase, kept_size: u64) -> Result<()> {
+        // A size that can't be read is a file not made yet: the whole room is asked for.
+        let built = std::fs::metadata(building_path(self.path)).map_or(0, |m| m.len());
+        let needed = room_left(phase, kept_size, built);
         let folder = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let free = match self.free_space {
             Some(space) => space(folder),
@@ -2876,7 +2995,19 @@ mod tests {
         assert_eq!(before.len(), 3, "files in each root alone, and in both: {before:?}");
         drop(conn);
         rebuild_in_place(&path, 7).unwrap();
-        assert_eq!(rows(&Connection::open(&path).unwrap()), before);
+        let rebuilt = Connection::open(&path).unwrap();
+        assert_eq!(rows(&rebuilt), before);
+        // And so has each folder the count of its present links, which the tree and the grid's total read.
+        let wrong: i64 = rebuilt
+            .query_row(
+                "SELECT count(*) FROM folders fo WHERE fo.present <>
+                     (SELECT count(*) FROM links l WHERE l.folder_id = fo.id AND l.missing = 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wrong, 0);
+        drop(rebuilt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3049,7 +3180,7 @@ mod tests {
 
     /// A rebuild under way whose old file this build would not rebuild (a migration of this build makes the change it was
     /// started for) is given up when the catalog is next prepared: the old file takes its name back, and is migrated in
-    /// place, its rows kept, with the copy aside a migration makes.
+    /// place, its rows kept, with no copy aside (the migrations only add).
     #[test]
     fn a_rebuild_this_build_would_not_start_is_given_up_and_the_catalog_migrated() {
         let dir = run_folder("scratch_catalog", "give-up-migrate").unwrap();
@@ -3063,7 +3194,7 @@ mod tests {
         drop(c);
         assert!(!pending(&path).unwrap() && !building_path(&path).exists(), "nothing of the rebuild is left");
         assert!(!beside(&path, KEPT_MARK).exists(), "the kept file is the catalog again");
-        assert!(backup_path(&path, crate::schema::BASELINE_SCHEMA).exists(), "the migration's copy aside");
+        assert!(!backup_path(&path, crate::schema::BASELINE_SCHEMA).exists(), "no copy aside");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3164,6 +3295,186 @@ mod tests {
             point += 1;
         }
         assert!(point > 10, "the rebuild has more than a few points");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest of the rebuild of the catalog at `path`.
+    fn manifest(path: &Path) -> Manifest {
+        Manifest::from_text(&std::fs::read_to_string(manifest_path(path)).unwrap()).unwrap()
+    }
+
+    /// A process that dies while it starts the copy again without the rows, between the building file's removal and the
+    /// manifest, leaves a manifest at a later phase and no building file. The next start goes back to the copy and finishes
+    /// (it failed with "no such table", at every start).
+    #[test]
+    fn a_rebuild_stopped_while_it_starts_its_copy_again_finishes_at_the_next_start() {
+        let dir = run_folder("scratch_catalog", "restart-stopped").unwrap();
+        let old = dir.join("old.sqlite");
+        // An analysis of a file that is not there: the verify phase finds it, and the copy starts again without the rows.
+        made(&old, true)
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
+                     VALUES (999, 1, 1, 1, 0, 0, 1, 1);",
+            )
+            .unwrap();
+        let whole = dir.join("whole.sqlite");
+        std::fs::copy(&old, &whole).unwrap();
+        let mut run = test_run(&whole);
+        run.rebuild(Connection::open(&whole).unwrap(), "a test's difference".to_string(), true).unwrap();
+        let removed =
+            run.reached.iter().position(|what| what == "the building file removed for a new copy").expect("a new copy");
+
+        let path = dir.join("stopped.sqlite");
+        std::fs::copy(&old, &path).unwrap();
+        let mut stopped = test_run(&path);
+        stopped.fail_at = Some(u64::try_from(removed + 1).unwrap());
+        assert!(stopped.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).is_err());
+        assert_eq!(manifest(&path).phase, Phase::Verify, "the manifest is the one before");
+        assert!(!building_path(&path).exists(), "and its building file is gone");
+        let rebuilt = test_run(&path).resume().unwrap();
+        match &rebuilt.carried {
+            Carried::Nothing { reason } => assert!(reason.contains("foreign key"), "{reason}"),
+            Carried::Rows { .. } => panic!("the orphan's rows were carried"),
+        }
+        assert!(!pending(&path).unwrap());
+        // Each catalog made without the old one's rows has an id of its own, made at random.
+        let but_its_id = |path: &Path| -> Vec<String> {
+            dump(path).into_iter().filter(|row| !row.contains("\"catalog_id\"")).collect()
+        };
+        assert_eq!(but_its_id(&path), but_its_id(&whole), "the catalog the unbroken rebuild makes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A building file that is gone, or empty (as a start that found none used to leave it), at any phase after the copy
+    /// starts the copy again, and the rebuild ends with the same catalog.
+    #[test]
+    fn a_rebuild_whose_building_file_is_gone_copies_again() {
+        let dir = run_folder("scratch_catalog", "building-gone").unwrap();
+        let old = populated_old(&dir, "old.sqlite");
+        let reference = dir.join("reference.sqlite");
+        std::fs::copy(&old, &reference).unwrap();
+        let mut whole = test_run(&reference);
+        whole.rebuild(Connection::open(&reference).unwrap(), "a test's difference".to_string(), true).unwrap();
+        let expected = dump(&reference);
+        // A stop at each manifest write: the manifest then names the phase it was written for.
+        let mut met = Vec::new();
+        for (at, _) in whole.reached.iter().enumerate().filter(|(_, what)| *what == "the manifest") {
+            for empty in [false, true] {
+                let path = dir.join(format!("gone-{at}-{empty}.sqlite"));
+                std::fs::copy(&old, &path).unwrap();
+                let mut run = test_run(&path);
+                run.fail_at = Some(u64::try_from(at + 1).unwrap());
+                run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).unwrap_err();
+                let phase = manifest(&path).phase;
+                if !(Phase::Index..=Phase::Finish).contains(&phase) {
+                    continue;
+                }
+                met.push(phase);
+                pg_dbfile::remove_database(&building_path(&path)).unwrap();
+                if empty {
+                    std::fs::write(building_path(&path), b"").unwrap();
+                }
+                test_run(&path).resume().unwrap_or_else(|e| panic!("{phase:?}, empty {empty}: {e}"));
+                assert_eq!(dump(&path), expected, "{phase:?}, empty {empty}");
+            }
+        }
+        met.dedup();
+        assert_eq!(met, [Phase::Index, Phase::Verify, Phase::Derive, Phase::Finish]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that dies inside a batch leaves the batch's journal beside the building file. The next start rolls the
+    /// batch back and goes on with the copy from there: the copy is not made again from the first row.
+    #[test]
+    fn a_rebuild_killed_inside_a_batch_goes_on_from_the_batch_before() {
+        let dir = run_folder("scratch_catalog", "hot-journal").unwrap();
+        let old = populated_old(&dir, "old.sqlite");
+        let reference = dir.join("reference.sqlite");
+        std::fs::copy(&old, &reference).unwrap();
+        let mut whole = test_run(&reference);
+        whole.batch = 7;
+        whole.rebuild(Connection::open(&reference).unwrap(), "a test's difference".to_string(), true).unwrap();
+        let in_copy = whole.reached.iter().position(|what| what == "copy:files").expect("a batch of files");
+        let in_index = whole.reached.iter().position(|what| what == "index:links_mn").expect("an index");
+        for at in [in_copy, in_index] {
+            let path = dir.join(format!("killed-{at}.sqlite"));
+            std::fs::copy(&old, &path).unwrap();
+            let mut run = test_run(&path);
+            run.batch = 7;
+            run.fail_at = Some(u64::try_from(at + 1).unwrap());
+            run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).unwrap_err();
+            // The files as they are on the disk in the middle of a batch: the database, and its journal.
+            let building = building_path(&path);
+            let journal = beside(&building, "-journal");
+            let (db_copy, journal_copy) = (dir.join("mid-batch"), dir.join("mid-batch-journal"));
+            {
+                let mut conn = test_run(&path).open_building(CACHE_COPY_KIB).unwrap();
+                let tx = conn.transaction().unwrap();
+                tx.execute("UPDATE files SET size = size + 1000", []).unwrap();
+                std::fs::copy(&building, &db_copy).unwrap();
+                std::fs::copy(&journal, &journal_copy).unwrap();
+            }
+            pg_dbfile::remove_database(&building).unwrap();
+            std::fs::rename(&db_copy, &building).unwrap();
+            std::fs::rename(&journal_copy, &journal).unwrap();
+            assert!(std::fs::metadata(&journal).unwrap().len() > 0, "the batch's journal is there");
+
+            let mut resumed = test_run(&path);
+            resumed.batch = 7;
+            resumed.resume().unwrap();
+            assert!(!resumed.reached.iter().any(|what| what == "the building file's schema"), "not made again");
+            assert_eq!(dump(&path), dump(&reference), "point {at}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is left of a rebuild asks for less room as it goes on: what its own file holds is not asked for again, and
+    /// the phases after the indexes ask for no sort.
+    #[test]
+    fn the_room_asked_for_is_what_is_left_to_do() {
+        let (kept, half) = (40 * GIB, 20 * GIB);
+        assert_eq!(room_left(Phase::Start, kept, 0), 121 * GIB, "the rows, the largest index twice, and one");
+        assert_eq!(room_left(Phase::Copy, kept, half), 101 * GIB, "a copy half made");
+        assert_eq!(room_left(Phase::Index, kept, kept), 81 * GIB, "the rows are there");
+        for phase in [Phase::Verify, Phase::Derive, Phase::Finish] {
+            assert_eq!(room_left(phase, kept, kept), GIB, "{phase:?}");
+            assert_eq!(room_left(phase, kept, 2 * kept), GIB, "{phase:?}: a file larger than the old one");
+        }
+        assert_eq!(room_left(Phase::Copy, u64::MAX, 0), u64::MAX);
+    }
+
+    /// The copies earlier migrations kept are named in the log with their size and left there; a copy that was not
+    /// finished is removed, and no other file is touched.
+    #[test]
+    fn the_kept_copies_are_named_and_an_unfinished_one_removed() {
+        let dir = run_folder("scratch_catalog", "kept-copies").unwrap();
+        let path = dir.join("catalog.sqlite");
+        let files = [
+            "catalog.sqlite",
+            "catalog.sqlite.pre-v4.bak",
+            "catalog.sqlite.pre-v12.bak.partial",
+            "catalog.sqlite.pre-v.bak.partial",
+            "catalog.sqlite.pre-vX.bak",
+            "other.sqlite.pre-v4.bak.partial",
+            "catalog.sqlite.pre-v4.bak.mine",
+        ];
+        for name in files {
+            std::fs::write(dir.join(name), b"1234567").unwrap();
+        }
+        let ((), records) = pg_testkit::capture(|| note_kept_copies(&path));
+        let here = dir.display().to_string();
+        let named: Vec<(&str, Option<&str>)> = records
+            .iter()
+            .filter_map(|r| Some((r.field("copy")?.strip_prefix(here.as_str())?, r.field("bytes"))))
+            .map(|(name, bytes)| (name.trim_start_matches(['/', '\\']), bytes))
+            .collect();
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(named.contains(&("catalog.sqlite.pre-v4.bak", Some("7"))), "{named:?}");
+        assert!(named.contains(&("catalog.sqlite.pre-v12.bak.partial", None)), "{named:?}");
+        for name in files {
+            assert_eq!(dir.join(name).exists(), name != "catalog.sqlite.pre-v12.bak.partial", "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

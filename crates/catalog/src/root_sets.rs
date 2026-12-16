@@ -113,7 +113,8 @@ pub(crate) fn fill_owed_in(conn: &Connection, progress: &dyn PrepareProgress, fi
     if !owed(conn)? {
         return Ok(());
     }
-    let of: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+    // The catalog's own count of its files (`counts`): counting them took 62 s at 97.6 million, before the first report.
+    let of: i64 = conn.query_row("SELECT files FROM counts WHERE id = 1", [], |r| r.get(0))?;
     while !fill_one(conn, files)? {
         let done: i64 = conn.query_row("SELECT value FROM meta WHERE key = 'root_sets_done'", [], |r| r.get(0))?;
         progress.phase(PreparePhase::Totals { done, of });
@@ -125,6 +126,7 @@ pub(crate) fn fill_owed_in(conn: &Connection, progress: &dyn PrepareProgress, fi
 /// owed any more.
 pub(crate) fn fill_one(conn: &Connection, files: i64) -> Result<bool> {
     let tx = write_transaction(conn)?;
+    crate::schema::name_the_build(&tx)?;
     let after: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'root_sets_after'", [], |r| r.get(0))?;
     let upto: Option<i64> = tx.query_row(
         "SELECT max(id) FROM (SELECT id FROM files WHERE id > ?1 ORDER BY id LIMIT ?2)",

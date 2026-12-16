@@ -80,10 +80,12 @@ mod tests {
     /// The steps of the migration the tests make: two tables, so a report names each step.
     static EXTRA_STEPS: &[Step] =
         &[Step::Sql("CREATE TABLE extra (x INTEGER)"), Step::Sql("CREATE TABLE extra2 (x INTEGER)")];
-    static ONE_MIGRATION: &[Migration] = &[Migration { steps: EXTRA_STEPS, rebuilds_tables: false }];
-    /// This build's schema and that one migration: a catalog of this build migrates one version on under it.
+    static KEEPS_COPY: &[Migration] = &[Migration { steps: EXTRA_STEPS, rebuilds_tables: false, keeps_copy: true }];
+    static ADDITIVE: &[Migration] = &[Migration { steps: EXTRA_STEPS, rebuilds_tables: false, keeps_copy: false }];
+    /// This build's schema and that one migration, which keeps a copy of the catalog first: a catalog of this build
+    /// migrates one version on under it.
     fn with_extra() -> SchemaSet<'static> {
-        schema_and(ONE_MIGRATION)
+        schema_and(KEEPS_COPY)
     }
 
     fn phases(recorder: &Recorder) -> Vec<PreparePhase> {
@@ -126,6 +128,77 @@ mod tests {
         assert_eq!(phases(&recorder), [backup, vec![migrate(0), migrate(1)]].concat());
         let last_copied = recorder.bytes.lock().unwrap().last().copied();
         assert_eq!(last_copied, Some((len, len)), "the copy reports all of its bytes");
+    }
+
+    fn version_and_build(path: &Path) -> (i64, String) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        (
+            pg_dbfile::user_version(&conn).unwrap(),
+            conn.query_row("SELECT value FROM meta WHERE key = 'written_by'", [], |r| r.get(0)).unwrap(),
+        )
+    }
+
+    /// Writes another build's name in the catalog at `path`, as one it last changed has.
+    fn written_by_an_older_build(path: &Path) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute("UPDATE meta SET value = 'an-older-build' WHERE key = 'written_by'", [])
+            .unwrap();
+    }
+
+    /// A migration that only adds objects copies nothing aside, and needs the room of those objects and no more.
+    #[test]
+    fn an_additive_migration_makes_no_copy_and_needs_little_room() {
+        let dir = pg_testkit::run_folder("scratch_catalog", "migrate-additive").unwrap();
+        let path = dir.join("catalog.sqlite");
+        drop(Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
+        written_by_an_older_build(&path);
+        let recorder = Recorder::default();
+        let set = schema_and(ADDITIVE);
+        let sixteen_mib = |_: &Path| Some(16_u64 << 20);
+        let catalog = Catalog::preparing(&path, versions(), PATH_RULES)
+            .schemas(&set)
+            .progress(&recorder)
+            .free_space(&sixteen_mib)
+            .run()
+            .unwrap();
+        drop(catalog);
+        let from = current_version().unwrap();
+        let migrate = |step| PreparePhase::Migrate { from, to: from + 1, step, steps: 2 };
+        assert_eq!(phases(&recorder), [PreparePhase::Check, migrate(0), migrate(1)]);
+        assert!(!crate::rebuild::backup_path(&path, from).exists(), "nothing was copied aside");
+        assert_eq!(version_and_build(&path), (from + 1, env!("CARGO_PKG_VERSION").to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A migration that fails leaves the catalog at the version it found, with the name of the build that last changed it,
+    /// and its error names the kept copy only when one was made.
+    #[test]
+    fn a_failed_migration_leaves_the_version_it_found() {
+        // It fails over the test's row alone: the build makes its expected schema on an empty file first.
+        static FAILS: &[Step] = &[
+            Step::Sql("CREATE TABLE extra (x INTEGER)"),
+            Step::Sql("INSERT INTO volumes(serial) VALUES (7); DELETE FROM volumes WHERE serial = 7"),
+        ];
+        static FAILS_IN_PLACE: &[Migration] = &[Migration { steps: FAILS, rebuilds_tables: false, keeps_copy: false }];
+        static FAILS_AFTER_A_COPY: &[Migration] =
+            &[Migration { steps: FAILS, rebuilds_tables: false, keeps_copy: true }];
+        for (more, copied) in [(FAILS_IN_PLACE, false), (FAILS_AFTER_A_COPY, true)] {
+            let dir = pg_testkit::run_folder("scratch_catalog", "migrate-fails").unwrap();
+            let path = dir.join("catalog.sqlite");
+            drop(Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
+            written_by_an_older_build(&path);
+            rusqlite::Connection::open(&path).unwrap().execute("INSERT INTO volumes(serial) VALUES (7)", []).unwrap();
+            let set = schema_and(more);
+            let failed = Catalog::preparing(&path, versions(), PATH_RULES).schemas(&set).run();
+            let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(message.contains("failed"), "{message}");
+            assert_eq!(message.contains(".bak"), copied, "{message}");
+            let from = current_version().unwrap();
+            assert_eq!(crate::rebuild::backup_path(&path, from).exists(), copied);
+            assert_eq!(version_and_build(&path), (from, "an-older-build".to_string()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A file that is not a database is moved aside and a new catalog made: the replacement is flushed, then swapped in.

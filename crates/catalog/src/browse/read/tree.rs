@@ -6,17 +6,18 @@ use crate::error::{Error, Result};
 use pg_model::tree::{FolderTree, TreeBuilder};
 
 /// The present links of each folder, the rejected ones included: the tree counts what is on disk, while the grid's list
-/// leaves the rejects out under the hide rule (`Query::hides_rejected`). Counted from the `links_fm` index alone (it is
-/// in folder order and holds `missing`: no sort, no table), and each folder's place and its volume's serial.
-pub(super) const FOLDER_COUNTS: &str = "SELECT c.folder_id, fo.path, c.n, v.serial
-    FROM (SELECT folder_id, count(*) AS n FROM links WHERE missing = 0 GROUP BY folder_id) c
-    JOIN folders fo ON fo.id = c.folder_id JOIN volumes v ON v.id = fo.volume";
+/// leaves the rejects out under the hide rule (`Query::hides_rejected`). The count is the folder's own
+/// (`folders.present`, kept exact by the `folders_present_*` triggers), so no link is read: one pass over the folders in
+/// id order, and each one's place and its volume's serial. `CROSS JOIN` pins that order (with no statistics the planner
+/// could start from the volumes).
+pub(super) const FOLDER_COUNTS: &str = "SELECT fo.id, fo.path, fo.present, v.serial
+    FROM folders fo CROSS JOIN volumes v ON v.id = fo.volume WHERE fo.present > 0";
 
-/// What the tree's strings take at most: every folder's row, path bytes and components (separators + 1), from the
-/// `folders` table (a few thousand rows, read in a millisecond). The tree has the folders with present files: no
-/// more rows, and no more path bytes than their paths (a key adds a byte per component, and lower case rarely
-/// lengthens one). The separator is bound (`?1`, the rules' separator as text): a stored path has it as a byte at
-/// each component boundary; the replace reads the path as text, which is only a size hint.
+/// What the tree's strings take at most: every folder's row, path bytes and components (separators + 1), from one pass
+/// over the `folders` table (the same rows [`FOLDER_COUNTS`] reads next: 559,138 of them were read in 0.38 s). The tree
+/// has the folders with present files: no more rows, and no more path bytes than their paths (a key adds a byte per
+/// component, and lower case rarely lengthens one). The separator is bound (`?1`, the rules' separator as text): a stored
+/// path has it as a byte at each component boundary; the replace reads the path as text, which is only a size hint.
 pub(super) const FOLDER_SIZES: &str = "SELECT count(*), coalesce(sum(length(path)), 0),
     coalesce(sum(length(path) - length(CAST(replace(CAST(path AS TEXT), ?1, '') AS BLOB))), 0) + count(*)
     FROM folders";

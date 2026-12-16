@@ -391,6 +391,12 @@ impl GalleryRust {
     }
 }
 
+/// The shown entries `GalleryRust::settle_turns` can take over a read's: those with a turn queued. Its test is that the
+/// shown entry's counter is past the read's, which a counter of 0 never is.
+pub fn turned_entries(shown: &[Entry]) -> BTreeMap<FileId, Entry> {
+    shown.iter().filter(|e| e.turns_queued > 0).map(|e| (e.id, *e)).collect()
+}
+
 /// A file's details as the model shows them (`GalleryRust::with_details`): read and in the catalog, not yet read, or
 /// not to be had. Kept apart so that a value shown for a file says which of the three it is.
 pub enum Detail<R> {
@@ -442,6 +448,35 @@ mod tests {
             cut: [0; 4],
             borders: Borders::Unknown,
         }
+    }
+
+    /// The entries with a turn queued settle a read as all of the shown entries do, for every pair of counters, with and
+    /// without a press on the way, and for a file at two links.
+    #[test]
+    fn the_turned_entries_settle_a_read_as_all_the_shown_ones_do() {
+        let mut shown = Vec::new();
+        let mut read = Vec::new();
+        let mut id = 0;
+        for shown_queued in 0..4 {
+            for read_queued in 0..4 {
+                for pressed in [false, true] {
+                    id += 1;
+                    shown.extend([entry(id, 1, shown_queued), entry(id, 2, shown_queued)]);
+                    read.extend([entry(id, 1, read_queued), entry(id, 2, read_queued)].map(|e| (e, pressed)));
+                }
+            }
+        }
+        let all: BTreeMap<FileId, Entry> = shown.iter().map(|e| (e.id, *e)).collect();
+        let turned = turned_entries(&shown);
+        assert_eq!(turned.len(), all.len() * 3 / 4, "the files with no turn queued are not copied");
+        let settled = |prior: &BTreeMap<FileId, Entry>| {
+            let mut state = GalleryRust::default();
+            for (e, _) in read.iter().filter(|(_, pressed)| *pressed) {
+                state.press(e.id, Turns::new(1));
+            }
+            state.settle_turns(read.iter().map(|(e, _)| *e).collect(), |id| prior.get(&id).copied())
+        };
+        assert_eq!(settled(&turned), settled(&all));
     }
 
     #[test]

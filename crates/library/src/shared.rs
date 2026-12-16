@@ -216,10 +216,23 @@ pub(crate) struct TestHooks {
     delete: Mutex<Option<DeleteHook>>,
     /// The hide job's passes finished so far (`count_hide_pass`): the job's first pass is at its start, not at a wake.
     hide_passes: std::sync::atomic::AtomicUsize,
+    /// The times a lane found its next round parked (`count_parked_round`): its thread is at that admission, so every round
+    /// it had before is over and reported.
+    parked_rounds: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
 impl TestHooks {
+    /// Counts a lane's look at a park that blocks its next round.
+    pub(crate) fn count_parked_round(&self) {
+        self.parked_rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The times a lane found its next round parked.
+    pub(crate) fn parked_rounds(&self) -> usize {
+        self.parked_rounds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Counts a pass of the hide job, after the pass has finished.
     pub(crate) fn count_hide_pass(&self) {
         self.hide_passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

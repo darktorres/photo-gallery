@@ -3286,8 +3286,11 @@ mod tests {
         lanes.registry().probes.values().any(|probe| probe.running.is_some())
     }
 
-    /// Waits until the coordinator has no round left to run: no probe runs, and its rounds have not moved for `QUIET`.
+    /// Waits until the coordinator has no round left to run: every wake was taken and its round has ended, no probe runs, and
+    /// its rounds have not moved for `QUIET`. The rounds alone do not say it: on a loaded machine the round a test has just
+    /// woken may not have started within `QUIET`.
     fn settle(lanes: &Lanes) {
+        let idle = || lanes.coordinator.get().is_some_and(|service| service.is_idle());
         let mut seen = rounds_done(lanes);
         let mut quiet_since = Instant::now();
         pg_testkit::wait_until(
@@ -3295,7 +3298,7 @@ mod tests {
             || "the coordinator to settle",
             || {
                 let rounds = rounds_done(lanes);
-                if rounds != seen || probing(lanes) {
+                if rounds != seen || probing(lanes) || !idle() {
                     seen = rounds;
                     quiet_since = Instant::now();
                 }
@@ -3309,6 +3312,30 @@ mod tests {
     fn round(lanes: &Lanes, wake: impl FnOnce(&Lanes)) {
         wake(lanes);
         settle(lanes);
+    }
+
+    /// The park that keeps the job's one lane from a round of its own while a test holds its round.
+    const TEST_ROUND: &str = "a test's round";
+
+    /// Takes the round of `lane`, the job's only lane: it is in a round until the returned one drops, and its own thread
+    /// starts none until [`let_go`]. The lane's thread is first seen waiting at its next round's admission, which the park
+    /// blocks, so a round it was in (a new lane has its first at once) is over and reported. Taken without that, the test's
+    /// round could run beside the lane's own, whose end would release what the test's round is to hold.
+    fn take_round<'a>(lanes: &Lanes, lane: &'a Lane) -> pg_jobs::control::Round<'a> {
+        let before = lanes.shared.hooks.parked_rounds();
+        lanes.shared.parks.park(TEST_ROUND, Volumes { volumes: BTreeSet::new(), all: true });
+        lane.service.wake_by("test");
+        pg_testkit::wait_until(
+            WAIT,
+            || "the lane to wait for its next round",
+            || lanes.shared.hooks.parked_rounds() > before,
+        );
+        lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round")
+    }
+
+    /// Lets the lanes have rounds of their own again, after [`take_round`].
+    fn let_go(lanes: &Lanes) {
+        lanes.release_parks(TEST_ROUND);
     }
 
     /// The probe of `folder`'s root is the one a test reads.
@@ -3800,8 +3827,7 @@ mod tests {
         assert_eq!(lanes.all().len(), 1, "a and b share disk 2: one lane");
         let lane = lanes.all().remove(0);
         // The test holds the lane's round: it is in a round until `round_held` drops, and no round of its own starts meanwhile.
-        let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
-        let hold = lane.inner.ctl.hold();
+        let round_held = take_round(&lanes, &lane);
         // a moves to disk 1 alone: the lane keeps a and gives disk 2 up, while b's group still needs disk 2.
         job.drives.set_key("a", disks(&[1]));
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
@@ -3816,10 +3842,10 @@ mod tests {
             "and its row names the lane it waits for"
         );
         assert_eq!(row_of(&lanes, &job.a), None, "a has its lane, so it has no row of its own");
-        drop(hold);
         drop(round_held);
         // The round's end, as `lane.rs` reports it after the round is dropped: the disk it gave up is free from here.
         lanes.shared.round_ended(lane.inner.number);
+        let_go(&lanes);
         round(&lanes, |lanes| lanes.wake_coordinator("test"));
         assert_eq!(lanes.all().len(), 2, "the round ended: b's group gets its lane");
         let b = lane_of(&lanes, &job.b).expect("b's lane");
@@ -4073,9 +4099,8 @@ mod tests {
         assert_eq!(lanes.all().len(), 1, "a and b share disk 2: one lane");
         let lane = lanes.all().remove(0);
         let number = lane.inner.number;
-        // The round is the test's, and the lane's own thread waits behind the hold, so no other round starts.
-        let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
-        let hold = lane.inner.ctl.hold();
+        // The round is the test's, and the lane's own thread waits behind the park, so no other round starts.
+        let round_held = take_round(&lanes, &lane);
         round(&lanes, |lanes| {
             lanes.set_lane_paused(number, true);
         });
@@ -4087,7 +4112,7 @@ mod tests {
         // The round ends as `lane.rs` ends it: dropped, then reported. Then b's group starts on disk 2.
         drop(round_held);
         lanes.shared.round_ended(number);
-        drop(hold);
+        let_go(&lanes);
         round(&lanes, |lanes| lanes.wake_coordinator("test"));
         assert_eq!(lanes.all().len(), 2, "the round ended: b's lane starts on disk 2");
         let b = lane_of(&lanes, &job.b).expect("b's lane");
@@ -4104,8 +4129,7 @@ mod tests {
         assert_eq!(lanes.all().len(), 1, "one lane");
         let lane = lanes.all().remove(0);
         let number = lane.inner.number;
-        let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
-        let hold = lane.inner.ctl.hold();
+        let round_held = take_round(&lanes, &lane);
         // The round that formed the lane walked `a` and `b` before the test held it, so neither is queued. In production
         // `a` is queued when a request for it arrives while the lane is busy with another walk: it waits in the lane's queue
         // rather than being walked. The test puts it there directly. A request for a folder already queued stops nothing
@@ -4120,7 +4144,7 @@ mod tests {
         assert_eq!(lanes.all().len(), 1, "b waits while the round runs");
         drop(round_held);
         lanes.shared.round_ended(number);
-        drop(hold);
+        let_go(&lanes);
         round(&lanes, |lanes| lanes.wake_coordinator("test"));
         assert_eq!(lanes.all().len(), 2, "the round ended: b's lane starts");
         job.stop();
@@ -4136,8 +4160,7 @@ mod tests {
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
         let lane = lanes.all().remove(0);
         let number = lane.inner.number;
-        let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
-        let hold = lane.inner.ctl.hold();
+        let round_held = take_round(&lanes, &lane);
         job.drives.set_key("a", disks(&[1]));
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
         let given = lanes.shared.lane_round(number);
@@ -4151,14 +4174,15 @@ mod tests {
         assert_eq!(lanes.all().len(), 1, "b waits");
         drop(round_held);
         lanes.shared.round_ended(number);
-        drop(hold);
         // A new round the lane begins at once does not hold the disk again: the generation has moved past its give-up.
+        // It is the test's too: the lane's own thread still waits behind the park.
         let again = lane.inner.ctl.begin_round(&|| false, &|| false).expect("a new round");
         assert!(
             !lane_of(&lanes, &job.a).expect("a's lane").claims(None).contains(&DiskId::Identity(2)),
             "the new round holds nothing"
         );
         drop(again);
+        let_go(&lanes);
         round(&lanes, |lanes| lanes.wake_coordinator("test"));
         assert_eq!(lanes.all().len(), 2, "b's lane starts once the round it waited on has ended");
         job.stop();

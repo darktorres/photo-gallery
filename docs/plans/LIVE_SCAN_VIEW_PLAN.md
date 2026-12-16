@@ -12,7 +12,7 @@ One row per build step. A row changes state only when its evidence (a commit, a 
 |---|---|---|---|---|
 | 1 | The batch asks the disk before its transaction (user decision 2026-12-08) | Not started | — | `ScanLease::batch_questions`; ask-then-retry in `write_batch` |
 | 2 | Pair as you go: `settle_batch`, `Tx::commit_batch`, settled marks, clear stamps `changed` | Not started | — | Equivalence property test first (Verification) |
-| 3 | Hide unsettled rows (grid, facets, tree); import skips them; tree reads `folders.present` | Not started | — | Lands with step 2, never before it |
+| 3 | Hide unsettled rows (grid, facets, tree); import skips them | Not started | — | Lands with step 2, never before it. The tree already reads `folders.present` (`STARTUP_PLAN.md` 1.1); what is left for it here is to take the hidden links away |
 | 4 | Batches written by size or age (`BATCH_AGE`); `take` deadline | Not started | — | — |
 | 5 | `Control::catalog_changed` → `Change::Recorded`, runner wiring | Not started | — | — |
 | 6 | Background reader lanes | Not started | — | — |
@@ -47,7 +47,7 @@ Also, batches are only written by size, so a slow or sparse tree commits nothing
 **Verified corrections from the investigation:**
 
 - `links.mid` already follows a folder move: `FOREIGN KEY(folder_id, mid) … ON UPDATE CASCADE`, `crates/catalog/src/baseline.sql:403`, with foreign keys on. So the tree and the grid agree mid-walk; only a test is added.
-- `folders.present` (`baseline.sql:310`, triggers at `:856`) is exact and has no reader. The tree can read it in O(folders).
+- `folders.present` (`baseline.sql:310`, triggers at `:856`) is exact. The tree reads it, in O(folders), and so does the grid's total (`STARTUP_PLAN.md` 1.1 and 1.2).
 
 ## Design in one paragraph
 
@@ -132,9 +132,9 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 ### 3. Hide unsettled rows; the import skips them; the tree reads `folders.present`
 
 - **`crates/catalog/src/sql.rs`:** `has_children!` takes a table alias (the no-arg form stays as `files`). Add `shown!("f")` = `(f.unpaired = 0 OR has_children(f))`. Unpaired rows with data (`unpaired_with_data`) stay visible.
-- **`crates/catalog/src/browse/read/grid.rs`:** `AND shown!("f")` in `grid_sql` (`:276`) and the hidden count (`:224`). `f` is already joined, so this adds no cost. The bound count stays as an upper bound.
+- **`crates/catalog/src/browse/read/grid.rs`:** `AND shown!("f")` in `grid_sql` and the hidden count (`hidden_sql`). `f` is already joined in both, so this adds no cost. The total (`total_sql`, the sum of `folders.present`) stays as an upper bound.
 - **`crates/catalog/src/browse/read/facets.rs:56`:** same predicate.
-- **`crates/catalog/src/browse/read/tree.rs`:** `FOLDER_COUNTS` reads `folders.present` minus a per-folder count of hidden links, found through `files_unpaired` (`baseline.sql:514`, O(unsettled)). It keeps only folders with a positive result. The read becomes O(folders), which BOUNDED_MEMORY row 7.11 left open.
+- **`crates/catalog/src/browse/read/tree.rs`:** `FOLDER_COUNTS` already reads `folders.present` (`STARTUP_PLAN.md` 1.1). Take a per-folder count of hidden links from it, found through `files_unpaired` (`baseline.sql:514`, O(unsettled)), and keep only folders with a positive result.
 - **`crates/catalog/src/cursors.rs:758`:** the import probe (and the matching work feed) adds `shown!("f")`, so an unsettled row is analyzed only once settled.
 - **Lookups audit, `crates/catalog/src/lookup.rs`:** `file_by_location` (`:178`) prefers shown rows; `find_by_stamp` (`:137`) excludes unsettled rows; check `files_under` (`:204`) and the details/state reads by id.
 - No schema change, so no migration.

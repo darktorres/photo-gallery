@@ -175,11 +175,11 @@ pub enum Error {
         /// The catalog's path.
         path: String,
     },
-    /// A migration of the catalog at `path` needs `needed` MB free on its drive (a copy aside and the migration's log), and
-    /// `free` MB are.
+    /// A migration of the catalog at `path` needs `needed` MB free on its drive (its log, and a copy aside when it keeps
+    /// one), and `free` MB are.
     #[error(
-        "catalog {path}: bringing it to this build's version needs {needed} MB free on its drive (a copy aside and the \
-         migration's log), but only {free} MB are free; free some space and start again"
+        "catalog {path}: bringing it to this build's version needs {needed} MB free on its drive, but only {free} MB are \
+         free; free some space and start again"
     )]
     MigrationRoom {
         /// The catalog's path.
@@ -214,7 +214,7 @@ pub enum Error {
         /// What changed.
         why: String,
     },
-    /// The volume of `path` has `free` MB where its rebuild needs `needed` MB (the rows it writes, the largest index, and a GiB).
+    /// The volume of `path` has `free` MB where what is left of its rebuild needs `needed` MB (`rebuild::room_left`).
     #[error(
         "catalog {path}: its rebuild needs {needed} MB free on its drive, but only {free} MB are free; free some space and \
          start again (the rebuild resumes)"

@@ -300,7 +300,7 @@ The states are **Built** (the code is in, and a test or run named in Evidence co
 | 7.8 | SlotWindow | Not started | — | Golden ListView table: `golden/listview_rules.json` is not in the repo |
 | 7.9 | Desktop Qt edge | Not started | `crates/desktop/src/shell.rs` | P7 (the controller as sole writer) and the move-from-none rule (recommended, not confirmed) are open |
 | 7.10 | QML WindowView | Not started | — | Needs a Qt build |
-| 7.11 | Folder tree | Not started | `FOLDER_COUNTS` (`crates/catalog/src/browse/read/tree.rs:11`) reads `links` only, through `links_fm`; `folders.present` has no reader | The rewrite. The 53.6 s cold figure is from an earlier whole-files query and is not re-measured |
+| 7.11 | Folder tree | Not started | `FOLDER_COUNTS` (`crates/catalog/src/browse/read/tree.rs`) reads `folders.present` since 2026-12-16 (`STARTUP_PLAN.md` 1.1); the tree is still held whole | The rewrite. The 53.6 s cold figure is from an earlier whole-files query and is not re-measured |
 | 7.12 | Folder picker (non-Windows) | Not started | — | — |
 | 7.13 | Crops | Not started | — | — |
 | 7.14 | Live pages | Not started | — | The plan has no detail for this step |

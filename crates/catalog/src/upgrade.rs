@@ -232,17 +232,25 @@ pub(crate) fn begin_marks(conn: &Connection, versions: Versions) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if raise_int(&tx, "import_version", versions.import, Step::Import, rows)? {
+    let import = raise_int(&tx, "import_version", versions.import, Step::Import, rows)?;
+    if import {
         // The thumbnail pass looks at every file again (the epoch it reads, D20).
         tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'thumb_epoch'", [])?;
     }
-    raise_int(&tx, "borders_version", versions.borders, Step::Borders, rows)?;
-    raise_int(&tx, "pairing_version", versions.pairing, Step::Pairing, rows)?;
-    raise_int(&tx, "thumbs_version", versions.thumbs, Step::Thumbs, rows)?;
     let zone: String = tx.query_row(TAKEN_ZONE_QUERY, [], |r| r.get(0))?;
-    raise_text(&tx, "taken_zone", &zone, Step::Taken, rows)?;
-    raise_text(&tx, "key_version", &key_version_text(), Step::Keys, rows)?;
-    raise_text(&tx, "held_exts", &pg_model::media::held_exts(), Step::Held, rows)?;
+    let raised = [
+        import,
+        raise_int(&tx, "borders_version", versions.borders, Step::Borders, rows)?,
+        raise_int(&tx, "pairing_version", versions.pairing, Step::Pairing, rows)?,
+        raise_int(&tx, "thumbs_version", versions.thumbs, Step::Thumbs, rows)?,
+        raise_text(&tx, "taken_zone", &zone, Step::Taken, rows)?,
+        raise_text(&tx, "key_version", &key_version_text(), Step::Keys, rows)?,
+        raise_text(&tx, "held_exts", &pg_model::media::held_exts(), Step::Held, rows)?,
+    ];
+    // A mark raised is a change of this build's, and the one a later refusal over a newer mark names it by.
+    if raised.contains(&true) {
+        crate::schema::name_the_build(&tx)?;
+    }
     tx.commit()?;
     Ok(())
 }

@@ -22,11 +22,13 @@ use crate::lifecycle::{
     try_exclusive, vacuum_if_owed,
 };
 use crate::progress::{FreeSpace, NO_PROGRESS, PrepareProgress};
-use crate::rebuild::{Run, back_up, backup_path, db_file, pending, rebuild, resume, stores_full_paths};
+use crate::rebuild::{
+    Run, back_up, backup_path, db_file, note_kept_copies, pending, rebuild, resume, stores_full_paths,
+};
 use crate::role::Role;
 use crate::schema::{
-    Hooks, SCHEMA, SchemaSet, apply_settings, bring_to, current_expected, current_version, expected_for, mismatch,
-    register, version_in, version_of,
+    Hooks, SCHEMA, SchemaSet, apply_settings, bring_to, current_expected, current_version, expected_for, keeps_copy,
+    mismatch, register, version_in, version_of,
 };
 use crate::seen_count::{SeenCount, register_gauges};
 use crate::types::{PREPARE_CACHE_KIB, Rebuilt, Versions, key_version_text};
@@ -223,6 +225,11 @@ impl<'a> Prepare<'a> {
         {
             tracing::warn!(folder = %folder.display(), %error, "catalog.sweep_staged_failed");
         }
+        // The copies earlier migrations kept, said in the log, and an unfinished one removed: before any check of the room,
+        // which that one would take.
+        if !memory {
+            note_kept_copies(path);
+        }
         let current = version_in(set)?;
         // The build's current schema is built once per process; a custom one, and an earlier version, are built here.
         let custom;
@@ -334,9 +341,8 @@ impl<'a> Prepare<'a> {
         // recompute), which reads each page once or twice: on a small cache, so it does not fill the cache with the whole
         // file (a migration's peak commit was 438 MiB with it). `SETTINGS` restores the connection's at the end.
         conn.pragma_update(None, "cache_size", -PREPARE_CACHE_KIB)?;
-        // A catalog of this build's schema at an earlier version is copied aside before it is migrated (a rebuilt one
-        // was: the old file is kept as it was).
-        let mut upgraded_from = None;
+        // A catalog of this build's schema at an earlier version is migrated in place. It is copied aside first only when one
+        // of the migrations rewrites the user's rows (`Migration::keeps_copy`); a rebuilt one's old file is kept as it was.
         let upgrade = match action {
             Action::Upgrade { from } if !memory => Some(from),
             _ => None,
@@ -345,23 +351,32 @@ impl<'a> Prepare<'a> {
         let migrate = upgrade.map(|found| {
             pg_span::pg_span!(tracing::Level::INFO, "catalog.migrate", from = found, to = current).entered()
         });
+        let mut copy = None;
         if let Some(found) = upgrade {
-            ensure_room_to_migrate(path, free_space)?;
-            progress.phase(PreparePhase::Backup);
-            pg_span::note("copying the catalog aside before its migration");
-            back_up(&conn, path, found, progress)?;
-            note_upgrade(found, current, &backup_path(path, found));
-            upgraded_from = Some(found);
+            let keeps = keeps_copy(set, found);
+            ensure_room_to_migrate(path, keeps, free_space)?;
+            if keeps {
+                progress.phase(PreparePhase::Backup);
+                pg_span::note("copying the catalog aside before its migration");
+                back_up(&conn, path, found, progress)?;
+                copy = Some(backup_path(path, found));
+            }
+            note_upgrade(found, current, copy.as_deref());
         }
         pg_span::note("bringing the catalog to this build's schema");
         let brought = bring_to(&conn, set, rules, current, &Hooks::reporting(progress)).map_err(|e| {
-            let what = match upgraded_from {
-                Some(found) => format!(
-                    "catalog {}: the upgrade from version {found} failed; the catalog as it was is kept at {}",
-                    path.display(),
-                    backup_path(path, found).display()
+            let path = path.display();
+            let what = match (upgrade, &copy) {
+                (Some(found), Some(copy)) => format!(
+                    "catalog {path}: the upgrade from version {found} failed; the catalog as it was is kept at {}",
+                    copy.display()
                 ),
-                None => format!("catalog {}: bringing it to this build's schema", path.display()),
+                // Each migration is one transaction with its version: the failed one left nothing.
+                (Some(found), None) => format!(
+                    "catalog {path}: the upgrade from version {found} failed; the catalog is left as it was before the \
+                     step that failed"
+                ),
+                (None, _) => format!("catalog {path}: bringing it to this build's schema"),
             };
             Error::step(what, e)
         });
@@ -405,12 +420,6 @@ impl<'a> Prepare<'a> {
         // The run advances once per prepare (D11): the marks of the run that ended stop counting. A plain open never does.
         crate::lifecycle::begin_run(&conn)
             .map_err(|e| Error::step(format!("catalog {}: its run", path.display()), e))?;
-        // The build that last changed the catalog is named by it, so a later refusal can say which build to open it with.
-        if changes {
-            conn.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")]).map_err(
-                |e| Error::step(format!("catalog {}: recording the build that changed it", path.display()), e),
-            )?;
-        }
         apply_settings(&conn)?;
         conn.release_memory()?;
         // The change is made: the catalog's own shared hold takes the exclusive one's place (no other holder can have
@@ -499,9 +508,14 @@ fn rebuild_owed(
     Ok(matches!(classify(&facts, RELEASED), Action::RebuildCarry { .. } | Action::MoveAsideThenCreate))
 }
 
-/// Records a one-time upgrade of the catalog: the versions, and the copy of the old file that is kept.
-pub(crate) fn note_upgrade(from: i64, to: i64, copy: &Path) {
-    tracing::info!(from, to, copy = %copy.display(), "catalog: one-time upgrade; the old file is kept");
+/// Records a one-time upgrade of the catalog: the versions, and the copy of the old file when one is kept.
+pub(crate) fn note_upgrade(from: i64, to: i64, copy: Option<&Path>) {
+    match copy {
+        Some(copy) => {
+            tracing::info!(from, to, copy = %copy.display(), "catalog: one-time upgrade; the old file is kept");
+        }
+        None => tracing::info!(from, to, "catalog: one-time upgrade in place"),
+    }
 }
 
 #[cfg(test)]

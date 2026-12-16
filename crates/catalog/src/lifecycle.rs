@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
+use pg_platform::volume::Space;
 use pg_span::Counts;
 
 use crate::core::Catalog;
@@ -365,11 +366,20 @@ pub(crate) fn set_key_version(conn: &Connection, rules: PathRules) -> Result<()>
     })
 }
 
-/// The free space a migration needs, in multiples of the catalog file's size: the copy aside (`rebuild::back_up`) and
-/// the migration's WAL, which rewrites at most every page once (it is checkpointed after the commit, before a `VACUUM`).
+/// The free space a migration that keeps a copy needs, in multiples of the catalog file's size: the copy aside
+/// (`rebuild::back_up`) and the migration's WAL, which rewrites at most every page once (it is checkpointed after the
+/// commit, before a `VACUUM`).
 const MIGRATION_ROOM: u64 = 2;
-/// The free space a `VACUUM` needs, in multiples of the file's size: it writes the whole new file through the WAL.
+/// The free bytes a migration that keeps no copy needs (`schema::Migration::keeps_copy`), whatever the catalog's size: the
+/// pages of its new, empty objects and of the schema's own table, in the WAL and then in the file. A round number with
+/// plenty to spare over those few pages, not a measurement.
+const ADDITIVE_ROOM: u64 = 16 << 20;
+/// The free space a `VACUUM` needs on the catalog's volume, in multiples of the file's size: it writes the whole new file
+/// through the WAL.
 const VACUUM_ROOM: u64 = 1;
+/// The free space a `VACUUM` needs on the temporary files' volume, in the same multiples: it first makes the new file as a
+/// temporary one. With both on one volume the two needs add up.
+const VACUUM_TEMP_ROOM: u64 = 1;
 
 /// Whether `free` bytes leave room for `times` the catalog file's `len`. An unknown size or free space (`None`) goes
 /// ahead, as a write that then fails fails as any other does: a size that can't be read is not a file of zero bytes.
@@ -378,6 +388,18 @@ fn has_room(len: Option<u64>, free: Option<u64>, times: u64) -> bool {
         (Some(len), Some(free)) => free >= len.saturating_mul(times),
         _ => true,
     }
+}
+
+/// Whether a `VACUUM` of a catalog of `len` bytes has room: `catalog` and `temp` are the space of the volumes of the
+/// catalog and of the temporary files. Two volumes of one size are taken for one, whose needs add up: at worst a little
+/// more is asked for than each of the two needs, never less.
+fn vacuum_has_room(len: Option<u64>, catalog: Option<Space>, temp: Option<Space>) -> bool {
+    if let (Some(catalog), Some(temp)) = (catalog, temp)
+        && catalog.total == temp.total
+    {
+        return has_room(len, Some(catalog.free.min(temp.free)), VACUUM_ROOM + VACUUM_TEMP_ROOM);
+    }
+    has_room(len, catalog.map(|s| s.free), VACUUM_ROOM) && has_room(len, temp.map(|s| s.free), VACUUM_TEMP_ROOM)
 }
 
 /// The folder whose volume holds the catalog file at `path`.
@@ -395,37 +417,34 @@ fn volume_free(path: &Path) -> Option<u64> {
     pg_platform::volume::space(folder_of(path)).map(|s| s.free)
 }
 
-/// Refuse a migration of the catalog at `path` when its volume has no room for it ([`MIGRATION_ROOM`]): before the
-/// copy aside, so the catalog is left as it is, and the error says how much is needed and where. `free_space`, when
-/// given, reports the volume's free bytes in its place (a test's room).
-pub(crate) fn ensure_room_to_migrate(path: &Path, free_space: Option<&FreeSpace<'_>>) -> Result<()> {
-    let len = file_len(path);
+/// Refuse a migration of the catalog at `path` when its volume has no room for it: [`MIGRATION_ROOM`] for one that keeps
+/// a copy of the catalog (`keeps_copy`), else [`ADDITIVE_ROOM`]. Asked before anything is written, so the catalog is left
+/// as it is, and the error says how much is needed and where. A size or a free space that can't be read goes ahead
+/// ([`has_room`]). `free_space`, when given, reports the volume's free bytes in its place (a test's room).
+pub(crate) fn ensure_room_to_migrate(path: &Path, keeps_copy: bool, free_space: Option<&FreeSpace<'_>>) -> Result<()> {
+    let needed =
+        if keeps_copy { file_len(path).map(|len| len.saturating_mul(MIGRATION_ROOM)) } else { Some(ADDITIVE_ROOM) };
     let free = match free_space {
         None => volume_free(path),
         Some(space) => space(folder_of(path)),
     };
-    if has_room(len, free, MIGRATION_ROOM) {
+    let (Some(needed), Some(free)) = (needed, free) else { return Ok(()) };
+    if free >= needed {
         return Ok(());
     }
-    // Refused only with both known, so these are the values that refused it.
-    let (Some(len), Some(free)) = (len, free) else { return Ok(()) };
     let mb = |bytes: u64| bytes.div_ceil(1_000_000);
-    Err(Error::MigrationRoom {
-        path: path.display().to_string(),
-        needed: mb(len.saturating_mul(MIGRATION_ROOM)),
-        free: mb(free),
-    })
+    Err(Error::MigrationRoom { path: path.display().to_string(), needed: mb(needed), free: mb(free) })
 }
 
 /// What the warnings of a `VACUUM` that didn't run say about its retry.
 const RETRY_AT_START: &str = "it is tried again at the next start";
 
-/// The `VACUUM` left owed (`meta.vacuum_owed`, set when a file is made without incremental auto-vacuum or a rebuild
-/// fills it), after its commit: the WAL is merged first, the file is rewritten without the dropped columns' pages, and
-/// the WAL is merged again, then the mark is
-/// cleared. Not run without room for it ([`VACUUM_ROOM`]), and a `VACUUM` that fails (busy, the disk filled) fails
-/// nothing: the catalog is whole either way, so it is logged and the mark kept, for the next start. `path` is `None`
-/// for an in-memory catalog. The checkpoints and the `VACUUM` are reported to `progress` as they start.
+/// The `VACUUM` left owed (`meta.vacuum_owed`, set when a file is made without incremental auto-vacuum: a rebuild owes
+/// none, since it makes its file with it), after its commit: the WAL is merged first, the file is rewritten without its
+/// free pages, and the WAL is merged again, then the mark is cleared. Not run without room for it ([`vacuum_has_room`]),
+/// and a `VACUUM` that fails (busy, the disk filled) fails nothing: the catalog is whole either way, so it is logged and
+/// the mark kept, for the next start. `path` is `None` for an in-memory catalog. The checkpoints and the `VACUUM` are
+/// reported to `progress` as they start.
 pub(crate) fn vacuum_if_owed(
     conn: &Connection,
     path: Option<&Path>,
@@ -441,7 +460,11 @@ pub(crate) fn vacuum_if_owed(
         return Ok(());
     }
     if let Some(path) = path
-        && !has_room(file_len(path), volume_free(path), VACUUM_ROOM)
+        && !vacuum_has_room(
+            file_len(path),
+            pg_platform::volume::space(folder_of(path)),
+            pg_platform::volume::space(&pg_platform::sqlite::temp_folder()),
+        )
     {
         tracing::warn!(path = %path.display(), "no room to compact it after its migration; {RETRY_AT_START}");
         return Ok(());
@@ -1933,6 +1956,42 @@ mod tests {
         a_round_with_nothing_to_import_reads_one_index_windows,
         a_round_with_nothing_to_import_reads_one_index_posix
     );
+
+    /// A migration that keeps no copy needs the same little room whatever the catalog's size; one that keeps a copy needs
+    /// twice the file.
+    #[test]
+    fn a_migration_needs_twice_the_file_only_to_keep_a_copy() {
+        let dir = run_folder(SCRATCH, "migration-room").unwrap();
+        let path = dir.join("catalog.sqlite");
+        let len: u64 = 64 << 20;
+        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+        let fits = |keeps_copy: bool, free: u64| {
+            super::ensure_room_to_migrate(&path, keeps_copy, Some(&move |_: &std::path::Path| Some(free))).is_ok()
+        };
+        assert!(fits(true, 2 * len) && !fits(true, 2 * len - 1));
+        assert!(fits(false, super::ADDITIVE_ROOM) && !fits(false, super::ADDITIVE_ROOM - 1));
+        assert!(
+            super::ensure_room_to_migrate(&path, false, Some(&|_: &std::path::Path| None)).is_ok(),
+            "unknown space"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `VACUUM` makes the new file as a temporary one and then writes it through the catalog's log: each volume has room
+    /// for its part, and one volume for both.
+    #[test]
+    fn a_vacuum_needs_room_for_its_temporary_file_and_its_log() {
+        let space = |total, free| Some(pg_platform::volume::Space { total, free });
+        let has_room = |catalog, temp| super::vacuum_has_room(Some(100), catalog, temp);
+        assert!(has_room(space(1000, 200), space(1000, 200)), "one volume, room for both");
+        assert!(!has_room(space(1000, 199), space(1000, 199)), "one volume, room for one");
+        assert!(!has_room(space(1000, 200), space(1000, 199)), "the free bytes moved between the two reads of it");
+        assert!(has_room(space(1000, 100), space(500, 100)), "two volumes, each with room for its part");
+        assert!(!has_room(space(1000, 100), space(500, 99)), "no room for the temporary file");
+        assert!(!has_room(space(1000, 99), space(500, 100)), "no room for the log");
+        assert!(has_room(None, None), "unknown space goes ahead");
+        assert!(!has_room(space(1000, 99), None), "a known volume is asked all the same");
+    }
 
     /// A `VACUUM` that can't run (another connection reads) fails nothing: the mark stays, and the next start runs it.
     #[test]

@@ -334,13 +334,19 @@ mod tests {
     #[test]
     fn the_upgrade_record_names_both_versions_and_the_copy() {
         let copy = r"D:\c\catalog.sqlite.pre-v18.bak";
-        let ((), records) = pg_testkit::capture(|| crate::open::note_upgrade(18, 20, Path::new(copy)));
+        let ((), records) = pg_testkit::capture(|| crate::open::note_upgrade(18, 20, Some(Path::new(copy))));
         let Some(upgrade) = records.iter().find(|r| r.field("copy") == Some(copy)) else {
             panic!("no upgrade record among {records:?}");
         };
         assert_eq!(upgrade.level, tracing::Level::INFO);
         assert_eq!(upgrade.field("from"), Some("18"));
         assert_eq!(upgrade.field("to"), Some("20"));
+        // An upgrade that keeps no copy names none.
+        let ((), records) = pg_testkit::capture(|| crate::open::note_upgrade(1018, 1020, None));
+        let Some(upgrade) = records.iter().find(|r| r.field("from") == Some("1018")) else {
+            panic!("no upgrade record among {records:?}");
+        };
+        assert_eq!((upgrade.field("to"), upgrade.field("copy")), (Some("1020"), None));
     }
 
     /// The bundled SQLite is built with the photo gallery's defaults (the fork's `photo-gallery-defaults` feature): no

@@ -42,9 +42,8 @@
 //! (`post_notice`, `replace_notices`, `clear_notices`, the marks, the dismissals, `record_failures`, `clear_failures`) says
 //! whether it changed a row, and the writer reads the inbox again only after a real change or a `data_version` change.
 //!
-//! Before a catalog of an earlier version is migrated, it is copied aside as `catalog.sqlite.pre-v<N>.bak` (once): a
-//! migration can't be undone, and an older build refuses a later catalog. (Before the first release there is no earlier
-//! version, so no copy is made.)
+//! A catalog of an earlier version is migrated in place. It is copied aside first, as `catalog.sqlite.pre-v<N>.bak`
+//! (once), when a migration rewrites rows of the user's (`schema::Migration::keeps_copy`): that can't be undone.
 
 use rusqlite::{Connection, params};
 

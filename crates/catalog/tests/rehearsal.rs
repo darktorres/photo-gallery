@@ -6,9 +6,9 @@
 //!     cargo test -p pg-catalog --test rehearsal --locked -- --ignored --nocapture
 //!
 //! It prints the sizes and the times it took, and fails when a row is lost, a foreign key breaks, a sequence falls behind
-//! its table's highest id, the upgrade's copy of the old file isn't kept, or the catalog has no library folder to
-//! remove. A catalog the upgrade can't migrate in place is rebuilt, and the rebuild's first difference and what it
-//! carried are printed.
+//! its table's highest id, a rebuild's old file isn't kept, or the catalog has no library folder to remove. A catalog the
+//! upgrade can't migrate in place is rebuilt, and the rebuild's first difference and what it carried are printed. A
+//! migration keeps a copy of the old file only when it rewrites the user's rows; the copies kept are printed.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -73,7 +73,8 @@ fn check(path: &Path, label: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The old file as the upgrade kept it: a migration keeps `catalog.sqlite.pre-v<N>.bak`, a rebuild `catalog.sqlite.replaced`.
+/// The old file as the upgrade kept it: a rebuild keeps `catalog.sqlite.replaced`, and a migration that rewrites the user's
+/// rows `catalog.sqlite.pre-v<N>.bak`.
 fn kept_copies(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let paths = std::fs::read_dir(dir)?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<PathBuf>>>()?;
     Ok(paths
@@ -120,6 +121,7 @@ fn the_upgrade_and_a_removal_keep_every_row_and_leave_the_catalog_clean() -> Res
         }
         eprintln!("  old file kept at {}", rebuilt.kept.display());
     }
+    let rebuilt = catalog.rebuilt().is_some();
     drop(catalog);
 
     check(&copy, "after the upgrade")?;
@@ -158,8 +160,8 @@ fn the_upgrade_and_a_removal_keep_every_row_and_leave_the_catalog_clean() -> Res
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     let kept = kept_copies(&dir)?;
+    assert!(!rebuilt || !kept.is_empty(), "a rebuild keeps the old file beside the catalog");
     if source_version < now_version {
-        assert!(!kept.is_empty(), "the old file is kept beside the catalog");
         eprintln!("upgraded from schema {source_version} to {now_version}");
     } else {
         eprintln!("already at schema {source_version}: nothing upgraded, no copy kept");

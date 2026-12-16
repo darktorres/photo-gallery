@@ -2,7 +2,6 @@
 //! follow (the selection's text, the viewer's item, the revision).
 
 use core::pin::Pin;
-use std::collections::BTreeMap;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QStringList, QVariant};
@@ -22,6 +21,7 @@ use super::roles::{
     ROLE_NAMES, ROLE_PLAYER_MIRRORED, ROLE_PLAYER_TURNS, ROLE_RATINGS, ROLE_THUMB_URLS, ROLE_THUMBHASH_URLS,
     ROLE_VERDICTS, ROLE_VOLUME_IDS, row_change_roles,
 };
+use crate::bridges::gallery_state::turned_entries;
 use pg_app::Legend;
 use pg_desktop_core::app;
 use pg_desktop_core::mount_events::Gate;
@@ -235,9 +235,10 @@ impl qobject::GalleryModel {
 
     /// Shows a list that is ready: its turns pressed on the files it reads count in it (`settle_turns`).
     fn show_list(mut self: Pin<&mut Self>, generation: u64, entries: Vec<Entry>) {
-        // The turns pressed on the files the list reads count in it (`settle_turns`), against the entries shown now.
-        let displayed: BTreeMap<FileId, Entry> = self.grid.entries().iter().map(|e| (e.id, *e)).collect();
-        let entries = self.as_mut().rust_mut().settle_turns(entries, |id| displayed.get(&id).copied());
+        // The turns pressed on the files the list reads count in it (`settle_turns`), against the entries shown now: the
+        // ones with a turn queued, the only ones it can take, so the copy is as large as the turns and not the list.
+        let turned = turned_entries(self.grid.entries());
+        let entries = self.as_mut().rust_mut().settle_turns(entries, |id| turned.get(&id).copied());
         self.as_mut().about_to_load();
         let keep = self.grid.keep();
         // The anchor is the item's, which its link names: a file at two links is two items.

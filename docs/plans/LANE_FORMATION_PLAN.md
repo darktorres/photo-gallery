@@ -1,6 +1,6 @@
 # Lane formation: act only on known drives
 
-> Record: content as of commit `40f88a10`, 2026-12-16.
+> Record: content as of commit `4b89c9ec`, 2026-12-16.
 > Written 2026-12-14, rewritten 2026-12-15 against `main` at `eb040a26`. Phases 1 to 4 are in the code (see Status). Follows D7 and D9 of
 > `docs/plans/LANE_TOTALS_PLAN.md`. Extends `docs/plans/MULTI_DRIVE_LANES_PLAN.md`, whose fail-closed rule this replaces.
 
@@ -14,13 +14,14 @@
 | 4     | Error answers retried on a capped backoff; only errors are retried                                      | done: backoff and `FolderMissing` (`coordinator.rs:1709`, `lanes.rs:145-155`). The folder-missing row in the lane list is not built (Phase 5) |
 | 5     | Visible states (waiting, folder missing, unsupported), and refusal at add for unsupported roots        | partial: refusal at add holds on Windows and Linux (`scan/refusal.rs:21-24`, `:92-97`, `folders.rs:40`). Not built: the lane-list rows for waiting, unknown, folder-missing and unsupported roots (`lane_model.rs` builds lane rows only), their wording in `crates/wording` (`text.ftl` has none), and the model tests. The notice for a scan-time refusal (D-L28a) is not located |
 | 6     | Tests of the rules                                                                                      | partial: unit tests for the rules, the group key, `DriveKey`, admission waits (`coordinator.rs:3480`, `:3510`, `:3804`), the blocked probe (`:3385`) and a stale answer (`:2885`). Not written by name: see Phase 6 |
-| 7     | Docs and code comments that describe the old rules                                                      | partial: `LOGGING.md:275` and the `coord.plan` reasons are done. Still stale: `MULTI_DRIVE_LANES_PLAN.md` at 146, 231, 233, 329 and 338, and code comments at `coordinator.rs:964` and `:2059` that say "deadline" |
+| 7     | Docs and code comments that describe the old rules                                                      | done (2026-12-16): `LOGGING.md:275`, the `coord.plan` reasons, and the coordinator's comments at `:964` and `:2059` are done. `MULTI_DRIVE_LANES_PLAN.md`'s Linux, probe, fail-closed and Phase 7 lines are rewritten or marked superseded (its "Not doing" list at line 338 was accurate). `docs/reference/STORAGE.md`'s drive-kinds passage is rewritten (2026-12-16). Checked with no rule to change: `IO.md` (its lanes tuning is still unmeasured), `crates/README.md`, `PLAN.md` (its "1 reader per HDD" line is gone) and `SCAN_OPTIMIZATION_PLAN.md`. `MULTI_DRIVE_LANES_PLAN.md` line 45 now cites `PLAN.md` section 4 instead, so no stale citation remains |
 
 Phase 2's folder-scoped list is in the code: membership is D-L21 (a root's folders are its subtree, found from the root folder,
 and a file carries no root). The per-root counts it needed are settled in `LANE_TOTALS_PLAN.md` (D17, root-set rows). Status is
 kept here only; there is no separate ledger. A phase is `done` when its tests pass, with the commit that closed it.
 Status checked against the code at `40f88a10` on 2026-12-15; the build and tests were run for that commit (`just check-linux`
-passed), and the rows that need hardware are marked as such.
+passed), and the rows that need hardware are marked as such. Changed since, in `4b89c9ec`: the Phase 7 doc and comment fixes (this
+plan's Phase 7 row) and the lane totals' folder move and fill (`LANE_TOTALS_PLAN.md`). The other rows have not been rechecked against them.
 
 ## Context
 

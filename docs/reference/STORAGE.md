@@ -45,14 +45,17 @@ read at once, and folders on one drive stay one stream.
 - **The kind** is read from the bus type and the seek penalty. A USB disk's bridge can say "no seek penalty" for a
   spinning disk, so a USB answer counts only when it says the disk spins. A disk whose kind can't be told is `Unknown`,
   which the job treats as an HDD. The kind does not decide the grouping; it tunes the reads.
-- **A disk whose backing can't be seen** (a virtual or file-backed disk, Storage Spaces, iSCSI, an unknown bus) may share
-  a spindle with another such disk, so all of them are one opaque drive, in one lane, apart from the physical drives.
-- **If any library folder's drive can't be told**, every folder goes into one lane, as before the lanes. An unplugged
-  folder has no lane, and its files wait under the offline notice until the drive returns, and their queued writes wait parked on it: the writer
-  releases them when the drive is connected again (a change of the drives wakes it).
+- **A disk whose backing can't be seen** (a virtual or file-backed disk, Storage Spaces, iSCSI, an unknown bus, on Linux a
+  RAID array or a device over several disks) may share a spindle with another such disk, so its drive is unsupported: it gets
+  no lane, and its root is refused when it is added (below). Physical drives are not merged with it.
+- **If a library folder's drive can't be told**, its root gets no lane, and it is not merged with the other roots (the old
+  collapse of every root into one lane is gone; `docs/plans/LANE_FORMATION_PLAN.md`). Its folder has no lane, and its files
+  wait under the offline notice until the drive returns, and their queued writes wait parked on it: the writer releases them
+  when the drive is connected again (a change of the drives wakes it).
 - **No escape hatch.** `serial_drives` and `--serial`, which put every folder in one lane, are removed on both platforms
-  (`docs/plans/STORAGE_AND_CLEANUPS_PLAN.md`, phase B3). On Windows the setups they were for are refused (below). On
-  Linux the gap is accepted: an opaque device and the real disk under it get separate lanes.
+  (`docs/plans/STORAGE_AND_CLEANUPS_PLAN.md`, phase B3), and no setting forces one lane. On Windows the setups they were for
+  are refused (below). On Linux a device-mapper device over one disk (LUKS or LVM on one disk) is followed to that disk, so it
+  shares the disk's lane.
 
 ### Which disks are supported (Windows)
 

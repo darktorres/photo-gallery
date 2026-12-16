@@ -42,7 +42,7 @@ Placeholders, Hashes, Pairing, Borders. Two library folders on two drives are th
 
 Goal: files on different **physical drives** are scanned, imported, thumbnailed, hashed and border-checked at the same
 time, while files on the **same spindle** (two partitions of one HDD) stay one stream, because parallel random reads on one
-spindle thrash the head (`docs/plans/PLAN.md` "1 reader per HDD"; `docs/reference/IO.md`: 8 reads in flight reach
+spindle thrash the head (`docs/plans/PLAN.md`, section 4, "Read in on-disk order"; `docs/reference/IO.md`: 8 reads in flight reach
 sequential speed). One drive must behave exactly as today.
 
 Chosen by the user: a long-lived **lane per drive** running the whole pass sequence; **one status line per drive**; **the
@@ -140,10 +140,11 @@ that result goes to the user before any code is written.
 - **Disks whose physical backing can't be seen** (file-backed virtual, Storage Spaces, iSCSI, unknown bus: two of them may
   share one spindle) get `DriveKey::Unsupported`: superseded (`LANE_FORMATION_PLAN.md`, D-L9): no lane reads them, and the
   root is refused at add. USB disks are distinct physical drives and keep their own keys.
-- Linux: `stat` → `major:minor` → `/sys/dev/block/M:m`, a partition's parent disk, `slaves/*` recursively for `dm`/`md`,
+- Linux: `stat` → `major:minor` → `/sys/dev/block/M:m`, a partition's parent disk, `slaves/*` (a `dm` device over one disk is followed to it; `md` and multi-disk stacks are opaque,
+  D-L10 of `LANE_FORMATION_PLAN.md`),
   `queue/rotational`; major 0 (btrfs, overlay, ZFS) → error. Other targets → error.
 - The `windows-sys` entry in `[workspace.dependencies]` gains `Win32_System_Ioctl` (+ `Cargo.lock`); it lists that feature now.
-- Callers run `of` on a probe thread with a deadline, **one in-flight probe per root**, never respawned while pending (a
+- Callers run `of` on a probe thread (superseded: no deadline, `LANE_FORMATION_PLAN.md`, D-L2), **one in-flight probe per root**, never respawned while pending (a
   probe on a dead drive can't be cancelled; `GUI_THREAD_PLAN.md:1134`), and never on the GUI thread.
 - Tests: real call on a `pg_testkit::run_folder` scratch folder; the extent-buffer parser as a pure function (1 extent, 2,
   `MORE_DATA`, truncated); the kind-combination and bus-override tables; union-find (spanned/overlap); Linux sysfs parsing
@@ -228,9 +229,9 @@ that result goes to the user before any code is written.
 
 - `crates/library/src/passes.rs` (moved from `runner.rs`): the `Pass` impls over a `LaneCx { inner, catalog, ctl, volumes }`,
   used by the runner's lanes and by the CLI (Phase 5).
-- `lanes.rs`: `Topology::resolve(roots, &dyn Drives, probe)`: probes **concurrently**, each with its deadline and one in-flight
+- `lanes.rs`: `Topology::resolve(roots, &dyn Drives, probe)`: probes **concurrently**, each with no deadline (superseded, D-L2) and one in-flight
   probe per root; healthy drives start their lanes at once. Root → drive (Phase 1) and volume (`pg_scan::root_volume`, a small
-  `pub fn` over `Lister::folder_volume`); union-find; fail closed (a **mounted** root whose drive can't be read, or the escape hatch on → one lane). A root that is
+  `pub fn` over `Lister::folder_volume`); union-find; superseded: a root whose drive is unknown gets no lane (`LANE_FORMATION_PLAN.md`), and the escape hatch is not built. A root that is
   **offline** (path not found, device not ready, device not connected: the error classes at `WEB_CLIENT_DESIGN.md:1069`) is
   not unresolved: it gets no lane, its files stay pending under the existing offline-file notice, so an unplugged external disk
   never serializes the rest; it is re-resolved when it comes back (each round and on the TTL).
@@ -326,7 +327,7 @@ that result goes to the user before any code is written.
 ## Phase 7: docs
 
 `docs/plans/MULTI_DRIVE_LANES_PLAN.md`; `docs/reference/IO.md` (Phase 0 numbers); `docs/reference/STORAGE.md` drive-kinds
-table (real detection, the USB-bridge override, the Storage Spaces/VHD limit and the escape hatch); module docs of
+table (real detection, the USB-bridge override, the Storage Spaces/VHD limit; the escape hatch is not built); module docs of
 `runner.rs`/`lanes.rs`; `crates/README.md` (no new layer edge: `library` already depends on `platform`, `catalog`, `jobs`,
 `scan`, `thumbcache`); the `PLAN.md` "1 reader per HDD" line; `SCAN_OPTIMIZATION_PLAN.md` Phase 4's device-query note says
 Phase 1 here built it.

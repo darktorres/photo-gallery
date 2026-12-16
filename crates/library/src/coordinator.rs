@@ -961,7 +961,7 @@ impl Lanes {
     }
 
     /// The coordinator's round: the roots' places, the lanes they make, the scans routed, and the lanes retired. Returns
-    /// when the coordinator must look again, if it must without a wake (a probe's deadline, an answer's expiry).
+    /// when the coordinator must look again, if it must without a wake (a retry's time, an answer's expiry).
     ///
     /// The round is a `coord.route` span (it owns its transactions' tallies), with what woke it (`trigger`) and what it did:
     /// the roots, the probes it started, the roots unknown and unplugged, the lanes before and after, the scans routed and
@@ -2056,7 +2056,7 @@ fn requeue(queue: &mut VecDeque<Location>, pending: VecDeque<Location>) {
 }
 
 /// The coordinator's thread: a round each time it is woken, or when the next probe is due. The wait is marked with its reason
-/// (`due`: a probe's deadline or retry is ahead; `retry`: after a failed round; `wake`: only a wake ends it), and the round
+/// (`due`: a retry is ahead; `retry`: after a failed round; `wake`: only a wake ends it), and the round
 /// names what ended it (`coord.route`'s `trigger`: the waker's tag, or the reason when its time came). A failed round is a
 /// `warn` with its class, besides the tally's notice.
 fn coordinate(weak: &Weak<Lanes>, waker: &Waker<'_>) {

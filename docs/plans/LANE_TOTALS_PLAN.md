@@ -1,6 +1,6 @@
 # Lane progress totals: exact pending work per lane, and a pass's progress across restarts
 
-> Record: content as of commit `40f88a10`, 2026-12-16.
+> Record: content as of commit `4b89c9ec`, 2026-12-16.
 > Written 2026-12-14, rewritten 2026-12-15 against `main` at `eb040a26`. Built in part; see Status.
 
 ## Status
@@ -15,7 +15,8 @@
 | 6     | Verification and docs                                                                                             | partial: `just check-linux` passed at `40f88a10`, which includes these crates' tests. Not run: the callgrind gate (`just perf`). Not written: the `MULTI_DRIVE_LANES_PLAN.md` note that lane totals are exact |
 
 Status is kept here only; there is no separate ledger. A phase is `done` when its tests pass, with the commit that closed it.
-Status checked against the code on 2026-12-15 (see the notes in each section).
+Status checked against the code on 2026-12-15 (see the notes in each section). The fill and the folder move were built on 2026-12-16,
+in `4b89c9ec`; the rows above have not been rechecked against them, except where a note says so.
 
 ## Context
 

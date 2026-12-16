@@ -654,3 +654,99 @@ page. Targets, to be checked against the same catalog:
 - The time of a first page from a cold disk.
 - How long a folder merge's recount really takes at this size.
 - How Windows treats the process if it ends the session after the window has closed.
+
+## Order across the plans (2026-12-16)
+
+This section comes from a review of Phase 6 and of the plans around it, made while Phase 5 was being built. The other plans'
+states are from their status tables and were not checked against the code. The order is a recommendation.
+
+**The user's decision (2026-12-16):** the plans are not mixed. A part of this plan may be temporary, and be changed or removed
+later by another plan.
+
+### Phase 6 as the order uses it
+
+The ids in this section are these. They differ from Phase 6 and the Status table above, which are not changed yet: their 6.2
+(the start gate split) and 6.5 (the saved list) leave this plan, and 6.3 no longer takes steps from `LIVE_SCAN_VIEW_PLAN`.
+
+| ID | Task | What it covers |
+|---|---|---|
+| 6.0 | The cut dialog | The cut takes the files counted when the dialog opened. Today `cut_borders_confirmed` collects them again from the list at the confirmation, so a list that lands in between changes what is rewritten, with no backup (read, not reproduced) |
+| 6.1 | First page, then the full list | One read that hands over its first rows early, before the tree and the total are read |
+| 6.2 | Changes are saved at once | The folder, the sort and the last file no longer wait for the full list (`StartGate`, `selection_pending`, `listing_save_pending`) |
+| 6.3 | Separate reader threads | The list, the filter counts and the quick reads (details, Reveal, turns) don't wait for each other. A refresh waits for the list being read and doesn't cancel it |
+| 6.4 | Progress | "97,672,357 files · reading 12%", never the page's count as the total (ST-D5). It counts the rows examined, not the matches |
+| 6.5 | The full list over several connections | After 6.1. All of them must see the same state of the catalog |
+
+While the list is partial (6.1):
+
+- An edit made on the page is kept when the full list lands. Today edits are noted only while `loading` is true, and showing a
+  list sets it to false.
+- A Reject in the viewer doesn't start the read again.
+- The last file is selected once, not at each list shown before the start is over.
+- The photo at the top stays where it is. Its row neighbours may change once, because rows are filled from the list's start.
+- A Reveal waits for the full list before it says that a file is gone.
+- Cut and crop are off. The End key and the viewer's last photo don't take the page for the whole library.
+- A rare filter shows its matches as they are found.
+- A sort other than by name waits, with progress.
+- The page has its own hidden count: `show_list` asserts that a list read in full came with one.
+
+Out of this plan:
+
+- **Starting the library early.** The full read is one transaction, so SQLite's log can't be trimmed while it runs, and past
+  512 MiB a background batch pauses and then writes anyway (`hold_wal_under_ceiling`). Each pass that changes something would
+  also ask for the whole list again. The library starts after the full list, as today.
+- **The saved list on disk.** It is `BOUNDED_MEMORY_PLAN` Phase 7, which replaces 6.1's reading.
+
+What stays until those plans land: the 8 GB in memory, the freeze of 1.7 to 6.5 s when the full list lands, and a full read
+after each scan or import that changes something.
+
+### The order
+
+| # | Work | Plan | Why here |
+|---|---|---|---|
+| 1 | The cut dialog | 6.0 | It can rewrite files the user didn't confirm. Small, and depends on nothing |
+| 2 | Finish Phase 5 | This plan | Being built |
+| 3 | First page, saves, reader threads, progress | 6.1 to 6.4 | Ends the longest wait |
+| 4 | The full list over several connections | 6.5 | Scans and imports start sooner too |
+| 5 | Status rows, a start that can be stopped, the close | 7.1 to 7.3, 7.5, Phase 8 | The close is built once: `FIRST_IMPORT_FOLLOWUPS_PLAN` C10 and `GUI_THREAD_PLAN`, section Shutdown, cover the same work |
+| 6 | Long catalog writes don't fail the user's edits | `FIRST_IMPORT_FOLLOWUPS_PLAN` C5, C6, C11, C13; then 7.4 | 7.4 waits for C6, C11 and C13 |
+| 7 | SQLite's log stays bounded | `FIRST_IMPORT_FOLLOWUPS_PLAN` C1, C3, C7, C14 | Before reads and scans run side by side |
+| 8 | How a scan keeps its progress and resumes | `FIRST_IMPORT_FOLLOWUPS_PLAN` W15, C4, L2, L5, R1, R2 | It changes the code the live view builds on |
+| 9 | New files are settled during a scan | `LIVE_SCAN_VIEW_PLAN` 1 to 4 | After 8, so it is written once |
+| 10 | The change feed, then the list on disk | `BOUNDED_MEMORY_PLAN` 7.1, 7.3 to 7.5 | Ends the full reads after each change, and replaces 6.1's reading |
+| 11 | The new grid view | `BOUNDED_MEMORY_PLAN` 7.6 to 7.10 | Ends the 8 GB and the freeze |
+| 12 | Live updates, then the early library start | `LIVE_SCAN_VIEW_PLAN` 5 to 12; the old 6.2 | Safe once a refresh is small |
+| 13 | MFT and journal scanning | `NTFS_MFT_SCAN_PLAN`, `BOUNDED_MEMORY_PLAN` 3.9 | A separate track. It uses the per-folder record of 8 (`FIRST_IMPORT_FOLLOWUPS_PLAN` L12) |
+
+Phase 9 goes along with each step. Steps 6 to 8 matter most for a large import: if one is coming soon, they go before 5. The
+E: import is finished (read in the catalog: the scans have ended and no file is pending), so what
+`FIRST_IMPORT_FOLLOWUPS_PLAN` places "before the app's next start on E:" no longer comes first.
+
+### Open: how catalog writes are organised
+
+To be answered before step 6. Steps 1 to 5 don't depend on it.
+
+- `GUI_THREAD_PLAN` wants one writer thread for everything. It is not started.
+- `BOUNDED_MEMORY_PLAN` 1.4.1 built a queue (the FIFO write gate) in which several writers take turns. The import plans made
+  since build on it.
+
+**Recommended:** keep the queue, and take from `GUI_THREAD_PLAN` only what it doesn't cover: edits shown as pending, and the
+shutdown. The web client's plan assumes one writer (`DATABASE.md` cites it), so that would have to be looked at again.
+
+### Measured for this section (2026-12-16)
+
+On the real catalog (97,672,357 files), read-only:
+
+| | Result |
+|---|---|
+| A start with Phases 1 to 4 built | Open 0.1 s, first frame 0.9 s, tree shown 7.3 s, first pictures 20.9 min |
+| The list's read in that start | 20.7 min. The whole wait is about what it was before Phase 1, although the old count of about 200 s is gone |
+| A first page of 500 rows in name order, at 8 places, both ways | 12 to 22 ms, with no sort in the plan. Part of it may have been cached |
+| The scope's total from `folders.present`, for all folders | 6.5 s. It runs before the list's first row |
+| A first page with a 5-star filter | 5.7 s |
+| The largest folder | 9,159,781 files, so a page has to be found inside a folder too |
+| Rejected files | None |
+| The list's rows over 1, 4 and 8 connections | About 110,000, 300,000 and 430,000 rows a second: two short runs each, with the app reading at the same time |
+
+The thumbnail cache is off in the user's preferences, so the first pictures are made from the originals, which also need the
+drives to have been read (5.1). 9.1 should time the pictures and not only the list.

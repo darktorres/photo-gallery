@@ -4,9 +4,9 @@
 -- the mark was made in, and a mark counts only in that run. D20: a change of a file's content clears its marks
 -- (`scope_files_clear_marks`); a run start clears nothing.
 --
--- The rows of `root_sets` are filled from the library after this migration, not by it: `meta.root_sets_owed` is 1 until the
--- fill (`root_sets::fill_owed`, run by the open that migrates, in commits of files, `meta.root_sets_after` the last file in)
--- is done. The catalog is not opened until then, so no reader sees the rows unfilled.
+-- The rows of `root_sets` are filled from the library after this migration, not by it (`meta.root_sets_owed`, 1 while it is
+-- owed). Version 6 replaces the three `root_sets_*` keys with its own, fills the rows after the catalog opens, and makes the
+-- triggers below again, with their keys in one order: read it with this file.
 --
 -- `root_sets` holds one row per distinct set of roots that a file's present links reach (D17). A file is counted once
 -- in each set it reaches, so a lane's total is the sum of the rows whose set contains one of the lane's roots (D18). The
@@ -23,12 +23,12 @@
 -- trigger reads the row before it changes, and an AFTER trigger the row after.
 --
 -- Root membership changes are not in these triggers: `root_sets::remap` rewrites the keys in the same transaction as the
--- roots change (a removal, or an add that replaces roots), after the roots row has changed. The fill that makes the rows
--- from the library is `root_sets::fill_owed`; the rebuild's derive makes them in one statement, `root_sets::backfill`.
+-- roots change (a removal, or an add that replaces roots), after the roots row has changed. The count that makes the
+-- rows from the library is `root_sets::fill`; the rebuild's derive makes them in one statement, `root_sets::backfill`.
 --
 -- No trigger sorts (FAST_FIRST_IMPORT_PLAN row T, `schema::a_links_write_sorts_nothing_in_its_triggers`): a key is built by
--- a scan of `roots` in its id order (the primary key), testing each root against the file's present links, so the ids
--- come out ascending without an ORDER BY and without a DISTINCT.
+-- a scan of `roots`, testing each root against the file's present links, without an ORDER BY and without a DISTINCT. The scan
+-- was meant to be in id order and is not: SQLite takes the index of `folder_id`. Version 6 pins it to the table.
 
 ALTER TABLE files ADD COLUMN unreadable_run INTEGER;
 ALTER TABLE files ADD COLUMN borders_unreadable_run INTEGER;

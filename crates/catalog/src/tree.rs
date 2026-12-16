@@ -176,8 +176,14 @@ const MANY_NAMERS: [&str; 1] = ["scans"];
 /// Merges row `drop` into `keep`, which are one place (the same location, or a name that now folds into one, or a move's
 /// target): the links of `drop` move to `keep` (with its merged folder), the rows that name `drop` move to `keep` (a
 /// table with one row per folder keeps the kept row's), and its children move to `keep`, a child whose name `keep` has
-/// too merged into that one, down the subtree. Then `drop` is deleted. Returns the links moved.
+/// too merged into that one, down the subtree. Then `drop` is deleted. The lane totals follow the files
+/// (`root_sets::across_a_move`). Returns the links moved.
 pub(crate) fn merge_folder(conn: &Connection, rules: PathRules, keep: i64, drop: i64) -> Result<u64> {
+    crate::root_sets::across_a_move(conn, &[keep, drop], || merge_rows(conn, rules, keep, drop))
+}
+
+/// [`merge_folder`]'s rows, for a caller that keeps the lane totals across its whole change.
+fn merge_rows(conn: &Connection, rules: PathRules, keep: i64, drop: i64) -> Result<u64> {
     let moved = conn
         .prepare_cached(
             "UPDATE links SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
@@ -212,7 +218,7 @@ pub(crate) fn merge_folder(conn: &Connection, rules: PathRules, keep: i64, drop:
             .optional()?;
         match kept_child {
             Some(kept) => {
-                merge_folder(conn, rules, kept, child)?;
+                merge_rows(conn, rules, kept, child)?;
             }
             None => {
                 conn.prepare_cached("UPDATE folders SET parent_id = ?1 WHERE id = ?2")?
@@ -273,25 +279,19 @@ pub(crate) fn move_folder(conn: &Connection, rules: PathRules, old: i64, new: &L
             rules.display_location(new)
         )));
     }
-    // The files under `old` may change their root sets (LANE_TOTALS_PLAN D17). A plain move touches no link, so their sets are
-    // updated by the delta (`root_sets::rescope`). A merge re-points links and moves folders outside the triggers' view of the
-    // tree, so it recounts the sets (`root_sets::backfill`).
+    // The files under `old`, and under a row it takes the place of, may change their root sets (LANE_TOTALS_PLAN D17).
     let stale = row_of(conn, rules, new)?.map(|(id, _)| id).filter(|&id| id != old);
-    let before = if stale.is_none() { crate::root_sets::under(conn, old)? } else { Vec::new() };
-    if let Some(stale) = stale {
-        merge_folder(conn, rules, old, stale)?;
-    }
-    let (parent, _) = ensure_place(conn, rules, &parent_of(new))?;
-    let v = values(rules, new);
-    conn.prepare_cached("UPDATE folders SET parent_id = ?2, name = ?3, name_key = ?4 WHERE id = ?1")?
-        .execute(params![old, parent, v.name, v.name_key])?;
-    let mid = rekey(conn, rules, old, new)?;
-    if stale.is_some() {
-        crate::root_sets::backfill(conn)?;
-    } else {
-        crate::root_sets::rescope(conn, &before)?;
-    }
-    Ok((old, mid))
+    let folders: Vec<i64> = std::iter::once(old).chain(stale).collect();
+    crate::root_sets::across_a_move(conn, &folders, || {
+        if let Some(stale) = stale {
+            merge_rows(conn, rules, old, stale)?;
+        }
+        let (parent, _) = ensure_place(conn, rules, &parent_of(new))?;
+        let v = values(rules, new);
+        conn.prepare_cached("UPDATE folders SET parent_id = ?2, name = ?3, name_key = ?4 WHERE id = ?1")?
+            .execute(params![old, parent, v.name, v.name_key])?;
+        Ok((old, rekey(conn, rules, old, new)?))
+    })
 }
 
 /// The derived values of row `id` and of every row under it, for the place `loc` the row is at. Returns the row's merged

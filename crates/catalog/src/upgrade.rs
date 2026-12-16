@@ -33,6 +33,11 @@
 //! `library::coordinator`'s `Lanes::start` (`keys_first`: synchronously, before the coordinator and the lanes exist), and
 //! the driver's `run` does it before its rescan ([`Catalog::run_keys`]). The scan's own code is not gated, by design.
 //!
+//! **The lane totals' count** (`Step::RootSets`, STARTUP_PLAN Phase 2) follows no mark: version 6 sets its key, for a catalog
+//! whose files were never counted. Its key is a gate too: the triggers keep the files below it and leave the others alone
+//! (`root_sets`), so it has one phase, and the key is the plain file id. It runs last, and no pass waits for it: until it is
+//! done the totals are unknown.
+//!
 //! **Not built here:** the bulk walk's second stream (`cursors.rs`): the import is gated until Pass B has run, so the
 //! flag-2 rows are never listed by a pass. The shadow steps (2.3) and the counter families' recounts (2.6) are not steps of
 //! the version marks: a definition change of the counts is a schema change (the rebuild derives them).
@@ -162,10 +167,15 @@ impl Catalog {
         }
     }
 
-    /// Whether any Upgrade step is due: the gated passes wait for it. The app's Upgrade thread reads it before a run, to
-    /// wake the passes it skipped once the run has landed their steps.
+    /// Whether any Upgrade step is due: the app's Upgrade thread reads it before a run, to show the run.
     pub fn upgrade_due(&self) -> Result<bool> {
         Ok(first_due(&self.conn)?.is_some())
+    }
+
+    /// Whether a step some pass waits for is due ([`Step::passes_wait`]): the passes skip their work until it lands, and the
+    /// app's Upgrade thread wakes them then.
+    pub fn passes_wait_for_upgrade(&self) -> Result<bool> {
+        Ok(first_due(&self.conn)?.is_some_and(Step::passes_wait))
     }
 
     /// The Upgrade's steps still due, in the order they run (empty when none is). `Catalog::status`'s `pending` counts only
@@ -201,8 +211,19 @@ impl Catalog {
     /// Runs the Upgrade's batches until every step is done, the lease is another's, or `stop` says so (checked between
     /// batches). The lease is given back when the steps are done or the run stops.
     pub fn run_upgrades(&self, stop: &dyn Fn() -> bool) -> Result<Progress> {
+        self.run_upgrades_telling(stop, &mut || {})
+    }
+
+    /// [`Catalog::run_upgrades`], which calls `passes_ready` once, as soon as no step that a pass waits for is due (none may have
+    /// been): before the count that no pass waits for, which can take half an hour on a large library.
+    pub fn run_upgrades_telling(&self, stop: &dyn Fn() -> bool, passes_ready: &mut dyn FnMut()) -> Result<Progress> {
         let holder = holder_token();
+        let mut told = false;
         loop {
+            if !told && !self.passes_wait_for_upgrade()? {
+                told = true;
+                passes_ready();
+            }
             if stop() {
                 release(&self.conn, &holder)?;
                 return Ok(Progress::Stopped);
@@ -433,6 +454,7 @@ fn run_batch(tx: &Transaction<'_>, step: Step, holder: &str, rules: PathRules, b
         Step::Pairing => pairing(tx, cursor, batch)?,
         Step::Held => held(tx, cursor, batch)?,
         Step::Keys => keys(tx, rules, phase, cursor, batch)?,
+        Step::RootSets => root_sets(tx, cursor, batch)?,
         // Run by `upgrade_step_sized` in a transaction of its own; never a batch.
         Step::Thumbs => (IDLE, 0),
     };
@@ -547,6 +569,17 @@ fn held(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
         tx.execute("UPDATE links SET missing = 1 WHERE id = ?1", [id])?;
     }
     Ok((after(0, hi, more, 0), count(ids.len())))
+}
+
+/// The lane totals (`root_sets`), by the file id: each batch counts its files, and the key moved past them in the same
+/// transaction opens the gate for the triggers, which keep them from then on. The last batch ends at `IDLE`, above every id,
+/// so the files made later are the triggers' from the start.
+fn root_sets(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
+    let (hi, more) = span(tx, "files", "id", lo, batch)?;
+    crate::root_sets::fill(tx, lo, hi)?;
+    let files: i64 =
+        tx.query_row("SELECT count(*) FROM files WHERE id >= ?1 AND id < ?2", params![lo, hi], |r| r.get(0))?;
+    Ok((after(0, hi, more, 0), count(files)))
 }
 
 /// The first extension code this build does not hold: the table's length. A stored code at or past it is an extension
@@ -890,6 +923,28 @@ mod tests {
         c.gate(Need::Borders).unwrap();
         c.gate(Need::Pairing).unwrap();
         c.gate(Need::Crops).unwrap();
+    }
+
+    /// The passes are told once, when the last step they wait for has landed: before the lane totals' count, which holds
+    /// nothing up and is the long one.
+    #[test]
+    fn the_passes_are_told_before_the_lane_totals_are_counted() {
+        let c = library(40);
+        begin_marks(&c.conn, import_bumped()).unwrap();
+        crate::root_sets::owe(&c.conn);
+        assert_eq!(c.upgrade_steps_due().unwrap(), [Step::Import, Step::RootSets]);
+        for need in [Need::Import, Need::Hashes, Need::Borders, Need::Crops, Need::Pairing] {
+            assert!(!need.steps().contains(&Step::RootSets), "{need:?} does not wait for the count");
+        }
+        let mut told = Vec::new();
+        let due = || (c.upgrade_steps_due().unwrap(), crate::root_sets::counted_below(&c.conn).unwrap());
+        assert_eq!(c.run_upgrades_telling(&|| false, &mut || told.push(due())).unwrap(), Progress::Done);
+        assert_eq!(told, [(vec![Step::RootSets], 0)], "told once, with no file counted yet");
+        assert_eq!(crate::root_sets::counted_below(&c.conn).unwrap(), IDLE);
+
+        told.clear();
+        c.run_upgrades_telling(&|| false, &mut || told.push(due())).unwrap();
+        assert_eq!(told, [(vec![], IDLE)], "a run with nothing due says so too: the steps may be another's work");
     }
 
     /// Another holder's lease is respected: the batch runs nothing and says so; a free lease is taken.

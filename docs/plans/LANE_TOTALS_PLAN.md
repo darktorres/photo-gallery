@@ -124,6 +124,8 @@ The table is bounded by the number of roots times the volumes they are on, which
   and the open that migrates fills `root_sets` after it (`root_sets::fill_owed`, under the exclusive hold, in commits of 10,000 files, each
   commit moving `meta.root_sets_after` in its own transaction). The triggers exist during the fill, which is harmless since the fill writes
   no link or file rows and no reader runs until it is done. A stop loses only the commit in progress; the next open resumes.
+  Superseded the same day by schema 6 (`STARTUP_PLAN` Phase 2): the fill runs after the catalog opens, as the Upgrade's last step,
+  behind a gate the triggers read (`v6_root_sets_gate.sql`). `fill_owed` and the three `root_sets_*` keys are gone.
 - The rebuild's Derive (`crates/catalog/src/rebuild.rs`, the Derive step at lines 1813-1851) recomputes `scope_counts` with the triggers
   off, alongside `counts`. It is part of the rebuild's derived-state rule: derived state is never carried.
 
@@ -248,11 +250,12 @@ The table is bounded by the number of roots times the volumes they are on, which
 - D4. The backfill is one aggregate in the migration's transaction. The cursor-step fallback is taken only on a measured problem.
   Confirmed (2026-12-14). Status (2026-12-16, approved by the user): superseded for the migration. The fill the migration owes runs
   after it, in commits of 10,000 files, each a transaction that also records its progress, so a stop is resumable and no commit holds
-  the library's whole aggregate. The one-statement backfill remains for the rebuild's derive and for a folder merge (see the Checks).
-  Measured (2026-12-16, `cursors.rs` `measure_the_fill_by_commit_size`, a synthetic library of 300,000 files over six roots, native
-  Windows build): the one-statement backfill 2.41 s; the fill's total 2.29 to 2.55 s at every commit size, with the slowest commit
-  29 ms at 1,000 files, 132 ms at 10,000, 538 ms at 50,000, and 2.29 s at 300,000. 10,000 is chosen: the GUI waits on the slowest
-  commit, and a stop loses at most one. The real library is larger, so its commits scale with the rows per commit, not the count.
+  the library's whole aggregate. The one-statement backfill remains for the rebuild's derive. (The fill now runs in the background in
+  batches of 4,096 files, and a folder merge applies the difference: `STARTUP_PLAN` Phase 2.)
+  Measured (2026-12-16, `cursors.rs` `measure_the_fill_by_commit_size`, now `measure_the_count_by_batch_size`, a synthetic library
+  of 300,000 files over six roots, native Windows build): the one-statement backfill 2.41 s; the fill's total 2.29 to 2.55 s at
+  every commit size, with the slowest commit 29 ms at 1,000 files, 132 ms at 10,000, 538 ms at 50,000, and 2.29 s at 300,000.
+  10,000 is chosen: the GUI waits on the slowest commit, and a stop loses at most one. The real library is larger, so its commits scale with the rows per commit, not the count.
 - D5. Superseded by D13: a lane's session is not on its `Control`.
 - D6. Thumbnails and placeholders keep unknown totals. A known total is not lowered by a skip. Confirmed (2026-12-14).
 - D7. Roots whose drive is unknown: the rule is in `LANE_FORMATION_PLAN.md` (D-L1, D-L7, D-L13, D-L14). Superseded by that plan.
@@ -284,6 +287,10 @@ The table is bounded by the number of roots times the volumes they are on, which
   file's present links reach. A lane's total is the sum of the rows whose set contains one of the lane's roots. This is exact by
   construction, since each file is counted once per distinct set, and it is bounded by the distinct sets, which are subsets of the
   roots on one volume. Approved by the user (2026-12-15), as the most proper option.
+  Fault found 2026-12-16, fixed in schema 6: the triggers built a set's key in the order of the roots' folder ids, not of the root
+  ids, because SQLite scans the narrower index of `roots.folder_id`. Where the two orders differ, a file linked in two roots was
+  taken out of one row and added to another, and the totals drifted. `v6_root_sets_gate.sql` pins the scan to the table and has
+  every file counted again.
 - D18. `All` is removed from the work lists (amends D14). The caller, which holds the mount table, passes the roots on mounted
   volumes. Approved by the user (2026-12-15).
 - D19. The borders count excludes files whose thumbnail failed, so the borders total equals its list (amends D12 for borders).
@@ -352,6 +359,8 @@ The table is bounded by the number of roots times the volumes they are on, which
   since a merge re-points links outside the triggers' view. Cost: a plain move is proportional to the files under the folder; a merge
   is proportional to the library (one statement), which is a choice to measure if merges are common. Tests: the plain move and the
   merge in `cursors.rs`, each checked against a recount of every row.
+  Replaced the same day (`STARTUP_PLAN` 2.4 and 2.5): moves and merges both go through `root_sets::across_a_move`, which costs the
+  files under the folders and holds none of them in memory. The keys step's merges, which adjusted nothing, go through it too.
 
 ## Identified issues
 

@@ -1712,7 +1712,7 @@ impl<'a> Run<'a> {
     }
 
     /// The `meta` rows the copy keeps: the old file's values, except the keys this build owns (`path_rules`, `vacuum_owed`,
-    /// `key_version`), and only for the keys the new catalog seeds.
+    /// `key_version`, and `upgrade_root_sets`: the derive counts every file), and only for the keys the new catalog seeds.
     fn copy_meta(&mut self, conn: &mut Connection, step: &str) -> Result<()> {
         let new = table_columns(conn, "main", "meta")?;
         let old = table_columns(conn, "carried", "meta")?;
@@ -1723,7 +1723,7 @@ impl<'a> Run<'a> {
             tx.execute(
                 &format!(
                     "INSERT OR REPLACE INTO main.meta ({list}) SELECT {list} FROM carried.meta \
-                     WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'root_sets_owed', 'root_sets_after', 'root_sets_done')"
+                     WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')"
                 ),
                 [],
             )?;
@@ -2415,7 +2415,7 @@ mod oracle {
                 tx.execute(
                     &format!(
                         "INSERT OR REPLACE INTO main.meta ({0}) SELECT {0} FROM carried.meta \
-                         WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'root_sets_owed', 'root_sets_after', 'root_sets_done')",
+                         WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')",
                         columns.join(", ")
                     ),
                     [],

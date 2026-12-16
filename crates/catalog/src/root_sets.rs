@@ -1,185 +1,271 @@
 //! The lane totals' counts per set of roots (`root_sets`, LANE_TOTALS_PLAN D17): one row per distinct set of roots that
-//! files' present links reach. The triggers of version 5 (`migrations/v5_scope_counts.sql`) keep the rows as links and
-//! files change; this module holds what is not a trigger: the fill the migration owes (`fill_owed`, in commits of files, run
-//! by the open that migrates), the one-statement backfill (the rebuild's derive and a folder's merge), and the remap a root
-//! change makes, in the same transaction as the change of `roots`.
+//! files' present links reach. The triggers (`migrations/v5_scope_counts.sql`, gated by `migrations/v6_root_sets_gate.sql`)
+//! keep the rows as links and files change; this module holds what is not a trigger:
+//!
+//! - the count of the files the triggers have not met ([`fill`]): the Upgrade's last step runs it in batches
+//!   (`upgrade::Step::RootSets`), and a rebuild's derive over every file at once ([`backfill`]);
+//! - the difference a folder's move or merge makes ([`across_a_move`]): the sets follow the tree, which no trigger watches;
+//! - the remap a root change makes ([`remap`]), in the same transaction as the change of `roots`.
+//!
+//! **The gate.** `meta.upgrade_root_sets` is the file id the count has reached ([`counted_below`]). A file below it is counted,
+//! and the triggers keep it; one at or past it is in no row, and the triggers leave it alone. [`IDLE`] is "all counted".
+//! While it is anything else the totals are unknown (`cursors::root_set_total`), never a partial sum.
 
-use pg_model::progress::PreparePhase;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::counts::IDLE;
 use crate::error::Result;
-use crate::progress::PrepareProgress;
-use crate::transaction::write_transaction;
+use crate::step::Step;
 
-/// The backfill: every file's set (its present links' roots under `folder_roots`, ascending, comma-separated), counted into
-/// its set's row. A file is counted once per set (one set per file). The marks are the counts of the file's current run
-/// marks, and the run each is at is the largest one among them, as the triggers keep it. Ordering inside `group_concat`
-/// follows the subquery's `ORDER BY`, which SQLite keeps for an aggregate over an ordered subquery.
-const BACKFILL: &str = "\
-INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
-WITH fset AS (
-    SELECT file_id, group_concat(root, ',') AS roots FROM (
-        SELECT DISTINCT l.file_id AS file_id, fr.root AS root
-        FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-        WHERE l.missing = 0 AND fr.root IS NOT NULL
-        ORDER BY l.file_id, fr.root)
-    GROUP BY file_id),
-st AS (
-    SELECT fs.roots AS roots, s.p AS p, s.be AS be, s.u AS u, s.bu AS bu
-    FROM fset fs JOIN scope_state s ON s.file_id = fs.file_id),
-mx AS (
-    SELECT roots,
-        max(CASE WHEN p = 1 AND u IS NOT NULL THEN u END) AS mu,
-        max(CASE WHEN be = 1 AND bu IS NOT NULL THEN bu END) AS mbu
-    FROM st GROUP BY roots)
-SELECT st.roots, count(*), sum(st.p), sum(st.be),
-    coalesce(sum(st.p = 1 AND st.u IS NOT NULL AND st.u = mx.mu), 0), coalesce(mx.mu, 0),
-    coalesce(sum(st.be = 1 AND st.bu IS NOT NULL AND st.bu = mx.mbu), 0), coalesce(mx.mbu, 0)
-FROM st JOIN mx ON mx.roots = st.roots
-GROUP BY st.roots";
+/// What an `INSERT` into `root_sets` does when the set has its row: the counts add up, and the marks follow the triggers'
+/// rule: a mark run later than the row's restarts the count at the new one's, the same run adds to it, and an earlier one is
+/// ignored. The merge is associative, so any split of the files into batches gives the same rows.
+macro_rules! merge_into_the_row {
+    () => {
+        "ON CONFLICT(roots) DO UPDATE SET
+            present = root_sets.present + excluded.present,
+            pending = root_sets.pending + excluded.pending,
+            borders_due = root_sets.borders_due + excluded.borders_due,
+            marks = CASE WHEN excluded.marks_run > root_sets.marks_run THEN excluded.marks
+                         WHEN excluded.marks_run = root_sets.marks_run THEN root_sets.marks + excluded.marks
+                         ELSE root_sets.marks END,
+            marks_run = max(root_sets.marks_run, excluded.marks_run),
+            borders_marks = CASE WHEN excluded.borders_marks_run > root_sets.borders_marks_run THEN excluded.borders_marks
+                                 WHEN excluded.borders_marks_run = root_sets.borders_marks_run
+                                     THEN root_sets.borders_marks + excluded.borders_marks
+                                 ELSE root_sets.borders_marks END,
+            borders_marks_run = max(root_sets.borders_marks_run, excluded.borders_marks_run)"
+    };
+}
 
-/// The files a commit of the fill takes. It is the unit a stop can lose (the chunk in progress), not a limit on memory: a
-/// chunk's rows are one per set of roots.
-const FILL_FILES: i64 = 10_000;
+/// The count of the files with an id in `[?1, ?2)`, merged into the rows there are.
+///
+/// Each folder the files are in is walked up to its root once (`rooted`), however many of the files it holds. A file's set is
+/// its present links' roots, ascending and comma-separated: `group_concat` follows the subquery's `ORDER BY`, which SQLite
+/// keeps for an aggregate over an ordered subquery. The files are then counted by set and state (`tallied`), a few rows
+/// whatever the files, and the marks of a set are those of the latest run among its files, as the triggers keep them.
+///
+/// The links are read by `links_file`, whatever the planner's statistics say: the range is of files, and another index would
+/// read every link of the library to find them.
+const FILL: &str = concat!(
+    "INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
+     WITH here AS MATERIALIZED (
+         SELECT DISTINCT folder_id FROM links INDEXED BY links_file
+         WHERE file_id >= ?1 AND file_id < ?2 AND missing = 0),
+     rooted AS MATERIALIZED (
+         SELECT h.folder_id AS folder_id, fr.root AS root
+         FROM here h CROSS JOIN folder_roots fr ON fr.folder_id = h.folder_id WHERE fr.root IS NOT NULL),
+     fset AS (
+         SELECT file_id, group_concat(root, ',') AS roots FROM (
+             SELECT DISTINCT l.file_id AS file_id, r.root AS root
+             FROM links l INDEXED BY links_file CROSS JOIN rooted r ON r.folder_id = l.folder_id
+             WHERE l.file_id >= ?1 AND l.file_id < ?2 AND l.missing = 0
+             ORDER BY l.file_id, r.root)
+         GROUP BY file_id),
+     tallied AS MATERIALIZED (
+         SELECT fs.roots AS roots, s.p AS p, s.be AS be, CASE WHEN s.p THEN s.u END AS u, CASE WHEN s.be THEN s.bu END AS bu,
+             count(*) AS n
+         FROM fset fs CROSS JOIN file_scope_state s ON s.file_id = fs.file_id
+         GROUP BY 1, 2, 3, 4, 5),
+     latest AS (SELECT roots, max(u) AS u, max(bu) AS bu FROM tallied GROUP BY roots)
+     SELECT t.roots, sum(t.n), sum(t.n * t.p), sum(t.n * t.be),
+         sum(t.n * (t.u IS NOT NULL AND t.u IS m.u)), coalesce(m.u, 0),
+         sum(t.n * (t.bu IS NOT NULL AND t.bu IS m.bu)), coalesce(m.bu, 0)
+     FROM tallied t JOIN latest m ON m.roots = t.roots
+     GROUP BY t.roots ",
+    merge_into_the_row!()
+);
 
-/// One commit's share of the fill: the files with id in `(after, upto]`, aggregated per set, and merged into the rows the
-/// earlier commits made by the triggers' rule (`excluded` is this chunk's row, the marks merge as [`Counts::add`] does). The
-/// merge is associative, so any split of the files into chunks gives the rows of [`BACKFILL`].
-const FILL_CHUNK: &str = "\
-INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
-WITH fset AS (
-    SELECT file_id, group_concat(root, ',') AS roots FROM (
-        SELECT DISTINCT l.file_id AS file_id, fr.root AS root
-        FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-        WHERE l.missing = 0 AND fr.root IS NOT NULL AND l.file_id > ?1 AND l.file_id <= ?2
-        ORDER BY l.file_id, fr.root)
-    GROUP BY file_id),
-st AS (
-    SELECT fs.roots AS roots, s.p AS p, s.be AS be, s.u AS u, s.bu AS bu
-    FROM fset fs JOIN scope_state s ON s.file_id = fs.file_id),
-mx AS (
-    SELECT roots,
-        max(CASE WHEN p = 1 AND u IS NOT NULL THEN u END) AS mu,
-        max(CASE WHEN be = 1 AND bu IS NOT NULL THEN bu END) AS mbu
-    FROM st GROUP BY roots)
-SELECT st.roots, count(*), sum(st.p), sum(st.be),
-    coalesce(sum(st.p = 1 AND st.u IS NOT NULL AND st.u = mx.mu), 0), coalesce(mx.mu, 0),
-    coalesce(sum(st.be = 1 AND st.bu IS NOT NULL AND st.bu = mx.mbu), 0), coalesce(mx.mbu, 0)
-FROM st JOIN mx ON mx.roots = st.roots
-GROUP BY st.roots
-ON CONFLICT(roots) DO UPDATE SET
-    present = root_sets.present + excluded.present,
-    pending = root_sets.pending + excluded.pending,
-    borders_due = root_sets.borders_due + excluded.borders_due,
-    marks = CASE WHEN excluded.marks_run > root_sets.marks_run THEN excluded.marks
-                 WHEN excluded.marks_run = root_sets.marks_run THEN root_sets.marks + excluded.marks
-                 ELSE root_sets.marks END,
-    marks_run = max(root_sets.marks_run, excluded.marks_run),
-    borders_marks = CASE WHEN excluded.borders_marks_run > root_sets.borders_marks_run THEN excluded.borders_marks
-                         WHEN excluded.borders_marks_run = root_sets.borders_marks_run
-                             THEN root_sets.borders_marks + excluded.borders_marks
-                         ELSE root_sets.borders_marks END,
-    borders_marks_run = max(root_sets.borders_marks_run, excluded.borders_marks_run)";
+/// The file id the count has reached: the files below it are counted, [`IDLE`] when every file is.
+pub(crate) fn counted_below(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?.query_row([Step::RootSets.key()], |r| r.get(0))
+}
 
-/// Makes `root_sets` from the rows of `files`, `links` and `roots` in one statement (the derived table is emptied first, so
-/// the backfill is repeatable). A whole recount is a complete fill, so nothing is owed after it.
+fn set_counted_below(conn: &Connection, file: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached("UPDATE meta SET value = ?1 WHERE key = ?2")?.execute(params![file, Step::RootSets.key()])?;
+    Ok(())
+}
+
+/// Counts the files with an id in `[lo, hi)` into their sets' rows. The caller moves the gate past them in the same write
+/// transaction.
+pub(crate) fn fill(conn: &Connection, lo: i64, hi: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(FILL)?.execute([lo, hi])?;
+    Ok(())
+}
+
+/// Makes `root_sets` from the rows of `files`, `links` and `roots` in one statement (a rebuild's derive). The rows there are
+/// go first, so it is repeatable, and every file is counted after it.
 pub(crate) fn backfill(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM root_sets", [])?;
-    conn.execute(BACKFILL, [])?;
-    // A complete fill's state: nothing owed, and its progress at the library's end (the last file id, and every file counted),
-    // as a fill in commits leaves it.
-    conn.execute("UPDATE meta SET value = 0 WHERE key = 'root_sets_owed'", [])?;
-    conn.execute("UPDATE meta SET value = (SELECT coalesce(max(id), 0) FROM files) WHERE key = 'root_sets_after'", [])?;
-    conn.execute("UPDATE meta SET value = (SELECT count(*) FROM files) WHERE key = 'root_sets_done'", [])?;
+    fill(conn, 0, IDLE)?;
+    set_counted_below(conn, IDLE)?;
     Ok(())
-}
-
-/// Whether the fill is owed (`meta.root_sets_owed`, set by the migration): the rows are not all there until it is done.
-pub(crate) fn owed(conn: &Connection) -> Result<bool> {
-    let owed: i64 =
-        conn.query_row("SELECT coalesce((SELECT value FROM meta WHERE key = 'root_sets_owed'), 0)", [], |r| r.get(0))?;
-    Ok(owed != 0)
-}
-
-/// The fill the migration owes, in commits of [`FILL_FILES`] files. Reported to `progress` as it goes.
-pub(crate) fn fill_owed(conn: &Connection, progress: &dyn PrepareProgress) -> Result<()> {
-    fill_owed_in(conn, progress, FILL_FILES)
-}
-
-/// The fill with `files` files to a commit. Each commit makes its files' rows and moves `meta.root_sets_after` past them in
-/// the same transaction, so a stop loses only the chunk in progress, and the next open goes on from the last commit. It
-/// runs under the exclusive hold: no link or file changes while it runs, so no trigger's row and no fill's row mix.
-pub(crate) fn fill_owed_in(conn: &Connection, progress: &dyn PrepareProgress, files: i64) -> Result<()> {
-    if !owed(conn)? {
-        return Ok(());
-    }
-    // The catalog's own count of its files (`counts`): counting them took 62 s at 97.6 million, before the first report.
-    let of: i64 = conn.query_row("SELECT files FROM counts WHERE id = 1", [], |r| r.get(0))?;
-    while !fill_one(conn, files)? {
-        let done: i64 = conn.query_row("SELECT value FROM meta WHERE key = 'root_sets_done'", [], |r| r.get(0))?;
-        progress.phase(PreparePhase::Totals { done, of });
-    }
-    Ok(())
-}
-
-/// One commit of the fill: the next `files` files after `root_sets_after`. `true` when none is left, and then nothing is
-/// owed any more.
-pub(crate) fn fill_one(conn: &Connection, files: i64) -> Result<bool> {
-    let tx = write_transaction(conn)?;
-    crate::schema::name_the_build(&tx)?;
-    let after: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'root_sets_after'", [], |r| r.get(0))?;
-    let upto: Option<i64> = tx.query_row(
-        "SELECT max(id) FROM (SELECT id FROM files WHERE id > ?1 ORDER BY id LIMIT ?2)",
-        params![after, files],
-        |r| r.get(0),
-    )?;
-    let Some(upto) = upto else {
-        tx.execute("UPDATE meta SET value = 0 WHERE key = 'root_sets_owed'", [])?;
-        tx.commit()?;
-        return Ok(true);
-    };
-    tx.execute(FILL_CHUNK, params![after, upto])?;
-    let taken: i64 =
-        tx.query_row("SELECT count(*) FROM files WHERE id > ?1 AND id <= ?2", params![after, upto], |r| r.get(0))?;
-    tx.execute("UPDATE meta SET value = ?1 WHERE key = 'root_sets_after'", [upto])?;
-    tx.execute("UPDATE meta SET value = value + ?1 WHERE key = 'root_sets_done'", [taken])?;
-    tx.commit()?;
-    Ok(false)
 }
 
 /// One row's counts, as `root_sets` holds them.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct Counts {
-    pub present: i64,
-    pub pending: i64,
-    pub borders_due: i64,
-    pub marks: i64,
-    pub marks_run: i64,
-    pub borders_marks: i64,
-    pub borders_marks_run: i64,
+struct Counts {
+    present: i64,
+    pending: i64,
+    borders_due: i64,
+    marks: i64,
+    marks_run: i64,
+    borders_marks: i64,
+    borders_marks_run: i64,
 }
 
-impl Counts {
-    /// Adds another row's counts to this one's, by the marks rule the triggers use: a mark run later than this one's
-    /// restarts the count at the other's, the same run adds to it, and an earlier one is ignored.
-    fn add(&mut self, other: Counts) {
-        self.present += other.present;
-        self.pending += other.pending;
-        self.borders_due += other.borders_due;
-        (self.marks, self.marks_run) = merge_run(self.marks, self.marks_run, other.marks, other.marks_run);
-        (self.borders_marks, self.borders_marks_run) =
-            merge_run(self.borders_marks, self.borders_marks_run, other.borders_marks, other.borders_marks_run);
+/// Adds `counts` to the row of set `key`, making the row when the set has none.
+fn add(conn: &Connection, key: &str, counts: &Counts) -> rusqlite::Result<()> {
+    conn.prepare_cached(concat!(
+        "INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ",
+        merge_into_the_row!()
+    ))?
+    .execute(params![
+        key,
+        counts.present,
+        counts.pending,
+        counts.borders_due,
+        counts.marks,
+        counts.marks_run,
+        counts.borders_marks,
+        counts.borders_marks_run
+    ])?;
+    Ok(())
+}
+
+/// What a file adds to its set's row: its state, as the view `file_scope_state` has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct State {
+    pending: bool,
+    borders_due: bool,
+    run: Option<i64>,
+    borders_run: Option<i64>,
+}
+
+impl State {
+    /// The state in the four columns of `row` from `at` (`p`, `be`, `u`, `bu`), or `None` when they are the NULLs of a file
+    /// that is not there.
+    fn read(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<State>> {
+        let Some(pending) = row.get::<_, Option<bool>>(at)? else { return Ok(None) };
+        Ok(Some(State { pending, borders_due: row.get(at + 1)?, run: row.get(at + 2)?, borders_run: row.get(at + 3)? }))
+    }
+
+    /// The counts the file alone makes: the triggers' insert rule.
+    fn counts(self) -> Counts {
+        let mark = self.run.filter(|_| self.pending);
+        let borders_mark = self.borders_run.filter(|_| self.borders_due);
+        Counts {
+            present: 1,
+            pending: i64::from(self.pending),
+            borders_due: i64::from(self.borders_due),
+            marks: i64::from(mark.is_some()),
+            marks_run: mark.unwrap_or(0),
+            borders_marks: i64::from(borders_mark.is_some()),
+            borders_marks_run: borders_mark.unwrap_or(0),
+        }
     }
 }
 
-fn merge_run(count: i64, run: i64, other: i64, other_run: i64) -> (i64, i64) {
-    if other_run > run {
-        (other, other_run)
-    } else if other_run == run {
-        (count + other, run)
-    } else {
-        (count, run)
+/// Takes a file of state `state` out of the row of set `key`: the triggers' delete rule (a mark is in the count only when it
+/// is of the row's run).
+fn leave(conn: &Connection, key: &str, state: State) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "UPDATE root_sets SET
+            present = present - 1,
+            pending = pending - ?2,
+            borders_due = borders_due - ?3,
+            marks = marks - (?2 AND ?4 IS marks_run),
+            borders_marks = borders_marks - (?3 AND ?5 IS borders_marks_run)
+         WHERE roots = ?1",
+    )?
+    .execute(params![key, state.pending, state.borders_due, state.run, state.borders_run])?;
+    Ok(())
+}
+
+/// The key of the set of roots that a file reaches now: the roots of its present links' folders, ascending, built as the
+/// triggers build it: one scan of `roots`, in id order because it is `NOT INDEXED` (SQLite would scan the narrower index of
+/// `folder_id`, in folder order, and make another key of the same set). `file` is the SQL expression for the file's id. The
+/// inner alias is `k`, so it does not shadow an outer `l` that the caller's query may use.
+fn file_key(file: &str) -> String {
+    format!(
+        "(SELECT group_concat(r.id, ',') FROM roots r NOT INDEXED WHERE EXISTS (
+            SELECT 1 FROM links k JOIN folder_roots fr ON fr.folder_id = k.folder_id
+            WHERE k.file_id = {file} AND k.missing = 0 AND fr.root = r.id))"
+    )
+}
+
+/// Runs `change`, which moves or merges folder rows and may re-point links and roots with them, and keeps the sets exact
+/// across it. `folders` are the folders it works on: every file whose set or state it changes has a present link in one of
+/// their subtrees, as the tree is before it.
+///
+/// A file's set follows the tree (`folders.parent_id`) and the roots, which no trigger watches, and a trigger that fires in
+/// the middle of a merge sees a tree that is half changed. So the files' sets and states are taken down first; `change`
+/// runs with the gate closed, which silences the triggers; and the files that differ afterwards leave the row they were in
+/// and join the one they are in now. The caller's write transaction holds all of it, so no one sees the gate closed. The
+/// work is the files under `folders`, and the list is a temporary table, on disk (`temp_store`).
+///
+/// A `change` that fails is settled too, so the sets hold for whatever it left.
+pub(crate) fn across_a_move<T>(conn: &Connection, folders: &[i64], change: impl FnOnce() -> Result<T>) -> Result<T> {
+    let counted = counted_below(conn)?;
+    if counted == 0 {
+        // No file is counted yet: there is nothing to keep, and the triggers are silent already.
+        return change();
     }
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS moving_files(file_id INTEGER PRIMARY KEY, roots TEXT, p INTEGER NOT NULL,
+             be INTEGER NOT NULL, u INTEGER, bu INTEGER);
+         DELETE FROM temp.moving_files;",
+    )?;
+    for folder in folders {
+        conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO temp.moving_files(file_id, roots, p, be, u, bu)
+                 WITH RECURSIVE sub(id) AS (
+                     SELECT ?1 UNION ALL SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id),
+                 under AS (
+                     SELECT DISTINCT l.file_id AS file_id FROM links l
+                     WHERE l.missing = 0 AND l.folder_id IN (SELECT id FROM sub))
+                 SELECT s.file_id, {key}, s.p, s.be, s.u, s.bu
+                 FROM under CROSS JOIN scope_state s ON s.file_id = under.file_id",
+                key = file_key("s.file_id")
+            ),
+            [folder],
+        )?;
+    }
+    set_counted_below(conn, 0)?;
+    let changed = change();
+    let settled = set_counted_below(conn, counted).and_then(|()| settle(conn));
+    let value = changed?;
+    settled?;
+    Ok(value)
+}
+
+/// Applies the difference between the files of `moving_files` as they were taken down and as they are now.
+fn settle(conn: &Connection) -> rusqlite::Result<()> {
+    let mut read = conn.prepare(&format!(
+        "SELECT m.roots, m.p, m.be, m.u, m.bu, {key}, s.p, s.be, s.u, s.bu
+         FROM temp.moving_files m LEFT JOIN scope_state s ON s.file_id = m.file_id",
+        key = file_key("m.file_id")
+    ))?;
+    let mut rows = read.query([])?;
+    while let Some(row) = rows.next()? {
+        let was: (Option<String>, Option<State>) = (row.get(0)?, State::read(row, 1)?);
+        let now: (Option<String>, Option<State>) = (row.get(5)?, State::read(row, 6)?);
+        if was == now {
+            continue;
+        }
+        if let (Some(key), Some(state)) = was {
+            leave(conn, &key, state)?;
+        }
+        if let (Some(key), Some(state)) = now {
+            add(conn, &key, &state.counts())?;
+        }
+    }
+    drop(rows);
+    drop(read);
+    conn.execute("DELETE FROM temp.moving_files", [])?;
+    Ok(())
 }
 
 /// The key of a set of root ids: ascending, comma-separated (`2,9,10`), or `None` for the empty set (no row).
@@ -199,142 +285,28 @@ fn ids_of(key: &str) -> Result<Vec<i64>> {
         .map_err(Into::into)
 }
 
-/// The key of the set of roots that a file reaches now: the roots of its present links' folders, ascending, built as the
-/// triggers build it (one scan of `roots` in id order). `file` is the SQL expression for the file's id. The inner alias is
-/// `k`, so it does not shadow an outer `l` that the caller's query may use.
-fn file_key(file: &str) -> String {
-    format!(
-        "(SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
-            SELECT 1 FROM links k JOIN folder_roots fr ON fr.folder_id = k.folder_id
-            WHERE k.file_id = {file} AND k.missing = 0 AND fr.root = r.id))"
-    )
-}
-
-/// The files with a present link under `folder` (the folder and its subtree, as the tree is now), each with the key of its
-/// set now. Taken before a folder moves, these are the files whose sets the move may change (see [`rescope`]).
-pub(crate) fn under(conn: &Connection, folder: i64) -> Result<Vec<(i64, Option<String>)>> {
-    let sql = format!(
-        "WITH RECURSIVE sub(id) AS (
-            SELECT ?1 UNION ALL SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id)
-         SELECT DISTINCT l.file_id, {key} FROM links l
-         WHERE l.missing = 0 AND l.folder_id IN (SELECT id FROM sub)",
-        key = file_key("l.file_id")
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([folder], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// After a folder moved, the sets of the files in `before` (from [`under`], taken before the move) may have changed: each
-/// file whose set changed leaves its old row and joins its new one. The contributions are the triggers' own rules (the
-/// link delete and insert triggers), applied to a file's whole contribution at once. Exact for a move that touches no link,
-/// which is the case of a plain move: a merge re-points links (and moves folders) without the triggers' view of the tree,
-/// so it is recounted with [`backfill`] instead.
-pub(crate) fn rescope(conn: &Connection, before: &[(i64, Option<String>)]) -> Result<()> {
-    for (file, old) in before {
-        let now: Option<String> = conn.query_row(&format!("SELECT {}", file_key("?1")), [file], |r| r.get(0))?;
-        if now == *old {
-            continue;
-        }
-        if let Some(key) = old {
-            leave(conn, *file, key)?;
-        }
-        if let Some(key) = now.as_deref() {
-            join(conn, *file, key)?;
-        }
-    }
-    Ok(())
-}
-
-/// Takes file `file`'s contribution out of the row of set `key` (the triggers' delete rule: a file's state as it is now).
-fn leave(conn: &Connection, file: i64, key: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE root_sets SET
-            present = root_sets.present - 1,
-            pending = root_sets.pending - s.p,
-            borders_due = root_sets.borders_due - s.be,
-            borders_marks = root_sets.borders_marks - (s.be AND s.bu IS root_sets.borders_marks_run),
-            marks = root_sets.marks - (s.p AND s.u IS root_sets.marks_run)
-         FROM scope_state s
-         WHERE s.file_id = ?1 AND root_sets.roots = ?2",
-        params![file, key],
-    )?;
-    Ok(())
-}
-
-/// Adds file `file`'s contribution to the row of set `key`, creating the row (the triggers' insert rule).
-fn join(conn: &Connection, file: i64, key: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
-         SELECT ?2, 1, s.p, s.be,
-            (s.p AND s.u IS NOT NULL), coalesce(s.u, 0) * (s.p AND s.u IS NOT NULL),
-            (s.be AND s.bu IS NOT NULL), coalesce(s.bu, 0) * (s.be AND s.bu IS NOT NULL)
-         FROM scope_state s WHERE s.file_id = ?1
-         ON CONFLICT(roots) DO UPDATE SET
-            present = root_sets.present + excluded.present,
-            pending = root_sets.pending + excluded.pending,
-            borders_due = root_sets.borders_due + excluded.borders_due,
-            marks = CASE WHEN excluded.marks_run > root_sets.marks_run THEN excluded.marks
-                         WHEN excluded.marks_run = root_sets.marks_run THEN root_sets.marks + excluded.marks
-                         ELSE root_sets.marks END,
-            marks_run = max(root_sets.marks_run, excluded.marks_run),
-            borders_marks = CASE WHEN excluded.borders_marks_run > root_sets.borders_marks_run THEN excluded.borders_marks
-                                 WHEN excluded.borders_marks_run = root_sets.borders_marks_run
-                                     THEN root_sets.borders_marks + excluded.borders_marks
-                                 ELSE root_sets.borders_marks END,
-            borders_marks_run = max(root_sets.borders_marks_run, excluded.borders_marks_run)",
-        params![file, key],
-    )?;
-    Ok(())
-}
-
 /// Rewrites the sets that name a root of `from`: each such set loses those roots and gains `to` (when given). A set that
 /// empties (its files reach no root now) leaves the table: its files are counted in no row. A rewritten set that is the
 /// key of an existing row merges with it. Called in the same transaction as the change of `roots` (the roots' rows are
 /// deleted or inserted before this, and the triggers see no link change in between). Work is one pass over the rows
-/// (one per distinct set), not over the files.
+/// (one per distinct set), not over the files. A file the count has not reached is in no row: it is counted under the roots
+/// there are when the count reaches it.
 pub(crate) fn remap(conn: &Connection, from: &[i64], to: Option<i64>) -> Result<()> {
     if from.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(String, Counts)> = {
-        let mut stmt = conn.prepare(
-            "SELECT roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run FROM root_sets",
-        )?;
-        let mapped = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                Counts {
-                    present: r.get(1)?,
-                    pending: r.get(2)?,
-                    borders_due: r.get(3)?,
-                    marks: r.get(4)?,
-                    marks_run: r.get(5)?,
-                    borders_marks: r.get(6)?,
-                    borders_marks_run: r.get(7)?,
-                },
-            ))
-        })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (key, counts) in rows {
+    let keys: Vec<String> =
+        conn.prepare("SELECT roots FROM root_sets")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for key in keys {
         let ids = ids_of(&key)?;
         if !ids.iter().any(|id| from.contains(id)) {
             continue;
         }
-        conn.execute("DELETE FROM root_sets WHERE roots = ?1", [&key])?;
-        let mut kept: Vec<i64> = ids.into_iter().filter(|id| !from.contains(id)).collect();
-        if let Some(root) = to {
-            kept.push(root);
-        }
-        kept.sort_unstable();
-        kept.dedup();
-        let Some(new_key) = key_of(&kept) else { continue };
-        let mut merged = conn
+        let counts = conn
             .query_row(
-                "SELECT present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run \
-                 FROM root_sets WHERE roots = ?1",
-                [&new_key],
+                "DELETE FROM root_sets WHERE roots = ?1 RETURNING present, pending, borders_due, marks, marks_run, \
+                 borders_marks, borders_marks_run",
+                [&key],
                 |r| {
                     Ok(Counts {
                         present: r.get(0)?,
@@ -347,26 +319,26 @@ pub(crate) fn remap(conn: &Connection, from: &[i64], to: Option<i64>) -> Result<
                     })
                 },
             )
-            .optional()?
-            .unwrap_or_default();
-        merged.add(counts);
-        conn.execute(
-            "INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-             ON CONFLICT(roots) DO UPDATE SET present = excluded.present, pending = excluded.pending, \
-             borders_due = excluded.borders_due, marks = excluded.marks, marks_run = excluded.marks_run, \
-             borders_marks = excluded.borders_marks, borders_marks_run = excluded.borders_marks_run",
-            params![
-                new_key,
-                merged.present,
-                merged.pending,
-                merged.borders_due,
-                merged.marks,
-                merged.marks_run,
-                merged.borders_marks,
-                merged.borders_marks_run
-            ],
-        )?;
+            .optional()?;
+        let mut kept: Vec<i64> = ids.into_iter().filter(|id| !from.contains(id)).chain(to).collect();
+        kept.sort_unstable();
+        kept.dedup();
+        if let (Some(key), Some(counts)) = (key_of(&kept), counts) {
+            add(conn, &key, &counts)?;
+        }
     }
     Ok(())
+}
+
+/// The state a catalog from version 4 comes to this build in: no file counted, every file owed.
+#[cfg(test)]
+pub(crate) fn owe(conn: &Connection) {
+    conn.execute("DELETE FROM root_sets", []).unwrap();
+    set_counted_below(conn, 0).unwrap();
+}
+
+/// The statement of [`fill`], for the test of its plan.
+#[cfg(test)]
+pub(crate) fn fill_statement() -> &'static str {
+    FILL
 }

@@ -88,7 +88,6 @@ msg-prepare-checkpoint = Merging the catalog's log
 msg-prepare-fsync = Writing the catalog to disk
 msg-prepare-swap = Putting the new catalog in place
 msg-prepare-vacuum = Compacting the catalog
-msg-prepare-totals = Counting the lane totals
 msg-pass-scan-journal = Reading the drive's change journal
 msg-pass-access-reprobe = Checking file access
 msg-pass-names = Indexing file names

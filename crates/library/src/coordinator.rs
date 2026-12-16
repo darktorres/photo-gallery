@@ -2215,10 +2215,16 @@ fn coordinate(weak: &Weak<Lanes>, waker: &Waker<'_>) {
 /// for the run (the catalog's `Error::UpgradePending`, D32, read through `skip_while_upgrading`) until the step lands. A run
 /// another instance holds, or one that errs, is tried again at the next look. The catalog is opened once and kept, as the
 /// other jobs keep theirs.
+///
+/// The lanes and the crop thread are woken once the last step a pass waits for has landed, whoever landed it: in this run, or
+/// in another instance's while this one found the lease held. The lane totals' count comes after, and nothing waits for it.
 fn run_upgrades(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     let mut catalog: Option<Catalog> = None;
     // The open's failure last told: one that repeats at each look is told once, until it changes or the open succeeds.
     let mut told: Option<String> = None;
+    // Whether passes were skipped for a step that was due and have not been woken since. Kept from look to look: the step may
+    // land in another instance's run.
+    let mut passes_wait = false;
     // The first look is at once, not after a recheck: the service starts woken (`Service::start`), so the first wait returns at
     // once, and a step the preparation started runs without waiting for a recheck.
     loop {
@@ -2256,13 +2262,19 @@ fn run_upgrades(weak: &Weak<Lanes>, waker: &Waker<'_>) {
             }
         }
         if let Some(open) = &catalog {
-            // The passes a due step gated were skipped (not failed): when this run lands the steps, the lanes and the crop
+            // The passes a due step gated were skipped (not failed): once those steps have landed, the lanes and the crop
             // thread are woken to run them. A failed check of what is due counts as due (a wake is cheap).
             let due = open.upgrade_due().unwrap_or(true);
+            passes_wait |= open.passes_wait_for_upgrade().unwrap_or(true);
             look.record("due", due);
             // The Upgrade's phase is shown while a step is due: it ends when the run returns (done, busy, stopped or failed).
             let shown = due.then(|| lanes.upgrade_ctl.begin(PassPhase::Upgrade, 0));
-            let run = open.run_upgrades(&|| waker.quitting());
+            let run = open.run_upgrades_telling(&|| waker.quitting(), &mut || {
+                if std::mem::take(&mut passes_wait) {
+                    lanes.wake_all(false, "upgraded");
+                    lanes.wake_cropper("upgraded");
+                }
+            });
             drop(shown);
             look.record(
                 "outcome",
@@ -2274,15 +2286,8 @@ fn run_upgrades(weak: &Weak<Lanes>, waker: &Waker<'_>) {
                     Err(_) => "failed",
                 },
             );
-            match run {
-                Ok(pg_catalog::Progress::Done) if due => {
-                    lanes.wake_all(false, "upgraded");
-                    lanes.wake_cropper("upgraded");
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "the catalog's upgrade stopped; it is tried again at the next look");
-                }
+            if let Err(error) = run {
+                tracing::warn!(error = %error, "the catalog's upgrade stopped; it is tried again at the next look");
             }
         }
         drop(lanes);

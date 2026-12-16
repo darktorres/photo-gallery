@@ -21,18 +21,18 @@ the row.
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
 | **Phase 1. Fixes that need no new screen and no new schema** | | | | |
-| 1.1 | Folder tree reads `folders.present` | Done, uncommitted | `FOLDER_COUNTS` (`browse/read/tree.rs`). Tests: `the_stored_counts_are_the_links_after_every_write` (both path rules), `lists_read_the_order_index` (the query plan). | Time it on the real catalog |
-| 1.2 | Grid total from `folders.present`; hidden count from `verdicts_rejected` | Done, uncommitted | `total_sql` and `hidden_sql` (`browse/read/grid.rs`). The same two tests. | Time it on the real catalog |
-| 1.3 | `show_list` maps only the entries with queued turns | Done, uncommitted | `turned_entries` (`gallery_state.rs`). Test: `the_turned_entries_settle_a_read_as_all_the_shown_ones_do`. | See the freeze gone in the app: that the map causes it is inferred |
-| 1.4 | No whole-file copy before an additive migration (`keeps_copy`) | Done, uncommitted | `Migration::keeps_copy` (`schema.rs`), `ensure_room_to_migrate` (`lifecycle.rs`). Tests: `an_additive_migration_makes_no_copy_and_needs_little_room`, `a_failed_migration_leaves_the_version_it_found`, `a_migration_needs_twice_the_file_only_to_keep_a_copy`. | — |
-| 1.5 | A rebuild whose building file is missing starts its copy again | Done, uncommitted | `building_state`, `Run::can_go_on` (`rebuild.rs`). Tests: `a_rebuild_whose_building_file_is_gone_copies_again`, `a_rebuild_stopped_while_it_starts_its_copy_again_finishes_at_the_next_start`, `a_rebuild_killed_inside_a_batch_goes_on_from_the_batch_before`. | — |
-| 1.6 | Small preparation faults (the list in the phase) | Done, uncommitted | `room_left`, `note_kept_copies`, `flush_folder_of` (`rebuild.rs`), `vacuum_has_room` (`lifecycle.rs`), `name_the_build` (`schema.rs`), `root_sets.rs`. Tests: `the_room_asked_for_is_what_is_left_to_do`, `the_kept_copies_are_named_and_an_unfinished_one_removed`, `a_vacuum_needs_room_for_its_temporary_file_and_its_log`. The folder flush after a rename has no test. | The temp drive's room in a rebuild goes with 3.3 |
+| 1.1 | Folder tree reads `folders.present` | Done (`2d3e1a0e`) | `FOLDER_COUNTS` (`browse/read/tree.rs`). Tests: `the_stored_counts_are_the_links_after_every_write` (both path rules), `lists_read_the_order_index` (the query plan). | Time it on the real catalog |
+| 1.2 | Grid total from `folders.present`; hidden count from `verdicts_rejected` | Done (`2d3e1a0e`) | `total_sql` and `hidden_sql` (`browse/read/grid.rs`). The same two tests. | Time it on the real catalog |
+| 1.3 | `show_list` maps only the entries with queued turns | Done (`2d3e1a0e`) | `turned_entries` (`gallery_state.rs`). Test: `the_turned_entries_settle_a_read_as_all_the_shown_ones_do`. | See the freeze gone in the app: that the map causes it is inferred |
+| 1.4 | No whole-file copy before an additive migration (`keeps_copy`) | Done (`2d3e1a0e`) | `Migration::keeps_copy` (`schema.rs`), `ensure_room_to_migrate` (`lifecycle.rs`). Tests: `an_additive_migration_makes_no_copy_and_needs_little_room`, `a_failed_migration_leaves_the_version_it_found`, `a_migration_needs_twice_the_file_only_to_keep_a_copy`. | — |
+| 1.5 | A rebuild whose building file is missing starts its copy again | Done (`2d3e1a0e`) | `building_state`, `Run::can_go_on` (`rebuild.rs`). Tests: `a_rebuild_whose_building_file_is_gone_copies_again`, `a_rebuild_stopped_while_it_starts_its_copy_again_finishes_at_the_next_start`, `a_rebuild_killed_inside_a_batch_goes_on_from_the_batch_before`. | — |
+| 1.6 | Small preparation faults (the list in the phase) | Done (`2d3e1a0e`) | `room_left`, `note_kept_copies`, `flush_folder_of` (`rebuild.rs`), `vacuum_has_room` (`lifecycle.rs`), `name_the_build` (`schema.rs`), `root_sets.rs`. Tests: `the_room_asked_for_is_what_is_left_to_do`, `the_kept_copies_are_named_and_an_unfinished_one_removed`, `a_vacuum_needs_room_for_its_temporary_file_and_its_log`. The folder flush after a rename has no test. | The temp drive's room in a rebuild goes with 3.3 |
 | **Phase 2. Schema 6: the lane totals are counted in the background** | | | | |
-| 2.1 | One cursor, `meta.upgrade_root_sets`, and the gated `scope_state` view | Not started | — | After 1.4 |
-| 2.2 | `Step::RootSets` in the Upgrade service; the fill leaves the open | Not started | — | — |
-| 2.3 | The fill resolves each folder once | Not started | — | — |
-| 2.4 | A folder merge owes a recount instead of making one | Not started | — | — |
-| 2.5 | A moved folder's files are not held in memory | Not started | — | — |
+| 2.1 | One cursor, `meta.upgrade_root_sets`, and the gated `scope_state` view | Done, uncommitted | `v6_root_sets_gate.sql`. It also fixes the order of the sets' keys, so all ten triggers are made again and every file is counted again (see 2.1). Tests: `root_sets_is_the_recount_after_every_write_of_a_random_sequence` (three batch sizes), `a_migrated_catalogs_lane_totals_are_those_of_a_fresh_one_with_its_rows`, `the_scope_triggers_find_their_rows_by_key`. | — |
+| 2.2 | `Step::RootSets` in the Upgrade service; the fill leaves the open | Done, uncommitted | `upgrade.rs`, `run_upgrades` (`coordinator.rs`). Tests: `a_count_stopped_between_batches_goes_on_after_the_next_start_with_its_totals_unknown_meanwhile`, `the_passes_are_told_before_the_lane_totals_are_counted`. | Its progress on screen is 7.1. Time it on the real catalog |
+| 2.3 | The fill resolves each folder once | Done, uncommitted | `root_sets::FILL`. In memory, 200,000 files: 5.7 to 6.6 us a file against 30 to 42 before, with the same rows. Test: `the_counts_batch_reads_only_its_files` (the query plan). | — |
+| 2.4 | A folder merge applies its difference (the plan's fallback was a recount) | Done, uncommitted | `root_sets::across_a_move`, used by `tree::move_folder` and `tree::merge_folder`. The random sequence has merges, of roots too. | — |
+| 2.5 | A moved folder's files are not held in memory | Done, uncommitted | The same function: a temporary table, on disk. | — |
 | **Phase 3. The preparation reports and stops** | | | | |
 | 3.1 | `PreparePhase` and `PrepareProgress` with counts and units | Not started | — | — |
 | 3.2 | `Prepare::stop`, `Error::Cancelled`, `interruptible` | Not started | — | After 1.5 |
@@ -248,6 +248,10 @@ filled" and names the wrong drive. It belongs with 3.3, where each step's room i
 
 This phase does not depend on the window work, and the second case is the reason it comes early.
 
+**Corrected while building it (2026-12-16):** the second case does not happen in the app. The walk is the only caller of
+`move_folder`, and it moves a folder only when no row is at the new place (`Writer::enter`, `crates/catalog/src/writers.rs`), so
+the recount was reached by tests alone. The merges that do happen are the keys step's, which adjusted no count at all (2.4).
+
 ### 2.1 The gate
 
 `counts` already works this way (`crates/catalog/src/counts.rs:1`): a row below the cursor is counted and kept by the
@@ -262,6 +266,16 @@ triggers; a row at or above it is left alone until the count reaches it.
 - **`scope_files_before_change` is not recreated by itself.** It has to be older than `scope_files_clear_marks`
   (`v5_scope_counts.sql:340`); recreating it gave a count of -1 in the probe.
 - **The end sets 2^62,** not the last file id, or later files would never be counted.
+
+**A fault of version 5, found by the test and fixed here.** A set's key is its root ids in ascending order. The triggers built it by
+scanning `roots`, taken to be in id order, but SQLite scans the narrower index of `folder_id`, so the ids came in the order of
+the roots' folders. Where the two orders differ, a file linked in two roots was taken out of the row `1,2` and added to `2,1`, and
+the totals drifted. Two points above change with it:
+
+- **All ten triggers are made again,** in their old order, with the scan pinned to the table (`NOT INDEXED`). The order they are
+  made in keeps `scope_files_before_change` older than `scope_files_clear_marks`.
+- **Every file is counted again.** A count of version 5 cannot be told from one that drifted, so the key starts at 0 for any
+  catalog with files, and neither a finished nor a partly made count is kept. This costs one background count.
 
 Why it is exact: a batch adds its files and moves the cursor in one write transaction, so any other writer sees each file as
 either counted or not. `files.id` is never reused, and new files land above the cursor.
@@ -281,6 +295,10 @@ longer counts as a change there (`:292`).
 While the count is owed, `root_set_total` (`crates/catalog/src/cursors.rs:745`) returns `None`. The import and the borders
 pass already handle an unknown total. No `Need` waits for this step.
 
+**Found while building it:** the service woke the passes a step had held back only when every step was done. With the count last,
+they would have waited for it too. They are now woken when the last step they wait for has landed
+(`Catalog::run_upgrades_telling`), also when another copy of the app landed it, which used to wake no one.
+
 ### 2.3 The fill's query
 
 It walks from each link's folder up to the volume's root, twice. Resolving each distinct folder once per batch gave the same
@@ -296,6 +314,14 @@ a merged folder is itself a root (inferred); it does the same.
 A count that starts over for one merge is a lot of work for a small change. An exact delta for a merge is better if one can be
 shown to be right; the test below is written so that either passes.
 
+**Built as the delta.** The files under the folders are written down with their sets and states, the merge runs with the gate at 0,
+which silences every trigger, and the files that differ afterwards leave their old row and join their new one. It is all in the
+merge's own transaction, so no one else sees the gate closed. A plain move is the same function.
+
+**Found, not fixed:** `move_folder` onto the row of one of its own parents (`/a/b/c` moved to `/a` while `/a` still has its row)
+would make a loop in the tree and recurse without end. Nothing reaches it today, for the reason given at the top of this phase. A
+new caller would need a check first.
+
 ### 2.5 Moved folders
 
 `root_sets::under` collects every file below a moved folder in a `Vec` (`root_sets.rs:213`). It becomes a temporary table, which
@@ -304,10 +330,9 @@ is on disk.
 ### Tests for Phase 2
 
 - `root_sets_is_the_recount_after_every_write_of_a_random_sequence` (`cursors.rs`, uncommitted), with fill batches interleaved
-  at sizes 1, 7 and 100,000, roots added and removed, merges, and border marks. It fails today on a zero count whose run number
-  differs from the recount's: readers ignore that value, so the comparison has to as well. That reading is unconfirmed, and is
-  settled first.
-- Version 5 to 6 from a catalog whose count is owed, partly made, done and empty.
+  at sizes 1, 7 and 100,000, roots added and removed, merges, and border marks. The comparison reads a marks count as a reader
+  does: one of another run is no count.
+- Version 4 to 6, and version 5 to 6 with a wrong row in it, each written to while the count is under way; and an empty catalog.
 - A kill between two batches; an owed total reads as unknown and the import still runs.
 - No scan transaction recounts the library after a merge.
 

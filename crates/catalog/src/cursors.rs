@@ -742,12 +742,17 @@ fn placeholder_marks(conn: &Connection, volumes: &[i64], covered: &[bool], s0: i
 /// The known total of an import or borders list over `roots` at `run` (D12, D17): the root-set rows whose set meets the
 /// roots, summed (each file is in exactly one row, so it counts once), less the files the list skips in this run through
 /// their marks. A mark of an earlier run is not skipped, so it is not subtracted (D11). `None` for the shapes whose total
-/// is not kept (the hashes', built later, and the placeholders', unknown). Read in the cursor's first transaction.
+/// is not kept (the hashes', built later, and the placeholders', unknown), and while the Upgrade still counts the files
+/// (`root_sets::counted_below`): the rows are a part of the library then, and a part is never shown as the whole. Read in the
+/// cursor's first transaction.
 fn root_set_total(conn: &Connection, roots: &RootSet, shape: Shape, run: i64) -> Result<Option<u64>> {
     let _named = pg_span::in_statement("cursor.root_set_total");
     let Some(sql) = root_set_sql(roots, shape) else {
         return Ok(None);
     };
+    if crate::root_sets::counted_below(conn)? != crate::counts::IDLE {
+        return Ok(None);
+    }
     let total: i64 = conn.query_row(&sql, [run], |r| r.get(0))?;
     Ok(Some(u64::try_from(total).unwrap_or(0)))
 }
@@ -1320,7 +1325,7 @@ mod tests {
     }
 
     /// A folder moved onto a folder row that already exists at its new place (a merge: the scan saw the new place first) takes
-    /// its files with it, and the totals stay exact, as the move recounts the sets it changes.
+    /// its files with it, and the totals stay exact (`root_sets::across_a_move`).
     #[test]
     fn a_folder_moved_onto_an_existing_row_merges_and_its_files_move_with_it() {
         let (c, _dir) = catalog();
@@ -1358,21 +1363,20 @@ mod tests {
         assert_eq!(delta, root_set_rows(&c), "the root sets after the merge equal a recount");
     }
 
-    /// Puts the fill back to what the migration leaves: owed, nothing filled, and the rows gone.
-    fn owe_the_fill(c: &Catalog) {
-        c.conn
-            .execute_batch(
-                "DELETE FROM root_sets;
-                 UPDATE meta SET value = 1 WHERE key = 'root_sets_owed';
-                 UPDATE meta SET value = 0 WHERE key IN ('root_sets_after', 'root_sets_done');",
-            )
-            .unwrap();
+    /// The file id the lane totals' count has reached.
+    fn counted_below(c: &Catalog) -> i64 {
+        crate::root_sets::counted_below(&c.conn).unwrap()
     }
 
-    /// The fill the migration owes makes the recount's rows however its commits split the files, marks included (a mark of
-    /// one run and of another in different commits). Each split leaves nothing owed, and the count of files it filled.
+    /// Runs the Upgrade's batches of `batch` files until nothing is due: the lane totals' count, when it is the one owed.
+    fn count_to_the_end(c: &Catalog, batch: i64) {
+        while c.upgrade_step_sized("test", batch).unwrap() != crate::Progress::Done {}
+    }
+
+    /// The count the migration owes makes the recount's rows however its batches split the files, marks included (a mark of
+    /// one run and of another in different batches), and leaves every file counted.
     #[test]
-    fn the_fill_in_commits_makes_the_recounts_rows_however_the_commits_fall() {
+    fn the_count_in_batches_makes_the_recounts_rows_however_the_batches_fall() {
         let (c, _dir) = catalog();
         c.conn
             .execute_batch(
@@ -1382,44 +1386,45 @@ mod tests {
             .unwrap();
         crate::root_sets::backfill(&c.conn).unwrap();
         let recount = root_set_rows(&c);
-        /// Keeps the fill's last report: the files filled, and of how many.
-        #[derive(Default)]
-        struct Last(std::sync::Mutex<Option<(i64, i64)>>);
-        impl crate::progress::PrepareProgress for Last {
-            fn phase(&self, phase: pg_model::progress::PreparePhase) {
-                if let pg_model::progress::PreparePhase::Totals { done, of } = phase {
-                    *self.0.lock().unwrap() = Some((done, of));
-                }
-            }
-        }
         for files in [1, 2, 4, 100] {
-            owe_the_fill(&c);
-            c.conn.execute("UPDATE meta SET value = 'an-older-build' WHERE key = 'written_by'", []).unwrap();
-            let last = Last::default();
-            crate::root_sets::fill_owed_in(&c.conn, &last, files).unwrap();
-            assert_eq!(*last.0.lock().unwrap(), Some((6, 6)), "reported to its end, of the library's files");
-            let build: String =
-                c.conn.query_row("SELECT value FROM meta WHERE key = 'written_by'", [], |r| r.get(0)).unwrap();
-            assert_eq!(build, env!("CARGO_PKG_VERSION"), "the fill names the build that made it");
-            assert_eq!(root_set_rows(&c), recount, "a fill in commits of {files} files is the recount");
-            assert!(!crate::root_sets::owed(&c.conn).unwrap(), "a finished fill owes nothing");
-            let done: i64 =
-                c.conn.query_row("SELECT value FROM meta WHERE key = 'root_sets_done'", [], |r| r.get(0)).unwrap();
-            assert_eq!(done, 6, "every file is counted as filled");
+            crate::root_sets::owe(&c.conn);
+            count_to_the_end(&c, files);
+            assert_eq!(root_set_rows(&c), recount, "a count in batches of {files} files is the recount");
+            assert_eq!(counted_below(&c), crate::counts::IDLE, "every file is counted, the ones to come too");
         }
     }
 
-    /// A fill stopped after one commit is still owed, and the next fill goes on from that commit to the recount's rows.
+    /// A count stopped between two batches (a kill) is still owed at the next start, which opens the catalog without it: the
+    /// totals are unknown, never a part of the library, the lists yield every file, and the count goes on where it stopped.
     #[test]
-    fn a_fill_stopped_after_one_commit_resumes_to_the_recount() {
+    fn a_count_stopped_between_batches_goes_on_after_the_next_start_with_its_totals_unknown_meanwhile() {
         let (c, _dir) = catalog();
+        let path = PathBuf::from(c.conn.path().unwrap());
+        let all = every_root(&c);
+        let (import, borders) = (c.import_cursor(&all).unwrap().total(), c.borders_cursor(&all).unwrap().total());
+        assert!(import > 0 && borders > 0);
         crate::root_sets::backfill(&c.conn).unwrap();
         let recount = root_set_rows(&c);
-        owe_the_fill(&c);
-        assert!(!crate::root_sets::fill_one(&c.conn, 2).unwrap(), "two of six files: more is left");
-        assert!(crate::root_sets::owed(&c.conn).unwrap(), "a stopped fill is still owed");
-        crate::root_sets::fill_owed_in(&c.conn, &crate::progress::NO_PROGRESS, 2).unwrap();
-        assert_eq!(root_set_rows(&c), recount, "the resumed fill is the recount");
+        crate::root_sets::owe(&c.conn);
+        assert_eq!(
+            c.upgrade_step_sized("test", 2).unwrap(),
+            crate::Progress::Batch { step: crate::step::Step::RootSets, rows: 2 }
+        );
+        drop(c);
+
+        let c = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
+        assert_eq!(counted_below(&c), 3, "the start counted nothing: files 1 and 2 are in, as before it");
+        for (what, cursor, yields) in
+            [("import", c.import_cursor(&all).unwrap(), import), ("borders", c.borders_cursor(&all).unwrap(), borders)]
+        {
+            assert!(!cursor.total_known(), "{what}: a part is not a total");
+            assert_eq!(count_u64(drain(cursor, 1024, |i| i.id.get()).len()), yields, "{what}: the list is whole");
+        }
+        // The lease of the run that was killed is this run's to take, as it is the same holder.
+        count_to_the_end(&c, 2);
+        assert_eq!(root_set_rows(&c), recount, "the resumed count is the recount");
+        let cursor = c.import_cursor(&all).unwrap();
+        assert!(cursor.total_known() && cursor.total() == import, "the total is known once the count is done");
     }
 
     /// The `root_sets` rows as a reader at `run` takes them: a marks count of another run is no count (D11), and a row that
@@ -1441,18 +1446,65 @@ mod tests {
             .unwrap()
     }
 
-    /// The invariant (LANE_TOTALS_PLAN, Phase 1): after each write of a deterministic random sequence, `root_sets` is the
-    /// recount of the catalog, as a reader at the current run takes it. The writes change a file's state (pending, borders,
-    /// both marks, size, its thumbnail's failure), its links (missing, removed, added in another root), the files themselves,
-    /// a folder's place across roots, and the run. The recount is rolled back, so the rows carry every write since the start.
+    /// The rows [`root_sets_at`] should read, counted a file at a time from the library: each file the count has reached, its set
+    /// from its present links, and its state from its own row. Written apart from the count's statement and the triggers, so
+    /// the three are checked against one another.
+    fn counted_by_hand(c: &Catalog, run: i64) -> Vec<String> {
+        c.conn
+            .prepare(
+                "SELECT k || ' ' || count(*) || ' ' || sum(p) || ' ' || sum(b) || ' ' || sum(p AND u IS ?1) || ' '
+                        || sum(b AND bu IS ?1)
+                 FROM (SELECT (SELECT group_concat(r.id, ',' ORDER BY r.id) FROM roots r WHERE EXISTS (
+                                  SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                                  WHERE l.file_id = f.id AND l.missing = 0 AND fr.root = r.id)) AS k,
+                              f.pending = 1 AS p, f.unreadable_run AS u, f.borders_unreadable_run AS bu,
+                              f.pending = 0 AND f.borders_due = 1 AND NOT EXISTS (
+                                  SELECT 1 FROM file_failures x WHERE x.file_id = f.id AND x.pass = 'thumbs'
+                                      AND x.retry = 0 AND x.size = f.size AND x.mtime = f.mtime AND x.rotation = f.turns) AS b
+                       FROM files f WHERE f.id < (SELECT value FROM meta WHERE key = 'upgrade_root_sets'))
+                 WHERE k IS NOT NULL GROUP BY k ORDER BY k",
+            )
+            .unwrap()
+            .query_map([run], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The invariant (LANE_TOTALS_PLAN, Phase 1; STARTUP_PLAN 2.1): after each write of a deterministic random sequence,
+    /// `root_sets` is the count of the files the Upgrade has reached, as a reader at the current run takes it. The writes
+    /// change a file's state (pending, borders, both marks, size, its thumbnail's failure), its links (missing, removed, added
+    /// in another root), the files themselves, the run, and the tree: a folder moved across roots, moved onto a row that is at
+    /// its new place, and merged with a row that is a root or is not; roots removed, added, and replaced by one above them.
+    /// Batches of the count run in between, at three sizes, and a count that has ended starts over now and then.
     #[test]
     fn root_sets_is_the_recount_after_every_write_of_a_random_sequence() {
+        for batch in [1, 7, 100_000] {
+            random_writes_keep_the_root_sets(batch);
+        }
+    }
+
+    fn random_writes_keep_the_root_sets(batch: i64) {
         let (c, _dir) = catalog();
-        state::add_folder(&c, 4, &crate::browse::fixtures::spelled(PathRules::Windows, r"D:\x\m")).unwrap();
         let rules = PathRules::Windows;
-        let mut next: i64 = 7;
+        let at = |text: &str| crate::fixture::location(rules, text).unwrap();
+        let row = |text: &str| crate::tree::row_of(&c.conn, rules, &at(text)).unwrap().map(|(id, _)| id);
+        let made = |text: &str| crate::tree::ensure_place(&c.conn, rules, &at(text)).unwrap().0;
+        let next = std::cell::Cell::new(7_i64);
+        // A new file, pending, in `folder`.
+        let file_in = |folder: i64| {
+            let id = next.replace(next.get() + 1);
+            let name: &'static str = Box::leak(format!("n{id}.jpg").into_boxed_str());
+            insert(&c, &[File::new(FileId::new(id), FolderId::new(folder), name, 10, 100)]).unwrap();
+        };
         let mut run: i64 = 1;
-        let mut at_x = true;
+        // The place of the folder that moves, the place of the G root, and the E root's state: `E:\y`, then `E:\` in its
+        // place, then none.
+        let mut moving = r"D:\x\m";
+        let mut g_root = r"G:\z";
+        let mut e_root = 0;
+        made(moving);
+        crate::root_sets::owe(&c.conn);
         // xorshift: a fixed sequence, so a failure names a write that repeats.
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut step = || {
@@ -1461,17 +1513,17 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        let (mut interrupted, mut merged) = (0, 0);
         for op in 0..1_500 {
-            let roll = step() % 18;
-            let file = 1 + i64::try_from(step() % u64::try_from(next - 1).unwrap()).unwrap();
+            let roll = step() % 25;
+            let chance = step();
+            let file = 1 + i64::try_from(step() % u64::try_from(next.get() - 1).unwrap()).unwrap();
             let on_file = |sql: &str| c.conn.execute(sql, [file]).map(drop).unwrap();
+            let folder = row(moving).expect("the folder that moves has its row");
+            interrupted += i32::from(counted_below(&c) != crate::counts::IDLE);
             match roll {
                 // More files are made than deleted, so the sequence does not run dry.
-                0..=2 => {
-                    let name: &'static str = Box::leak(format!("n{next}.jpg").into_boxed_str());
-                    insert(&c, &[File::new(FileId::new(next), FolderId::new(4), name, 10, 100)]).unwrap();
-                    next += 1;
-                }
+                0..=2 => file_in(folder),
                 3 | 4 => on_file("UPDATE files SET pending = 1 - pending WHERE id = ?1"),
                 5 => on_file("UPDATE files SET borders_due = 1 - borders_due WHERE id = ?1"),
                 6 | 7 => {
@@ -1485,14 +1537,14 @@ mod tests {
                 9 | 10 => on_file("UPDATE links SET missing = 1 - missing WHERE file_id = ?1"),
                 11 => on_file("DELETE FROM links WHERE id = (SELECT max(id) FROM links WHERE file_id = ?1)"),
                 12 => {
-                    // A second link, in G:\z (root 3): the file's set has two roots. Its id is past the fixture's, which gives
+                    // A second link, in the G root: the file's set has two roots. Its id is past the fixture's, which gives
                     // a file's first link the file's id.
                     c.conn
                         .execute(
                             "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
-                             SELECT 1000000 + ?2, f.id, 3, (SELECT mid FROM folders WHERE id = 3), CAST('l' || ?2 AS BLOB),
-                                 0, f.size, f.mtime, 0, 0 FROM files f WHERE f.id = ?1",
-                            rusqlite::params![file, op],
+                             SELECT 1000000 + ?2, f.id, fo.id, fo.mid, CAST('l' || ?2 AS BLOB), 0, f.size, f.mtime, 0, 0
+                             FROM files f, folders fo WHERE f.id = ?1 AND fo.id = ?3",
+                            rusqlite::params![file, op, row(g_root).expect("the G root has its row")],
                         )
                         .map(drop)
                         .unwrap();
@@ -1506,28 +1558,103 @@ mod tests {
                 14 => on_file("DELETE FROM file_failures WHERE file_id = ?1 AND pass = 'thumbs'"),
                 15 => on_file("DELETE FROM files WHERE id = ?1"),
                 16 => run += 1,
+                // The folder moves between the roots D:\x and E:\y, while E is one. Half the moves find a row at the new place,
+                // with a file of its own and a child of the same name as the mover's, so the two are merged down the subtree.
+                17 | 18 if e_root < 2 => {
+                    let to = if moving == r"D:\x\m" { r"E:\y\m" } else { r"D:\x\m" };
+                    if chance.is_multiple_of(2) {
+                        file_in(made(to));
+                        file_in(made(&format!(r"{to}\k")));
+                        file_in(made(&format!(r"{moving}\k")));
+                        merged += 1;
+                    }
+                    crate::tree::move_folder(&c.conn, rules, folder, &at(to)).unwrap();
+                    moving = to;
+                }
+                // The G root's row is merged into another row, as the keys step merges two spellings of one place: the other is
+                // a root too in half of them, and keeps its own.
+                19 => {
+                    let other = if g_root == r"G:\z" { r"G:\z2" } else { r"G:\z" };
+                    if chance.is_multiple_of(2) {
+                        assert!(c.add_root(&at(other)).unwrap());
+                    }
+                    let (keep, drop) = (made(other), row(g_root).expect("the G root has its row"));
+                    file_in(keep);
+                    crate::tree::merge_folder(&c.conn, rules, keep, drop).unwrap();
+                    g_root = other;
+                    merged += 1;
+                }
+                // The E root's turn: replaced by the root above it, then removed with its files, then added again.
+                20 => {
+                    match e_root {
+                        0 => assert!(c.add_root(&at(r"E:\")).unwrap()),
+                        1 => {
+                            c.remove_root(root_of(&c, r"E:\")).unwrap();
+                            if row(moving).is_none() {
+                                moving = r"D:\x\m";
+                                made(moving);
+                            }
+                        }
+                        _ => assert!(c.add_root(&at(r"E:\y")).unwrap()),
+                    }
+                    e_root = (e_root + 1) % 3;
+                }
+                // A batch of the count; one that has ended starts over in some of these.
                 _ => {
-                    // The folder 4 moves between roots: D:\x (root 1) and E:\y (root 2).
-                    let to = if at_x { r"E:\y\m" } else { r"D:\x\m" };
-                    crate::tree::move_folder(&c.conn, rules, 4, &crate::fixture::location(rules, to).unwrap()).unwrap();
-                    at_x = !at_x;
+                    if counted_below(&c) == crate::counts::IDLE && chance.is_multiple_of(8) {
+                        crate::root_sets::owe(&c.conn);
+                    }
+                    let _ = c.upgrade_step_sized("test", batch).unwrap();
                 }
             }
-            let live = root_sets_at(&c, run);
-            c.conn.execute_batch("SAVEPOINT recount").unwrap();
-            crate::root_sets::backfill(&c.conn).unwrap();
-            let recount = root_sets_at(&c, run);
-            c.conn.execute_batch("ROLLBACK TO recount; RELEASE recount").unwrap();
-            assert_eq!(live, recount, "after write {op} (roll {roll}, file {file}, run {run})");
+            assert_eq!(
+                root_sets_at(&c, run),
+                counted_by_hand(&c, run),
+                "after write {op} (roll {roll}, file {file}, run {run}, batches of {batch}, counted below {})",
+                counted_below(&c)
+            );
         }
+        assert!(merged > 20, "{merged} merges in the sequence");
+        assert!(batch > 1_000 || interrupted > 300, "{interrupted} writes met a count under way");
+        count_to_the_end(&c, batch);
+        let live = root_sets_at(&c, run);
+        assert_eq!(live, counted_by_hand(&c, run), "the finished count, batches of {batch}");
+        crate::root_sets::backfill(&c.conn).unwrap();
+        assert_eq!(live, root_sets_at(&c, run), "the whole recount agrees, batches of {batch}");
     }
 
-    /// A measurement, not a check (LANE_TOTALS_PLAN, Phase 1): the fill's time per commit on a synthetic library of 300,000
-    /// files over six roots, and the one-statement backfill's time for comparison. It asserts each split gives the recount's
-    /// rows. Run by hand: `cargo test -p pg-catalog --lib measure_the_fill_by_commit_size -- --ignored --nocapture`.
+    /// The count reads its files' links by the file, and walks each folder up by key: no scan of `files`, `links` or `folders`,
+    /// with no statistics and with those of a library of a billion files. It runs thousands of times over such a library.
     #[test]
-    #[ignore = "a measurement, run by hand: prints the fill's time per commit size"]
-    fn measure_the_fill_by_commit_size() {
+    fn the_counts_batch_reads_only_its_files() {
+        let (c, _dir) = catalog();
+        let check = |conn: &Connection| {
+            let plan = Plan::of(conn, crate::root_sets::fill_statement()).unwrap();
+            let by_file =
+                plan.steps.iter().filter(|s| s.detail.contains("links_file (file_id>? AND file_id<?)")).count();
+            assert_eq!(by_file, 2, "the folders' read and the sets': {:?}", steps_of(&plan));
+            for table in ["f", "l", "links", "files", "folders", "p"] {
+                assert!(
+                    !plan.steps.iter().any(|s| s.detail.split(' ').take(2).eq(["SCAN", table])),
+                    "{table} is scanned: {:?}",
+                    steps_of(&plan)
+                );
+            }
+        };
+        check(&c.conn);
+        with_billion_stats(&c.conn, LIBRARY_STATS, |conn| {
+            check(conn);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A measurement, not a check (LANE_TOTALS_PLAN, Phase 1): the count's time per batch on a synthetic library of 300,000
+    /// files over six roots, and the one-statement recount's time for comparison. It asserts each split gives the recount's
+    /// rows. Run by hand: `cargo test -p pg-catalog --lib measure_the_count_by_batch_size -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand: prints the count's time per batch size"]
+    fn measure_the_count_by_batch_size() {
         const FILES: i64 = 300_000;
         let rules = PathRules::Windows;
         let dir = pg_testkit::run_folder("scratch_cursors", "fill-measure").unwrap();
@@ -1553,28 +1680,23 @@ mod tests {
 
         let started = std::time::Instant::now();
         crate::root_sets::backfill(&c.conn).unwrap();
-        println!("one-statement backfill of {FILES} files: {:?}", started.elapsed());
+        println!("one-statement recount of {FILES} files: {:?}", started.elapsed());
         let recount = root_set_rows(&c);
         println!("root_sets rows: {}", recount.len());
-        for size in [1_000, 10_000, 50_000, 300_000] {
-            owe_the_fill(&c);
+        for size in [1_000, crate::upgrade::BATCH_ROWS, 50_000, 300_000] {
+            crate::root_sets::owe(&c.conn);
             let started = std::time::Instant::now();
-            let (mut commits, mut slowest) = (0u32, std::time::Duration::ZERO);
+            let (mut batches, mut slowest) = (0u32, std::time::Duration::ZERO);
             loop {
                 let at = std::time::Instant::now();
-                let done = crate::root_sets::fill_one(&c.conn, size).unwrap();
-                slowest = slowest.max(at.elapsed());
-                commits += 1;
-                if done {
+                if c.upgrade_step_sized("test", size).unwrap() == crate::Progress::Done {
                     break;
                 }
+                slowest = slowest.max(at.elapsed());
+                batches += 1;
             }
-            assert_eq!(root_set_rows(&c), recount, "the fill in commits of {size} files is the recount");
-            println!(
-                "commits of {size} files: {commits} (the last one takes none), total {:?}, slowest {:?}",
-                started.elapsed(),
-                slowest
-            );
+            assert_eq!(root_set_rows(&c), recount, "the count in batches of {size} files is the recount");
+            println!("{batches} batches of {size} files: total {:?}, slowest {slowest:?}", started.elapsed());
         }
     }
 
@@ -2014,6 +2136,12 @@ mod tests {
                     let plan = Plan::of(conn, &unbound(statement)).unwrap();
                     assert!(!plan.steps.is_empty(), "{name}: nothing was planned");
                     assert_bounded(&plan, &["r", "up"]);
+                    // A scan of an index of `roots` is in that index's order, and makes another key of the same set.
+                    assert!(
+                        !plan.steps.iter().any(|s| s.detail.starts_with("SCAN r USING")),
+                        "{name}: a key is built in the order of `roots`' ids: {:?}",
+                        steps_of(&plan)
+                    );
                 }
             }
         };

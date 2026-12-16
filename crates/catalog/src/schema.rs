@@ -37,8 +37,8 @@ pub(crate) const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 #[derive(Clone, Copy)]
 pub(crate) enum Step {
     Sql(&'static str),
-    /// A data conversion in Rust. No shipped migration uses one now (migration 5's fill runs after it, see
-    /// `root_sets::fill_owed`), so outside the tests it is kept for the next conversion, and is not built.
+    /// A data conversion in Rust. No shipped migration uses one now (the lane totals of version 5 are counted by the Upgrade,
+    /// `upgrade::Step::RootSets`), so outside the tests it is kept for the next conversion, and is not built.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no shipped migration converts rows in Rust now; kept for the next")
@@ -110,10 +110,12 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     additive(&[Step::Sql(include_str!("migrations/v3_deferred_ddl.sql"))]),
     // 4: the link triggers with no sort and the unparking ones guarded (FAST_FIRST_IMPORT_PLAN step T), triggers only.
     additive(&[Step::Sql(include_str!("migrations/v4_link_triggers_unsorted.sql"))]),
-    // 5: the lane totals' counts (`root_sets`, filled after this migration by the open: `root_sets::fill_owed`), the
-    // unreadable marks of the passes (new columns, NULL in every row, so no row is written), and the paused disks
-    // (LANE_TOTALS_PLAN).
+    // 5: the lane totals' counts (`root_sets`, counted after the catalog opens: see 6), the unreadable marks of the passes
+    // (new columns, NULL in every row, so no row is written), and the paused disks (LANE_TOTALS_PLAN).
     additive(&[Step::Sql(include_str!("migrations/v5_scope_counts.sql"))]),
+    // 6: the gate that lets the Upgrade count the lane totals while the catalog is in use (STARTUP_PLAN 2.1): a `meta` key,
+    // two views and three triggers.
+    additive(&[Step::Sql(include_str!("migrations/v6_root_sets_gate.sql"))]),
 ];
 
 /// A migration that rewrites no row of the user's: no table rebuilt, and no copy of the catalog kept.
@@ -907,8 +909,10 @@ mod tests {
         conn
     }
 
-    /// A version 4 catalog migrated, and filled in commits, has the lane totals of a catalog that was at this version all
-    /// along and was given the same rows (LANE_TOTALS_PLAN, Phase 1): the fill counts as the triggers do.
+    /// A migrated catalog has the lane totals of one that was at this version all along and was given the same rows
+    /// (LANE_TOTALS_PLAN, Phase 1; STARTUP_PLAN 2.1), whether it comes from version 4, from a version 5 whose count cannot be
+    /// trusted, or with no file to count. The migration counts nothing itself, and files written on either side of the gate
+    /// while the count is under way are counted once.
     #[test]
     fn a_migrated_catalogs_lane_totals_are_those_of_a_fresh_one_with_its_rows() {
         let rows = |conn: &Connection| -> Vec<String> {
@@ -922,17 +926,51 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap()
         };
-        let fresh = two_roots_at(5);
+        // Writes of both sides of a count that has reached file 11: a file's state, its set, a delete, and a new file.
+        const WRITES: &str = "UPDATE files SET pending = 1 - pending WHERE id IN (2, 8, 13, 20);
+             UPDATE links SET folder_id = 3 WHERE file_id IN (5, 17);
+             DELETE FROM files WHERE id IN (7, 19);
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, borders_due, seq, changed, content_gen)
+                 VALUES (25, 1, 25, 0, 1, 1, 0, 1, 0, 0, 0, 1);
+             INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 VALUES (25, 2, 1, x'7a', 0, 1, 1, 0, 0);";
+        let to = |conn: &Connection, version: i64| {
+            bring_to(conn, &SCHEMA, pg_platform::native::PATH_RULES, version, &Hooks::none()).unwrap();
+        };
+        let current = current_version().unwrap();
+        let fresh = two_roots_at(current);
+        let before = rows(&fresh);
+        assert_eq!(before.len(), 3, "files in each root alone, and in both: {before:?}");
+        fresh.execute_batch(WRITES).unwrap();
         let counted = rows(&fresh);
-        assert_eq!(counted.len(), 3, "files in each root alone, and in both: {counted:?}");
-        let migrated = two_roots_at(4);
-        let set =
-            SchemaSet { baseline: BASELINE, migrations: &MIGRATIONS[..usize::try_from(5 - BASELINE_SCHEMA).unwrap()] };
-        bring_to(&migrated, &set, pg_platform::native::PATH_RULES, 5, &Hooks::none()).unwrap();
-        assert!(crate::root_sets::owed(&migrated).unwrap(), "the migration owes the fill");
-        assert!(rows(&migrated).is_empty(), "and makes no row itself");
-        crate::root_sets::fill_owed_in(&migrated, &crate::progress::NO_PROGRESS, 5).unwrap();
-        assert_eq!(rows(&migrated), counted);
+        assert_ne!(counted, before, "the writes change the totals");
+
+        let from_4 = two_roots_at(4);
+        // A version 5 catalog whose count was done, with the row its triggers could leave: one set under a key of another order.
+        let from_5 = two_roots_at(5);
+        from_5
+            .execute_batch(
+                "UPDATE meta SET value = 0 WHERE key = 'root_sets_owed';
+                 INSERT INTO root_sets(roots, present) VALUES ('2,1', 3);",
+            )
+            .unwrap();
+        for (what, conn) in [("version 4", from_4), ("version 5", from_5)] {
+            to(&conn, current);
+            assert_eq!(crate::root_sets::counted_below(&conn).unwrap(), 0, "{what}: every file is owed");
+            assert!(rows(&conn).is_empty(), "{what}: the migration counts nothing itself");
+            // The first batch: the files below 11 are counted, and the gate is moved past them.
+            crate::root_sets::fill(&conn, 0, 11).unwrap();
+            conn.execute("UPDATE meta SET value = 11 WHERE key = 'upgrade_root_sets'", []).unwrap();
+            conn.execute_batch(WRITES).unwrap();
+            assert_ne!(rows(&conn), counted, "{what}: a part is counted");
+            crate::root_sets::fill(&conn, 11, crate::counts::IDLE).unwrap();
+            assert_eq!(rows(&conn), counted, "from {what}");
+        }
+
+        let empty = Connection::open_in_memory().unwrap();
+        to(&empty, 5);
+        to(&empty, current);
+        assert_eq!(crate::root_sets::counted_below(&empty).unwrap(), crate::counts::IDLE, "no file: nothing is owed");
     }
 
     /// The link triggers of version 4 keep the rules of version 3's (`v4_link_triggers_unsorted.sql`): over random

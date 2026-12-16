@@ -1352,7 +1352,10 @@ fn spawn_named<'scope, 'env, T: Send + 'scope>(
 ) -> std::thread::ScopedJoinHandle<'scope, T> {
     let spawned = std::thread::Builder::new().name(lane_named(name)).spawn_scoped(scope, move || {
         pg_span::adopt(span);
-        work()
+        let out = work();
+        // Released here, not at the thread's end: the join returns before the thread's locals are torn down.
+        pg_span::release_adopted();
+        out
     });
     spawned.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
 }

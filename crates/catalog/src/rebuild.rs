@@ -2591,6 +2591,13 @@ mod tests {
             old.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  DROP VIEW thumb_sources;
+                 -- The triggers of the links layout that read `links` from other tables: a layout before links has none.
+                 DROP TRIGGER scope_files_before_change;
+                 DROP TRIGGER scope_files_after_change;
+                 DROP TRIGGER scope_files_deleted;
+                 DROP TRIGGER scope_thumbs_inserted;
+                 DROP TRIGGER scope_thumbs_deleted;
+                 DROP TRIGGER scope_thumbs_updated;
                  DROP TABLE links;
                  ALTER TABLE files ADD COLUMN folder_id INTEGER;
                  ALTER TABLE files ADD COLUMN mid INTEGER;
@@ -2661,6 +2668,13 @@ mod tests {
             old.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  DROP VIEW thumb_sources;
+                 -- The triggers of the links layout that read `links` from other tables: a layout before links has none.
+                 DROP TRIGGER scope_files_before_change;
+                 DROP TRIGGER scope_files_after_change;
+                 DROP TRIGGER scope_files_deleted;
+                 DROP TRIGGER scope_thumbs_inserted;
+                 DROP TRIGGER scope_thumbs_deleted;
+                 DROP TRIGGER scope_thumbs_updated;
                  DROP TABLE links;
                  ALTER TABLE files ADD COLUMN folder_id INTEGER;
                  ALTER TABLE files ADD COLUMN mid INTEGER;

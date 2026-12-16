@@ -1151,7 +1151,9 @@ mod thumb_walk_tests {
         let plan = Plan::of(&c.conn, &sql).unwrap();
         assert!(plan.mentions("files_present_order"), "the plan uses the present index: {:?}", steps_of(&plan));
         assert_streaming(&plan);
-        assert_bounded(&plan, &[]);
+        // `up` is the recursive CTE of `RootSet::reaches` (the folder's walk up to the root, one folder row a level): its
+        // scan is its own queue, bounded by the folder's depth, not a scan of a table.
+        assert_bounded(&plan, &["up"]);
     }
 
     /// The failure probe of the thumbs pass answers for the ids it is given, in one statement: a file with no failure is not

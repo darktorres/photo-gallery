@@ -223,12 +223,11 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
 
 /// Advances the run (`meta.run`, D11) by one. Called once per start that prepares the catalog (`open::prepare`, after the
 /// version marks), never by a plain open: the unreadable marks of an earlier run stop counting when the run moves on, and
-/// a rebuild carries the number, so the next prepare advances it once more. Nothing else is written.
+/// a rebuild carries the number, so the next prepare advances it once more. Nothing else is written. The row is the v5
+/// migration's seed: a catalog below v5 has none, and this advances nothing there, rather than adding a row its layout
+/// does not have (which would make the file differ from its own version's layout).
 pub(crate) fn begin_run(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES ('run', 1) ON CONFLICT(key) DO UPDATE SET value = meta.value + 1",
-        [],
-    )?;
+    conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'run'", [])?;
     Ok(())
 }
 
@@ -1841,6 +1840,7 @@ mod tests {
 
     fn a_changed_zone_computes_utc_taken_times_again_from_their_instants(rules: PathRules) {
         let (mut c, _) = one_file(rules);
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let item = next_work(&c);
         let instant = 1_714_557_600;
         store_taken(&mut c, &item, Some(Taken::Utc(instant)));
@@ -1866,6 +1866,7 @@ mod tests {
 
     fn a_camera_clock_is_not_changed_by_a_changed_zone(rules: PathRules) {
         let (mut c, _) = one_file(rules);
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let item = next_work(&c);
         store_taken(&mut c, &item, Some(Taken::Wall(1_700_000_000)));
         c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [NO_ZONE]).unwrap();
@@ -1895,6 +1896,7 @@ mod tests {
 
     fn a_new_import_version_redoes_everything(rules: PathRules) {
         let (mut c, _) = one_file(rules);
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let item = next_work(&c);
         analyzed(&mut c, &item);
         // As an older build left it: its import version, and analyses made by it.

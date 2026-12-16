@@ -656,7 +656,8 @@ mod tests {
         (Arc::new(cache), quiet)
     }
 
-    /// The job's state without its thread: the test runs its passes one by one.
+    /// The job's state without its thread: the test runs its passes one by one. Its lane holds the catalog's roots, as
+    /// the coordinator gives a lane its roots (a lane with none reads nothing).
     fn job(catalog_path: &Path, thumbs: Arc<ThumbCache>, sink: Arc<RecordingSink>) -> Inner {
         let shared = Shared::new(
             catalog_path.to_path_buf(),
@@ -667,7 +668,11 @@ mod tests {
             Arc::new(Bus::new(16)),
             pg_platform::testing::system_mounts().0,
         );
-        Inner::new(Arc::new(shared), 0, Arc::new(Control::new()), Arc::new(|_: crate::inner::Handed| {}))
+        let inner = Inner::new(Arc::new(shared), 0, Arc::new(Control::new()), Arc::new(|_: crate::inner::Handed| {}));
+        let catalog = Catalog::open(catalog_path, PATH_RULES, Role::Keeper).unwrap();
+        let roots: Vec<_> = catalog.roots().unwrap().iter().map(|r| r.id).collect();
+        inner.set_roots(roots);
+        inner
     }
 
     /// Run `pass` once on a connection of its own, as a round does.

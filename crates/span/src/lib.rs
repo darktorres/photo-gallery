@@ -164,12 +164,22 @@ impl Counts for tracing::Span {
 /// workers, `pg-dedup`'s joins): its records and movement belong to that span, and without this the span would look
 /// stalled as soon as the spawner leaves it.
 pub fn adopt(span: &tracing::Span) {
-    thread_local! {
-        static ADOPTED: std::cell::RefCell<Vec<tracing::span::EnteredSpan>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let entered = span.clone().entered();
     // A thread already tearing down cannot hold anything: the span is then simply not entered there.
     let _ = ADOPTED.try_with(|held| held.borrow_mut().push(entered));
+}
+
+/// Releases what [`adopt`] held on the calling thread. A spawner that joins its thread waits for the thread's work, not for
+/// its thread-local destructors, which run after the join: without this, the span stays open until then, and its end is
+/// recorded after the spawner has moved on. A thread that adopts a span calls this when its work is done.
+pub fn release_adopted() {
+    let held = ADOPTED.try_with(|held| std::mem::take(&mut *held.borrow_mut())).unwrap_or_default();
+    drop(held);
+}
+
+thread_local! {
+    /// The spans [`adopt`] holds entered on this thread, until [`release_adopted`] or the thread's end.
+    static ADOPTED: std::cell::RefCell<Vec<tracing::span::EnteredSpan>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]

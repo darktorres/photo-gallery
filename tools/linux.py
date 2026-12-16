@@ -307,16 +307,21 @@ def test_volume():
     return owned_volume("pg-test-volume", "/test-volume")
 
 
+# The udev database the tests read in the container (it has none): docker/udev_fixture.py writes it before the checks run.
+# It sits on the test volume, which the container owns, rather than in a shared temp folder.
+TEST_UDEV = "/test-volume/udev"
+
+
 def check(head):
     ensure_image(CHECKS, "base")
     if head:
         refresh_head()
     return run(
         CHECKS,
-        ["python3", "docker/check.py"],
+        ["sh", "-c", f"python3 docker/udev_fixture.py {TEST_UDEV} && exec python3 docker/check.py"],
         [*mounts(), *other_volume(), *test_volume()],
         flags=CHECK_FLAGS,
-        env=["PG_TEST_OTHER_VOLUME=/other-volume", "PG_TEST_DIR=/test-volume"],
+        env=["PG_TEST_OTHER_VOLUME=/other-volume", "PG_TEST_DIR=/test-volume", f"PG_TEST_UDEV={TEST_UDEV}"],
         workdir="/head" if head else "/work",
     )
 

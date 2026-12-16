@@ -2823,6 +2823,7 @@ mod tests {
 
     fn a_camera_clock_is_kept_as_it_is(rules: PathRules) {
         let (mut c, _) = one_file(rules);
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let item = next_work(&c);
         store_taken(&mut c, &item, Some(Taken::Wall(1_700_000_000)));
         assert_eq!(taken_columns(&c), (Some(1_700_000_000), None));
@@ -2836,6 +2837,7 @@ mod tests {
 
     fn a_utc_instant_is_converted_to_the_local_wall_clock_and_kept_as_well(rules: PathRules) {
         let (mut c, _) = one_file(rules);
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let item = next_work(&c);
         let instant = 1_714_557_600;
         store_taken(&mut c, &item, Some(Taken::Utc(instant)));
@@ -2897,6 +2899,7 @@ mod tests {
     /// them, whichever reader made it (the cursor's or the item's own).
     fn a_work_item_is_its_files_location(rules: PathRules) {
         let (c, id) = one_file(rules);
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let want = p(rules, r"D:\x\a.jpg");
         assert_eq!(item_of(&c, id).location(rules), want);
         assert_eq!(next_work(&c).location(rules), want);

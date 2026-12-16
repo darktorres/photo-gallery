@@ -71,7 +71,7 @@ A root is in exactly one state, as `Probe::place` reports it.
 | probe running            | none, or its held answer's lane (D-L8) | the held answer's folders | a probe is out; a held answer is kept while its stamp matches |
 | `Mounted { volume, drive }` | its drive's lane | its folder on its volume | an answer that identified the drive                                 |
 | `Unplugged`              | none             | none           | the volume is not mounted (`NotFound` or not ready, `platform/src/drive.rs:54`) |
-| `FolderMissing`          | none             | none           | the volume is mounted but the folder is absent (D-L19)                      |
+| `FolderMissing { reason }` | none           | none (the folder is not read) | the volume is mounted but the folder is absent; refused into the folder ledger at once, its scans wait for the folder to come back (D-L19) |
 | `Unknown`                | none             | none           | an error other than the above, retried on backoff (D-L4)                    |
 | `Unsupported { reason }` | none             | none           | network share, virtual or opaque disk, or a volume with no block device (D-L9, D-L10, D-L18) |
 
@@ -135,7 +135,7 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
   - waiting for its drive (not probed, or probe running), with the time since its probe started (D-L12);
   - waiting on the lane on its disk (admission, D-L13), naming that lane;
   - drive not known (`Unknown`), with the error;
-  - folder missing (D-L19);
+  - folder missing (D-L19): refused into the folder ledger, which counts it (`folder_failures`); it is not held, and it does not keep the job busy;
   - unsupported, with the reason (D-L9, D-L10, D-L18).
 - Nothing is cancelled and nothing times out (D-L12).
 - A root on an unsupported drive is refused at add time through the existing refusal path (D-L20). A root that becomes unsupported
@@ -206,7 +206,8 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
 
 - The broken-answer path keeps its backoff (`crates/platform/src/backoff.rs`, 5 s base, 60 s cap), but only for errors (D-L4).
 - The `Unplugged` retry on a mounted volume (`coordinator.rs:1304-1308`) is replaced by `FolderMissing` (D-L19): it is retried on the
-  same backoff and shown with its reason.
+  same backoff, refused into the folder ledger at once, and shown with its reason. Its scans wait in `Registry::missing`, not in the
+  queue, so the job goes quiet while the folder is away.
 - Tests: an error answer is retried after the backoff; the delay grows and is capped; a later good answer forms the lane; a
   folder-missing root is retried and shows its state.
 
@@ -231,7 +232,9 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
   volume GUID as a second key (D-L17).
 - An unprobed root: a lane runs on a known root while another root's probe is blocked; the blocked root's files are never listed.
 - An unknown root forms no lane, and merges with nothing.
-- A folder missing on a mounted volume: retried, shown, and its volume's other folders keep their lane.
+- A folder missing on a mounted volume: refused into the folder ledger at once (`folder_failures` counts it), not read, holds no
+  lane, and does not keep `Runner::quiescent` false; its volume's other folders keep their lane. When the folder is back, the next
+  scan request or pass for it routes it normally, and its ledger row is swept by its complete walk (`ScanLease::mark_missing`).
 - A first plan that lists a root as unprobed while another lane runs on the same volume: the lane reads only its own roots' folders.
 - A root whose stamp moves during a held answer keeps its lane when its drive is the same (D-L8), and is retired when it differs.
 - A blocked probe that never returns: the root stays unlaned, is never re-probed, and the other roots run.
@@ -321,7 +324,9 @@ There is no time-based state. The only ways out of `not probed` and `probe runni
 - D-L18. A volume with no block device on Linux (btrfs, ZFS, overlay) is `Unsupported` with a reason, not `Unknown`. Local btrfs and
   ZFS libraries are not read on Linux. Confirmed by the user (2026-12-15).
 - D-L19. An unplugged folder on a mounted volume is a state of its own, `FolderMissing`: retried on D-L4's backoff, shown with its
-  reason, and not `Unknown`. Confirmed by the user (2026-12-15).
+  reason, and not `Unknown`. Confirmed by the user (2026-12-15). Amended by the user (2026-12-15, option B): the folder is refused
+  into the folder ledger at once, with the reason the scan gives an unreadable folder, and it is not held. It is not read, and it
+  forms no lane. Its scans do not keep the job busy: they wait until the folder is back, and the next scan of it routes normally.
 - D-L20. Roots on an unsupported drive are refused at add time through the existing refusal path. A root that becomes unsupported
   later shows its reason in the lane list. Confirmed by the user (2026-12-15).
 

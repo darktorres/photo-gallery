@@ -35,6 +35,8 @@ pub enum Var {
     RequireTools,
     /// The scratch folder the tests write under (`pg_platform::testing::base`).
     TestDir,
+    /// The udev database the Linux drive probe reads instead of `/run/udev/data` (`pg_platform`'s drive probe).
+    TestUdev,
     /// The Qt kit folder the desktop build links against (a build's variable, `Reader::Build`).
     QtDir,
     /// Whether the desktop build links Qt statically (a build's flag, `Reader::Build`).
@@ -72,6 +74,7 @@ impl Var {
             Var::DhatUntrimmed => "PG_DHAT_UNTRIMMED",
             Var::RequireTools => "PG_REQUIRE_TOOLS",
             Var::TestDir => "PG_TEST_DIR",
+            Var::TestUdev => "PG_TEST_UDEV",
             Var::QtDir => "PG_QT_DIR",
             Var::QtStatic => "PG_QT_STATIC",
             Var::FfmpegStatic => "PG_FFMPEG_STATIC",
@@ -192,6 +195,12 @@ pub const VARS: &[Spec] = &[
         kind: Kind::Path,
         reader: Reader::App,
         doc: "The folder the tests write their scratch files under, instead of the temp folder's.",
+    },
+    Spec {
+        name: "PG_TEST_UDEV",
+        kind: Kind::Path,
+        reader: Reader::App,
+        doc: "The udev database the Linux drive probe reads instead of `/run/udev/data`, for the containers the tests run in that have none (`docker/udev_fixture.py`).",
     },
     Spec {
         name: "PG_FORCE_AV1",
@@ -416,6 +425,7 @@ mod tests {
             Var::DhatUntrimmed,
             Var::RequireTools,
             Var::TestDir,
+            Var::TestUdev,
             Var::QtDir,
             Var::QtStatic,
             Var::FfmpegStatic,

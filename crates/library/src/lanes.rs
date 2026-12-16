@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pg_model::location::Location;
+use pg_model::refusal::{Fact, RefusedReason};
 use pg_model::rules::PathRules;
 use pg_platform::drive::{Drive, DriveKey, Drives, same_drive, unplugged};
 use pg_platform::mounts::MountTable;
@@ -26,8 +27,13 @@ pub enum Place {
     },
     /// Not there: its volume is mounted nowhere, or its drive is unplugged or not ready. No lane until it is back.
     Unplugged,
-    /// Its volume is mounted and its folder is not there (D-L19). No lane; retried, and shown with its reason.
-    FolderMissing,
+    /// Its volume is mounted and its folder is not there (D-L19). No lane, and the folder is not read. Its refusal, with the
+    /// reason the folder's read gave (as the scan words an unreadable folder), goes in the folder ledger at once
+    /// (`coordinator`'s `route`); its scans wait for the folder to come back, and the root is probed again on the backoff.
+    FolderMissing {
+        /// The refusal the ledger records for the folder.
+        reason: RefusedReason,
+    },
     /// Can't be told: a probe's error that is not `Unplugged` (D-L4). No lane; retried on the backoff.
     Unknown,
     /// A drive no lane reads (D-L9, D-L10, D-L18), with the reason.
@@ -139,8 +145,13 @@ pub(crate) fn probe_place(rules: PathRules, root: &Location, mounts: &MountTable
     let probed = match found {
         Ok(_) => folder,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // The folder is gone. Its volume's mount folder tells whether the volume is still there (D-L19).
-            return if mount_folder(rules, root, mounts).is_some() { Place::FolderMissing } else { Place::Unplugged };
+            // The folder is gone. Its volume's mount folder tells whether the volume is still there (D-L19). The refusal is the one
+            // the scan gives an unreadable folder, so the ledger reads the same whichever of them refused it.
+            return if mount_folder(rules, root, mounts).is_some() {
+                Place::FolderMissing { reason: RefusedReason::Unreadable { fact: Fact::Folder, error: e.to_string() } }
+            } else {
+                Place::Unplugged
+            };
         }
         Err(e) => return if unplugged(&e) { Place::Unplugged } else { Place::Unknown },
     };
@@ -177,7 +188,7 @@ pub(crate) fn place_name(place: Option<&Place>) -> &'static str {
     match place {
         Some(Place::Mounted { .. }) => "mounted",
         Some(Place::Unplugged) => "unplugged",
-        Some(Place::FolderMissing) => "folder_missing",
+        Some(Place::FolderMissing { .. }) => "folder_missing",
         Some(Place::Unknown) => "unknown",
         Some(Place::Unsupported { .. }) => "unsupported",
         None => "unprobed",
@@ -277,7 +288,7 @@ mod tests {
     fn a_folder_missing_or_unsupported_root_forms_no_lane() {
         let roots = [
             (root("/a"), mounted(1, &[1])),
-            (root("/b"), Some(Place::FolderMissing)),
+            (root("/b"), Some(Place::FolderMissing { reason: RefusedReason::NetworkPath })),
             (root("/c"), Some(Place::Unsupported { reason: "a network share" })),
         ];
         assert_eq!(plan_of(&roots), vec![vec![root("/a")]]);

@@ -22,6 +22,10 @@
 -- roots change (a removal, or an add that replaces roots), after the roots row has changed. The backfill that fills
 -- `root_sets` from the rows is `root_sets::backfill`, a Rust step of this migration, and the rebuild's derive calls the
 -- same function.
+--
+-- No trigger sorts (FAST_FIRST_IMPORT_PLAN row T, `schema::a_links_write_sorts_nothing_in_its_triggers`): a key is built by
+-- a scan of `roots` in its id order (the primary key), testing each root against the file's present links, so the ids
+-- come out ascending without an ORDER BY and without a DISTINCT.
 
 ALTER TABLE files ADD COLUMN unreadable_run INTEGER;
 ALTER TABLE files ADD COLUMN borders_unreadable_run INTEGER;
@@ -68,12 +72,13 @@ CREATE TABLE root_sets(
 
 -- A link's presence: the link's file gains or loses the set of its present links (BEFORE, so the file's state is the state
 -- before this write; the file's own triggers, which run after the row is written, move the rest, see the header).
--- `SETOF(f, x)` is the set of file f's present links' roots, not counting link x; `SETOF+(f, x, r)` adds root r.
--- Inline, since a trigger cannot call a function:
---   SETOF(f, x):   (SELECT group_concat(root, ',') FROM (SELECT root FROM (SELECT DISTINCT fr.root AS root
---                    FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
---                    WHERE l.file_id = f AND l.missing = 0 AND l.id <> x AND fr.root IS NOT NULL) ORDER BY root))
---   SETOF+(f, x, r): the same with `UNION SELECT r WHERE r IS NOT NULL` in the inner select.
+-- `KEY(f, x)` is the key of file f's set of roots, the present links of f not counting link x (x is none when no link is
+-- excluded); `KEY+(f, x, r)` adds root r. Inline, since a trigger cannot call a function, and built by a scan of `roots`
+-- in id order, so it sorts nothing:
+--   KEY(f, x):   (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (SELECT 1 FROM links l
+--                   JOIN folder_roots fr ON fr.folder_id = l.folder_id
+--                   WHERE l.file_id = f AND l.missing = 0 AND l.id <> x AND fr.root = r.id))
+--   KEY+(f, x, r): the same with `OR r.id = r` in the scan's condition, where r is the new root (NULL: none).
 
 CREATE TRIGGER scope_links_inserted BEFORE INSERT ON links
 WHEN new.missing = 0
@@ -90,15 +95,14 @@ BEGIN
         marks = root_sets.marks - (s.p AND s.u IS root_sets.marks_run)
     FROM scope_state s
     WHERE s.file_id = new.file_id
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = new.file_id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = new.file_id AND l.missing = 0 AND fr.root = r.id));
     INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
-    SELECT (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-                SELECT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-                WHERE l.file_id = new.file_id AND l.missing = 0 AND fr.root IS NOT NULL
-                UNION SELECT (SELECT root FROM folder_roots WHERE folder_id = new.folder_id)
-                WHERE (SELECT root FROM folder_roots WHERE folder_id = new.folder_id) IS NOT NULL) ORDER BY root)),
+    SELECT (SELECT group_concat(r.id, ',') FROM roots r
+            WHERE r.id = (SELECT root FROM folder_roots WHERE folder_id = new.folder_id)
+               OR EXISTS (SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                          WHERE l.file_id = new.file_id AND l.missing = 0 AND fr.root = r.id)),
         1, s.p, s.be,
         (s.p AND s.u IS NOT NULL), coalesce(s.u, 0) * (s.p AND s.u IS NOT NULL),
         (s.be AND s.bu IS NOT NULL), coalesce(s.bu, 0) * (s.be AND s.bu IS NOT NULL)
@@ -134,21 +138,21 @@ BEGIN
         marks = root_sets.marks - (s.p AND s.u IS root_sets.marks_run)
     FROM scope_state s
     WHERE s.file_id = old.file_id
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = old.file_id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = old.file_id AND l.missing = 0 AND fr.root = r.id));
     INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
-    SELECT (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-                SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-                WHERE l.file_id = old.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root IS NOT NULL) ORDER BY root)),
+    SELECT (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+                SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                WHERE l.file_id = old.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root = r.id)),
         1, s.p, s.be,
         (s.p AND s.u IS NOT NULL), coalesce(s.u, 0) * (s.p AND s.u IS NOT NULL),
         (s.be AND s.bu IS NOT NULL), coalesce(s.bu, 0) * (s.be AND s.bu IS NOT NULL)
     FROM scope_state s
     WHERE s.file_id = old.file_id
-      AND (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-                SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-                WHERE l.file_id = old.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root IS NOT NULL) ORDER BY root)) IS NOT NULL
+      AND (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+                SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                WHERE l.file_id = old.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root = r.id)) IS NOT NULL
     ON CONFLICT(roots) DO UPDATE SET
         present = root_sets.present + excluded.present,
         pending = root_sets.pending + excluded.pending,
@@ -169,7 +173,7 @@ END;
 CREATE TRIGGER scope_links_moved BEFORE UPDATE OF missing, folder_id, file_id ON links
 WHEN old.missing IS NOT new.missing OR old.folder_id IS NOT new.folder_id OR old.file_id IS NOT new.file_id
 BEGIN
-    -- The old link leaves: from SETOF(old file, -1) to SETOF(old file, old id).
+    -- The old link leaves: from KEY(old file, none) to KEY(old file, old id).
     UPDATE root_sets SET
         present = root_sets.present - 1,
         pending = root_sets.pending - s.p,
@@ -182,13 +186,13 @@ BEGIN
       AND NOT EXISTS (SELECT 1 FROM links o JOIN folder_roots ofr ON ofr.folder_id = o.folder_id
                       WHERE o.file_id = old.file_id AND o.missing = 0 AND o.id <> old.id
                         AND ofr.root = (SELECT root FROM folder_roots WHERE folder_id = old.folder_id))
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = old.file_id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = old.file_id AND l.missing = 0 AND fr.root = r.id));
     INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
-    SELECT (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-                SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-                WHERE l.file_id = old.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root IS NOT NULL) ORDER BY root)),
+    SELECT (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+                SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                WHERE l.file_id = old.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root = r.id)),
         1, s.p, s.be,
         (s.p AND s.u IS NOT NULL), coalesce(s.u, 0) * (s.p AND s.u IS NOT NULL),
         (s.be AND s.bu IS NOT NULL), coalesce(s.bu, 0) * (s.be AND s.bu IS NOT NULL)
@@ -198,9 +202,9 @@ BEGIN
       AND NOT EXISTS (SELECT 1 FROM links o JOIN folder_roots ofr ON ofr.folder_id = o.folder_id
                       WHERE o.file_id = old.file_id AND o.missing = 0 AND o.id <> old.id
                         AND ofr.root = (SELECT root FROM folder_roots WHERE folder_id = old.folder_id))
-      AND (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-                SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-                WHERE l.file_id = old.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root IS NOT NULL) ORDER BY root)) IS NOT NULL
+      AND (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+                SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                WHERE l.file_id = old.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root = r.id)) IS NOT NULL
     ON CONFLICT(roots) DO UPDATE SET
         present = root_sets.present + excluded.present,
         pending = root_sets.pending + excluded.pending,
@@ -215,7 +219,7 @@ BEGIN
                              ELSE root_sets.borders_marks END,
         borders_marks_run = max(root_sets.borders_marks_run, excluded.borders_marks_run);
 
-    -- The new link joins: from SETOF(new file, old id) to SETOF+(new file, old id, new root).
+    -- The new link joins: from KEY(new file, old id) to KEY+(new file, old id, new root).
     UPDATE root_sets SET
         present = root_sets.present - 1,
         pending = root_sets.pending - s.p,
@@ -228,15 +232,14 @@ BEGIN
       AND NOT EXISTS (SELECT 1 FROM links o JOIN folder_roots ofr ON ofr.folder_id = o.folder_id
                       WHERE o.file_id = new.file_id AND o.missing = 0 AND o.id <> old.id
                         AND ofr.root = (SELECT root FROM folder_roots WHERE folder_id = new.folder_id))
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = new.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = new.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root = r.id));
     INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
-    SELECT (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-                SELECT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-                WHERE l.file_id = new.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root IS NOT NULL
-                UNION SELECT (SELECT root FROM folder_roots WHERE folder_id = new.folder_id)
-                WHERE (SELECT root FROM folder_roots WHERE folder_id = new.folder_id) IS NOT NULL) ORDER BY root)),
+    SELECT (SELECT group_concat(r.id, ',') FROM roots r
+            WHERE r.id = (SELECT root FROM folder_roots WHERE folder_id = new.folder_id)
+               OR EXISTS (SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                          WHERE l.file_id = new.file_id AND l.missing = 0 AND l.id <> old.id AND fr.root = r.id)),
         1, s.p, s.be,
         (s.p AND s.u IS NOT NULL), coalesce(s.u, 0) * (s.p AND s.u IS NOT NULL),
         (s.be AND s.bu IS NOT NULL), coalesce(s.bu, 0) * (s.be AND s.bu IS NOT NULL)
@@ -262,7 +265,7 @@ BEGIN
 END;
 
 -- A file's state changes (BEFORE: its contribution leaves, at its set now). The set does not change with the state, so the
--- set is SETOF(file, none).
+-- set is KEY(file, none).
 CREATE TRIGGER scope_files_before_change BEFORE UPDATE OF pending, borders_due, unreadable_run, borders_unreadable_run, size, mtime, turns ON files
 WHEN old.pending IS NOT new.pending OR old.borders_due IS NOT new.borders_due
     OR old.unreadable_run IS NOT new.unreadable_run OR old.borders_unreadable_run IS NOT new.borders_unreadable_run
@@ -276,9 +279,9 @@ BEGIN
         marks = root_sets.marks - (s.p AND s.u IS root_sets.marks_run)
     FROM scope_state s
     WHERE s.file_id = old.id
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = old.id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = old.id AND l.missing = 0 AND fr.root = r.id));
 END;
 
 CREATE TRIGGER scope_files_after_change AFTER UPDATE OF pending, borders_due, unreadable_run, borders_unreadable_run, size, mtime, turns ON files
@@ -287,17 +290,17 @@ WHEN old.pending IS NOT new.pending OR old.borders_due IS NOT new.borders_due
     OR old.size IS NOT new.size OR old.mtime IS NOT new.mtime OR old.turns IS NOT new.turns
 BEGIN
     INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
-    SELECT (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-                SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-                WHERE l.file_id = new.id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root)),
+    SELECT (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+                SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                WHERE l.file_id = new.id AND l.missing = 0 AND fr.root = r.id)),
         1, s.p, s.be,
         (s.p AND s.u IS NOT NULL), coalesce(s.u, 0) * (s.p AND s.u IS NOT NULL),
         (s.be AND s.bu IS NOT NULL), coalesce(s.bu, 0) * (s.be AND s.bu IS NOT NULL)
     FROM scope_state s
     WHERE s.file_id = new.id
-      AND (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-                SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-                WHERE l.file_id = new.id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root)) IS NOT NULL
+      AND (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+                SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+                WHERE l.file_id = new.id AND l.missing = 0 AND fr.root = r.id)) IS NOT NULL
     ON CONFLICT(roots) DO UPDATE SET
         present = root_sets.present + excluded.present,
         pending = root_sets.pending + excluded.pending,
@@ -325,9 +328,9 @@ BEGIN
         marks = root_sets.marks - (s.p AND s.u IS root_sets.marks_run)
     FROM scope_state s
     WHERE s.file_id = old.id
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = old.id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = old.id AND l.missing = 0 AND fr.root = r.id));
 END;
 
 -- D20: a change of the file's content clears its marks. This is a BEFORE trigger whose nested update of the marks runs its
@@ -353,9 +356,9 @@ BEGIN
     FROM files f
     WHERE f.id = new.file_id AND f.pending = 0 AND f.borders_due = 1
       AND f.size = new.size AND f.mtime = new.mtime AND f.turns = new.rotation
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = new.file_id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = new.file_id AND l.missing = 0 AND fr.root = r.id));
 END;
 
 CREATE TRIGGER scope_thumbs_deleted AFTER DELETE ON file_failures WHEN old.pass = 'thumbs' AND old.retry = 0
@@ -366,9 +369,9 @@ BEGIN
     FROM files f
     WHERE f.id = old.file_id AND f.pending = 0 AND f.borders_due = 1
       AND f.size = old.size AND f.mtime = old.mtime AND f.turns = old.rotation
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = old.file_id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = old.file_id AND l.missing = 0 AND fr.root = r.id));
 END;
 
 -- An update of a thumbnail row: its old row leaves, its new row comes (each as above, for its own file).
@@ -384,9 +387,9 @@ BEGIN
     WHERE old.pass = 'thumbs' AND old.retry = 0
       AND f.id = old.file_id AND f.pending = 0 AND f.borders_due = 1
       AND f.size = old.size AND f.mtime = old.mtime AND f.turns = old.rotation
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = old.file_id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = old.file_id AND l.missing = 0 AND fr.root = r.id));
     UPDATE root_sets SET
         borders_due = root_sets.borders_due - 1,
         borders_marks = root_sets.borders_marks - (f.borders_unreadable_run IS NOT NULL AND f.borders_unreadable_run IS root_sets.borders_marks_run)
@@ -394,8 +397,8 @@ BEGIN
     WHERE new.pass = 'thumbs' AND new.retry = 0
       AND f.id = new.file_id AND f.pending = 0 AND f.borders_due = 1
       AND f.size = new.size AND f.mtime = new.mtime AND f.turns = new.rotation
-      AND root_sets.roots = (SELECT group_concat(root, ',') FROM (SELECT root FROM (
-            SELECT DISTINCT fr.root AS root FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
-            WHERE l.file_id = new.file_id AND l.missing = 0 AND fr.root IS NOT NULL) ORDER BY root));
+      AND root_sets.roots = (SELECT group_concat(r.id, ',') FROM roots r WHERE EXISTS (
+            SELECT 1 FROM links l JOIN folder_roots fr ON fr.folder_id = l.folder_id
+            WHERE l.file_id = new.file_id AND l.missing = 0 AND fr.root = r.id));
 END;
 

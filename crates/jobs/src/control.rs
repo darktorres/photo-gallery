@@ -1241,12 +1241,14 @@ mod tests {
     }
 
     /// The progress is read from `snapshot` while the phase runs; the phase's span carries the progress it ended with, and
-    /// the phase is idle once its guard drops. The total of 10 is this test's own (the phase's span is found by it).
+    /// the phase is idle once its guard drops. The total of 25 is this test's own: the resumed phases of the other tests
+    /// also make `phase.import` spans while this capture runs (a resumed phase's total is its carried count plus what is
+    /// left, 10 among them), so the span is found by a total no other test's phase reaches.
     #[test]
     fn a_dropped_phase_guard_ends_its_span_with_the_progress_and_goes_idle() {
         let ctl = Control::new();
         let (_, records) = pg_testkit::capture(|| {
-            let phase = ctl.begin(PassPhase::Import, 10);
+            let phase = ctl.begin(PassPhase::Import, 25);
             ctl.add(5, false);
             ctl.add(7, true);
             let during = ctl.snapshot();
@@ -1260,7 +1262,7 @@ mod tests {
                 r.kind == Kind::Close
                     && r.target == "pg_jobs::control"
                     && r.name == "phase.import"
-                    && r.field("total") == Some("10")
+                    && r.field("total") == Some("25")
             })
             .expect("the phase's span is recorded");
         assert_eq!(span.field("items"), Some("2"));

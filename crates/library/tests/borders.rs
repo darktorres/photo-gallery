@@ -81,8 +81,12 @@ fn an_unreadable_file_stays_due_for_the_next_pass() -> Result<()> {
     assert_eq!(state::borders_due(&c, "a.png").unwrap(), 1, "an unreadable file must stay due");
     assert_eq!(state::borders_due(&c, "b.png").unwrap(), 0, "the readable one is done");
 
-    // Readable again: the next pass looks at it, and it is no longer due.
+    // Readable again. A file marked unreadable in a run is skipped by the list until the run ends (D11: a run is one app
+    // start, and `Catalog::prepare` advances it), so the next pass that looks at it is the next run's: the catalog is
+    // prepared again, as an app start does, before the pass.
     drop(lock);
+    drop(c);
+    let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
     assert_eq!((stats.files, stats.failed, stats.stored), (1, 0, 1));
     assert_eq!(state::borders_due(&c, "a.png").unwrap(), 0);

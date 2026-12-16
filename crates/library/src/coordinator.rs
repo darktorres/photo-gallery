@@ -33,6 +33,7 @@ use pg_model::notice::{ERROR_CAP, Notice, Op, Trigger, error_text, tidy};
 use pg_model::num::count_u64;
 use pg_model::progress::LaneProgress;
 use pg_model::progress::{PassPhase, Progress};
+use pg_model::refusal::RefusedReason;
 use pg_model::removal::Volumes;
 use pg_model::rules::PathRules;
 use pg_platform::backoff::Backoff;
@@ -99,6 +100,9 @@ struct Probe {
     /// The fingerprint of the root when a scan under it was refused because its volume was offline (`Handed::Refused`): the scan
     /// is held while the root still holds it (`refusal_holds`), so it is not walked again at CPU speed while the volume is away.
     refused: Option<Fingerprint>,
+    /// Whether the folder ledger holds the root's folder as missing (`Place::FolderMissing`, D-L19). `route` records it once
+    /// for each spell of the folder's absence, and the next answer that is not a missing folder clears it (`answered`).
+    ledger_missing: bool,
     /// The disks the root was last seen on, from the last answer that found it mounted, and that drive's label. Kept through an
     /// unplug, so a paused disk stays paused while its root is away (D-L27). `None` until a mounted answer: a root whose disks
     /// are not known may be on any disk, so no pause on a disk is cleared for it.
@@ -167,6 +171,9 @@ impl Probe {
         if let Place::Mounted { drive, .. } = &answer.place {
             self.disks = Some(disks_of(&drive.key));
             self.label = drive.label.clone();
+        }
+        if !matches!(answer.place, Place::FolderMissing { .. }) {
+            self.ledger_missing = false;
         }
         self.answer = Some(answer);
         Taken::Current
@@ -240,6 +247,10 @@ struct Registry {
     next_number: usize,
     /// The folders asked for, not yet given to a lane (their root has none yet, or the request is new).
     scans: VecDeque<Location>,
+    /// The folders asked for whose root's folder is missing from a mounted volume (D-L19). Their refusal is in the folder
+    /// ledger (`route` records it), so they wait here for the folder to come back, and are not in `scans`: a wait for a
+    /// missing folder is not work the job owes, so the job goes quiet (`unrouted`).
+    missing: VecDeque<Location>,
     /// The crops asked for: the files, and the folder.
     crops: VecDeque<(Vec<FileId>, PathBuf)>,
     /// The cuts asked for: the files. Queued only once confirmed (`Runner::cut_borders`).
@@ -852,7 +863,8 @@ impl Lanes {
 
     /// Whether every request has been given to a lane: no crop or cut is waiting for one, no turned file is waiting for its lane to
     /// start again, and, when `scans` (the scan pass runs), no scan is waiting either (`Runner::quiescent`). A scan waiting for a
-    /// root with no lane is waiting too.
+    /// root with no lane is waiting too, but not one whose folder is missing from a mounted volume: that one is in the folder
+    /// ledger, and waits in `Registry::missing`.
     pub(crate) fn unrouted(&self, scans: bool) -> bool {
         let reg = self.registry();
         (!scans || reg.scans.is_empty()) && reg.crops.is_empty() && reg.cuts.is_empty() && reg.turned.is_empty()
@@ -865,6 +877,7 @@ impl Lanes {
         {
             let mut reg = self.registry();
             reg.scans.retain(|path| !rules.location_under(path, root));
+            reg.missing.retain(|path| !rules.location_under(path, root));
             for lane in &reg.lanes {
                 lane.inner.scans().retain(|path| !rules.location_under(path, root));
                 lane.inner.busy().retain(|path| !rules.location_under(path, root));
@@ -1000,6 +1013,8 @@ impl Lanes {
             self.wake_turned(&conn, &turned);
         }
         let mut routed = Routed::default();
+        // The folders missing from their mounted volumes that this round records in the folder ledger, with their refusals.
+        let mut missing_record: Vec<(Location, RefusedReason)> = Vec::new();
         let (retiring, next) = {
             let mut guard = self.registry();
             let reg: &mut Registry = &mut guard;
@@ -1055,6 +1070,16 @@ impl Lanes {
                 count_u64(places.iter().filter(|(_, place)| matches!(place, Some(Place::Unknown))).count());
             routed.unplugged =
                 count_u64(places.iter().filter(|(_, place)| matches!(place, Some(Place::Unplugged))).count());
+            // A root whose folder is missing from its mounted volume is recorded once for each spell of its absence (D-L19): the
+            // flag says it is recorded, and `answered` clears it when the folder is back.
+            for ((root, key), (_, place)) in roots.iter().zip(&keys).zip(&places) {
+                let Some(Place::FolderMissing { reason }) = place else { continue };
+                let probe = reg.probes.entry(key.clone()).or_default();
+                if !probe.ledger_missing {
+                    probe.ledger_missing = true;
+                    missing_record.push((root.clone(), reason.clone()));
+                }
+            }
             let groups = lanes::plan(&places);
             let before = lane_names(&reg.lanes);
             let (retiring, moved) = match self.assign_lanes(reg, &groups, &volumes, &library) {
@@ -1068,6 +1093,8 @@ impl Lanes {
             // The scans a shrunk lane gave up join this round's, so they are routed below, not left for a wake that may not come.
             let mut pending = pending;
             pending.extend(moved);
+            // The folders waiting for their missing folder to come back are asked again this round, as the others are.
+            pending.extend(std::mem::take(&mut reg.missing));
             stamp_lanes(reg, &rules, &table, now);
             for lane in &reg.lanes {
                 let place_of =
@@ -1087,6 +1114,18 @@ impl Lanes {
             let mut held = VecDeque::new();
             for path in pending {
                 let root = roots.iter().find(|root| rules.location_under(&path, root));
+                // A folder missing from its mounted volume is not read, and holds no lane: it waits for the folder to come back.
+                let missing = root.is_some_and(|root| {
+                    places.iter().any(|(place_root, place)| {
+                        place_root == root && matches!(place, Some(Place::FolderMissing { .. }))
+                    })
+                });
+                if missing {
+                    if !reg.missing.contains(&path) {
+                        reg.missing.push_back(path);
+                    }
+                    continue;
+                }
                 let hold = root.is_some_and(|root| {
                     let cur = table.fingerprint(root);
                     reg.probes
@@ -1112,6 +1151,30 @@ impl Lanes {
         // The retirements and their joins run outside the registry's lock: nothing here waits for a lane's stop (D-L24).
         if !self.retire(retiring) {
             retry = true;
+        }
+        // The folders missing from their mounted volumes go in the folder ledger: the row the scan writes for a folder it refuses,
+        // with its walk the newest, so the next complete walk of the folder sweeps it (`ScanLease::mark_missing`). A write that
+        // fails clears the flag, and the root is recorded again on the backoff.
+        let mut recorded = false;
+        for (root, reason) in missing_record {
+            match conn.folder_refused(&root, &reason.to_string()) {
+                Ok(written) => {
+                    if written {
+                        tracing::info!(folder = %rules.display_location(&root), "coord.missing: the folder is missing from its mounted volume; refused into the folder ledger");
+                    }
+                    recorded |= written;
+                }
+                Err(e) => {
+                    tracing::warn!(folder = %rules.display_location(&root), error = %e, "coord.missing: the missing folder is not recorded; it is recorded again");
+                    if let Some(probe) = self.registry().probes.get_mut(&rules.display_location(&root)) {
+                        probe.ledger_missing = false;
+                    }
+                    retry = true;
+                }
+            }
+        }
+        if recorded {
+            self.root.ledger_changed();
         }
         // The pauses the user set are written now, outside the lock. A write that fails is kept for the next round.
         let writes = std::mem::take(&mut self.registry().paused_writes);
@@ -1643,7 +1706,7 @@ impl Lanes {
             };
             let stamp = table.fingerprint(&root);
             // A folder gone from a mounted volume is retried too (D-L19); an unplugged volume is not (its event brings it back).
-            let broken = matches!(place, Place::Unknown | Place::FolderMissing);
+            let broken = matches!(place, Place::Unknown | Place::FolderMissing { .. });
             span.record("place", crate::lanes::place_name(Some(&place)));
             span.record("broken", broken);
             let Some(lanes) = weak.upgrade() else { return };
@@ -1920,10 +1983,11 @@ fn route_scans(reg: &mut Registry, rules: &PathRules, roots: &[Location], pendin
                 }
                 if !lane.inner.scans().contains(&path) {
                     lane.inner.scans().push_back(path);
+                    // A new folder for a lane: its round stops at the next file, and the folder is walked next.
+                    // A folder already queued changes nothing, so it stops nothing.
+                    lane.inner.ctl.request_stop();
                 }
                 routed += 1;
-                // A new folder for a lane: its round stops at the next file, and the folder is walked next.
-                lane.inner.ctl.request_stop();
                 lane.service.wake_by("route");
             }
             None => {
@@ -2844,12 +2908,17 @@ mod tests {
         let mounted = table(&["E:"], "g1");
         let fp = mounted.fingerprint(&photos());
         let mut probe = Probe { running: Some(now), ..Probe::default() };
-        probe.answered(Probed { place: Place::FolderMissing, stamp: fp.clone() }, true, now, now);
+        let missing = Place::FolderMissing {
+            reason: RefusedReason::Unreadable { fact: pg_model::refusal::Fact::Folder, error: "not found".into() },
+        };
+        probe.answered(Probed { place: missing.clone(), stamp: fp.clone() }, true, now, now);
         assert_eq!(probe.retry_at, Some(now + Duration::from_secs(5)), "retried after the base backoff");
-        assert_eq!(probe.place(), Some(Place::FolderMissing), "and shown with its reason");
+        assert_eq!(probe.place(), Some(missing), "and shown with its reason");
+        probe.ledger_missing = true;
         probe.running = Some(now);
         probe.answered(Probed { place: Place::Unplugged, stamp: fp }, false, now, now);
         assert_eq!(probe.retry_at, None, "an unplugged volume is not retried by time");
+        assert!(!probe.ledger_missing, "and an answer that is not a missing folder clears the ledger's mark");
     }
 
     fn shape(lanes: &[&[&str]]) -> PlanShape {
@@ -2979,16 +3048,18 @@ mod tests {
 
         /// A job like [`Job::new`], with each folder's drive key (a folder on two disks, or on none) given whole.
         fn with_keys(prefix: &str, drives: &[(&'static str, DriveKey)]) -> Job {
-            Job::build(prefix, drives, &[], 0)
+            Job::build(prefix, drives, &[], 0, &[])
         }
 
         /// The job's runner over `drives`, with the catalog's pause record holding `paused_rows` (their text, as the catalog
         /// stores them) before the run starts, and the first `failing_loads` reads of the record refused (`paused_load_refused`).
+        /// The folders in `unknown` are roots too, before the run starts, with no drive the fake drives know.
         fn build(
             prefix: &str,
             drives: &[(&'static str, DriveKey)],
             paused_rows: &[String],
             failing_loads: usize,
+            unknown: &[&str],
         ) -> Job {
             let dir = pg_testkit::run_folder("scratch_library", prefix).expect("a run folder");
             std::fs::create_dir_all(dir.join("a")).expect("folder a");
@@ -3009,9 +3080,10 @@ mod tests {
             );
             let a = Location::new(1, vec![Name::from("a")]);
             let b = Location::new(1, vec![Name::from("b")]);
-            // Only the folders the test gives a drive are roots: a root with no drive is a root that fails closed.
+            // Only the folders the test gives a drive (or names in `unknown`) are roots: a root with no drive fails closed.
+            // They are roots before the first round, which starts with the run.
             for (folder, location) in [("a", &a), ("b", &b)] {
-                if drives.iter().any(|(name, _)| *name == folder) {
+                if drives.iter().any(|(name, _)| *name == folder) || unknown.contains(&folder) {
                     assert!(catalog.add_root(location).expect("a root"));
                 }
             }
@@ -3064,6 +3136,14 @@ mod tests {
 
         fn stop(self) {
             assert!(self.runner.stop(WAIT), "the job stops");
+        }
+    }
+
+    /// A job dropped without `stop` (a test that fails first) still stops its lanes: a lane's thread is joined when its
+    /// service is dropped, and that join waits for the lane's round, which only a stop ends.
+    impl Drop for Job {
+        fn drop(&mut self) {
+            self.runner.stop(WAIT);
         }
     }
 
@@ -3574,11 +3654,14 @@ mod tests {
     /// delays the lane by the retry delay; the next read succeeds, and the lane starts paused on its recorded disk.
     #[test]
     fn a_lane_waits_for_the_pause_record_and_a_failed_read_delays_it() {
-        let job = Job::build("coord-paused-load", &[("a", disks(&[1]))], &[DiskId::Identity(1).to_string()], 1);
+        // The read is refused until the test lets it through: how many rounds run before `round` returns is not fixed (a
+        // service's first pass, the scan's round, and the retries), so the refusals are held, not counted.
+        let job = Job::build("coord-paused-load", &[("a", disks(&[1]))], &[DiskId::Identity(1).to_string()], 1000, &[]);
         let lanes = job.lanes();
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
         assert!(lanes.all().is_empty(), "the first read was refused: no lane starts on disk 1");
         assert!(!lanes.registry().paused_loaded, "the record is not read yet");
+        PAUSED_LOAD_REFUSALS.lock().unwrap_or_else(PoisonError::into_inner).insert(job.catalog_path.clone(), 0);
         pg_testkit::wait_until(WAIT, || "the record to be read, and the lane to start", || !lanes.all().is_empty());
         assert!(lanes.registry().paused_loaded, "the record was read");
         assert!(lanes.all()[0].inner.ctl.is_own_paused(), "the lane starts paused: the record holds its disk");
@@ -3589,8 +3672,9 @@ mod tests {
     /// the record agree. The record of disk 2 is kept while `b`'s drive is unknown (item 5), so it is still there to apply.
     #[test]
     fn a_lane_that_grows_onto_a_recorded_disk_is_paused() {
-        let job = Job::build("coord-grow-paused", &[("a", disks(&[1]))], &[DiskId::Identity(2).to_string()], 0);
-        add_root(&job, &job.b);
+        // `b` is a root from the start, with no drive known: the run's first round must see it. Added after the start,
+        // the round would find no root on disk 2 and end the pause, and the record would be gone before the test looks.
+        let job = Job::build("coord-grow-paused", &[("a", disks(&[1]))], &[DiskId::Identity(2).to_string()], 0, &["b"]);
         let lanes = job.lanes();
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
         assert!(!lane_of(&lanes, &job.a).expect("a's lane").inner.ctl.is_own_paused(), "disk 1 is not recorded");
@@ -3614,7 +3698,7 @@ mod tests {
     /// rounds. (Its warning is a log line: the library has no notice for a row.)
     #[test]
     fn an_unparseable_pause_row_is_kept_and_not_applied() {
-        let job = Job::build("coord-bad-row", &[("a", disks(&[1]))], &["not-a-disk".to_string()], 0);
+        let job = Job::build("coord-bad-row", &[("a", disks(&[1]))], &["not-a-disk".to_string()], 0, &[]);
         let lanes = job.lanes();
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
         assert!(lanes.registry().paused_loaded, "the record was read");
@@ -3693,6 +3777,11 @@ mod tests {
         let number = lane.inner.number;
         let round_held = lane.inner.ctl.begin_round(&|| false, &|| false).expect("the lane's round");
         let hold = lane.inner.ctl.hold();
+        // The round that formed the lane walked `a` and `b` before the test held it, so neither is queued. In production
+        // `a` is queued when a request for it arrives while the lane is busy with another walk: it waits in the lane's queue
+        // rather than being walked. The test puts it there directly. A request for a folder already queued stops nothing
+        // (`route_scans`), and the request still asks for the probe of `a`'s root, so the shrink is seen.
+        lane.inner.scans().push_back(job.a.clone());
         job.drives.set_key("a", disks(&[1]));
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
         assert!(!lane.inner.ctl.stop_requested(), "an unpaused lane is not stopped by its shrink");

@@ -553,13 +553,20 @@ fn a_removal_begun_during_a_scan_leaves_no_file_of_the_folder() -> Result<()> {
 
 /// A park holds only the lanes on its volume (D2): a removal of a folder on one volume is parked while a lane on another
 /// volume keeps running its rounds. This needs a second real volume: `PG_TEST_OTHER_VOLUME` names a directory on it, and
-/// without it the test is skipped, which its output says.
+/// without one, or with one that is not a real drive (a RAM disk, a file-backed virtual disk), the test is skipped, which
+/// its output says. The drive policy refuses a virtual drive (`Refused(UnsupportedDrive)`), so the test would fail there.
 #[test]
 fn a_park_on_one_volume_leaves_a_lane_on_another_running() -> Result<()> {
     let Some(other) = std::env::var_os(pg_testkit::inputs::OTHER_VOLUME).map(PathBuf::from) else {
         eprintln!("skipped: PG_TEST_OTHER_VOLUME names no directory on a second real volume");
         return Ok(());
     };
+    if !matches!(pg_platform::drive::SystemDrives.of(&other), Ok(Drive { key: DriveKey::Disks(_), .. })) {
+        eprintln!(
+            "skipped: PG_TEST_OTHER_VOLUME names no directory on a second real volume (its drive is not a real disk)"
+        );
+        return Ok(());
+    }
     let (dir, catalog_path, a) = folder_with_pictures("other_volume", 5, false)?;
     // The second folder lives on the other volume. Both are catalogued, so each lane's volume is known.
     let stamp = pg_platform::clock::unix_now_ms();

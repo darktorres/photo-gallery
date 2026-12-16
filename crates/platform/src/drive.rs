@@ -21,6 +21,10 @@ use std::path::Path;
 
 mod types;
 
+/// udev's database entries (the Linux probe's partition-table identities; D-L29).
+#[cfg(any(target_os = "linux", test))]
+mod udev;
+
 pub use types::{DiskId, Drive, DriveKey, Drives, Kind, ParseDiskIdError, stable_hash};
 
 #[cfg(test)]
@@ -221,49 +225,6 @@ mod facts {
         }
         let parent = parent.ok_or_else(|| io::Error::other("a partition with no disk"))?;
         Ok(Some(parent))
-    }
-
-    /// udev's database entries, as the Linux probe reads a disk's partition table and its partitions' UUIDs (D-L29).
-    #[cfg(any(target_os = "linux", test))]
-    pub(super) mod udev {
-        use super::super::types::{DiskId, parse_guid};
-        use std::io;
-
-        /// The value of `key` in a udev database entry (its `E:KEY=value` lines), trimmed.
-        pub(super) fn value<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
-            entry.lines().find_map(|line| line.strip_prefix("E:")?.strip_prefix(key)?.strip_prefix('=')).map(str::trim)
-        }
-
-        /// The partition table's identity of a whole disk, from its udev entry (`ID_PART_TABLE_TYPE`, `ID_PART_TABLE_UUID`):
-        /// the GPT disk GUID for a `gpt` table, the MBR signature for a `dos` table (libblkid's PTUUID for DOS is eight hex
-        /// digits). `None` for no table, for an all-zero identity, and for a table type this probe does not read. A GPT or
-        /// DOS table whose identity is missing or malformed is an error.
-        pub(in crate::drive) fn table_of(entry: &str) -> io::Result<Option<DiskId>> {
-            let unreadable =
-                |kind: &str| io::Error::other(format!("a {kind} partition table with no readable identity"));
-            match value(entry, "ID_PART_TABLE_TYPE") {
-                Some("gpt") => {
-                    let guid =
-                        value(entry, "ID_PART_TABLE_UUID").and_then(parse_guid).ok_or_else(|| unreadable("GPT"))?;
-                    Ok((guid != 0).then_some(DiskId::Disk(guid)))
-                }
-                Some("dos") => {
-                    let signature =
-                        value(entry, "ID_PART_TABLE_UUID").and_then(hex_signature).ok_or_else(|| unreadable("DOS"))?;
-                    Ok((signature != 0).then_some(DiskId::Signature(signature)))
-                }
-                _ => Ok(None),
-            }
-        }
-
-        /// A DOS disk signature from its eight hex digits (`0003e1e5`), in either case.
-        fn hex_signature(text: &str) -> Option<u32> {
-            if text.len() == 8 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
-                u32::from_str_radix(text, 16).ok()
-            } else {
-                None
-            }
-        }
     }
 }
 
@@ -693,14 +654,14 @@ mod windows {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::facts::udev::{table_of, value};
     use super::facts::{DiskFact, drive_of_disks, partition_parent};
     use super::types::{DiskId, Drive, DriveKey, Kind, parse_guid};
+    use super::udev::{table_of, value};
     use std::collections::BTreeSet;
     use std::fs;
     use std::io;
     use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     /// The sysfs root the system's devices are looked up under.
     const SYSFS: &str = "/sys";
@@ -711,9 +672,12 @@ mod linux {
     /// How deep the device stack may nest (a dm device over a dm device over a disk, and so on).
     const MAX_DEPTH: u8 = 8;
 
+    /// The drive `path` is on. udev's database is `/run/udev/data`, or `PG_TEST_UDEV` when the tests name another (a
+    /// container with no udev: `docker/udev_fixture.py` writes the entries it needs).
     pub(super) fn of(path: &Path) -> io::Result<Drive> {
         let dev = fs::metadata(path)?.dev();
-        drive_of_dev(Path::new(SYSFS), Path::new(UDEV), dev)
+        let udev = pg_env::read(pg_env::Var::TestUdev).map_or_else(|| PathBuf::from(UDEV), PathBuf::from);
+        drive_of_dev(Path::new(SYSFS), &udev, dev)
     }
 
     /// The drive of the block device `dev` (a `dev_t`), found under `sysfs`, with udev's database under `udev`.
@@ -810,7 +774,7 @@ mod linux {
     }
 
     /// The identity of a whole disk with no serial number, from udev's entry for it: its partition table's identity
-    /// (`facts::udev::table_of`), or, for a disk with no table identity, the UUIDs of its partitions (D-L29). A udev entry
+    /// (`udev::table_of`), or, for a disk with no table identity, the UUIDs of its partitions (D-L29). A udev entry
     /// that can't be read is an error: the disk is not taken as one with no identity.
     fn table_in(udev: &Path, real: &Path, dev: u64) -> io::Result<(Option<DiskId>, BTreeSet<u128>)> {
         let entry = read_udev(udev, dev)?;
@@ -1159,14 +1123,9 @@ mod linux {
                 Some(DiskId::Signature(SIGNATURE))
             );
             assert_eq!(table_of("E:ID_FS_TYPE=vfat\n").unwrap(), None, "no table");
-            assert_eq!(
-                table_of("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=zz\n").is_err(),
-                true,
-                "a GPT with no GUID"
-            );
-            assert_eq!(
+            assert!(table_of("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=zz\n").is_err(), "a GPT with no GUID");
+            assert!(
                 table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=12\n").is_err(),
-                true,
                 "a DOS with no signature"
             );
             assert_eq!(
@@ -1560,16 +1519,13 @@ mod tests {
     #[test]
     fn a_partition_table_udev_entry_gives_its_identity_and_a_broken_one_is_an_error() {
         let gpt = "E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=12345678-9abc-def0-1122-334455667788\n";
+        assert_eq!(udev::table_of(gpt).unwrap(), parse_guid("12345678-9abc-def0-1122-334455667788").map(DiskId::Disk));
         assert_eq!(
-            facts::udev::table_of(gpt).unwrap(),
-            parse_guid("12345678-9abc-def0-1122-334455667788").map(DiskId::Disk)
-        );
-        assert_eq!(
-            facts::udev::table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=0003E1E5\n").unwrap(),
+            udev::table_of("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=0003E1E5\n").unwrap(),
             Some(DiskId::Signature(0x0003_e1e5))
         );
-        assert_eq!(facts::udev::table_of("E:ID_FS_TYPE=ext4\n").unwrap(), None);
-        assert!(facts::udev::table_of("E:ID_PART_TABLE_TYPE=gpt\n").is_err(), "a GPT with no GUID");
+        assert_eq!(udev::table_of("E:ID_FS_TYPE=ext4\n").unwrap(), None);
+        assert!(udev::table_of("E:ID_PART_TABLE_TYPE=gpt\n").is_err(), "a GPT with no GUID");
     }
 
     #[test]

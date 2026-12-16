@@ -53,7 +53,7 @@ mod listing;
 mod lookup;
 mod open;
 mod progress;
-pub use progress::{FreeSpace, PrepareWatch, Unwatched};
+pub use progress::FreeSpace;
 mod rebuild;
 mod role;
 mod root_sets;

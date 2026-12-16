@@ -40,7 +40,7 @@ ApplicationWindow {
     readonly property GalleryPage page: view.pageItem as GalleryPage
     // What the screenshot hook reads (cpp/screenshot.cpp): the window is as the command line asked for it. That is the page's
     // to say, or it is the screen of the opening that the command line holds.
-    readonly property bool ready: win.page ? win.page.ready : startup.posed && view.shown
+    readonly property bool ready: win.page ? win.page.ready : appStart.posed && view.shown
     // The page's core, for the screenshot hook's settle check: its pending pauses are asked (cpp/screenshot.cpp). And for the
     // live reload, which tells it that the window was made again (cpp/live_reload.cpp).
     readonly property var shellCore: win.page ? win.page.shellCore : null
@@ -48,7 +48,7 @@ ApplicationWindow {
     // The app's open, followed from its start (src/startup.rs). An app that is open by now is so from here on, and the page is
     // made with the window: a quick start shows nothing before it.
     Startup {
-        id: startup
+        id: appStart
     }
 
     // The GUI thread's heartbeat (src/trace.rs in desktop-shared, `HEARTBEAT`): the watchdog's pulse of this thread, and the
@@ -67,20 +67,23 @@ ApplicationWindow {
         id: view
         anchors.fill: parent
         focus: true
-        startup: startup
+        startup: appStart
         page: Component {
             GalleryPage {
                 window: win
+                windowActive: win.active
+                pixelRatio: win.devicePixelRatio
             }
         }
         onEnded: status => Qt.exit(status)
+        onRefreshRequested: appStart.refresh()
+        onStopRequested: appStart.close()
+        onRetryRequested: appStart.tryAgain()
     }
 
-    // Closed with the page: the page saves what waits to be saved. Before it, the opening has the say.
+    // Closed with the page: the page hears it too, and saves what waits to be saved. Before it, the opening has the say.
     onClosing: close => {
-        if (win.page)
-            win.page.closing();
-        else
+        if (!win.page)
             close.accepted = view.closeRequested();
     }
 }

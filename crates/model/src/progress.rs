@@ -89,8 +89,7 @@ pub enum PrepareUnit {
 }
 
 /// A phase of preparing a catalog, in the order a change makes them. Each phase is reported by the step that makes it, when
-/// that step starts; a step that makes no change reports nothing. (The catalog reports them: `pg_catalog::PreparePhase`
-/// re-exports this type.)
+/// that step starts; a step that makes no change reports nothing. (The catalog reports them, to a [`PrepareWatch`].)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparePhase {
     /// Waiting for another process, which is preparing the same catalog, to finish. Nothing is read or written yet.
@@ -137,6 +136,29 @@ pub enum PreparePhase {
     /// Rewriting the file to reclaim its free pages (the compaction an earlier change owes).
     Vacuum,
 }
+
+/// The one that watches a catalog's preparation. The work does not wait for its reports, so they must return at once, and
+/// it is asked whether to stop from more than one thread. It is here because both ends name it: the catalog, which is
+/// watched, and the front ends, which watch it and do not depend on the catalog.
+pub trait PrepareWatch: Send + Sync {
+    /// The preparation has entered `phase`.
+    fn phase(&self, _phase: PreparePhase) {}
+
+    /// The phase has done `done` of `total`, counted in `unit`. Within a phase `done` only grows, and ends at `total`; a
+    /// phase that can't tell how far it is reports none.
+    fn count(&self, _done: u64, _total: u64, _unit: PrepareUnit) {}
+
+    /// Whether to stop: the preparation then ends at its next safe point, with an error that says it was stopped. Once it
+    /// has said so it must go on saying so.
+    fn stopped(&self) -> bool {
+        false
+    }
+}
+
+/// Watches nothing, and never stops the work: a preparation nobody watches.
+pub struct Unwatched;
+
+impl PrepareWatch for Unwatched {}
 
 /// The phase a pass is in, and what it works on.
 #[derive(Clone, Debug, PartialEq, Eq)]

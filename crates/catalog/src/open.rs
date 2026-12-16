@@ -22,7 +22,7 @@ use crate::lifecycle::{
     check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,
     try_exclusive, vacuum_if_owed,
 };
-use crate::progress::{FreeSpace, PrepareWatch, UNWATCHED, go_on};
+use crate::progress::{FreeSpace, UNWATCHED, go_on};
 use crate::rebuild::{
     Run, back_up, backup_path, db_file, note_kept_copies, pending, rebuild, resume, stores_full_paths,
 };
@@ -34,7 +34,7 @@ use crate::schema::{
 use crate::seen_count::{SeenCount, register_gauges};
 use crate::types::{PREPARE_CACHE_KIB, Rebuilt, Versions, key_version_text};
 use pg_model::num::count_u64;
-use pg_model::progress::{PreparePhase, PrepareUnit};
+use pg_model::progress::{PreparePhase, PrepareUnit, PrepareWatch};
 use pg_model::refusal::CatalogRefusal as Refusal;
 
 impl Catalog {

@@ -23,7 +23,7 @@
    kin). A variable is read through the `pg-env` crate (`read`, `value`, `flag`, `process`), which makes an empty value
    unset everywhere and keeps the registry of `PG_*` names (`VARS`) true. A build script (`crates/<crate>/build.rs`)
    reads cargo's variables by the build protocol and is exempt by its path. The registry's reader (`process`) and the
-   one write of the environment (`set_env`, in pg-platform's `audio`) are in `ENV_READERS`: only the bodies of the
+   one write of the environment (`set`, in pg-platform's `qt_env`) are in `ENV_READERS`: only the bodies of the
    functions they name may call `std::env`.
 6. Subscriber: `tracing_subscriber` is used only by pg-span (the registry lookup its tallies read), pg-log (the layers,
    the filter and the reload) and pg-testkit (the test capture). The emitting crates use `tracing`'s macros alone.
@@ -71,9 +71,9 @@ ENV_READERS: dict[str, tuple[str, tuple[str, ...]]] = {
         "the registry's lookup of a variable: the one read of the process's environment (`process`)",
         ("pub fn process(",),
     ),
-    "crates/platform/src/audio.rs": (
-        "the one write of the environment (`set_env`): the audio backend Qt reads, set before the app's threads start",
-        ("unsafe fn set_env(",),
+    "crates/platform/src/qt_env.rs": (
+        "the one write of the environment (`set`): what Qt reads from it, set before the app's threads start",
+        ("unsafe fn set(",),
     ),
 }
 
@@ -130,6 +130,7 @@ STDIO_CALL = re.compile(r"\b(?:stderr|stdout)\(\)")
 STDIO_OWNERS: dict[str, str] = {
     "crates/driver/src/main.rs": "the driver's results on stdout, its progress and errors on stderr, and the `borders` pipe",
     "crates/desktop/src/lib.rs": "the command line's refusal of a screenshot run, and the console line of a fatal error",
+    "crates/desktop/src/startup.rs": "the console line of an open that failed, which the window shows too",
     "crates/platform/src/testing.rs": "the test harness's stderr line (`eprintln!` goes through libtest's capture)",
     "crates/log/src/pipeline/console.rs": "the driver's console layer: one line per admitted event, on stderr",
 }
@@ -152,6 +153,7 @@ FILE_OPENERS: dict[str, str] = {
     "crates/crop/src/lib.rs": "the published copy opened to set its modification time (a write, not a read)",
     "crates/dbfile/src/lock.rs": "the catalog's lock and liveness files",
     "crates/desktop-library/src/lane_model.rs": "the `--lane-rows` fixture file",
+    "crates/desktop-shared/src/instance.rs": "the window's lock file in the catalog's folder",
     "crates/log/src/pipeline/read.rs": "the log's own files",
     "crates/log/src/pipeline/stacks.rs": "the log's stacks file",
     "crates/log/src/pipeline/trace.rs": "the log's trace stream",

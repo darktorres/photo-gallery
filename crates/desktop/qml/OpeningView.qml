@@ -10,7 +10,7 @@ import pg.gallery.app
 Item {
     id: view
 
-    // The app's open (Startup, src/startup.rs), which this follows and steers.
+    // The app's open (Startup, src/startup.rs), which this follows. What it asks of it goes out as the signals below.
     required property Startup startup
     // What is made once the app is open.
     required property Component page
@@ -26,6 +26,12 @@ Item {
 
     // The application is to end now, with `status`: the app will not open.
     signal ended(status: int)
+    // How far the opening is has to be read again, before this returns (Startup.refresh).
+    signal refreshRequested
+    // The opening is to stop (Startup.close).
+    signal stopRequested
+    // The app is to be opened again (Startup.tryAgain).
+    signal retryRequested
 
     // The parts, for the tests.
     property alias preparingScreen: preparing
@@ -38,7 +44,7 @@ Item {
             ended(1);
             return true;
         }
-        startup.close();
+        stopRequested();
         return false;
     }
 
@@ -64,7 +70,7 @@ Item {
         interval: 300
         running: view.opening && !view.slow
         onTriggered: {
-            view.startup.refresh();
+            view.refreshRequested();
             view.slow = true;
         }
     }
@@ -73,7 +79,7 @@ Item {
         interval: 100
         repeat: true
         running: view.opening && view.slow
-        onTriggered: view.startup.refresh()
+        onTriggered: view.refreshRequested()
     }
     // A step that can't be cut short is not waited for longer than this: every step can end at any point, and the next start
     // carries on.
@@ -100,7 +106,7 @@ Item {
         visible: view.startup.failed
         reason: view.startup.reason
         hasFolder: view.startup.folderUrl.length > 0
-        onRetryRequested: view.startup.tryAgain()
+        onRetryRequested: view.retryRequested()
         onFolderRequested: Qt.openUrlExternally(view.startup.folderUrl)
         onQuitRequested: view.ended(1)
     }

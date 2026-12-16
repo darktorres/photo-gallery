@@ -6,31 +6,9 @@
 /// a leaf module, so the room check (`lifecycle`) and the builder (`core`) both name it without a cycle between them.
 pub type FreeSpace<'a> = dyn Fn(&std::path::Path) -> Option<u64> + Send + Sync + 'a;
 
-use pg_model::progress::{PreparePhase, PrepareUnit};
+use pg_model::progress::{PrepareUnit, PrepareWatch, Unwatched};
 
 use crate::error::{Error, Result};
-
-/// The one that watches a preparation. The work does not wait for its reports, so they must return at once, and it is
-/// asked whether to stop from more than one thread.
-pub trait PrepareWatch: Send + Sync {
-    /// The preparation has entered `phase`.
-    fn phase(&self, _phase: PreparePhase) {}
-
-    /// The phase has done `done` of `total`, counted in `unit`. Within a phase `done` only grows, and ends at `total`; a
-    /// phase that can't tell how far it is reports none.
-    fn count(&self, _done: u64, _total: u64, _unit: PrepareUnit) {}
-
-    /// Whether to stop: the preparation then ends at its next safe point with [`Error::Cancelled`]. Once it has said so it
-    /// must go on saying so.
-    fn stopped(&self) -> bool {
-        false
-    }
-}
-
-/// Watches nothing, and never stops the work: a preparation nobody watches.
-pub struct Unwatched;
-
-impl PrepareWatch for Unwatched {}
 
 /// [`Unwatched`], as a static, for the places that take a reference to one.
 pub(crate) static UNWATCHED: Unwatched = Unwatched;
@@ -96,6 +74,8 @@ impl<'a> Meter<'a> {
 pub(crate) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use pg_model::progress::PreparePhase;
 
     use super::*;
     use crate::role::Role;

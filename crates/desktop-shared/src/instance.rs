@@ -1,7 +1,7 @@
 //! One window per catalog (STARTUP_PLAN, 4.5). The run that has a catalog open in a window holds a lock on a file in the
-//! catalog's folder ([`LOCK_FILE`]) until its process ends, and answers at a local name made from that folder
+//! catalog's folder (`LOCK_FILE`) until its process ends, and answers at a local name made from that folder
 //! (cpp/instance.cpp) while its window is open. A second run finds the lock held: when the first answers, it shows its
-//! window, and the second ends ([`show_other`]); when it doesn't, it is closing (or not listening yet), so the second waits for
+//! window, and the second ends (`show_other`); when it doesn't, it is closing (or not listening yet), so the second waits for
 //! the lock and asks again meanwhile ([`wait`]).
 //!
 //! The lock says who has the catalog; the name only reaches them. The lock ends with its process, however it ended. The

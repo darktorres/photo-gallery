@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use pg_app::PrepareWatch;
-use pg_model::progress::{PreparePhase, PrepareUnit};
+use pg_model::progress::{PreparePhase, PrepareUnit, PrepareWatch};
 
 use crate::panic_log;
 

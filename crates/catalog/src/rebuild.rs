@@ -51,12 +51,12 @@ use crate::drives::Drives;
 use crate::error::{Error, Result, volumes_unknown};
 use crate::interrupt::interruptible;
 use crate::lifecycle::{in_use, rules_mismatch, temp_on_another_volume};
-use crate::progress::{FreeSpace, Keys, Meter, PrepareWatch, go_on};
+use crate::progress::{FreeSpace, Keys, Meter, go_on};
 use crate::schema::{Hooks, SchemaSet, Step, bring_to, name_the_build, register, version_in};
 use crate::transaction::checkpoint_truncate;
 use crate::tree;
 use crate::types::{Rebuilt, key_version_text, rules_name};
-use pg_model::progress::{PreparePhase, PrepareUnit};
+use pg_model::progress::{PreparePhase, PrepareUnit, PrepareWatch};
 #[cfg(test)]
 use pg_platform::mounts::MountTable;
 

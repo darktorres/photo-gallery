@@ -172,7 +172,7 @@ impl Catalog {
         Ok(first_due(&self.conn)?.is_some())
     }
 
-    /// Whether a step some pass waits for is due ([`Step::passes_wait`]): the passes skip their work until it lands, and the
+    /// Whether a step some pass waits for is due (`Step::passes_wait`): the passes skip their work until it lands, and the
     /// app's Upgrade thread wakes them then.
     pub fn passes_wait_for_upgrade(&self) -> Result<bool> {
         Ok(first_due(&self.conn)?.is_some_and(Step::passes_wait))

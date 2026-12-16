@@ -19,7 +19,7 @@ use clap::{Parser, Subcommand};
 use pg_driver::{Headless, Home, Setup};
 use pg_library::mask::{PassKind, PassMask};
 use pg_log::pipeline::{Attach, read, reports, summary, trace};
-use pg_model::progress::{PreparePhase, PrepareUnit};
+use pg_model::progress::{PreparePhase, PrepareUnit, PrepareWatch};
 use pg_model::size::ThumbHeight;
 use serde_json::{Value, json};
 
@@ -417,7 +417,7 @@ impl Steps {
     const EVERY: Duration = Duration::from_secs(5);
 }
 
-impl pg_app::PrepareWatch for Steps {
+impl PrepareWatch for Steps {
     fn phase(&self, phase: PreparePhase) {
         let step = pg_wording::prepare_step(phase);
         // The preparation goes on whether or not the console takes the line.

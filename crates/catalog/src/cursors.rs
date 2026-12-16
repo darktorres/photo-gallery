@@ -2102,10 +2102,17 @@ mod tests {
         while let Some(at) = ["old.", "new."].iter().filter_map(|row| rest.find(row)).min() {
             let (before, from) = rest.split_at(at);
             out.push_str(before);
-            let column = from[4..].find(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(from.len(), |n| 4 + n);
-            let alone = !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
-            out.push_str(if alone { "?1" } else { &from[..column] });
-            rest = &from[column..];
+            let (row, named) = from.split_at("old.".len());
+            let end = named.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(named.len());
+            let (column, after) = named.split_at(end);
+            if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                // The end of a longer name (`threshold.`), not the row.
+                out.push_str(row);
+                out.push_str(column);
+            } else {
+                out.push_str("?1");
+            }
+            rest = after;
         }
         out.push_str(rest);
         out

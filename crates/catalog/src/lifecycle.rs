@@ -14,14 +14,14 @@ use pg_span::Counts;
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::interrupt::interruptible;
-use crate::progress::{FreeSpace, PrepareWatch};
+use crate::progress::FreeSpace;
 use crate::transaction::{checkpoint_truncate, write_transaction};
 use crate::types::{SWEEP_BATCH, Versions, rules_name};
 #[cfg(test)]
 use crate::types::{TAKEN_ZONE_QUERY, key_version_text};
 #[cfg(test)]
 use pg_model::media::Ext;
-use pg_model::progress::PreparePhase;
+use pg_model::progress::{PreparePhase, PrepareWatch};
 
 /// Why the paths of the catalog on `conn` don't read as paths under `rules` (`meta.path_rules`): they were stored under
 /// other rules, or before the rules were recorded. `None` when they were stored under these. Opening refuses such a

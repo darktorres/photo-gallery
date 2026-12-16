@@ -31,7 +31,7 @@ const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether PipeWire's library is installed and cannot make a context, the way Qt's startup makes one: a thread loop
 /// started, then a context on its loop (no daemon is needed). True as well when it does not answer in time
-/// ([`ANSWER_WAIT`]), or crashes. False where the library is absent (Qt does not use PipeWire then), where PipeWire works,
+/// (`ANSWER_WAIT`), or crashes. False where the library is absent (Qt does not use PipeWire then), where PipeWire works,
 /// where no child could be made to ask, and off Linux.
 ///
 /// Call it while the process has one thread: the child is a fork, which has only the calling one.

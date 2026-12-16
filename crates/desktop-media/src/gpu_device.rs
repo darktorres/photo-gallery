@@ -49,7 +49,7 @@ pub fn make_in_background() -> Making {
 }
 
 impl Making {
-    /// The device, waited for no longer than [`DEVICE_WAIT`]. A device that isn't there by then, or that couldn't be made, is
+    /// The device, waited for no longer than `DEVICE_WAIT`. A device that isn't there by then, or that couldn't be made, is
     /// an empty one: Qt Quick makes its own, and videos decode on the CPU in this run. The wait is logged by name, since a
     /// driver that keeps this thread probably keeps Qt's renderer too, and the log then says where the start stopped.
     #[must_use]

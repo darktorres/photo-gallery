@@ -44,7 +44,7 @@ impl Lock {
     }
 
     /// [`Lock::take`], for a caller that shows its wait and can give it up: while another holder has the lock, `wait` is
-    /// asked every [`LOCK_WAIT`] whether to go on waiting (first as soon as the lock is found held). `None` once it says no.
+    /// asked every `LOCK_WAIT` whether to go on waiting (first as soon as the lock is found held). `None` once it says no.
     pub fn take_while(path: &Path, mut wait: impl FnMut() -> bool) -> io::Result<Option<Lock>> {
         let file = Lock::open(path)?;
         // As above: idle, not stalled.

@@ -46,11 +46,11 @@ the row.
 | 4.5 | One instance per catalog | Done (`6f1300d8`) | `desktop-shared/src/instance.rs`, `cpp/instance.cpp`. Run with real processes, offscreen: a second start ended in 1.2 s; a start after a kill opened; a start while the lock was held waited and opened once it was free. That the first window comes to the front is not seen yet. | See it in a real window |
 | 4.6 | Wording | Done (`6f1300d8`) | `wording/locales/en/text.ftl`; `a_preparation_says_its_step_and_how_far_it_is`. | — |
 | **Phase 5. Nothing else holds the start** | | | | |
-| 5.1 | The first drive read does not block | Built, not committed | `catalog/src/drives.rs`, `platform/src/mounts/reader.rs`, `app/src/mount_watch.rs`. Tests: `the_app_opens_while_the_drives_do_not_answer`, `a_late_listing_brings_its_drives_online`, `a_late_identity_brings_its_drive_online`, `a_wait_for_the_drives_can_be_given_up`. Not seen with a drive that sleeps. | Commit |
-| 5.2 | The thumbnail cache opens after the window | Built, not committed | `thumbcache/src/lib.rs`, `app/src/library.rs`. Tests: `the_app_opens_while_the_thumbnail_cache_is_locked`, `a_cache_is_handed_out_before_its_file_is_open`, `a_stale_cache_is_moved_aside_and_deleted_later`. | Commit |
-| 5.3 | The window does not wait for the graphics device | Built, not committed | `desktop-media/src/gpu_device.rs`. Test: `a_device_that_never_comes_is_given_up`. Not seen with a driver that hangs. | Commit. See it in a real window |
-| 5.4 | Catalog folder checks, the log's attach, and the PipeWire probe | Built, not committed | `platform/src/{qt_env,audio}.rs`, `log/src/pipeline/install.rs`, `desktop/src/startup.rs`. Test: `the_window_waits_a_moment_for_another_run`. The Linux code (the PipeWire child, `qt_env`) is not compiled yet. | Commit. `just check-linux` |
-| 5.5 | The start reads are delivered, not waited for | Built, not committed | `App::open_with`; `Point::call` is gone. | Commit. Measure the first frame on a quiet machine |
+| 5.1 | The first drive read does not block | Done (`911da1b2`) | `catalog/src/drives.rs`, `platform/src/mounts/reader.rs`, `app/src/mount_watch.rs`. Tests: `the_app_opens_while_the_drives_do_not_answer`, `a_late_listing_brings_its_drives_online`, `a_late_identity_brings_its_drive_online`, `a_wait_for_the_drives_can_be_given_up`. Not seen with a drive that sleeps. | — |
+| 5.2 | The thumbnail cache opens after the window | Done (`911da1b2`) | `thumbcache/src/lib.rs`, `app/src/library.rs`. Tests: `the_app_opens_while_the_thumbnail_cache_is_locked`, `a_cache_is_handed_out_before_its_file_is_open`, `a_stale_cache_is_moved_aside_and_deleted_later`. | — |
+| 5.3 | The window does not wait for the graphics device | Done (`911da1b2`) | `desktop-media/src/gpu_device.rs`. Test: `a_device_that_never_comes_is_given_up`. Not seen with a driver that hangs. | See it in a real window |
+| 5.4 | Catalog folder checks, the log's attach, and the PipeWire probe | Done (`911da1b2`) | `platform/src/{qt_env,audio}.rs`, `log/src/pipeline/install.rs`, `desktop/src/startup.rs`. Test: `the_window_waits_a_moment_for_another_run`. The Linux code (the PipeWire child, `qt_env`) is not compiled yet. | `just check-linux` |
+| 5.5 | The start reads are delivered, not waited for | Done (`911da1b2`) | `App::open_with`; `Point::call` is gone. | Measure the first frame on a quiet machine |
 | **Phase 6. The first pictures** | | | | |
 | 6.1 | First page before the full list | Not started | — | Decided (Q2) |
 | 6.2 | The start gate is split: library after the first page, saves after the full list | Not started | — | After 6.1 and 6.3 |
@@ -509,7 +509,8 @@ thread and are handed over with it.
 
 ### As built: where Phase 5 differs from the text above
 
-**Drives (5.1)**
+#### Drives (5.1)
+
 - A catalog asks for the drives through `DriveSource` (`catalog/src/drives.rs`): the table as it is, or a wait of at most 30 s.
   Only the carry of a full-path layout waits. The window then says "Waiting for your drives to be read".
 - A volume of a table nobody has read is `VolumeState::Unread`, not offline: no mark, no failed picture, no retry timer. Its
@@ -520,7 +521,8 @@ thread and are handed over with it.
   intervals up to 15 minutes. With a kept listing and a new one both wanted, the kept one is read and shown first, so a listing
   that is always slow still gives a table.
 
-**Thumbnail cache (5.2)**
+#### Thumbnail cache (5.2)
+
 - The cache is the slot: `ThumbCache::opening` makes it and `ThumbCache::fill` opens its file on the `thumbs-open` thread. Until
   then it serves and keeps nothing. The thumbnail and placeholder passes and the startup sweep are owed until it is open, and
   the job is not quiet before that.
@@ -530,13 +532,15 @@ thread and are handed over with it.
   milliseconds, and making the first screen from the originals takes far longer.
 - A stale cache is moved to `thumbs.sqlite.stale`. It is deleted on a thread nobody waits for, or by the next start.
 
-**Graphics device (5.3)**
+#### Graphics device (5.3)
+
 - The window waits at most 2 s after its QML has loaded. Without the device, Qt makes its own, and videos decode on the CPU in
   that run. A device that comes later is let go, and both are logged (`gpu.device_missing`, `gpu.device_late`).
 - A device whose thread could not start, or panicked, is no longer made on the window's thread: that had no limit either.
 - Off Windows the two decoding lists are set before any thread starts (`platform/src/qt_env.rs`).
 
-**Folders, log, PipeWire (5.4)**
+#### Folders, log, PipeWire (5.4)
+
 - The opening's thread claims the catalog's folder and asks the other run to show its window. The window's thread waits up to
   500 ms for the folder and 1.5 s for that run, so a second launch normally ends without a window of its own.
 - The log made its file while holding the lock that every record takes, so a slow drive would have stopped every thread that
@@ -544,16 +548,19 @@ thread and are handed over with it.
 - The PipeWire question is asked in a forked child that has 2 s. A child that hangs or crashes counts as a PipeWire that can't
   be used.
 
-**Start reads (5.5)**: made on a pooled connection in the open's thread. `Point::call` is gone.
+#### Start reads (5.5)
 
-**Measured** (debug build, offscreen, 24 pictures, 2026-12-16)
+They are made on a pooled connection in the open's thread. `Point::call` is gone.
+
+#### Measured (debug build, offscreen, 24 pictures, 2026-12-16)
+
 - With `thumbs.sqlite.lock` held by another process for the whole run the app opens in 101 ms, the first frame is at 552 ms, and
   every picture is shown (made from the originals). A second start on the same catalog ends in 1.7 s, `cargo run` included.
 - A normal start's first frame is at 438–617 ms, with one at 915 ms and the first run after the build at 995 ms. Phase 4 had
   417–432 ms in most runs. The machine was 37–71% busy with other programs this time, and the time before `main` grew too, so
   the two can't be compared: measure again on a quiet machine.
 
-**Found by the tests, not caused by this phase**: 7 tests of `thumbs/src/pending.rs` had failed on Windows since `8bc76645`. Their
+Found by the tests, and not caused by this phase: 7 tests of `thumbs/src/pending.rs` had failed on Windows since `8bc76645`. Their
 files were on volume 1 while their root was on `D:`, and the walk reads the volumes of the roots. A scan can't make such rows. The
 fixture is corrected (`files_on_their_folders_volume`).
 

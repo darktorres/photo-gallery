@@ -50,6 +50,10 @@ TestCase {
                 anchors.fill: parent
                 startup: stub
                 page: pageC
+                // As the window answers them (Main.qml).
+                onRefreshRequested: stub.refresh()
+                onStopRequested: stub.close()
+                onRetryRequested: stub.tryAgain()
             }
         }
     }

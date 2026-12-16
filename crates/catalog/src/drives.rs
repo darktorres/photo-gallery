@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use pg_model::progress::PreparePhase;
+use pg_model::progress::{PreparePhase, PrepareWatch};
 use pg_platform::mounts::MountTable;
 
 use crate::error::Result;
-use crate::progress::{PrepareWatch, go_on};
+use crate::progress::go_on;
 
 /// The one that reads the drives, as a preparation asks it.
 pub trait DriveSource: Send + Sync {

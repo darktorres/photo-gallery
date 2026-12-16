@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 
 use cxx_qt::Threading;
 use cxx_qt_lib::QString;
-use pg_app::{App, Config, PrepareWatch};
+use pg_app::{App, Config};
 use pg_desktop_core::opening::{Opening, Outcome, Progress, Step, Unopened, Watch};
 use pg_desktop_core::{app, pump, rows};
 use pg_desktop_shared::command_line::{self, OpeningPose};
 use pg_desktop_shared::instance::{self, Waited};
 use pg_desktop_shared::settings::file_url;
-use pg_model::progress::{PreparePhase, PrepareUnit};
+use pg_model::progress::{PreparePhase, PrepareUnit, PrepareWatch};
 
 use crate::bridges::startup_bridge::qobject;
 use crate::bridges::startup_state::StartupRust;

@@ -20,10 +20,13 @@ Item {
         id: words
     }
 
-    // The window the page is in: whether it is active, its screen's pixel ratio, and its frames.
+    // The window the page is in, for its signals: its frames and its closing.
     required property ApplicationWindow window
+    // Whether that window is active, and its screen's pixel ratio.
+    required property bool windowActive
+    required property real pixelRatio
     // The window's title while it shows this page.
-    readonly property string title: shell.folder.length ? words.phrase("ui-window-title", 0, shell.folder, "") : words.text("ui-app-name")
+    final readonly property string title: shell.folder.length ? words.phrase("ui-window-title", 0, shell.folder, "") : words.text("ui-app-name")
 
     Settings {
         id: appSettings
@@ -63,7 +66,7 @@ Item {
             inboxExpandPass = -1;
         // A toast about a notice the inbox showed is gone with the inbox: what it showed is read.
         inboxModel.dismissToast();
-        inboxModel.setViewing(inboxOpen, page.window.active);
+        inboxModel.setViewing(inboxOpen, page.windowActive);
     }
     // The ledger whose entry opens with the inbox, and again when it appears (a lane row's "N failed": its pass's
     // ledger; --inbox-expand; -1: none): a `pass` code, a bit of Notices.passes. The pass belongs to the open it was given
@@ -72,7 +75,7 @@ Item {
     // expands a later open's entry.
     property int inboxExpandPass: -1
     // The start is over (Shell.started, the test hooks have run): the --screenshot hook waits for it.
-    property bool ready: false
+    final property bool ready: false
     // A list that arrived before the grid had a width: positioned once it is laid out (`loadPending` says there is one;
     // `loadedIndex` is its index, -1 for none).
     property bool loadPending: false
@@ -143,7 +146,7 @@ Item {
         onRevealShown: page.showAsked()
     }
     // The core, which the window hands to the hooks that ask for it (Main.shellCore).
-    readonly property var shellCore: shell
+    final readonly property var shellCore: shell
     // The page's first frame on the screen, for the start's stages. The window may have shown frames before the page (the
     // opening's), whose signals can still be on their way from the render thread when the page is made. So it listens once the
     // events posted until now are past, and the frame counted is one whose scene was taken after that.
@@ -161,6 +164,11 @@ Item {
             firstFrame.enabled = false;
             stages.firstFrame();
         }
+    }
+    Timer {
+        interval: 0
+        running: true
+        onTriggered: firstFrame.enabled = true
     }
     Library {
         id: library
@@ -195,8 +203,11 @@ Item {
     // (Shell.currentChanged, gridResized, queryEdited); their commands come back as Shell's signals above.
     onCurrentChanged: shell.currentChanged(current)
     // The window is closing: what waits to be saved is saved now.
-    function closing() {
-        shell.flush();
+    Connections {
+        target: page.window
+        function onClosing() {
+            shell.flush();
+        }
     }
 
     // The filters changed: the list is shown after a short pause (Shell.queryEdited; the controller's pause opens the list), so typing a number
@@ -454,20 +465,21 @@ Item {
     }
     // What another process changed in the inbox shows when the window comes back; what the open inbox shows is read
     // once the window is active again. The drives are read again too, when the system doesn't notify the app of them
-    // (the library asks, and doesn't wait).
+    // (the library asks, and doesn't wait). Connections, not handlers of the page's own: those would run as the page is made,
+    // when the window's values first reach it.
     Connections {
-        target: page.window
-        function onActiveChanged() {
-            if (page.window.active) {
+        target: page
+        function onWindowActiveChanged() {
+            if (page.windowActive) {
                 inboxModel.poke();
                 library.refreshDrives();
             }
-            inboxModel.setViewing(page.inboxOpen, page.window.active);
+            inboxModel.setViewing(page.inboxOpen, page.windowActive);
         }
         // A window moved to a screen with another pixel ratio: the thumbnails are made at the new size (the controller's
         // scale).
-        function onDevicePixelRatioChanged() {
-            shell.setScale(page.window.devicePixelRatio);
+        function onPixelRatioChanged() {
+            shell.setScale(page.pixelRatio);
         }
     }
 
@@ -727,7 +739,7 @@ Item {
         Viewer {
             id: viewerItem
             anchors.fill: parent
-            dpr: page.window.devicePixelRatio
+            dpr: page.pixelRatio
             gallery: galleryModel
             fullUrl: galleryModel.viewedFullUrl
             index: galleryModel.viewing
@@ -869,7 +881,7 @@ Item {
             sourceComponent: Component {
                 YandexPanel {
                     id: yandexPanel
-                    dpr: page.window.devicePixelRatio
+                    dpr: page.pixelRatio
                     previewWhenFound: testHooks.yandexPreview
                     // Back to the viewer it was opened from, so its arrow keys work again; the grid only if the viewer
                     // is gone.
@@ -1014,13 +1026,12 @@ Item {
     // the tree and the files arrive later, in either order (treeLoaded, gridLoaded), and the second of them
     // finishes the start (started).
     Component.onCompleted: {
-        Qt.callLater(() => firstFrame.enabled = true);
         // The folder, subfolders, sort and query are the listing's and the filter bar's as they start (the controller's
         // start: the session's, then the test hooks' --sort, --query and --apply-view).
         // The start's size, borders, dev mode and filter bar are the controller's, from the prefs and the options. The
         // scale is the window's, and follows the window to another screen; the thumbnails are sized from it before the
         // library starts (startHooks).
-        shell.setScale(page.window.devicePixelRatio);
+        shell.setScale(page.pixelRatio);
         topBar.sortIndex = shell.sortIndex();
         relayout();
         folderModel.reload();

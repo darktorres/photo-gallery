@@ -486,7 +486,7 @@ impl ThumbCache {
     /// thumbnail is not at hand): [`ThumbCache::get_nearest_into`], where a read that fails is a miss, so the caller shows
     /// the file itself. The first failure is published as [`Event::NotRead`] and the next good read as [`Event::Read`]:
     /// one notice for a run of failures, whichever way the reads go. A read made while the file is being opened waits for it,
-    /// for [`OPENING_WAIT`] from when the cache was made.
+    /// for `OPENING_WAIT` from when the cache was made.
     pub fn show_nearest_into(
         &self,
         file_id: FileId,

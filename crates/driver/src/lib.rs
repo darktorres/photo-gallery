@@ -22,6 +22,7 @@ use pg_library::runner::RunnerConfig;
 use pg_model::features::Features;
 use pg_model::ids::RootId;
 use pg_model::location::{Location, ShowLocation};
+use pg_model::progress::{PrepareWatch, Unwatched};
 use pg_model::size::ThumbHeight;
 use pg_model::write::WriteError;
 use pg_platform::native::PATH_RULES;
@@ -192,8 +193,8 @@ impl Home {
     }
 
     /// The catalog step: opens the app over the home. The job is not started yet: [`Headless::start`] does that. `watch` is
-    /// told each step of a preparation that changes the catalog, which can take minutes ([`pg_app::Unwatched`] is not).
-    pub fn open_catalog(self, watch: &dyn pg_app::PrepareWatch) -> Result<Headless> {
+    /// told each step of a preparation that changes the catalog, which can take minutes ([`Unwatched`] is not).
+    pub fn open_catalog(self, watch: &dyn PrepareWatch) -> Result<Headless> {
         let Home { setup, layout } = self;
         let config = Config {
             start: StartConfig {
@@ -237,7 +238,7 @@ impl Headless {
     /// yet: `start` does that. Creates the home's catalog folder when it is missing and `setup.create` is set. A caller with a
     /// log attaches it between the two steps, with [`Home::open_catalog`] called by hand.
     pub fn open(setup: &Setup) -> Result<Headless> {
-        Home::check(setup)?.open_catalog(&pg_app::Unwatched)
+        Home::check(setup)?.open_catalog(&Unwatched)
     }
 
     /// Starts the job (and the writer, when the run has one). Starting twice is harmless.

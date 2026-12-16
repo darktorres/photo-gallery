@@ -91,11 +91,11 @@ impl From<Error> for pg_jobs::failure::Failed {
 /// with [`versions`], under the native rules). A catalog this build can't use is moved aside and rebuilt;
 /// [`pg_catalog::Catalog::rebuilt`] says so. `drives` is the one that reads the drives (a table will do): an older layout's
 /// full paths are placed by its table, which is waited for then, and only then. `watch` is told each step of a preparation
-/// that changes the file, and can stop it (`pg_catalog::Error::Cancelled`); [`pg_catalog::Unwatched`] does neither.
+/// that changes the file, and can stop it (`pg_catalog::Error::Cancelled`); [`pg_model::progress::Unwatched`] does neither.
 pub fn open_catalog(
     layout: &layout::Layout,
     drives: &dyn pg_catalog::DriveSource,
-    watch: &dyn pg_catalog::PrepareWatch,
+    watch: &dyn pg_model::progress::PrepareWatch,
 ) -> pg_catalog::Result<pg_catalog::Catalog> {
     pg_catalog::Catalog::preparing(&layout.catalog_path(), versions(), pg_platform::native::PATH_RULES)
         .drives(drives)

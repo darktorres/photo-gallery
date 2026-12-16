@@ -38,6 +38,7 @@ use crate::reader::Reading;
 use crate::views::Views;
 use crate::yandex::Yandex;
 use pg_model::notice::{Notice, error_text};
+use pg_model::progress::{PrepareWatch, Unwatched};
 use pg_model::view::Listing;
 
 /// What the window starts from, read by the app's open on its own thread: the session's
@@ -126,13 +127,13 @@ impl App {
     /// watch's start; `app.catalog`; `app.point`; `app.inbox`; `app.prefs`; `app.start_reads`; `app.reading`), so a slow
     /// start says which step it was in. The first `mounts.read` and the cache's `app.thumbs` are spans of their own threads.
     pub fn open(config: Config) -> Result<App> {
-        App::open_with(config, &pg_catalog::Unwatched)
+        App::open_with(config, &Unwatched)
     }
 
     /// [`App::open`], for a front end that shows the open and can give it up: `watch` is told each step of a preparation
     /// that changes the catalog, and asked whether to stop. A stopped open is an error of its own ([`Error::is_stop`]).
     /// Once the catalog is ready the rest is quick, so it is asked once more there and not after.
-    pub fn open_with(config: Config, watch: &dyn pg_catalog::PrepareWatch) -> Result<App> {
+    pub fn open_with(config: Config, watch: &dyn PrepareWatch) -> Result<App> {
         let _open = pg_span::pg_span!(tracing::Level::INFO, "app.open", tally_scope = true).entered();
         // The mounts' own threads (the listing, the identity reads, the events helper) are registered with the watchdog
         // and mark their waits through these hooks: `pg-platform` cannot call `pg-span`, which depends on it.

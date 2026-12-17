@@ -3298,9 +3298,11 @@ mod tests {
                 |_, _, _| Ok(true),
             );
             let _ = std::fs::remove_dir_all(&dir);
-            outcome.map_err(|e| format!("{e:#}"))
+            outcome
         });
         let error = outcome.unwrap_err();
+        assert_eq!(error.class(), Class::Panic, "a panic in the setup, by its kind and not its text: {error}");
+        let error = format!("{error:#}");
         assert!(error.contains("worker setup") && error.contains("no state"), "{error}");
     }
 
@@ -3716,6 +3718,27 @@ mod batched_tests {
             },
         );
         assert!(matches!(result, Err(Halt::Pass(NoMaker))), "{result:?}");
+    }
+
+    // A worker's setup that panics is the pipeline's own failure, a panic by its class (D1): never the pass's error, which
+    // the setup didn't give.
+    #[test]
+    fn a_setup_that_panics_is_the_pipelines_failure() {
+        let items: Vec<usize> = (0..10).collect();
+        let ctl = Control::new();
+        let (_, result) = batched(
+            Pass { items: &items, opts: &options(), ctl: &ctl },
+            no_file,
+            || -> Result<(), Failed> { panic!("no state") },
+            itself,
+            Batch { size: 100, every: None },
+            (),
+            |_, batch| {
+                batch.clear();
+                Ok(true)
+            },
+        );
+        assert!(matches!(&result, Err(Halt::Pipeline(failed)) if failed.is_panic()), "{result:?}");
     }
 
     // An item's pass error reaches the flush with its item, and the flush halts the pass with it (D2).

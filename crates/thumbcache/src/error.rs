@@ -20,9 +20,6 @@ pub enum Error {
     /// a damage check finds it (`pg_dbfile::Damage::in_chain`).
     #[error("{0}")]
     Sqlite(#[from] rusqlite::Error),
-    /// A value read from a row that its column can't hold (a `FromSqlError`).
-    #[error("{0}")]
-    Value(#[from] rusqlite::types::FromSqlError),
     /// A file-system call that has no step of its own.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -35,6 +32,17 @@ pub enum Error {
 /// The result of a thumbnail cache call.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Whether `e` is one row's value that its column can't hold (a stored type or range the read can't take), not a failure
+/// of the cache: its caller treats the row as a miss (section 10, D8).
+pub(crate) fn is_value(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+    )
+}
+
 impl Error {
     /// The step `what` failed on `source`.
     pub(crate) fn step<E>(what: impl Into<String>, source: E) -> Error
@@ -42,21 +50,6 @@ impl Error {
         E: std::error::Error + Send + Sync + 'static,
     {
         Error::Step { what: what.into(), source: Box::new(source) }
-    }
-
-    /// Whether this is one row's value that its column can't hold (a stored type or range the read can't take), not a
-    /// failure of the cache: its caller treats the row as a miss (section 10, D8).
-    pub fn is_value(&self) -> bool {
-        match self {
-            Error::Value(_) => true,
-            Error::Sqlite(e) => matches!(
-                e,
-                rusqlite::Error::InvalidColumnType(..)
-                    | rusqlite::Error::FromSqlConversionFailure(..)
-                    | rusqlite::Error::IntegralValueOutOfRange(..)
-            ),
-            Error::Step { .. } | Error::Io(_) | Error::Invalid(_) => false,
-        }
     }
 
     /// A state the cache can't be used in, or a stored value out of range, as `message`.

@@ -482,7 +482,7 @@ mod tests {
     use super::*;
     use crate::inner::Inner;
     use crate::lane::{DEMOTE_AFTER, Streak};
-    use crate::passes::{Borders, Cx, Hashes, Pairing, Scans, Thumbs, after_pairing};
+    use crate::passes::{Borders, Cx, Hashes, Pairing, Placeholders, Scans, Thumbs, after_pairing, cache_failure};
     use crate::shared::TestHooks;
 
     /// A height cell set to 64 pixels, as the grid asks at the start.
@@ -976,6 +976,270 @@ mod tests {
                 Call::Replace(Key::all("scan-failed", Some(&root)).to_buf(), Vec::new())
             ]
         );
+    }
+
+    /// The pass `pass`, run on `catalog`: a connection the test keeps, with the faults it has on it. What it came to, and
+    /// whether it said a failure of its own (`Cx::said`).
+    fn run_on(
+        pass: &mut dyn for<'a> Pass<Cx<'a>>,
+        inner: &Inner,
+        catalog: &mut Catalog,
+    ) -> (std::result::Result<Step, pg_jobs::failure::Failed>, bool) {
+        let mut said = false;
+        let ran = pass.run(&mut Cx { inner, catalog, said: &mut said, import_reads: None, demoted: false });
+        (ran, said)
+    }
+
+    /// The file at `path` is another file now, `png` (another identity, and another creation time), as a program that
+    /// writes a new file and puts it in the old one's place leaves it.
+    fn replace_file(path: &Path, aside: &Path, png: &[u8]) {
+        std::fs::write(aside, png).unwrap();
+        std::fs::rename(aside, path).unwrap();
+        // Windows gives a file put at a name that just lost its own the old file's creation time (file system tunneling).
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            let created = std::time::SystemTime::now() + Duration::from_secs(3600);
+            let times = std::fs::FileTimes::new().set_created(created);
+            std::fs::File::options().write(true).open(path).unwrap().set_times(times).unwrap();
+        }
+    }
+
+    /// A walk that fails after its pairing committed a replacement still has what was committed acted on (section 5): the
+    /// replaced file's thumbnail is forgotten and the temp file of its queued write is deleted, whether the walk lost its
+    /// lease or couldn't write its missing marks. A lost lease says nothing and the folder is walked again at the busy
+    /// retry; the other failure is said.
+    #[test]
+    fn a_walk_that_fails_after_a_replacement_hands_over_what_it_committed() {
+        use pg_catalog::fixture::state::{self, WalkFault};
+
+        for (prefix, fault) in
+            [("runner-partial-lease", WalkFault::LeaseTaken), ("runner-partial-marks", WalkFault::MarksRefused)]
+        {
+            let (dir, catalog_path, root) = library(prefix, &["a.png", "b.png"]);
+            let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+            let sink = RecordingSink::new();
+            let inner = job(&catalog_path, cache.clone(), sink.clone());
+            run(&mut Thumbs, &inner);
+            let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
+            let (id, place) = state::file_and_location(&c, "a.png").unwrap();
+            let height = ThumbHeight::of::<64>();
+            assert!(cache.entries_at(height, &[id]).unwrap()[0].is_some(), "{fault:?}: a.png has its thumbnail");
+            // A rating's finished copy waits beside a.png, as a writer stopped before its last step leaves it.
+            let temp = pg_writeback::temp_of(&place, pg_model::write::WriteKind::Rating);
+            let temp_file = pg_platform::names::disk_path(PATH_RULES, &mounts().full(&temp).unwrap());
+            std::fs::copy(dir.join("images").join("a.png"), &temp_file).unwrap();
+            state::queue_finished_copy(&c, id, "rating", 3, &temp, &mounts()).unwrap();
+            // a.png is another file now, and b.png is gone (a missing mark to write).
+            let png = pg_codec::fixtures::png_rgb(16, 16, &[9; 16 * 16 * 3]).unwrap();
+            replace_file(&dir.join("images").join("a.png"), &dir.join("new.png"), &png);
+            std::fs::remove_file(dir.join("images").join("b.png")).unwrap();
+            sink.take();
+
+            state::fail_walk_after_replacement(&c, fault).unwrap();
+            inner.scans().push_back(root.clone());
+            let (ran, _) = run_on(&mut Scans, &inner, &mut c);
+            assert_eq!(ran.unwrap(), Step::Done, "{fault:?}");
+            assert_eq!(state::write_row(&c, id).unwrap().temp, None, "{fault:?}: the replacement is committed");
+            assert!(!temp_file.exists(), "{fault:?}: its temp file is deleted");
+            assert_eq!(cache.entries_at(height, &[id]).unwrap(), [None], "{fault:?}: its thumbnail is forgotten");
+            let posted = sink.posted();
+            match fault {
+                WalkFault::LeaseTaken => {
+                    assert!(posted.is_empty(), "a first lost lease says nothing: {posted:?}");
+                    assert_eq!(*inner.busy(), std::slice::from_ref(&root), "the folder waits for the busy retry");
+                }
+                WalkFault::MarksRefused => {
+                    assert!(matches!(&posted[..], [Notice::ScanFailed { walk: true, .. }]), "{posted:?}");
+                    assert!(inner.busy().is_empty(), "nothing waits for a retry");
+                    inner.scans().push_back(root.clone());
+                }
+            }
+
+            // The walk after it (the busy retry's, or the one asked for) ends, and finds b.png gone.
+            state::let_walks_end(&c).unwrap();
+            inner.requeue_busy();
+            sink.take();
+            let (ran, _) = run_on(&mut Scans, &inner, &mut c);
+            assert_eq!(ran.unwrap(), Step::Done, "{fault:?}");
+            assert!(inner.busy().is_empty() && inner.scans().is_empty(), "{fault:?}");
+            let cleared = Call::Replace(Key::all("scan-failed", Some(&root)).to_buf(), Vec::new());
+            assert!(sink.calls().contains(&cleared), "{fault:?}: the walk completed: {:?}", sink.calls());
+            assert_eq!(state::present_files(&c).unwrap().len(), 1, "{fault:?}: b.png is missing, a.png is there");
+        }
+    }
+
+    /// The thumbnail pass can't read the cache (section 10, D7): it is said (`CacheNotRead`), the round is a failed one for
+    /// the backoff with no `RoundFailed` of its own, and the passes after it run. The next pass that reads the cache makes
+    /// the thumbnail and clears what was said.
+    #[test]
+    fn a_thumbnail_cache_that_cant_be_read_is_said_and_the_next_read_clears_it() {
+        let (dir, catalog_path, _root) = library_sized("runner-cache-read", &["a.png"], 300);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        pg_thumbcache::fault::break_marks(&dir.join("thumbs.sqlite")).unwrap();
+        let sink = RecordingSink::new();
+        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let run_id = inner.ctl.run_id().to_string();
+        let (ran, records) = pg_testkit::capture(|| inner.round(&mut None, Streak::default()));
+        assert!(ran.unwrap().said, "the cache's failure makes the round a failed one");
+        let posted = sink.posted();
+        assert!(matches!(&posted[..], [Notice::CacheNotRead { .. }]), "{posted:?}");
+        let passes = phase_order(&records, &run_id);
+        assert!(passes.ends_with(&["placeholders", "hashes", "pairs", "borders"]), "{passes:?}");
+
+        pg_thumbcache::fault::mend_marks(&dir.join("thumbs.sqlite")).unwrap();
+        sink.take();
+        assert!(!inner.round(&mut None, Streak::default()).unwrap().said);
+        assert!(sink.calls().contains(&Call::Resolve(Trigger::Op(Op::CacheRead))), "{:?}", sink.calls());
+        assert_eq!(cache.totals().unwrap().1, 1, "the thumbnail is made");
+    }
+
+    /// The placeholder pass's failures are told apart (section 10, D7): a cache it can't read is the cache's state, and a
+    /// catalog it can't read is the round's error, with nothing said of the cache.
+    #[test]
+    fn a_placeholder_passes_cache_and_catalog_failures_are_told_apart() {
+        let (dir, catalog_path, _root) = library("runner-placeholders", &["a.png"]);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        let sink = RecordingSink::new();
+        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
+        pg_catalog::fixture::state::rename_table(&c, "placeholders", "placeholders_away").unwrap();
+        let (ran, said) = run_on(&mut Placeholders, &inner, &mut c);
+        assert!(ran.is_err() && !said, "the catalog's failure is the round's");
+        assert!(sink.posted().is_empty(), "{:?}", sink.posted());
+        pg_catalog::fixture::state::rename_table(&c, "placeholders_away", "placeholders").unwrap();
+
+        pg_thumbcache::fault::break_reads(&dir.join("thumbs.sqlite")).unwrap();
+        let (ran, said) = run_on(&mut Placeholders, &inner, &mut c);
+        assert_eq!(ran.unwrap(), Step::Done);
+        let posted = sink.posted();
+        assert!(said && matches!(&posted[..], [Notice::CacheNotRead { .. }]), "{posted:?}");
+        assert_eq!(c.owed_placeholders().unwrap(), 1, "the placeholder stays owed");
+    }
+
+    /// A catalog the thumbnail pass can't read (a view it reads is gone, so its own open is refused) is the round's error,
+    /// not the cache's: no cache state is said, and the passes after it run on the lane's connection.
+    #[test]
+    fn a_catalog_error_in_the_thumbnail_pass_is_the_rounds_and_the_later_passes_run() {
+        let (dir, catalog_path, _root) = library_sized("runner-view", &["a.png"], 300);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        let sink = RecordingSink::new();
+        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let run_id = inner.ctl.run_id().to_string();
+        let mut conn = Some(Catalog::open(&catalog_path, PATH_RULES, Role::Lane).unwrap());
+        let keeper = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
+        let view = pg_catalog::fixture::state::take_view(&keeper, "thumb_clock").unwrap();
+        let (ran, records) = pg_testkit::capture(|| inner.round(&mut conn, Streak::default()));
+        assert!(ran.is_err(), "the round returns the pass's error");
+        assert!(sink.posted().is_empty(), "nothing is said of the cache: {:?}", sink.posted());
+        let passes = phase_order(&records, &run_id);
+        assert!(passes.ends_with(&["placeholders", "hashes", "pairs", "borders"]), "{passes:?}");
+
+        pg_catalog::fixture::state::give_back_view(&keeper, &view).unwrap();
+        assert!(!inner.round(&mut None, Streak::default()).unwrap().said);
+        assert_eq!(cache.totals().unwrap().1, 1, "the next round makes the thumbnail");
+    }
+
+    /// A maker that can't start is the round's error (section 10, D5): nothing is said of the cache, so the round's own
+    /// failure is (`RoundFailed`, with its backoff: `a_failed_round_is_said_and_the_next_round_clears_it`).
+    #[test]
+    fn a_maker_that_cant_start_is_the_rounds_error() {
+        let (dir, catalog_path, _root) = library("runner-maker", &[]);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        let sink = RecordingSink::new();
+        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
+        let mut said = false;
+        let mut cx =
+            Cx { inner: &inner, catalog: &mut catalog, said: &mut said, import_reads: None, demoted: false };
+        let error = pg_thumbs::Error::Render(pg_render::Error::Invalid("no maker here"));
+        let failed = cache_failure(&mut cx, error).unwrap_err();
+        assert!(failed.text().contains("no maker here"), "{failed}");
+        assert!(!said && sink.calls().is_empty(), "{:?}", sink.calls());
+    }
+
+    /// The failure ledger and the cache fail in one pass (section 10, D6): both are said, each as its own state, and the
+    /// file whose failure couldn't be recorded is tried again.
+    #[test]
+    fn a_ledger_and_a_cache_that_both_fail_are_both_said() {
+        let (dir, catalog_path, _root) = library("runner-both", &["a.png", "b.png"]);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        // b.png is damaged after its import, at its size and time: its thumbnail fails, and is the ledger's to record.
+        let b = dir.join("images").join("b.png");
+        let meta = std::fs::metadata(&b).unwrap();
+        std::fs::write(&b, vec![0_u8; usize::try_from(meta.len()).unwrap()]).unwrap();
+        std::fs::File::options().write(true).open(&b).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+        let sink = RecordingSink::new();
+        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
+        pg_thumbcache::fault::refuse_stores(&dir.join("thumbs.sqlite")).unwrap();
+        let failing = pg_catalog::fixture::LedgerWritesFail::on(&c).unwrap();
+        let (ran, said) = run_on(&mut Thumbs, &inner, &mut c);
+        assert_eq!(ran.unwrap(), Step::Done);
+        assert!(said, "the cache's failure makes the round a failed one");
+        let posted = sink.posted();
+        assert!(posted.iter().any(|n| matches!(n, Notice::CacheNotStored { .. })), "{posted:?}");
+        assert!(posted.iter().any(|n| matches!(n, Notice::LedgerNotWritten { .. })), "{posted:?}");
+
+        drop(failing);
+        pg_thumbcache::fault::allow_stores(&dir.join("thumbs.sqlite")).unwrap();
+        sink.take();
+        let (ran, said) = run_on(&mut Thumbs, &inner, &mut c);
+        assert!(ran.is_ok() && !said);
+        assert_eq!(c.failed_files(FilePass::Thumbs, 10).unwrap().len(), 1, "b.png is tried again, and recorded");
+        let cleared = Call::Resolve(Trigger::Op(Op::LedgerWrite(FilePass::Thumbs)));
+        assert!(sink.calls().contains(&cleared), "{:?}", sink.calls());
+    }
+
+    /// A round a pass said the failure of (here a cache that stores nothing) is tried again after the lane's backoff, with
+    /// no wake (section 10, D7): the thumbnail is made once the cache takes it.
+    #[test]
+    fn a_round_that_said_a_cache_failure_is_tried_again_after_the_backoff() {
+        let (dir, catalog_path, root) = library("runner-cache-retry", &["a.png"]);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        pg_thumbcache::fault::refuse_stores(&dir.join("thumbs.sqlite")).unwrap();
+        let (runner, records) = pg_testkit::capture(|| {
+            let runner = Runner::start_hooked(
+                catalog_path.clone(),
+                cache.clone(),
+                height_64(),
+                FeatureCell::new(Features::ALL),
+                Arc::new(SystemDrives),
+                Arc::new(TestHooks::default()),
+            )
+            .unwrap();
+            runner.scan(vec![root]);
+            // The wakes of the start and of the scan are over once the lane's rounds have not moved for a while (less than
+            // its first backoff, 5 seconds): the next one is the backoff's.
+            let mut seen = (runner.rounds(), std::time::Instant::now());
+            pg_testkit::wait_until(
+                Duration::from_secs(60),
+                || "the lane to wait out its backoff",
+                || {
+                    if runner.rounds() != seen.0 {
+                        seen = (runner.rounds(), std::time::Instant::now());
+                    }
+                    seen.0 > 0 && seen.1.elapsed() > Duration::from_secs(2)
+                },
+            );
+            assert_eq!(cache.totals().unwrap().1, 0, "nothing is stored yet");
+            pg_thumbcache::fault::allow_stores(&dir.join("thumbs.sqlite")).unwrap();
+            pg_testkit::wait_until(
+                Duration::from_secs(90),
+                || "the round after the backoff",
+                || cache.totals().is_ok_and(|(_, count)| count == 1),
+            );
+            pg_testkit::wait_until(Duration::from_secs(30), || "that round's end", || runner.rounds() > seen.0);
+            runner
+        });
+        assert!(runner.stop(Duration::from_secs(30)));
+        let retried = records.iter().any(|r| {
+            r.kind == Kind::Close
+                && r.name == "round"
+                && r.field("trigger") == Some("backoff")
+                && r.field("failures").is_some_and(|failures| failures != "0")
+        });
+        assert!(retried, "a round was started by the backoff");
     }
 
     /// A library folder the scan refuses (here, gone since it was added: its facts can't be read) is the folder

@@ -873,8 +873,9 @@ impl LibraryService {
     }
 
     /// A sweep's outcome, told through the inbox (section 10, D12): a failure is the kept `CacheNotSwept` state, and a
-    /// sweep that ran clears it.
-    fn swept(&self, outcome: &pg_library::Result<usize>) {
+    /// sweep that ran clears it. A caller that finishes a removal itself (`pg_driver`, over a library that is not running)
+    /// tells its sweep here too.
+    pub fn swept(&self, outcome: &pg_library::Result<usize>) {
         match outcome {
             Ok(_) => self.inbox.resolve(Trigger::Op(Op::Sweep)),
             Err(e) => self.inbox.post(Notice::CacheNotSwept { error: pg_model::notice::error_text(e) }),

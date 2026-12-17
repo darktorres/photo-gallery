@@ -268,6 +268,83 @@ pub fn allow_pair_writes(c: &Catalog) -> Result<()> {
     Ok(c.conn.execute_batch("DROP TRIGGER pairs_fault;")?)
 }
 
+/// The view `name` is gone from the catalog's file, until [`give_back_view`] is given what this returns (its SQL): a read
+/// of it fails, and so does an open of the catalog, whose schema is not the build's. A connection open already goes on.
+pub fn take_view(c: &Catalog, name: &str) -> Result<String> {
+    let sql: String =
+        c.conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = ?1", [name], |r| r.get(0))?;
+    c.conn.execute_batch(&format!("DROP VIEW {name}"))?;
+    Ok(sql)
+}
+
+/// The view [`take_view`] took, made again from its SQL.
+pub fn give_back_view(c: &Catalog, sql: &str) -> Result<()> {
+    Ok(c.conn.execute_batch(sql)?)
+}
+
+/// The table `from` of the catalog's file is called `to`: a read of it fails until it has its name again.
+pub fn rename_table(c: &Catalog, from: &str, to: &str) -> Result<()> {
+    Ok(c.conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?)
+}
+
+/// On this connection alone, a read of the view `name` fails, until [`mend_view`]: a temporary view of the same name, over
+/// a table that is not there, is read in its place. The catalog's file is as it was.
+pub fn break_view(c: &Catalog, name: &str) -> Result<()> {
+    Ok(c.conn.execute_batch(&format!("CREATE TEMP VIEW {name} AS SELECT * FROM no_such_table"))?)
+}
+
+/// Undoes [`break_view`].
+pub fn mend_view(c: &Catalog, name: &str) -> Result<()> {
+    Ok(c.conn.execute_batch(&format!("DROP VIEW temp.{name}"))?)
+}
+
+/// What [`fail_walk_after_replacement`] does to a walk once its pairing has committed a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkFault {
+    /// The walk's lease is gone with the replacement's transaction, as another process that took it over leaves it: the
+    /// walk's next write finds it lost.
+    LeaseTaken,
+    /// The walk's missing marks can't be written.
+    MarksRefused,
+}
+
+/// On this connection, a walk fails once its pairing has replaced a file that has a queued write's temp file, until
+/// [`let_walks_end`]: what the replacement committed is then what the failed walk has to hand over.
+pub fn fail_walk_after_replacement(c: &Catalog, fault: WalkFault) -> Result<()> {
+    Ok(c.conn.execute_batch(match fault {
+        WalkFault::LeaseTaken => {
+            "CREATE TEMP TRIGGER walk_fault AFTER UPDATE OF temp ON main.file_writes
+             WHEN old.temp IS NOT NULL AND new.temp IS NULL BEGIN DELETE FROM scan_leases; END;"
+        }
+        WalkFault::MarksRefused => {
+            "CREATE TEMP TRIGGER walk_fault BEFORE UPDATE OF missing ON main.links
+             WHEN old.missing = 0 AND new.missing = 1 AND NOT EXISTS (SELECT 1 FROM file_writes WHERE temp IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT, 'a test fault'); END;"
+        }
+    })?)
+}
+
+/// Undoes [`fail_walk_after_replacement`].
+pub fn let_walks_end(c: &Catalog) -> Result<()> {
+    Ok(c.conn.execute_batch("DROP TRIGGER temp.walk_fault;")?)
+}
+
+/// The catalog has given out file ids up to `high`, as if the files that had them were gone for good.
+pub fn file_ids_given_to(c: &Catalog, high: i64) -> Result<()> {
+    c.conn.execute("DELETE FROM sqlite_sequence WHERE name = 'files'", [])?;
+    c.conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('files', ?1)", [high])?;
+    Ok(())
+}
+
+/// The eight directions of the file's PDQ hash are of a length no build writes: a blob the pairing's load can't read.
+pub fn malform_hashes(c: &Catalog, id: FileId) -> Result<()> {
+    let changed = c.conn.execute("UPDATE analysis SET pdq_dihedral = zeroblob(100) WHERE file_id = ?1", [id.get()])?;
+    if changed != 1 {
+        return Err(Error::Invalid(format!("file {} has no analysis to malform", id.get())));
+    }
+    Ok(())
+}
+
 /// Make the borders of the file called `name` due again, its file unchanged (as an analysis made again does).
 pub fn make_borders_due(c: &Catalog, name: &str) -> Result<()> {
     let id = file_id(c, name)?;

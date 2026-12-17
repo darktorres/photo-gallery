@@ -65,6 +65,7 @@ use pg_span::Class as Step;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::config::TOUCH_AGE;
+use crate::error::is_value;
 use crate::reader::ReaderPool;
 use crate::schema::{OpenedWriter, hold_shared, open_writer};
 use crate::writer::{Inbox, Op, Store, write_loop};
@@ -121,6 +122,17 @@ macro_rules! nearest_from {
          AND EXISTS (SELECT 1 FROM data WHERE id = e.id)
          ORDER BY e.height < ?2, abs(e.height - ?2), e.height LIMIT 1"
     };
+}
+
+/// The height an entry is stored at, as `read` from its row: `None` for a value that is no height (one the column's type
+/// can't give, or one out of the schema's CHECK), which is the row's failure and not the read's (section 10, D8). Any
+/// other error is the read's.
+fn stored_height(read: rusqlite::Result<u32>) -> rusqlite::Result<Option<ThumbHeight>> {
+    match read {
+        Ok(height) => Ok(ThumbHeight::new(height)),
+        Err(e) if is_value(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// A caller's wait on the writer's answer to a store (`ThumbCache::put_batch`): a nested step of the caller's thread, one
@@ -417,40 +429,35 @@ impl ThumbCache {
                 .query_row(
                     params![file_id.get(), height.get(), source.mtime, source.turns.get(), source.content_gen],
                     |r| {
-                        // An entry without its JPEG (another process deleting it now) is a miss.
-                        let Some(bytes) = r.get_ref(3)?.as_blob_or_null()? else { return Ok(None) };
-                        jpeg.clear();
-                        jpeg.extend_from_slice(bytes);
-                        Ok(Some((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, i64>(2)?)))
+                        // The row's height apart from its other values: a row that doesn't read is forgotten at it.
+                        let mut entry = || -> rusqlite::Result<Option<(i64, i64)>> {
+                            // An entry without its JPEG (another process deleting it now) is a miss.
+                            let Some(bytes) = r.get_ref(3)?.as_blob_or_null()? else { return Ok(None) };
+                            jpeg.clear();
+                            jpeg.extend_from_slice(bytes);
+                            Ok(Some((r.get(0)?, r.get(2)?)))
+                        };
+                        Ok((stored_height(r.get(1))?, entry()))
                     },
                 )
-                .optional()?
-                .flatten())
-        });
-        // A row whose values its columns can't hold is that row's, not the cache's (section 10, D8): a miss, and the file's
-        // entries are forgotten (best effort, as a touch is), so the next thumbs pass makes them again. Any other error is
-        // the cache's.
-        let found = match found {
-            Ok(found) => found,
-            Err(e) if e.is_value() => {
-                if let Err(forget) = self.forget(file_id) {
-                    pg_platform::diag::failure("forget_dropped", &forget.to_string());
-                }
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        let Some((id, h, last_used)) = found else {
+                .optional()?)
+        })?;
+        let Some((at, entry)) = found else {
             tracing::trace!(file = file_id.get(), height = height.get(), outcome = "miss", "thumbcache.get");
             return Ok(None);
         };
-        // The schema holds heights in 16..=2048 (a CHECK), so a stored one out of them is a bad row: a miss, as above.
-        let Some(h) = ThumbHeight::new(h) else {
-            tracing::trace!(file = file_id.get(), height = height.get(), outcome = "bad_row", "thumbcache.get");
-            if let Err(forget) = self.forget(file_id) {
-                pg_platform::diag::failure("forget_dropped", &forget.to_string());
+        let (h, id, last_used) = match (at, entry) {
+            (_, Err(e)) if !is_value(&e) => return Err(e.into()),
+            (Some(h), Ok(Some((id, last_used)))) => (h, id, last_used),
+            (Some(_), Ok(None)) => {
+                tracing::trace!(file = file_id.get(), height = height.get(), outcome = "miss", "thumbcache.get");
+                return Ok(None);
             }
-            return Ok(None);
+            (at, _) => {
+                tracing::trace!(file = file_id.get(), height = height.get(), outcome = "bad_row", "thumbcache.get");
+                self.forget_bad_row(file_id, at);
+                return Ok(None);
+            }
         };
         // Best-effort: a cache closing doesn't fail the read.
         if last_used < unix_now() - i64::try_from(TOUCH_AGE.as_secs()).unwrap_or(i64::MAX)
@@ -464,22 +471,47 @@ impl ThumbCache {
 
     /// The height [`ThumbCache::get_nearest_into`] would return for the same request, read without the thumbnail's bytes and
     /// without a touch: the placeholders' classifier asks this, and the worker that reads the bytes calls
-    /// `get_nearest_into`. Both run the same query (`nearest_from!`), so they agree.
+    /// `get_nearest_into`. Both run the same query (`nearest_from!`), so they agree; a height that doesn't read is a miss
+    /// here as it is there.
     pub fn nearest_height(&self, file_id: FileId, height: ThumbHeight, source: Source) -> Result<Option<ThumbHeight>> {
         if self.suspended() {
             return Ok(None);
         }
         let Some(store) = self.store() else { return Ok(None) };
-        let found: Option<u32> = store.readers.with(|conn| {
+        let found = store.readers.with(|conn| {
             Ok(conn
                 .prepare_cached(concat!("SELECT e.height ", nearest_from!()))?
                 .query_row(
                     params![file_id.get(), height.get(), source.mtime, source.turns.get(), source.content_gen],
-                    |r| r.get(0),
+                    |r| stored_height(r.get(0)),
                 )
                 .optional()?)
         })?;
-        Ok(found.and_then(ThumbHeight::new))
+        match found {
+            None => Ok(None),
+            Some(Some(h)) => Ok(Some(h)),
+            Some(None) => {
+                self.forget_bad_row(file_id, None);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Drops the entry of `file_id` a read found with a value its column can't hold: the row's failure, not the cache's
+    /// (section 10, D8), so the read is a miss. The entry goes with how far its height was checked
+    /// ([`ThumbCache::forget_height`]), so the next thumbs pass at that height makes it again: forgotten alone, the file
+    /// would be behind the height's checkpoint, and no pass would list it. `at` is the entry's height; an entry whose
+    /// height is the value that doesn't read (`None`: a CHECK refuses one, so only a damaged file holds it) is at no height
+    /// a pass checks, and goes with the file's other entries, which a grid that shows the file makes again. Best effort,
+    /// as a touch is: an entry that can't be dropped now is a miss again at the next read.
+    fn forget_bad_row(&self, file_id: FileId, at: Option<ThumbHeight>) {
+        let forgotten = match at {
+            Some(height) => self.forget_height(file_id, height),
+            None => self.forget(file_id),
+        };
+        if let Err(e) = forgotten {
+            pg_platform::diag::failure("forget_dropped", &e.to_string());
+        }
     }
 
     /// The cached thumbnail nearest `height` for an on-demand read (what a grid or viewer shows while the file's own
@@ -1146,6 +1178,84 @@ mod tests {
         assert_eq!(
             cache.get_nearest(FileId::new(1), ThumbHeight::of::<300>(), src(5)).unwrap().unwrap().0,
             ThumbHeight::of::<300>()
+        );
+    }
+
+    /// A row with a value its column can't hold is that row's failure, not the cache's (section 10, D8): the read is a miss,
+    /// the entry goes with how far its height was checked (so the next pass at that height makes it again), and the file's
+    /// other heights, their checkpoints and the other files stay.
+    #[test]
+    fn a_row_that_doesnt_read_is_a_miss_and_its_height_is_looked_at_again() {
+        let (low, high) = (ThumbHeight::of::<100>(), ThumbHeight::of::<300>());
+        for (name, spoil) in [
+            ("jpeg", "UPDATE data SET jpeg = 'text' WHERE id = (SELECT id FROM entries WHERE file_id = 1 AND height = 100)"),
+            ("last-used", "UPDATE entries SET last_used = 'text' WHERE file_id = 1 AND height = 100"),
+        ] {
+            let dir = run_folder(SCRATCH, &format!("bad-row-{name}")).unwrap();
+            let cache = open(&dir, 1 << 30);
+            cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(1, 300, 5, 30), thumb(2, 100, 5, 10)], None).unwrap();
+            for height in [low, high] {
+                let evictions = cache.pending_marks(height, &[1]).unwrap().evictions;
+                let snapshot = Snapshot { height, seq: 5, evictions, since_checked: false, volumes: vec![1] };
+                cache.checked(&snapshot, None).unwrap();
+            }
+            assert_eq!(Connection::open(cache_path(&dir)).unwrap().execute(spoil, []).unwrap(), 1, "{name}");
+
+            assert!(cache.get_nearest(FileId::new(1), low, src(5)).unwrap().is_none(), "{name}: a miss, not an error");
+            assert_eq!(cache.entries_at(low, &[FileId::new(1)]).unwrap(), vec![None], "{name}: the entry is gone");
+            assert_eq!(cache.pending_marks(low, &[1]).unwrap().since, None, "{name}: its height is looked at whole");
+            assert_eq!(cache.pending_marks(high, &[1]).unwrap().since, Some(5), "{name}: the other height is not");
+            // The next read is served by the file's other height, and the other file's entry is as it was.
+            assert_eq!(cache.get_nearest(FileId::new(1), low, src(5)).unwrap().unwrap().0, high, "{name}");
+            assert_eq!(cache.get_nearest(FileId::new(2), low, src(5)).unwrap().unwrap().0, low, "{name}");
+            let (kept, actual) = totals_and_sum(&dir);
+            assert_eq!(kept, actual, "{name}: the totals follow");
+        }
+    }
+
+    /// The same for a row whose height is the value that doesn't read (a CHECK refuses one, so only a damaged file holds
+    /// it): both readers call it a miss and forget the file's entries, and the cache goes on.
+    #[test]
+    fn a_height_that_doesnt_read_is_a_miss_to_both_readers() {
+        type Reads = fn(&ThumbCache) -> bool;
+        let readers: [(&str, Reads); 2] = [
+            ("get", |cache| cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some()),
+            ("height", |cache| cache.nearest_height(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some()),
+        ];
+        for (name, reads) in readers {
+            let dir = run_folder(SCRATCH, &format!("bad-height-{name}")).unwrap();
+            let cache = open(&dir, 1 << 30);
+            cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(2, 100, 5, 10)], None).unwrap();
+            let c = Connection::open(cache_path(&dir)).unwrap();
+            c.execute_batch(
+                "PRAGMA ignore_check_constraints = ON; UPDATE entries SET height = 5000 WHERE file_id = 1;",
+            )
+            .unwrap();
+            assert!(!reads(&cache), "{name}: a miss");
+            let left: i64 =
+                c.query_row("SELECT count(*) FROM entries WHERE file_id = 1", [], |r| r.get(0)).unwrap();
+            assert_eq!(left, 0, "{name}: the row is dropped");
+            assert!(
+                cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().is_some(),
+                "{name}: the other file's entry is served"
+            );
+        }
+    }
+
+    /// A read that fails for the cache's own reason is an error, not a miss: nothing is forgotten for it (section 10, D8).
+    #[test]
+    fn a_cache_that_doesnt_read_is_an_error_and_forgets_nothing() {
+        let dir = run_folder(SCRATCH, "read-error").unwrap();
+        let cache = open(&dir, 1 << 30);
+        cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
+        let c = Connection::open(cache_path(&dir)).unwrap();
+        c.execute_batch("ALTER TABLE data RENAME TO data_away").unwrap();
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).is_err());
+        assert!(cache.nearest_height(FileId::new(1), ThumbHeight::of::<100>(), src(5)).is_err());
+        c.execute_batch("ALTER TABLE data_away RENAME TO data").unwrap();
+        assert!(
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some(),
+            "the entry is still there"
         );
     }
 

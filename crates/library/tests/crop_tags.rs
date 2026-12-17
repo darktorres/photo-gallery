@@ -21,6 +21,11 @@ fn letterboxed_tiff() -> pg_codec::Result<Vec<u8>> {
     pg_codec::fixtures::encode(W, H, &pg_testkit::letterboxed_rgb(W, H, BAR), pg_codec::fixtures::Encoding::Tiff)
 }
 
+/// The classes the pass's warn `message` (one a class of failed files) gave.
+fn classes_of<'a>(records: &'a [pg_testkit::Captured], message: &str) -> Vec<&'a str> {
+    records.iter().filter(|r| r.field("message") == Some(message)).filter_map(|r| r.field("class")).collect()
+}
+
 #[test]
 fn a_copy_that_cannot_be_tagged_fails_and_leaves_nothing_behind() -> Result<()> {
     let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags", &["images"]).unwrap();
@@ -35,8 +40,11 @@ fn a_copy_that_cannot_be_tagged_fails_and_leaves_nothing_behind() -> Result<()> 
     // ExifTool can't run: the copy is published, then its tags can't be copied into it.
     let missing = dir.join("no-such-exiftool");
     let out = dir.join("out");
-    let stats = pg_crop::save_with(missing.as_os_str(), &c, &common::mounts(), &[id], &out, &opts, &ctl).unwrap();
+    let (stats, records) = pg_testkit::capture(|| {
+        pg_crop::save_with(missing.as_os_str(), &c, &common::mounts(), &[id], &out, &opts, &ctl).unwrap()
+    });
     assert_eq!((stats.saved, stats.failed), (0, 1), "the copy's tags could not be written: a failure");
+    assert_eq!(classes_of(&records, "crop.save.failed"), ["exiftool"], "counted under the step that failed");
     let left = files_under(&out);
     assert!(left.is_empty(), "no untagged copy and no temporary is left: {left:?}");
     Ok(())
@@ -59,8 +67,11 @@ fn a_cut_that_cannot_be_tagged_leaves_the_original_as_it_was() -> Result<()> {
 
     let missing = dir.join("no-such-exiftool");
     let mounts = common::mounts();
-    let stats = pg_crop::cut_with(missing.as_os_str(), &c, &mounts, &[id], true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    let (stats, records) = pg_testkit::capture(|| {
+        pg_crop::cut_with(missing.as_os_str(), &c, &mounts, &[id], true, &opts, &ctl, &|_| Ok(true)).unwrap()
+    });
     assert_eq!((stats.saved, stats.failed), (0, 1), "the tags could not be copied: a failure ({:?})", stats.failures);
+    assert_eq!(classes_of(&records, "crop.cut.failed"), ["exiftool"], "counted under the step that failed");
     assert_eq!(std::fs::read(&path).unwrap(), before, "the original is as it was");
     assert_eq!(files_under(&images), vec![path.clone()], "no temporary is left beside it");
     assert!(

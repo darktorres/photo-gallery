@@ -211,6 +211,39 @@ fn a_folder_added_over_an_unfinished_removal_finishes_the_removal_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The removal finished by the add above can't drop the folder's thumbnails: the folder is added all the same, and the
+/// failure is told as the cache's own state (`CacheNotSwept`) until the job's next sweep drops them.
+#[test]
+fn a_removal_finished_by_an_add_says_the_thumbnails_it_could_not_drop() {
+    use pg_model::notice::Notice;
+
+    let (dir, home, images) = library("dev-readd-sweep", &["a.png"]).unwrap();
+    let layout = Layout::in_home(&home);
+    let headless = Headless::open(&setup(&home)).unwrap();
+    headless.set_thumb_height(pg_model::size::ThumbHeight::of::<64>());
+    headless.add_folder(&images).unwrap();
+    headless.run(PassMask::ALL, WAIT).unwrap();
+    let catalog = Catalog::open(&layout.catalog_path(), PATH_RULES, Role::Keeper).unwrap();
+    let root = catalog.roots().unwrap().remove(0);
+    catalog.begin_removal(root.id, &root.location).unwrap();
+    drop(headless);
+
+    let again = Headless::open(&setup(&home)).unwrap();
+    pg_thumbcache::fault::refuse_forgets(&layout.thumbs_path()).unwrap();
+    again.add_folder(&images).unwrap();
+    let not_swept = || {
+        let entries = catalog.inbox_entries(50, false).unwrap();
+        entries.iter().any(|entry| matches!(entry.notice, Notice::CacheNotSwept { .. }))
+    };
+    pg_testkit::wait_until(WAIT, || "the sweep's failure in the inbox", not_swept);
+
+    pg_thumbcache::fault::allow_forgets(&layout.thumbs_path()).unwrap();
+    again.run(PassMask::ALL, WAIT).unwrap();
+    assert_eq!(again.status().unwrap().counts.files, 1, "the folder is in the library");
+    pg_testkit::wait_until(WAIT, || "the job's sweep to clear it", || !not_swept());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn two_roots_on_one_volume_are_scanned_and_imported_together() {
     // Two folders on one volume are one lane; the test holds that both are scanned, imported and counted.

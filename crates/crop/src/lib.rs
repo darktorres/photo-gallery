@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use pg_model::ids::FileId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -22,8 +22,8 @@ use pg_platform::mounts::MountTable;
 
 use pg_exiftool::{ExifTool, Program};
 use pg_jobs::control::Control;
-use pg_jobs::failure::{Class, FAILURES_KEPT, Failed, file_failure};
-use pg_jobs::pipeline::{self, Options, Read};
+use pg_jobs::failure::{Class, Failed, file_failure, keep_file_failure};
+use pg_jobs::pipeline::{self, FeedPass, Options, Order, Read, Settled, SliceFeed, Sunk};
 use pg_model::notice::FileFailure;
 use pg_model::progress::PassPhase;
 use pg_platform::file::TempFile;
@@ -166,13 +166,21 @@ pub enum Error {
 /// The crop's result.
 pub type Result<T> = std::result::Result<T, Error>;
 
-impl From<Error> for Failed {
-    /// A file that couldn't be cropped is an ordinary failure, stored as a failed file of the pass.
-    fn from(error: Error) -> Failed {
-        match error {
-            Error::Pass(failed) => failed,
-            other => Failed::new(Class::Other, other),
-        }
+/// What became of a file the pipeline ran: what its worker came to, with the step's own error, or the pipeline's failure
+/// of the file (its read, a caught panic). A step that fails fails its file, and the pass goes on (section 10, D4): no
+/// step's error is made a pipeline failure, so its kind is still known where it is counted and told.
+fn ran<T>(result: std::result::Result<Result<T>, Failed>) -> Result<T> {
+    match result {
+        Ok(step) => step,
+        Err(failed) => Err(Error::Pass(failed)),
+    }
+}
+
+/// The failure of the file at `path`, as a notice tells it: a caught panic's message, or the error with its causes.
+fn failure(path: Location, error: &Error) -> FileFailure {
+    match error {
+        Error::Pass(failed) => file_failure(path, failed),
+        step => FileFailure { path, error: pg_model::error::chain(step), panicked: false },
     }
 }
 
@@ -448,29 +456,29 @@ pub fn save_with(
     let inputs = Inputs::for_catalog(catalog.file().map(Path::new))?;
     // The phase ends when this is dropped, however the pass leaves.
     let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
-    let mut done = vec![false; jobs.len()];
+    // The places in the list of the files that ran, whatever they came to: a stop leaves the others to do.
+    let mut done: BTreeSet<usize> = BTreeSet::new();
     let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
     let file_tally = pg_span::tally_handle(&pass, FILE);
-    pipeline::run(
-        pipeline::Pass { items: &jobs, opts, ctl },
-        |job, native| {
+    let completion = Options { order: Order::Completion, ..opts.clone() };
+    pipeline::run_feed(
+        FeedPass { feed: SliceFeed::new(&jobs), opts: &completion, ctl },
+        |job: &&Job, native| {
             set_path(native, paths.get(job.full));
             Read::File
         },
-        || Ok::<CopyWorker, Error>(CopyWorker { exiftool: None, program: program.to_os_string(), inputs: &inputs }),
-        |worker: &mut CopyWorker, i, bytes| {
-            let job = jobs.get(i).ok_or_else(|| Error::Invalid("an item outside the pass".into()))?;
+        || Ok::<CopyWorker, Failed>(CopyWorker { exiftool: None, program: program.to_os_string(), inputs: &inputs }),
+        |worker: &mut CopyWorker, _, job: &&Job, bytes| {
             let label = || format!("{} bytes, {:?}", bytes.len(), job.source.format);
             let mut unit = file_unit(&file_tally, job.id, &label);
             unit.items(count_u64(bytes.len()));
-            write_copy(job, &paths, bytes, worker)
+            Ok::<Result<Written>, Failed>(write_copy(job, &paths, bytes, worker))
         },
-        |i, result, len| {
-            let (Some(job), Some(job_done)) = (jobs.get(i), done.get_mut(i)) else {
-                return Err(Failed::from(Error::Invalid("an item outside the pass".into())));
-            };
-            *job_done = true;
-            let result = result.map_err(Error::Pass);
+        None,
+        |Sunk { index, item: job, settled, read: len }| {
+            let Settled::Ran(result) = settled else { return Ok(true) };
+            done.insert(index);
+            let result = ran(result);
             ctl.add(len, result.is_err());
             match result {
                 Ok(Written::Saved) => {
@@ -490,20 +498,18 @@ pub fn save_with(
                     pg_span::live(&pass).failed(1);
                     *failed_by_class.entry(failure_class(&e)).or_default() += 1;
                     tracing::trace!(file = job.id.get(), outcome = "failed", "crop.save.file");
-                    if stats.failures.len() < FAILURES_KEPT {
-                        let failed = Failed::from(e);
-                        stats.failures.push(file_failure(job.location.clone(), &failed));
-                    }
+                    keep_file_failure(&mut stats.failures, failure(job.location.clone(), &e));
                 }
             }
             Ok(true)
         },
-    )?;
+    )?
+    .into_result()?;
     drop(phase);
     for (class, count) in &failed_by_class {
         tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "crop.save.failed");
     }
-    stats.remaining = jobs.iter().zip(&done).filter(|(_, d)| !**d).map(|(j, _)| j.id).collect();
+    stats.remaining = jobs.iter().enumerate().filter(|(i, _)| !done.contains(i)).map(|(_, job)| job.id).collect();
     flows.not_run = stats.remaining.len();
     stats.remaining.extend(waiting);
     flows.add_to(&pass);
@@ -740,29 +746,29 @@ pub fn cut_with(
     // ExifTool reads copies of the originals, made here (`pg_writeback::input`), never the originals.
     let inputs = Inputs::for_catalog(catalog.file().map(Path::new))?;
     let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
-    let mut done = vec![false; jobs.len()];
+    // The places in the list of the files that ran, whatever they came to: a stop leaves the others to do.
+    let mut done: BTreeSet<usize> = BTreeSet::new();
     let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
     let file_tally = pg_span::tally_handle(&pass, FILE);
-    pipeline::run(
-        pipeline::Pass { items: &jobs, opts, ctl },
-        |job, native| {
+    let completion = Options { order: Order::Completion, ..opts.clone() };
+    pipeline::run_feed(
+        FeedPass { feed: SliceFeed::new(&jobs), opts: &completion, ctl },
+        |job: &&CutJob, native| {
             set_path(native, paths.get(job.full));
             Read::File
         },
-        || Ok::<CutWorker, Error>(CutWorker { exiftool: None, program: program.to_os_string(), inputs: &inputs }),
-        |worker: &mut CutWorker, i, bytes| {
-            let job = jobs.get(i).ok_or_else(|| Error::Invalid("an item outside the pass".into()))?;
+        || Ok::<CutWorker, Failed>(CutWorker { exiftool: None, program: program.to_os_string(), inputs: &inputs }),
+        |worker: &mut CutWorker, _, job: &&CutJob, bytes| {
             let label = || format!("{} bytes, {:?}", bytes.len(), job.source.format);
             let mut unit = file_unit(&file_tally, job.id, &label);
             unit.items(count_u64(bytes.len()));
-            cut_original(job, &paths, bytes, worker, present)
+            Ok::<Result<CutWritten>, Failed>(cut_original(job, &paths, bytes, worker, present))
         },
-        |i, result, len| {
-            let (Some(job), Some(job_done)) = (jobs.get(i), done.get_mut(i)) else {
-                return Err(Failed::from(Error::Invalid("an item outside the pass".into())));
-            };
-            *job_done = true;
-            let result = result.map_err(Error::Pass).and_then(|written| match written {
+        None,
+        |Sunk { index, item: job, settled, read: len }| {
+            let Settled::Ran(result) = settled else { return Ok(true) };
+            done.insert(index);
+            let result = ran(result).and_then(|written| match written {
                 CutWritten::Saved { after } => {
                     // The original is cut whatever the catalog says after this, so its thumbnails are forgotten either way.
                     stats.cut.push(job.id);
@@ -802,20 +808,18 @@ pub fn cut_with(
                     pg_span::live(&pass).failed(1);
                     *failed_by_class.entry(failure_class(&e)).or_default() += 1;
                     tracing::trace!(file = job.id.get(), outcome = "failed", "crop.cut.file");
-                    if stats.failures.len() < FAILURES_KEPT {
-                        let failed = Failed::from(e);
-                        stats.failures.push(file_failure(job.location.clone(), &failed));
-                    }
+                    keep_file_failure(&mut stats.failures, failure(job.location.clone(), &e));
                 }
             }
             Ok(true)
         },
-    )?;
+    )?
+    .into_result()?;
     drop(phase);
     for (class, count) in &failed_by_class {
         tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "crop.cut.failed");
     }
-    stats.remaining = jobs.iter().zip(&done).filter(|(_, d)| !**d).map(|(j, _)| j.id).collect();
+    stats.remaining = jobs.iter().enumerate().filter(|(i, _)| !done.contains(i)).map(|(_, job)| job.id).collect();
     flows.not_run = stats.remaining.len();
     stats.remaining.extend(waiting);
     flows.add_to(&pass);

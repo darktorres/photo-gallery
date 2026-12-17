@@ -588,7 +588,7 @@ impl Pass<Cx<'_>> for Thumbs {
 /// their own states (`CacheNotStored`, `CacheNotRead`) and make the round a failed one for the backoff without a
 /// `RoundFailed` (`Cx::said`); the passes after it still run (section 3). Every other error (the catalog, the maker's
 /// start, the pipeline) is the round's.
-fn cache_failure(cx: &mut Cx<'_>, error: pg_thumbs::Error) -> Result<Step, Failed> {
+pub(crate) fn cache_failure(cx: &mut Cx<'_>, error: pg_thumbs::Error) -> Result<Step, Failed> {
     match error {
         pg_thumbs::Error::CacheStore(e) => {
             cx.inner.notify(Notice::CacheNotStored { error: error_text(&e) });

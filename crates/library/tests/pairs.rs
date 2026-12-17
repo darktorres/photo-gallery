@@ -401,6 +401,34 @@ fn a_write_that_fails_while_the_next_join_runs_stops_it_and_is_the_error() -> Re
     Ok(())
 }
 
+/// A picture whose stored hashes don't read (a blob of another length) doesn't fail the pass (section 6): the pass makes
+/// the other pictures' pairs, counts the row, and has the picture analysed again, with no pair owed until then.
+#[test]
+fn a_malformed_row_is_counted_and_its_picture_is_analysed_again() -> Result<()> {
+    let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut c, ctl, _dir) = imported("malformed")?;
+    let id = state::file_id(&c, "c.png")?;
+    state::malform_hashes(&c, id)?;
+    assert!(state::owes_pairs(&c, "c.png")?);
+    let stats = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
+    assert!(stats.complete);
+    assert_eq!((stats.malformed, stats.repended), (1, 1), "{stats:?}");
+    assert!(!state::owes_pairs(&c, "c.png")?, "it owes nothing until it is analysed again");
+    assert!(due(&c, "c.png")?, "the import analyses it again");
+    let (lo, hi) = the_twins(&c)?;
+    assert!(state::pairs(&c)?.contains(&(lo, hi, 0)), "the other pictures' pair is made");
+
+    // Analysed again, its hashes read: the next pass pairs it, and counts nothing.
+    let roots = common::roots(&c);
+    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
+    pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
+    assert!(state::owes_pairs(&c, "c.png")?);
+    let next = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
+    assert_eq!((next.complete, next.malformed, next.repended), (true, 0, 0), "{next:?}");
+    assert_eq!(c.owed_pairs()?, 0);
+    Ok(())
+}
+
 #[test]
 fn a_batch_that_cannot_be_written_stores_nothing_and_the_next_pass_makes_it_all() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);

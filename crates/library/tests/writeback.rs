@@ -1366,6 +1366,26 @@ fn an_add_over_a_pending_removal_is_refused_until_the_removal_finishes() {
     quiet.check();
 }
 
+/// The sweep that ends a removal can't read the catalog's files (section 10, D12): the removal is done all the same (its
+/// files deleted, its folder gone), and the sweep's failure comes back beside it, for its caller to say as the cache's.
+#[test]
+fn a_removal_whose_sweep_fails_is_finished_and_the_sweep_says_why() {
+    let (dir, _files, _catalog_path, c) = imported("sweepfails").unwrap();
+    let root = c.roots().unwrap().remove(0);
+    let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
+    assert!(matches!(c.begin_removal(root.id, &root.location).unwrap(), pg_model::removal::Begun::Started { .. }));
+    state::break_view(&c, "thumb_file_ids").unwrap();
+    let finished = pg_library::removals::finish(&c, &thumbs, &mut |_| true).unwrap();
+    assert!(finished.files > 0, "its files were deleted");
+    assert!(matches!(finished.swept, Err(pg_library::Error::Catalog(_))), "{:?}", finished.swept);
+    assert!(c.removal_markers().unwrap().is_empty(), "the removal is over");
+    assert!(c.roots().unwrap().is_empty() && state::present_files(&c).unwrap().is_empty());
+    state::mend_view(&c, "thumb_file_ids").unwrap();
+    assert_eq!(pg_library::removals::sweep_orphans(&thumbs, &c).unwrap(), 0, "the next sweep runs");
+    drop(c);
+    quiet.check();
+}
+
 /// A folder whose removal is kept for a change still waiting to be written (here the folder is still there, and the writer is not
 /// running): the finish does what it can, the removal stays pending, and an add over it is still refused and adds nothing.
 #[test]

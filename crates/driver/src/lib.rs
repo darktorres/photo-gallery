@@ -264,9 +264,11 @@ impl Headless {
             {
                 let folder = self.shown(&location);
                 let catalog = self.catalog()?;
-                // A sweep that failed is not the removal's failure (section 10, D12): the folder is gone, and the next
-                // sweep (the library's at its start) drops the thumbnails this one couldn't.
-                let _finished = pg_library::removals::finish(&catalog, self.app.thumbs(), &mut |_| true)?;
+                // A sweep that failed is not the removal's failure (section 10, D12): the folder is gone, the failure is
+                // told as its own state, and the next sweep (the library's at its start) drops the thumbnails this one
+                // couldn't.
+                let finished = pg_library::removals::finish(&catalog, self.app.thumbs(), &mut |_| true)?;
+                self.app.library().swept(&finished.swept);
                 if !catalog.removal_markers()?.is_empty() {
                     return Err(Error::RemovalKept { folder });
                 }

@@ -1510,6 +1510,72 @@ mod tests {
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
     }
 
+    /// A thumbnail pass at `height`, as the lane runs one.
+    fn pass_at(cache: &ThumbCache, catalog_path: &std::path::Path, height: ThumbHeight) -> Ran<ThumbStats> {
+        let opts = Options::new(Priority::Normal);
+        let ctl = Control::new();
+        run(cache, catalog_path, &test_mounts(), height, &opts, &roots_at(catalog_path), &ctl, PassLevel::Info)
+    }
+
+    /// A placeholder pass, as the lane runs one.
+    fn placeholders_of(
+        cache: &ThumbCache,
+        c: &mut Catalog,
+        catalog_path: &std::path::Path,
+    ) -> Ran<placeholders::PlaceholderStats> {
+        placeholders::run_while(
+            c,
+            &test_mounts(),
+            cache,
+            &Options::new(Priority::Normal),
+            &roots_at(catalog_path),
+            &|| true,
+            &new_maker,
+            &Control::new(),
+            PassLevel::Info,
+        )
+    }
+
+    // A cached thumbnail whose row doesn't read is that file's, not the pass's (section 10, D8): its placeholder is made
+    // from its original, the pass runs to its end, and the entry is forgotten so that the next thumbnail pass makes it
+    // again, behind its checkpoint as it was.
+    #[test]
+    fn a_placeholder_whose_cached_thumbnail_doesnt_read_is_made_from_the_original() {
+        let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (dir, catalog_path, mut c, cache, _quiet) = imported("placeholder-bad-row", &["a.png", "b.png"], 1 << 30);
+        let height = ThumbHeight::of::<256>();
+        let made = pass_at(&cache, &catalog_path, height).unwrap();
+        assert_eq!((made.made, made.complete), (2, true));
+        let a = state::file_id(&c, "a.png").unwrap();
+        assert_eq!(pg_thumbcache::fault::spoil_jpegs(&dir.join("thumbs.sqlite"), a.get()).unwrap(), 1);
+        let placed = placeholders_of(&cache, &mut c, &catalog_path).unwrap();
+        assert_eq!((placed.made, placed.from_cache, placed.failed, placed.complete), (2, 1, 0, true));
+        assert_eq!(cache.entries_at(height, &[a]).unwrap(), vec![None], "the entry is forgotten");
+        let again = pass_at(&cache, &catalog_path, height).unwrap();
+        assert_eq!((again.made, again.complete), (1, true), "and made again");
+    }
+
+    // A cache that can't be read is the pass's own error, typed (section 10, D7): `CacheRead`, for the thumbnail pass (it
+    // can't read where to start) and for the placeholder pass (it can't look for a file's thumbnail). Read again, both
+    // passes make what they owed.
+    #[test]
+    fn a_cache_that_cant_be_read_is_the_passes_cache_read_error() {
+        let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (dir, catalog_path, mut c, cache, _quiet) = imported("cache-read", &["a.png"], 1 << 30);
+        let file = dir.join("thumbs.sqlite");
+        let height = ThumbHeight::of::<256>();
+        pg_thumbcache::fault::break_marks(&file).unwrap();
+        let stopped = pass_at(&cache, &catalog_path, height).err().expect("the pass can't start");
+        assert!(matches!(stopped.error, Error::CacheRead(_)), "{stopped:?}");
+        pg_thumbcache::fault::mend_marks(&file).unwrap();
+        assert_eq!(pass_at(&cache, &catalog_path, height).unwrap().made, 1);
+
+        pg_thumbcache::fault::break_reads(&file).unwrap();
+        let stopped = placeholders_of(&cache, &mut c, &catalog_path).err().expect("the pass can't look");
+        assert!(matches!(stopped.error, Error::CacheRead(_)), "{stopped:?}");
+        assert_eq!(c.owed_placeholders().unwrap(), 1, "the placeholder stays owed");
+    }
+
     // The placeholders follow the thumbnails: a file whose thumbnail is made gets its placeholder from its original (these
     // thumbnails are too small to serve one), and a file the thumbnails record as undecodable owes none (its row in the
     // Thumbs ledger holds it, as the owed query has it), so the owed count is what is left.

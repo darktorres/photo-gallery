@@ -1944,6 +1944,7 @@ dependencies = [
  "pg-platform",
  "pg-span",
  "pg-testkit",
+ "pg-thumbcache",
  "pg-wording",
  "pg-writeback",
  "serde_json",

@@ -48,3 +48,5 @@ pg-testkit = { path = "../testkit" }
 pg-platform = { path = "../platform", features = ["testing"] }
 # A test writes a catalog mark an older build would have left (the Upgrade's due step), through the catalog's test fixture.
 pg-catalog = { path = "../catalog", features = ["fixture"] }
+# The cache's refusal to forget a thumbnail, for the test that a removal's failed sweep is told (`fault`).
+pg-thumbcache = { path = "../thumbcache", features = ["fault"] }

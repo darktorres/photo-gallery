@@ -206,9 +206,14 @@ type PopHook = Arc<dyn Fn(&pg_model::location::Location) + Send + Sync>;
 #[cfg(test)]
 type DeleteHook = Arc<dyn Fn() + Send + Sync>;
 
+/// A hook at a coordinator's round, between its two reads: of the scans asked for, and of the roots.
+#[cfg(test)]
+type RouteHook = Arc<dyn Fn() + Send + Sync>;
+
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestHooks {
+    route: Mutex<Option<RouteHook>>,
     round: Mutex<Option<RoundHook>>,
     hide: Mutex<Option<HideHook>>,
     parked: Mutex<Option<ParkedHook>>,
@@ -241,6 +246,19 @@ impl TestHooks {
     /// The hide job's passes finished so far.
     pub(crate) fn hide_passes(&self) -> usize {
         self.hide_passes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Runs `hook` in each of the coordinator's rounds, between its read of the scans asked for and its read of the roots.
+    pub(crate) fn on_route(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.route.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
+    /// The route hook, if one is set (called by the coordinator). The hook runs without any lock held.
+    pub(crate) fn at_route(&self) {
+        let hook = self.route.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Runs `hook` at each folder the scans pass takes from its queue, before it reads the roots.

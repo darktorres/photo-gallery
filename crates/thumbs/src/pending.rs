@@ -1089,6 +1089,52 @@ mod tests {
         assert_eq!(ids(&after), vec![file.get()]);
     }
 
+    /// An entry that doesn't read is made again (section 10, D8), whichever read finds it: the grid's (its JPEG is no blob,
+    /// which no pass looks at) after a complete pass, whose checkpoint the file is behind; or the pass's own, as a walk
+    /// probes it or as the changes stream past it (its time is no number).
+    #[test]
+    fn an_entry_that_doesnt_read_makes_its_file_pending_again() {
+        let height = ThumbHeight::of::<100>();
+        let checked = |name: &str| {
+            let dir = run_folder(SCRATCH, name).unwrap();
+            let c = catalog_of_four(&dir);
+            let (cache, quiet) = cache_of(&dir, &c, 1_000_000);
+            let (pass, snapshot) = listed_at(&cache, &c, height, PAGE);
+            assert!(cache.put_batch(&mut made(&pass, 100, |_| true, 95), Some(height)).unwrap());
+            cache.checked(&snapshot, None).unwrap();
+            assert!(listed_at(&cache, &c, height, PAGE).0.is_empty());
+            (dir, c, cache, quiet)
+        };
+        let file = FileId::new(1);
+
+        let (dir, c, cache, _quiet) = checked("pending-bad-jpeg");
+        assert_eq!(pg_thumbcache::fault::spoil_jpegs(&dir.join("thumbs.sqlite"), 1).unwrap(), 1);
+        assert!(listed_at(&cache, &c, height, PAGE).0.is_empty(), "no pass reads a JPEG");
+        let source = Source { mtime: 5, turns: Turns::new(0), content_gen: 1 };
+        assert!(cache.get_nearest_into(file, height, source, &mut Vec::new()).unwrap().is_none(), "a miss");
+        let (after, snapshot) = listed_at(&cache, &c, height, PAGE);
+        assert!(!snapshot.since_checked, "the height is looked at whole");
+        assert_eq!(ids(&after), vec![1], "and only the file whose entry was dropped is listed");
+
+        // A walk: a catalog behind the cache looks at the height whole, and probes each file's entry.
+        let (dir, c, cache, _quiet) = checked("pending-bad-time-walk");
+        assert_eq!(pg_thumbcache::fault::spoil_times(&dir.join("thumbs.sqlite"), 1).unwrap(), 1);
+        state::set_meta_seq(&c, 1).unwrap();
+        let (walked, snapshot) = listed_at(&cache, &c, height, PAGE);
+        assert!(!snapshot.since_checked);
+        assert_eq!(ids(&walked), vec![1]);
+        assert_eq!(cache.entries_at(height, &[file]).unwrap(), vec![None], "the entry is dropped");
+
+        // The changes since the checkpoint: the file changed, and its entry streams past the merge.
+        let (dir, c, cache, _quiet) = checked("pending-bad-time-changes");
+        assert_eq!(pg_thumbcache::fault::spoil_times(&dir.join("thumbs.sqlite"), 1).unwrap(), 1);
+        state::change_mtime(&c, file, 6).unwrap();
+        let (changed, snapshot) = listed_at(&cache, &c, height, PAGE);
+        assert!(snapshot.since_checked);
+        assert_eq!(ids(&changed), vec![1]);
+        assert_eq!(cache.entries_at(height, &[file]).unwrap(), vec![None], "the entry is dropped");
+    }
+
     /// A new thumbnailer (`thumbs_version`) looks at every file again, once: the files that failed under the old one are
     /// behind the checkpoint. The same version again changes nothing.
     #[test]

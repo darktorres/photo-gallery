@@ -1068,6 +1068,8 @@ impl Lanes {
         // The requests are taken before the roots are read (section 2): the app adds a root before it asks for its scan, so
         // every request taken here is for a root the read below includes. A failure before they are routed puts them back.
         let pending = std::mem::take(&mut self.registry().scans);
+        #[cfg(test)]
+        self.shared.hooks.at_route();
         let library: Vec<(Location, RootId)> = match conn.roots() {
             Ok(roots) => roots.into_iter().map(|r| (r.location, r.id)).collect(),
             Err(e) => {
@@ -2770,7 +2772,7 @@ mod tests {
     use std::path::Path;
 
     use pg_jobs::events::Bus;
-    use pg_jobs_testkit::{Quiet, RecordingSink};
+    use pg_jobs_testkit::{Call, Quiet, RecordingSink};
     use pg_model::features::Features;
     use pg_model::name::Name;
     use pg_model::size::ThumbHeight;
@@ -3181,6 +3183,8 @@ mod tests {
         catalog_path: PathBuf,
         a: Location,
         b: Location,
+        /// What the job told the inbox.
+        sink: Arc<RecordingSink>,
         _quiet: Quiet<pg_thumbcache::Event>,
     }
 
@@ -3252,18 +3256,19 @@ mod tests {
             let base = table;
             let fake = Arc::new(Fake::new(drives));
             let drives: Arc<dyn Drives + Send + Sync> = fake.clone();
+            let sink = RecordingSink::new();
             let runner = Runner::start_with_drives(
                 catalog_path.clone(),
                 Arc::new(cache),
                 heights,
                 FeatureCell::new(Features::ALL),
                 Arc::new(Bus::new(64)),
-                RecordingSink::new(),
+                sink.clone(),
                 (drives, mounts),
                 RunnerConfig::default(),
             )
             .expect("a runner");
-            Job { runner, drives: fake, writer, base, catalog_path, a, b, _quiet: quiet }
+            Job { runner, drives: fake, writer, base, catalog_path, a, b, sink, _quiet: quiet }
         }
 
         fn lanes(&self) -> Arc<Lanes> {
@@ -3386,6 +3391,87 @@ mod tests {
         let probes = probes_asked(&lanes);
         round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
         assert_eq!(probes_asked(&lanes), probes + 1, "a folder asked for anew asks for one probe of its root");
+        job.stop();
+    }
+
+    /// A folder added and asked for while the coordinator's round runs is walked (section 2): the round takes the requests
+    /// before it reads the roots, so a request it holds is never for a root it did not read. Here the folder is added, then
+    /// its scan is asked for, between the two reads: a round that read the roots first would hold the request without its
+    /// root, and drop it as a folder that is not in the library.
+    #[test]
+    fn a_scan_asked_for_between_a_rounds_two_reads_is_routed_not_dropped() {
+        let job = Job::new("coord-added-between", &[("a", 1), ("b", 1)]);
+        let lanes = job.lanes();
+        remove_root(&job, &job.b);
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert!(lane_of(&lanes, &job.b).is_none(), "b is not in the library");
+        let walked = Arc::new(Mutex::new(Vec::new()));
+        let seen = walked.clone();
+        lanes.shared.hooks.on_pop(move |path| seen.lock().unwrap_or_else(PoisonError::into_inner).push(path.clone()));
+        let once = std::sync::atomic::AtomicBool::new(true);
+        let (asked, catalog_path, b) = (Arc::downgrade(&lanes), job.catalog_path.clone(), job.b.clone());
+        lanes.shared.hooks.on_route(move || {
+            if once.swap(false, Ordering::SeqCst) {
+                let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).expect("a catalog");
+                assert!(catalog.add_root(&b).expect("the root is added"), "the root was not there");
+                asked.upgrade().expect("the job runs").request_scans(vec![b.clone()]);
+            }
+        });
+        round(&lanes, |lanes| lanes.wake_coordinator("test"));
+        assert!(lane_of(&lanes, &job.b).is_some(), "b has a lane");
+        assert!(lanes.unrouted(true), "its scan waits for nothing");
+        pg_testkit::wait_until(
+            WAIT,
+            || "b to be walked",
+            || walked.lock().unwrap_or_else(PoisonError::into_inner).contains(&job.b),
+        );
+        job.stop();
+    }
+
+    /// A folder asked for that is under no library root is dropped: it was removed, so nothing waits for it.
+    #[test]
+    fn a_scan_of_a_folder_in_no_root_is_dropped() {
+        let job = Job::new("coord-no-root", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        assert!(lane_of(&lanes, &job.b).is_none(), "b is not in the library");
+        assert!(lanes.unrouted(true), "its request is dropped, not kept for later");
+        assert!(lanes.all().iter().all(|lane| !lane.inner.scans().contains(&job.b)), "and no lane has it");
+        job.stop();
+    }
+
+    /// The sweep of the cache's orphans that can't read the catalog (section 10, D12): it is said as its own state, not as a
+    /// folder that couldn't be removed, and drops nothing. The next one, as the recheck runs it, drops the orphans and
+    /// clears the state.
+    #[test]
+    fn a_failed_sweep_is_said_as_the_caches_and_the_next_one_clears_it() {
+        let job = Job::new("coord-sweep", &[("a", 1)]);
+        let lanes = job.lanes();
+        // The job's own sweep, at its start, is over.
+        let swept = Call::Resolve(Trigger::Op(Op::Sweep));
+        pg_testkit::wait_until(WAIT, || "the startup sweep", || job.sink.calls().contains(&swept));
+        settle(&lanes);
+        let catalog = Catalog::open(&job.catalog_path, PATH_RULES, Role::Removal).expect("a catalog");
+        pg_catalog::fixture::state::file_ids_given_to(&catalog, 7).expect("the ids given out");
+        let (gone, height) = (FileId::new(7), ThumbHeight::of::<64>());
+        let source = pg_thumbcache::Source { mtime: 1, turns: pg_model::turns::Turns::NONE, content_gen: 1 };
+        let thumb = pg_thumbcache::Thumb { file_id: gone, height, source, data: vec![0; 10] };
+        assert!(lanes.shared.thumbs.put_batch(&mut vec![thumb], None).expect("the orphan is stored"));
+        job.sink.take();
+
+        pg_catalog::fixture::state::break_view(&catalog, "thumb_file_ids").expect("the view is broken");
+        let mut conn = Some(catalog);
+        assert!(!lanes.startup_sweep(&mut conn), "the sweep is still owed");
+        let posted = job.sink.posted();
+        assert!(matches!(&posted[..], [Notice::CacheNotSwept { .. }]), "{posted:?}");
+        assert!(lanes.shared.thumbs.entries_at(height, &[gone]).expect("the entry")[0].is_some(), "nothing dropped");
+        job.sink.take();
+
+        pg_catalog::fixture::state::mend_view(conn.as_ref().expect("the connection is kept"), "thumb_file_ids")
+            .expect("the view is mended");
+        assert!(lanes.startup_sweep(&mut conn));
+        assert_eq!(job.sink.take(), [swept]);
+        assert_eq!(lanes.shared.thumbs.entries_at(height, &[gone]).expect("the entry"), [None], "the orphan is dropped");
         job.stop();
     }
 

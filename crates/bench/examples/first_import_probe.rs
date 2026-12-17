@@ -49,7 +49,10 @@
 //! a crash; after `stop=`, a clean stop), checks it, says what it holds and what is owed, and walks the same tree again,
 //! each timed: the continued first import (R1), which takes the owed indexes over and makes them at its end.
 //!
-//! The run folder must not exist (except for `resume`). Nothing outside it is written.
+//! `first_import_probe add <files> <run folder> [file.sql]` imports a second library folder into the catalog an earlier run
+//! left, with that file's statements run around the import (`add` says how).
+//!
+//! The run folder must not exist (except for `resume` and `add`). Nothing outside it is written.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -107,6 +110,11 @@ fn main() -> Result<()> {
         pg_log::pipeline::shutdown();
         return outcome;
     }
+    if args.get(1).map(String::as_str) == Some("add") {
+        let files: u64 = args.get(2).ok_or(usage)?.replace('_', "").parse()?;
+        let sql = args.get(4).map_or(Ok(String::new()), std::fs::read_to_string)?;
+        return add(files, &PathBuf::from(args.get(3).ok_or(usage)?), &sql);
+    }
     let files: u64 = args.get(1).ok_or(usage)?.replace('_', "").parse()?;
     let dir = PathBuf::from(args.get(2).ok_or(usage)?);
     let mut opts = Opts::default();
@@ -152,6 +160,78 @@ fn main() -> Result<()> {
     let outcome = run(files, &dir, &opts);
     pg_log::pipeline::shutdown();
     outcome
+}
+
+/// `add <files> <run folder> [file.sql]`: a second library folder of `files` files imported into the catalog an earlier
+/// run left in the folder, with that file's statements run around the import: those above its line `-- import` before it,
+/// those below after it. One statement a line, each timed. `@pass` before a statement runs it for every 10,000 link ids
+/// the import made (`?1` up to and without `?2`), a transaction each, as a background pass would.
+fn add(files: u64, dir: &Path, sql: &str) -> Result<()> {
+    let path = dir.join("catalog.sqlite");
+    let root = RULES.parse(r"F:\library").ok_or("the root does not parse")?;
+    let location = Location::new(VOLUME + 1, root.parts.clone());
+    let (mut tree, _, names) = generate(&root, files, VOLUME + 1, 0)?;
+    // Opened before the statements: its open checks the schema.
+    let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
+    catalog.add_root(&location)?;
+    let raw = pg_catalog::fixture::open_raw(&path, RULES)?;
+    let last = || -> Result<i64> { Ok(raw.query_row("SELECT coalesce(max(id), 0) FROM links", [], |r| r.get(0))?) };
+    let fold = || -> Result<f64> {
+        let t = Instant::now();
+        raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(t.elapsed().as_secs_f64())
+    };
+    let before = last()?;
+    let run = |line: &str| -> Result<()> {
+        let t = Instant::now();
+        let passed = line.strip_prefix("@pass ");
+        if let Some(statement) = passed {
+            let mut stmt = raw.prepare(statement)?;
+            let (mut from, to) = (before + 1, last()? + 1);
+            while from < to {
+                let until = (from + 10_000).min(to);
+                raw.execute_batch("BEGIN IMMEDIATE")?;
+                stmt.execute([from, until])?;
+                raw.execute_batch("COMMIT")?;
+                from = until;
+            }
+        } else {
+            raw.execute_batch(line)?;
+        }
+        let took = t.elapsed().as_secs_f64();
+        let folded = fold()?;
+        let text: String = line.chars().take(90).collect();
+        let each = if passed.is_some() {
+            format!(" ({:.1} us a photo)", (took + folded) * 1e6 / size(u64::try_from(last()? - before)?))
+        } else {
+            String::new()
+        };
+        say(format!(
+            "  {took:6.1} s + {folded:4.1} s folding the log{each}: {text}; catalog {} MB",
+            mb(file_len(&path))
+        ))
+    };
+    let (first, then) = sql.split_once("-- import").unwrap_or((sql, ""));
+    for line in first.lines().filter(|l| !l.trim().is_empty()) {
+        run(line)?;
+    }
+    fold()?;
+    let t = Instant::now();
+    let stats = pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut tree)?;
+    let walk = t.elapsed().as_secs_f64();
+    let folded = fold()?;
+    say(format!(
+        "ADDED {} of {names} names, complete {}: {walk:.1} s + {folded:.1} s folding the log, {:.0} files/s, {:.1} us a file; catalog {} MB",
+        stats.files,
+        stats.complete,
+        size(stats.files) / walk,
+        (walk + folded) * 1e6 / size(stats.files),
+        mb(file_len(&path))
+    ))?;
+    for line in then.lines().filter(|l| !l.trim().is_empty()) {
+        run(line)?;
+    }
+    Ok(())
 }
 
 /// After a crash (M5): the catalog opened again as the app opens it at startup (`Catalog::prepare`, timed: the WAL's

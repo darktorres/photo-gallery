@@ -69,12 +69,12 @@ use locate::Locator;
 
 /// The rows one copy batch moves, at most (one transaction each). A fixed size: a batch's rows are streamed, never held.
 pub(crate) const BATCH_ROWS: i64 = 100_000;
-/// The page cache of the copy, verify and derive phases, in KiB (`PRAGMA cache_size`, negated).
-const CACHE_COPY_KIB: i64 = 64 * 1024;
-/// The page cache of the index phase: its `CREATE INDEX` is the one large sort, so it gets more.
-const CACHE_INDEX_KIB: i64 = 128 * 1024;
-/// The kept file's cache while its rows are read, in KiB.
-const CACHE_SOURCE_KIB: i64 = 16 * 1024;
+/// The page cache of the copy, verify and derive phases, in bytes.
+const COPY_CACHE: u64 = 64 * u64::MIB;
+/// The page cache of the index phase, in bytes: its `CREATE INDEX` is the one large sort, so it gets more.
+const INDEX_CACHE: u64 = 128 * u64::MIB;
+/// The kept file's cache while its rows are read, in bytes.
+const SOURCE_CACHE: u64 = 16 * u64::MIB;
 /// The room a rebuild keeps free beyond what it writes.
 const SPARE_ROOM: u64 = u64::GIB;
 /// The manifest's format: the first line, and the digest's first input. A file of another format is not resumed.
@@ -1488,7 +1488,7 @@ impl<'a> Run<'a> {
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
                     self.make_building()?;
-                    let mut conn = self.open_building(CACHE_COPY_KIB)?;
+                    let mut conn = self.open_building(COPY_CACHE)?;
                     self.copy(&mut conn, m)?;
                     self.close(conn)?;
                     self.advance(m, Phase::Index)?;
@@ -1497,7 +1497,7 @@ impl<'a> Run<'a> {
                     self.enter(PreparePhase::Index);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
-                    let mut conn = self.open_building(CACHE_INDEX_KIB)?;
+                    let mut conn = self.open_building(INDEX_CACHE)?;
                     self.index(&mut conn)?;
                     self.close(conn)?;
                     self.advance(m, Phase::Verify)?;
@@ -1506,7 +1506,7 @@ impl<'a> Run<'a> {
                     self.enter(PreparePhase::Verify);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
-                    let mut conn = self.open_building(CACHE_COPY_KIB)?;
+                    let mut conn = self.open_building(COPY_CACHE)?;
                     self.verify(&mut conn)?;
                     self.close(conn)?;
                     self.advance(m, Phase::Derive)?;
@@ -1515,7 +1515,7 @@ impl<'a> Run<'a> {
                     self.enter(PreparePhase::Derive);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
-                    let mut conn = self.open_building(CACHE_COPY_KIB)?;
+                    let mut conn = self.open_building(COPY_CACHE)?;
                     self.derive(&mut conn)?;
                     self.close(conn)?;
                     self.advance(m, Phase::Finish)?;
@@ -1524,7 +1524,7 @@ impl<'a> Run<'a> {
                     self.enter(PreparePhase::Finish);
                     self.check_kept(m)?;
                     self.check_room(m.phase, m.kept_size)?;
-                    let mut conn = self.open_building(CACHE_COPY_KIB)?;
+                    let mut conn = self.open_building(COPY_CACHE)?;
                     self.finish(&mut conn, m)?;
                     self.close(conn)?;
                     let building = building_path(self.path);
@@ -1559,7 +1559,7 @@ impl<'a> Run<'a> {
             return Ok(());
         }
         pg_dbfile::remove_database(&building)?;
-        let mut conn = self.open_building(CACHE_COPY_KIB)?;
+        let mut conn = self.open_building(COPY_CACHE)?;
         bring_to(&conn, &self.set, self.rules, version_in(&self.set)?, &Hooks::none())?;
         let saved: Vec<(String, String, String)> = {
             let mut stmt = conn.prepare(
@@ -1588,8 +1588,8 @@ impl<'a> Run<'a> {
     }
 
     /// The building file's connection: rollback-journal mode, full synchronous commits, exclusive, foreign keys off (the
-    /// copy's order is the keys', and the verify phase checks them), and the phase's page cache.
-    fn open_building(&self, cache_kib: i64) -> Result<Connection> {
+    /// copy's order is the keys', and the verify phase checks them), and the phase's page cache, of `cache` bytes.
+    fn open_building(&self, cache: u64) -> Result<Connection> {
         let building = building_path(self.path);
         let mut conn = Connection::open(&building)
             .map_err(|e| Error::step(format!("catalog {}: opening its rebuild's file", self.path.display()), e))?;
@@ -1601,7 +1601,7 @@ impl<'a> Run<'a> {
             "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = OFF;
              PRAGMA temp_store = FILE; PRAGMA locking_mode = EXCLUSIVE;",
         )?;
-        conn.pragma_update(None, "cache_size", -cache_kib)?;
+        pg_dbfile::set_cache_size(&conn, cache)?;
         register(&conn, self.rules)?;
         Ok(conn)
     }
@@ -1620,8 +1620,8 @@ impl<'a> Run<'a> {
             .map_err(|e| Error::step(format!("the kept catalog {}", kept.display()), e))?;
         conn.execute("ATTACH DATABASE ?1 AS carried", [uri])
             .map_err(|e| Error::step(format!("attaching the kept catalog {}", kept.display()), e))?;
-        // The attached file's own page cache (each attached database has its pager): `carried.cache_size`.
-        conn.execute_batch(&format!("PRAGMA carried.cache_size = -{CACHE_SOURCE_KIB};"))?;
+        // The attached file's own page cache (each attached database has its pager).
+        pg_dbfile::set_attached_cache_size(conn, "carried", SOURCE_CACHE)?;
         let old_has_volumes = !table_columns(conn, "carried", "volumes")?.is_empty();
         // A layout that stored full paths (its folders have no volume) has them made locations as they are copied.
         let old_folders = table_columns(conn, "carried", "folders")?;
@@ -3561,7 +3561,7 @@ mod tests {
             let journal = beside(&building, "-journal");
             let (db_copy, journal_copy) = (dir.join("mid-batch"), dir.join("mid-batch-journal"));
             {
-                let mut conn = test_run(&path).open_building(CACHE_COPY_KIB).unwrap();
+                let mut conn = test_run(&path).open_building(COPY_CACHE).unwrap();
                 let tx = conn.transaction().unwrap();
                 tx.execute("UPDATE files SET size = size + 1000", []).unwrap();
                 std::fs::copy(&building, &db_copy).unwrap();

@@ -28,10 +28,10 @@ mod bail;
 #[macro_use]
 #[path = "probe/ensure.rs"]
 mod ensure;
+#[path = "probe/cache.rs"]
+mod cache;
 #[path = "probe/context.rs"]
 mod context;
-#[path = "probe/kib.rs"]
-mod kib;
 #[path = "probe/result.rs"]
 mod result;
 #[path = "probe/stats.rs"]
@@ -47,8 +47,8 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use cache::pass_cache;
 use context::Context;
-use kib::cache_kib;
 use pg_model::bytes::ByteUnits;
 use result::Result;
 use rusqlite::types::Value;
@@ -76,7 +76,7 @@ const VARIANTS: [&str; 9] =
     ["today", "bare", "reads", "reads-cached", "noop", "empty", "set", "set-read", "set-delete"];
 
 /// The owed pictures per write transaction, from `PG_PROBE_WRITE` (the pass's `WRITE`, pg-import); no default, as with
-/// `cache_kib`.
+/// `pass_cache`.
 fn write_batch() -> Result<usize> {
     std::env::var(pg_testkit::inputs::PROBE_WRITE)
         .context(
@@ -152,7 +152,7 @@ fn main() -> Result<()> {
 fn open(db: &Path) -> Result<Connection> {
     let conn = pg_catalog::fixture::open_raw(db, pg_platform::native::PATH_RULES)
         .map_err(|e| format!("open the copy: {e}"))?;
-    conn.pragma_update(None, "cache_size", -i64::from(cache_kib()?))?;
+    pg_dbfile::set_cache_size(&conn, pass_cache()?)?;
     rusqlite::vtab::array::load_module(&conn)?;
     Ok(conn)
 }
@@ -214,7 +214,7 @@ fn load(conn: &Connection, pairs: &str) -> Result<Vec<Picture>> {
 /// Runs `variant` over every picture: its statements' time and its commits' time.
 fn timed(conn: &Connection, pictures: &[Picture], variant: &str) -> Result<(Duration, Duration)> {
     if variant == "reads-cached" {
-        conn.execute_batch("PRAGMA cache_size = -1048576;")?;
+        pg_dbfile::set_cache_size(conn, u64::GIB)?;
         conn.query_row("SELECT sum(length(pdq_dihedral)) FROM analysis", [], |_| Ok(()))?;
     }
     let (mut stmts, mut commits) = (Duration::ZERO, Duration::ZERO);

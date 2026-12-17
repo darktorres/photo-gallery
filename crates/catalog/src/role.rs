@@ -2,7 +2,9 @@
 //! verification harness can label its census and the authorizer can allow its statements. Each role starts with a fixed
 //! page cache: a constant chosen for speed, not a share of a budget and not derived from installed RAM (§1.2). The
 //! cache is set when the connection opens and changes only where its holder asks (the grid reader, the pairing pass, and
-//! a walk, which holds a larger one for its run: `pg_scan::WALK_CACHE_KIB`).
+//! a walk, which holds a larger one for its run: `pg_scan::WALK_CACHE`).
+
+use pg_model::bytes::ByteUnits;
 
 /// What a connection is for. The catalog's connections (`Catalog::open`, `Catalog::reader`) each take one; the thumbnail
 /// cache's own connections (`pg_thumbcache`) are named here too, so the census has one list of roles.
@@ -50,25 +52,26 @@ pub enum Role {
     ThumbReader,
 }
 
-/// KiB of page cache for the grid reader: the reads of a grid touch most of the catalog (`app::reader`).
-const GRID_KIB: u32 = 256 * 1024;
-/// KiB of page cache for the rebuild's copy, verify and derive phases (its index phase raises it: step 2.2).
-const REBUILD_KIB: u32 = 64 * 1024;
-/// KiB of page cache for the pairing pass, the preparation and the thumbnail writer's writes.
-const WRITE_KIB: u32 = 16 * 1024;
-/// KiB of page cache for a read of the roots: the listings are read one folder at a time.
-const ROOTS_KIB: u32 = 2 * 1024;
-/// KiB of page cache for every other role: `SETTINGS`' size.
-const DEFAULT_KIB: u32 = 8 * 1024;
+/// The page cache of the grid reader, in bytes: the reads of a grid touch most of the catalog (`app::reader`).
+const GRID_CACHE: u64 = 256 * u64::MIB;
+/// The page cache of the rebuild's copy, verify and derive phases, in bytes (its index phase raises it: step 2.2).
+const REBUILD_CACHE: u64 = 64 * u64::MIB;
+/// The page cache of the pairing pass, the preparation and the thumbnail writer's writes, in bytes.
+const WRITE_CACHE: u64 = 16 * u64::MIB;
+/// The page cache of a read of the roots, in bytes: the listings are read one folder at a time.
+const ROOTS_CACHE: u64 = 2 * u64::MIB;
+/// The page cache of every other role, in bytes, and what each connection has until its role's is set
+/// (`schema::apply_settings`).
+pub(crate) const DEFAULT_CACHE: u64 = 8 * u64::MIB;
 
 impl Role {
-    /// The page cache this role's connection starts with, in KiB.
-    pub const fn cache_kib(self) -> u32 {
+    /// The page cache this role's connection starts with, in bytes.
+    pub const fn cache_size(self) -> u64 {
         match self {
-            Role::Grid => GRID_KIB,
-            Role::Rebuild => REBUILD_KIB,
-            Role::Pairing | Role::Prepare | Role::ThumbWriter => WRITE_KIB,
-            Role::RootsReader => ROOTS_KIB,
+            Role::Grid => GRID_CACHE,
+            Role::Rebuild => REBUILD_CACHE,
+            Role::Pairing | Role::Prepare | Role::ThumbWriter => WRITE_CACHE,
+            Role::RootsReader => ROOTS_CACHE,
             Role::Keeper
             | Role::Pool
             | Role::Inbox
@@ -79,7 +82,7 @@ impl Role {
             | Role::Removal
             | Role::Names
             | Role::Watch
-            | Role::ThumbReader => DEFAULT_KIB,
+            | Role::ThumbReader => DEFAULT_CACHE,
         }
     }
 
@@ -116,6 +119,7 @@ impl Role {
 #[cfg(test)]
 mod tests {
     use super::Role;
+    use pg_model::bytes::ByteUnits;
 
     #[test]
     fn every_role_has_a_cache_and_a_name() {
@@ -142,7 +146,7 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), all.len(), "role names are distinct");
-        assert!(all.iter().all(|r| r.cache_kib() >= 2 * 1024));
+        assert!(all.iter().all(|r| r.cache_size() >= 2 * u64::MIB));
     }
 
     #[test]

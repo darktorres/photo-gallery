@@ -42,7 +42,8 @@
    Python (`tools/pgtools.py`). No shift (`4 << 20`, `bytes >> 20`), no `* 1024` or `/ 1024`, no 1,048,576 or
    1,073,741,824 spelled out, and no unit defined in another file. This rule reads every Rust and Python file of the
    repository, the tests, the examples and the evaluation projects too. A number that has such a form and is no size (a
-   bit mixer, an id, a fixed-point one) is a line of `tools/size-allow.txt`, with its reason.
+   bit mixer, an id, a fixed-point one) is a line of `tools/size-allow.txt`, with its reason. SQLite's page cache is
+   sized in bytes as well, through `pg_dbfile::set_cache_size`: no other file names `PRAGMA cache_size`, which counts KiB.
 
 Production code is a crate's `src/` and its build script, without `#[cfg(test)]` items (an inline module, or a
 `mod name;` whose file is then left out too). The test helpers are checked like the rest: pg-testkit's folders are pg-platform's
@@ -540,6 +541,9 @@ def check_temp_store(files):
 
 # The files that define the units (rule 10): the one of the Rust crates, and the one of the Python scripts.
 UNIT_OWNERS = {"crates/model/src/bytes.rs", "tools/pgtools.py"}
+# The file that sets SQLite's page cache (rule 10), and the pragma's text, in SQL or as a name given to rusqlite.
+CACHE_OWNER = "crates/dbfile/src/cache.rs"
+CACHE_PRAGMA = re.compile(r"(?i)\bPRAGMA\s+(?:\w+\.)?cache_size\b|\"cache_size\"")
 # 1,024 as a number, with Rust's separator, suffix and float forms.
 _1024 = r"1_?024(?:\.0)?(?:_?[iuf]\w+)?(?![\w.])"
 # A size that is not written in the units: a number shifted left by 10 to 30 or by 40 bits (`16 << 20`), anything
@@ -591,22 +595,36 @@ def python_code(text):
     return "".join("".join(line) for line in lines)
 
 
-def size_files():
-    """{file: code} for every Rust and Python file of the repository, the ones not committed yet included, with the
-    comments and the strings blanked."""
+def repository_files():
+    """{file: text} for every Rust and Python file of the repository, the ones not committed yet included."""
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs", "*.py"],
         cwd=REPO,
         capture_output=True,
         check=True,
     ).stdout.decode("utf-8")
-    out = {}
-    for name in sorted(set(filter(None, listed.split("\0")))):
-        path = REPO / name
-        if path.is_file():  # a deletion that is not committed yet is still listed
-            text = path.read_text(encoding="utf-8")
-            out[path] = mask(text) if path.suffix == ".rs" else python_code(text)
-    return out
+    paths = [REPO / name for name in sorted(set(filter(None, listed.split("\0"))))]
+    # A deletion that is not committed yet is still listed.
+    return {path: path.read_text(encoding="utf-8") for path in paths if path.is_file()}
+
+
+def size_files(texts):
+    """`texts` ({file: text}) with the comments and the strings blanked."""
+    return {path: mask(text) if path.suffix == ".rs" else python_code(text) for path, text in texts.items()}
+
+
+def check_cache_sizes(texts):
+    """Rule 10: SQLite's page cache is sized through pg-dbfile, in bytes. `PRAGMA cache_size` counts in KiB or in pages, so
+    only `CACHE_OWNER` writes it. The text is in a string, so `texts` are read with their strings."""
+    failures = []
+    for path, text in texts.items():
+        if path.suffix != ".rs" or rel(path) == CACHE_OWNER or "cache_size" not in text:
+            continue
+        code = mask(text, keep_literals=True)
+        for m in CACHE_PRAGMA.finditer(code):
+            line = code.count("\n", 0, m.start()) + 1
+            failures.append(f"{rel(path)}:{line}: {m.group()} (use pg_dbfile::set_cache_size)")
+    return failures
 
 
 def check_sizes(files, allowed):
@@ -636,6 +654,7 @@ def check_sizes(files, allowed):
 def main():
     graph = metadata()
     files = production_files()
+    texts = repository_files()
     sections = [
         ("crate layers (tools/crate-layers.txt)", check_layers(graph, load_layers())),
         ("dev edges acyclic", [f"cycle: {' -> '.join(c)}" for c in cycles(graph)]),
@@ -653,8 +672,9 @@ def main():
         ("files opened with std only by their owners (originals keep their last-access time)", check_file_opens(files)),
         (
             "sizes written in the shared units (tools/size-allow.txt)",
-            check_sizes(size_files(), load_allowed_sizes(SIZES_ALLOWED.read_text(encoding="utf-8"))),
+            check_sizes(size_files(texts), load_allowed_sizes(SIZES_ALLOWED.read_text(encoding="utf-8"))),
         ),
+        ("SQLite's page cache sized in bytes, through pg-dbfile", check_cache_sizes(texts)),
     ]
     failed = 0
     for title, failures in sections:

@@ -32,7 +32,7 @@ use crate::schema::{
     mismatch, register, version_in, version_of,
 };
 use crate::seen_count::{SeenCount, register_gauges};
-use crate::types::{PREPARE_CACHE_KIB, Rebuilt, Versions, key_version_text};
+use crate::types::{PREPARE_CACHE, Rebuilt, Versions, key_version_text};
 use pg_model::num::count_u64;
 use pg_model::progress::{PreparePhase, PrepareUnit, PrepareWatch};
 use pg_model::refusal::CatalogRefusal as Refusal;
@@ -117,7 +117,7 @@ impl Catalog {
         #[cfg(not(test))]
         pg_dbfile::guard_writes(&mut conn)?;
         apply_settings(&conn)?;
-        conn.pragma_update(None, "cache_size", -i64::from(role.cache_kib()))?;
+        pg_dbfile::set_cache_size(&conn, role.cache_size())?;
         let current = current_version()?;
         let version = pg_dbfile::user_version(&conn)?;
         // The conditions `prepare` refuses by, each with its one text (`Refusal`): this build's schema is opened as it is.
@@ -369,8 +369,8 @@ impl<'a> Prepare<'a> {
         apply_settings(&conn)?;
         // What follows is one-off work over whole tables (the copy aside, a migration, its `VACUUM`, a mark's
         // recompute), which reads each page once or twice: on a small cache, so it does not fill the cache with the whole
-        // file (a migration's peak commit was 438 MiB with it). `SETTINGS` restores the connection's at the end.
-        conn.pragma_update(None, "cache_size", -PREPARE_CACHE_KIB)?;
+        // file (a migration's peak commit was 438 MiB with it). `apply_settings` restores the connection's at the end.
+        pg_dbfile::set_cache_size(&conn, PREPARE_CACHE)?;
         // A catalog of this build's schema at an earlier version is migrated in place. It is copied aside first only when one
         // of the migrations rewrites the user's rows (`Migration::keeps_copy`); a rebuilt one's old file is kept as it was.
         let upgrade = match action {

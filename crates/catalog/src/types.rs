@@ -11,6 +11,7 @@ use std::sync::Arc;
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, params};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
 use pg_model::ids::{FileId, FileIdentity, FolderId, RootId};
 use pg_model::location::Location;
@@ -210,9 +211,9 @@ pub(crate) fn covering_root(conn: &Connection, rules: PathRules, loc: &Location)
 /// at most, never for the pass.
 pub(crate) const SWEEP_BATCH: usize = 1000;
 
-/// The page cache of [`crate::core::Catalog::prepare`]'s own work and of a rebuild's copy, in KiB: the copy aside, a
-/// migration and its `VACUUM` read and write each page once or twice, so a larger cache would only hold the whole file.
-pub(crate) const PREPARE_CACHE_KIB: i64 = 16 * 1024;
+/// The page cache of [`crate::core::Catalog::prepare`]'s own work, in bytes: the copy aside, a migration and its `VACUUM`
+/// read and write each page once or twice, so a larger cache would only hold the whole file.
+pub(crate) const PREPARE_CACHE: u64 = 16 * u64::MIB;
 
 /// How long a scan lease lasts without a heartbeat (seconds): past it, the walk that held it is taken to have died
 /// (its process crashed), and another walk of an overlapping folder may start (`Catalog::begin_scan`).

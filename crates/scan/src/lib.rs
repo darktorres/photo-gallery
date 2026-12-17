@@ -86,7 +86,7 @@ pub use error::{Error, ScanError, Space};
 pub use listing::Listing;
 pub use stats::{RefusedMount, ScanStats, seen_rows};
 
-pub use pace::WALK_CACHE_KIB;
+pub use pace::WALK_CACHE;
 pub use run::{check_folder, scan};
 #[cfg(feature = "bench")]
 pub use run::{scan_with, scan_with_batch};

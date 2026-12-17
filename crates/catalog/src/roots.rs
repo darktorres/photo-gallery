@@ -36,6 +36,7 @@
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::ids::{FileIdentity, RootId, ScanId};
 use pg_model::location::Location;
 use pg_model::name::Name;
@@ -503,8 +504,8 @@ pub(crate) const FOLDER_LINKS: &str = concat!(
      WHERE l.folder_id = (SELECT id FROM folders WHERE path_key = ?1)"
 );
 
-/// The page cache of a [`FolderRowReader`], in KiB: a folder's rows, read a folder at a time.
-const READER_CACHE_KIB: u32 = 2048;
+/// The page cache of a [`FolderRowReader`], in bytes: a folder's rows, read a folder at a time.
+const READER_CACHE: u64 = 2 * u64::MIB;
 
 /// A read-only connection of a scan's own, for its listing workers (`pg_scan`): a folder's rows as they are, read on the
 /// worker's thread before it lists the folder ([`Catalog::folder_rows`]). It opens the catalog's file with a shared hold
@@ -521,7 +522,7 @@ impl FolderRowReader {
     /// A reader of the catalog at `file` (its [`Catalog::file`]). It fails while another program is changing the file.
     pub fn open(file: &str, rules: PathRules) -> Result<FolderRowReader> {
         let hold = crate::lifecycle::take_shared(std::path::Path::new(file))?;
-        let conn = crate::core::read_only(file, rules, READER_CACHE_KIB)?;
+        let conn = crate::core::read_only(file, rules, READER_CACHE)?;
         Ok(FolderRowReader { conn, rules, _hold: hold })
     }
 

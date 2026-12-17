@@ -1,7 +1,7 @@
 """The checks of `boundaries.py` that take a file's text: the one-public-path rule (`check_public_paths`), the re-export
 rule (`check_reexports`), the environment reads (`check_env`), the foreign-function blocks of the platform rule
 (`check_platform`), the subscriber's use (`check_subscriber`), the logging pipeline's runtime calls (`check_pg_log_calls`),
-the standard streams (`check_stdio`) and the sizes' units (`check_sizes`)."""
+the standard streams (`check_stdio`) and the sizes' units (`check_sizes`, `check_cache_sizes`)."""
 
 import unittest
 
@@ -264,6 +264,19 @@ class Sizes(unittest.TestCase):
     def test_an_entry_without_a_reason_is_refused(self):
         with self.assertRaises(SystemExit):
             boundaries.load_allowed_sizes("crates/demo/src/lib.rs | z >> 30\n")
+
+    def test_only_pg_dbfile_names_the_cache_pragma(self):
+        owner = REPO / boundaries.CACHE_OWNER
+        self.assertTrue(owner.is_file())
+        for line in (
+            'conn.execute_batch("PRAGMA cache_size = -8192")?;',
+            'conn.execute_batch(&format!("PRAGMA carried.cache_size = -{KIB};"))?;',
+            'conn.pragma_update(None, "cache_size", 1)?;',
+        ):
+            self.assertEqual(len(boundaries.check_cache_sizes({LIB: line})), 1, line)
+            self.assertEqual(boundaries.check_cache_sizes({owner: line}), [], line)
+        for line in ("pg_dbfile::set_cache_size(&conn, bytes)?;", "// `PRAGMA cache_size` counts KiB", "role.cache_size()"):
+            self.assertEqual(boundaries.check_cache_sizes({LIB: line}), [], line)
 
     def test_python_is_read_without_its_comments_and_strings(self):
         text = 'A = 1  # 4 * 1024\nB = "64 * 1024"\nC = f"{n / 1024} 1 << 20"\n"""1 <<\n20"""\nD = 2 << 20\n'

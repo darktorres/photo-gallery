@@ -28,10 +28,10 @@
 #[macro_use]
 #[path = "probe/bail.rs"]
 mod bail;
+#[path = "probe/cache.rs"]
+mod cache;
 #[path = "probe/context.rs"]
 mod context;
-#[path = "probe/kib.rs"]
-mod kib;
 #[path = "probe/result.rs"]
 mod result;
 #[path = "probe/stats.rs"]
@@ -46,8 +46,9 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use cache::pass_cache;
 use context::Context;
-use kib::cache_kib;
+use pg_model::bytes::ByteUnits;
 use pg_platform::native::PATH_RULES;
 use result::Result;
 use rusqlite::Connection;
@@ -104,7 +105,7 @@ fn main() -> Result<()> {
     if log.try_exists().context("check the catalog's log")? {
         std::fs::copy(&log, wal_of(&db)).context("copy the catalog's log")?;
     }
-    show_plans(&open(&db, cache_kib()?)?)?;
+    show_plans(&open(&db, pass_cache()?)?)?;
     // The pass opens it as the app's catalog: held open (untimed) while the variants run, as during a pass.
     let catalog = pg_catalog::Catalog::open(&db, PATH_RULES, pg_catalog::Role::Keeper)?;
 
@@ -131,10 +132,10 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// A read-only connection with a cache of `kib` KiB, as `Catalog::reader` opens one (`fixture::open_read_only`).
-fn open(db: &Path, kib: u32) -> Result<Connection> {
+/// A read-only connection with a cache of `cache` bytes, as `Catalog::reader` opens one (`fixture::open_read_only`).
+fn open(db: &Path, cache: u64) -> Result<Connection> {
     let file = db.to_str().context("the copy's path is not UTF-8")?;
-    pg_catalog::fixture::open_read_only(file, PATH_RULES, kib).map_err(|e| format!("open the copy: {e}").into())
+    pg_catalog::fixture::open_read_only(file, PATH_RULES, cache).map_err(|e| format!("open the copy: {e}").into())
 }
 
 /// Each statement's plan.
@@ -157,7 +158,7 @@ fn show_plans(conn: &Connection) -> Result<()> {
 fn timed(catalog: &pg_catalog::Catalog, db: &Path, variant: &str) -> Result<Run> {
     // The cached variant's connection is filled before the clock starts.
     let warm = if variant.ends_with("cached") {
-        let conn = open(db, 1 << 20)?;
+        let conn = open(db, u64::GIB)?;
         read_rows(&conn, if variant == "cached" { PAIRING_WORK } else { ANALYSIS }, true, true)?;
         Some(conn)
     } else {
@@ -167,36 +168,36 @@ fn timed(catalog: &pg_catalog::Catalog, db: &Path, variant: &str) -> Result<Run>
     let start = Instant::now();
     let rows = match variant {
         "today" => {
-            let work = catalog.reader(cache_kib()?)?.pairing_work()?;
+            let work = catalog.reader(pass_cache()?)?.pairing_work()?;
             work.ids.len() + usize::try_from(work.legacy).unwrap_or(usize::MAX)
         }
         "split" => {
             let threads = pg_testkit::inputs::number::<usize>(pg_testkit::inputs::PROBE_WORKERS)?
                 .or_else(|| std::thread::available_parallelism().ok().map(std::num::NonZero::get))
                 .unwrap_or(1);
-            let work = catalog.reader(cache_kib()?)?.pairing_work_split(threads, &|| {})?;
+            let work = catalog.reader(pass_cache()?)?.pairing_work_split(threads, &|| {})?;
             work.ids.len() + usize::try_from(work.legacy).unwrap_or(usize::MAX)
         }
         "open" => {
-            drop(open(db, cache_kib()?)?);
+            drop(open(db, pass_cache()?)?);
             0
         }
-        "count" => open(db, cache_kib()?)?.query_row("SELECT count(*) FROM analysis", [], |r| r.get(0))?,
-        "step" => read_rows(&open(db, cache_kib()?)?, PAIRING_WORK, true, false)?,
-        "columns" => read_rows(&open(db, cache_kib()?)?, PAIRING_WORK, true, true)?,
+        "count" => open(db, pass_cache()?)?.query_row("SELECT count(*) FROM analysis", [], |r| r.get(0))?,
+        "step" => read_rows(&open(db, pass_cache()?)?, PAIRING_WORK, true, false)?,
+        "columns" => read_rows(&open(db, pass_cache()?)?, PAIRING_WORK, true, true)?,
         "cached" => read_rows(warm.as_ref().context("the warm connection")?, PAIRING_WORK, true, true)?,
-        "analysis" => read_rows(&open(db, cache_kib()?)?, ANALYSIS, true, true)?,
+        "analysis" => read_rows(&open(db, pass_cache()?)?, ANALYSIS, true, true)?,
         "analysis-cached" => read_rows(warm.as_ref().context("the warm connection")?, ANALYSIS, true, true)?,
-        "identity" => read_rows(&open(db, cache_kib()?)?, IDENTITY, false, true)?,
+        "identity" => read_rows(&open(db, pass_cache()?)?, IDENTITY, false, true)?,
         "files-sets" => {
-            let conn = open(db, cache_kib()?)?;
+            let conn = open(db, pass_cache()?)?;
             let mut rows = 0;
             for sql in [DISPLACED, PRESENT, PENDING] {
                 rows += read_rows(&conn, sql, false, true)?;
             }
             rows
         }
-        "owed" => read_rows(&open(db, cache_kib()?)?, OWED, false, true)?,
+        "owed" => read_rows(&open(db, pass_cache()?)?, OWED, false, true)?,
         other => bail!("no variant {other}"),
     };
     let wall = start.elapsed();

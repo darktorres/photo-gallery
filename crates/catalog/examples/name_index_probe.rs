@@ -22,6 +22,7 @@ mod result;
 #[path = "probe/wal.rs"]
 mod wal;
 
+use pg_model::bytes::ByteUnits;
 use pg_model::rules::PathRules;
 use result::Result;
 use rusqlite::{Connection, params};
@@ -48,7 +49,8 @@ fn main() -> Result<()> {
     // page cache, and the foreign keys, which the catalog keeps on.
     let rules = rules_of(&Connection::open(&db)?)?;
     let conn = pg_catalog::fixture::open_raw(&db, rules)?;
-    conn.execute_batch("PRAGMA cache_size = -262144; PRAGMA foreign_keys = OFF;")?;
+    pg_dbfile::set_cache_size(&conn, 256 * u64::MIB)?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
     let mut out = std::io::stdout().lock();
 
     // The builds, each on a table without the other.

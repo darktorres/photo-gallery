@@ -11,7 +11,8 @@
 //!   (each finished statement's time and rows, for `pg_span::sql_stat`) and the log marks ([`install_progress`],
 //!   [`wal_lag_frames`]);
 //! - the write-lock holder a write transaction names for the watchdog ([`WriteHolder`]);
-//! - the page cache a connection holds, read through SQLite's C API ([`cache_used`]);
+//! - a connection's page cache: its size, in bytes ([`set_cache_size`], [`cache_size`]), and what it holds, read through
+//!   SQLite's C API ([`cache_used`]);
 //! - SQLite's process-wide settings, applied before the first connection opens ([`configure_sqlite`]). With the statement
 //!   profile's trace callback (`profile`), these are the crate's `unsafe` code.
 
@@ -30,7 +31,7 @@ mod schema;
 mod wal;
 mod write_tag;
 
-pub use cache::{cache_used, connection_id};
+pub use cache::{cache_size, cache_used, connection_id, set_attached_cache_size, set_cache_size};
 pub use config::{STMT_JOURNAL_MEMORY, configure_sqlite};
 pub use copy::open_copy_wal;
 pub use holder::WriteHolder;

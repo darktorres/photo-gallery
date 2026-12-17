@@ -26,6 +26,7 @@ use pg_catalog::{Catalog, PairingWork, PairsBatch};
 use pg_dedup::join::{JoinTimes, Joined, Joiner, Pair, Tuning};
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::Options;
+use pg_model::bytes::ByteUnits;
 use pg_model::num::{count_u64, index};
 use pg_model::progress::PassPhase;
 use pg_platform::priority;
@@ -60,18 +61,18 @@ const COMMIT: pg_span::Class = pg_span::Class::step("pairing.commit");
 /// incremental. Every slice sorts the whole stored side again and sets up every probe again, so fewer, larger slices
 /// cost less (docs/reference/PROFILING.md, "The pairing pass", gate G5).
 pub const SLICE: usize = 200_000;
-/// The page cache of the pass's connections, in KiB: the load's read connection, and the catalog's own while the pass
+/// The page cache of the pass's connections, in bytes: the load's read connection, and the catalog's own while the pass
 /// writes (`Catalog::bounded_cache`). The load reads `analysis` once, in order, and the writes look rows up by key, so
 /// neither needs the app's 256 MB. Measured on 187,804 pictures (docs/reference/PROFILING.md, "The pairing pass"): 16,
 /// 32, 64 and 256 MB gave a peak commit of 131, 150, 184 and 214 MB, the load and the writes no faster above 16.
-pub const CACHE_KIB: u32 = 16 * 1024;
+pub const CACHE: u64 = 16 * u64::MIB;
 /// The owed pictures per write transaction: the most whose write holds the catalog's write lock no longer than a
 /// transaction of 2,000 did before the pairing plan's second round, step 7 (with its guard read row by row, ~3.6 ms;
 /// one picture's statements and commit now take ~0.88 µs, so ~4,050 fit; docs/reference/PROFILING.md, "The settings
 /// again"). A stop lands between two transactions, so it waits no longer either.
 pub const WRITE: usize = 4_000;
 
-/// What a pass may be tuned by: the defaults are [`SLICE`], [`CACHE_KIB`], [`WRITE`], the join's own ([`Tuning`]), a
+/// What a pass may be tuned by: the defaults are [`SLICE`], [`CACHE`], [`WRITE`], the join's own ([`Tuning`]), a
 /// load in as many parts as the join has threads, and no forced guard. The tests and the probe (`PG_PROBE_SLICE`,
 /// `PG_PROBE_CACHE_KIB`, `PG_PROBE_WRITE`, `PG_PROBE_LOAD_PARTS`, `PG_PROBE_FEW`, `PG_PROBE_WIDTHS`, `PG_PROBE_BLOCK`, `PG_PROBE_GUARD`)
 /// set others: a small slice runs the multi-slice path, with its write overlap, on a small library. The probes, which
@@ -81,8 +82,8 @@ pub const WRITE: usize = 4_000;
 pub struct Settings {
     /// The owed pictures per slice (at least 1).
     pub slice: usize,
-    /// The page cache of the pass's connections, in KiB.
-    pub cache_kib: u32,
+    /// The page cache of the pass's connections, in bytes.
+    pub cache: u64,
     /// The owed pictures per write transaction (at least 1).
     pub write: usize,
     /// The parts the load reads `analysis` in (`Reader::pairing_work_split`); `None`: the join's threads.
@@ -96,14 +97,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings {
-            slice: SLICE,
-            cache_kib: CACHE_KIB,
-            write: WRITE,
-            load_parts: None,
-            join: Tuning::default(),
-            guard: false,
-        }
+        Settings { slice: SLICE, cache: CACHE, write: WRITE, load_parts: None, join: Tuning::default(), guard: false }
     }
 }
 
@@ -201,7 +195,7 @@ pub fn pair_at(
     at_level!(
         level,
         slice = settings.slice,
-        cache_kib = settings.cache_kib,
+        cache_bytes = settings.cache,
         write = settings.write,
         load_parts = parts,
         workers,
@@ -225,11 +219,11 @@ pub fn pair_at(
     // The load's step: the cache bounded, and the pictures read.
     let load = pg_span::tally_timer(LOAD);
     // The catalog's cache is bounded until the pass returns, however it leaves.
-    let mut catalog = catalog.bounded_cache(settings.cache_kib)?;
+    let mut catalog = catalog.bounded_cache(settings.cache)?;
     // Read on connections of their own, `analysis` in as many parts as the join has threads, closed (their caches
     // freed) as soon as the pictures are read.
     // Gated on the Upgrade's pairing step (D32): while it waits, the pass has nothing to pair and is not complete.
-    let read = pg_catalog::skip_while_upgrading(catalog.reader(settings.cache_kib)?.pairing_work_split(parts, &start))?;
+    let read = pg_catalog::skip_while_upgrading(catalog.reader(settings.cache)?.pairing_work_split(parts, &start))?;
     drop(load);
     let Some(mut work) = read else {
         tracing::debug!(pass = "pairing", reason = "upgrade pending", "pass.skipped");

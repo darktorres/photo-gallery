@@ -381,7 +381,7 @@ The run's 3.9M vs 14.0M is files from streamed folders (inferred: about 10M), wh
 
 Scan configuration, none logged: `INLINE_ENTRIES` 16,384; `WORKERS` 4; `FRAMES_RAM` 16,384; `CHECK_EVERY` 1,024;
 `MARK_EVERY` 1,024; `POLL` 100 ms; `AHEAD` 50,000; `BATCH` 10,000; `RENEW_EVERY` 20 s; `WARNED_FOLDERS` 20;
-`LOCK_WAIT_WARN` 1 s / `LOCK_WAITS_WARNED` 5; `LONG_WAIT` 5 s; `READER_CACHE_KIB` 2,048; `SWEEP_BATCH` 1,000;
+`LOCK_WAIT_WARN` 1 s / `LOCK_WAITS_WARNED` 5; `LONG_WAIT` 5 s; `READER_CACHE` 2 MiB; `SWEEP_BATCH` 1,000;
 `SCAN_LEASE_SECS` 60; `FOLDER_PAGE` 4,096; lister buffer 64 KiB; worker priority BelowNormal; the timing switch.
 `Pacing` (`pace.rs:48`) is `Copy` and can go on `scan.walk` as fields.
 

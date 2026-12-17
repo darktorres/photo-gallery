@@ -6,7 +6,7 @@
 //!   Unset: every eligible picture owes its pairs again first (`pairs_again`), the pass over the whole library; the
 //!   catalog is then closed and opened again, so the pass does not merge that write's WAL or read its cached pages.
 //! - `PG_PROBE_SLICE`, `PG_PROBE_CACHE_KIB`, `PG_PROBE_WRITE`, `PG_PROBE_LOAD_PARTS` and `PG_PROBE_FEW` set the
-//!   pass's `Settings` (default `pairs::SLICE`, `pairs::CACHE_KIB`, `pairs::WRITE`, the load in as many parts as the
+//!   pass's `Settings` (default `pairs::SLICE`, `pairs::CACHE`, `pairs::WRITE`, the load in as many parts as the
 //!   join has threads, the join's few-owed threshold by thread count).
 //! - `PG_PROBE_WIDTHS` sets the join's head words per stage, as 16 comma-separated counts (`Tuning::widths`), and
 //!   `PG_PROBE_BLOCK` the query buckets of a scan task (`Tuning::block`).
@@ -30,6 +30,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::Options;
+use pg_model::bytes::ByteUnits;
 use pg_model::rules::PathRules;
 use pg_platform::priority::Priority;
 
@@ -41,7 +42,10 @@ fn main() -> Result<()> {
     let keep = std::env::var_os(pg_testkit::inputs::PROBE_KEEP_OWED).is_some();
     let mut settings = pg_import::pairs::Settings::default();
     settings.slice = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_SLICE)?.unwrap_or(settings.slice);
-    settings.cache_kib = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_CACHE_KIB)?.unwrap_or(settings.cache_kib);
+    // The one input in KiB, as its name says.
+    if let Some(kib) = pg_testkit::inputs::number::<u64>(pg_testkit::inputs::PROBE_CACHE_KIB)? {
+        settings.cache = kib * u64::KIB;
+    }
     settings.write = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_WRITE)?.unwrap_or(settings.write);
     settings.load_parts = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_LOAD_PARTS)?.or(settings.load_parts);
     settings.join.few_entries =
@@ -94,7 +98,7 @@ fn main() -> Result<()> {
         "settings": {
             "workers": workers.get(),
             "slice": settings.slice,
-            "cache_kib": settings.cache_kib,
+            "cache_kib": settings.cache / u64::KIB,
             "write": settings.write,
             "load_parts": settings.load_parts,
             "few": few,

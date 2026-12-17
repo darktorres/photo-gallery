@@ -144,7 +144,7 @@ fn spread(what: &str, mut v: Vec<f64>) -> Result<()> {
 
 pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
     let start = Instant::now();
-    let conn = probe.open(8192)?;
+    let conn = probe.open(8 * u64::MIB)?;
     let starts = Starts::read(&conn)?;
     say!(
         "the folders' starts: {} folders with files, {} rows, read in {:.2} s, {:.1} MB kept",
@@ -279,7 +279,7 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
 /// Whether each folder's stored count is its present links, counted in the name index by `workers` connections; and the
 /// list the session shows.
 pub(super) fn counts(probe: &Probe, workers: usize) -> Result<()> {
-    let conn = probe.open(8192)?;
+    let conn = probe.open(8 * u64::MIB)?;
     let session: (Vec<u8>, i64, String, String) =
         conn.query_row("SELECT folder, recursive, query, sort FROM session WHERE id = 1", [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -301,7 +301,7 @@ pub(super) fn counts(probe: &Probe, workers: usize) -> Result<()> {
         let all: Vec<_> = (0..workers)
             .map(|_| {
                 s.spawn(|| -> Result<Counted> {
-                    let conn = probe.open(16_384)?;
+                    let conn = probe.open(16 * u64::MIB)?;
                     let mut count = conn.prepare(
                         "SELECT count(*) FROM links l INDEXED BY links_mn WHERE l.mid = ?1 AND l.missing = 0",
                     )?;
@@ -391,7 +391,7 @@ pub(super) fn sorted(probe: &Probe, rng: &mut Rng) -> Result<()> {
 
 /// The files of one rating, found from the ratings and put in name order, against the list's filter.
 pub(super) fn rated(probe: &Probe) -> Result<()> {
-    let conn = probe.open(GRID_KIB)?;
+    let conn = probe.open(GRID_CACHE)?;
     let start = Instant::now();
     let counts: Vec<(i64, i64)> = conn
         .prepare("SELECT rating, count(*) FROM ratings GROUP BY rating ORDER BY rating")?

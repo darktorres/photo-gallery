@@ -23,8 +23,9 @@ pub(super) fn build(probe: &Probe, scratch: &str, workers: usize) -> Result<()> 
         return Err(format!("{scratch} exists").into());
     }
     let mut out = Connection::open(scratch)?;
+    pg_dbfile::set_cache_size(&out, 64 * u64::MIB)?;
     out.execute_batch(
-        "PRAGMA page_size = 4096; PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA cache_size = -65536;
+        "PRAGMA page_size = 4096; PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
          CREATE TABLE s(range INTEGER, time INTEGER, link INTEGER, mid INTEGER, PRIMARY KEY(range, time, link)) WITHOUT ROWID;
          CREATE TABLE c(range INTEGER, day INTEGER, n INTEGER, PRIMARY KEY(range, day)) WITHOUT ROWID;",
     )?;
@@ -36,7 +37,7 @@ pub(super) fn build(probe: &Probe, scratch: &str, workers: usize) -> Result<()> 
             .map(|_| {
                 let (send, next, plan) = (send.clone(), &next, &plan);
                 s.spawn(move || -> Result<()> {
-                    let conn = probe.open(16_384)?;
+                    let conn = probe.open(16 * u64::MIB)?;
                     let file = std::fs::File::open(&probe.file)?;
                     loop {
                         let n = next.fetch_add(1, Ordering::Relaxed);
@@ -120,7 +121,7 @@ struct Folders {
 
 impl Folders {
     fn read(probe: &Probe, plan: &Plan) -> Result<Folders> {
-        let conn = probe.open(8192)?;
+        let conn = probe.open(8 * u64::MIB)?;
         let parent: BTreeMap<i64, i64> = conn
             .prepare("SELECT f.mid, p.mid FROM folders f JOIN folders p ON p.id = f.parent_id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -319,7 +320,7 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
         (0..n)
             .map(|_| {
                 let conn = Connection::open_with_flags(scratch, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                conn.execute_batch("PRAGMA cache_size = -8192")?;
+                pg_dbfile::set_cache_size(&conn, 8 * u64::MIB)?;
                 Ok(conn)
             })
             .collect()
@@ -329,7 +330,7 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
         conns(n)
     };
     chunks::purge(scratch)?;
-    let mut catalog = (0..8).map(|_| probe.open(8192)).collect::<Result<Vec<_>>>()?;
+    let mut catalog = (0..8).map(|_| probe.open(8 * u64::MIB)).collect::<Result<Vec<_>>>()?;
 
     // Right before fast: the first page of some folders against reading the folder and sorting it.
     let (mut same, mut plain) = (0, Vec::new());
@@ -491,7 +492,8 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
 /// 10,000 as a scan's are.
 pub(super) fn upkeep(scratch: &str, rng: &mut Rng) -> Result<()> {
     let conn = Connection::open(scratch)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -8192")?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL")?;
+    pg_dbfile::set_cache_size(&conn, 8 * u64::MIB)?;
     let ranges: i64 = conn.query_row("SELECT max(range) + 1 FROM s", [], |r| r.get(0))?;
     let mut link = 1_i64 << 40;
     for (what, folders) in [("added, 100,000 to each of 2 ranges", 2), ("added, 2,000 to each of 100 ranges", 100)] {
@@ -540,7 +542,8 @@ pub(super) fn upkeep(scratch: &str, rng: &mut Rng) -> Result<()> {
         drop(conn);
         drop_cache(scratch)?;
         let conn = Connection::open(scratch)?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -8192")?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL")?;
+        pg_dbfile::set_cache_size(&conn, 8 * u64::MIB)?;
         conn
     };
     let start = Instant::now();

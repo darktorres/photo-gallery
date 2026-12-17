@@ -14,6 +14,7 @@ use pg_catalog::Catalog;
 use pg_catalog::fixture::state;
 use pg_catalog::queue::WriteEffect;
 use pg_jobs::control::Control;
+use pg_model::bytes::ByteUnits;
 use pg_model::ids::FileId;
 use pg_model::turns::Turns;
 
@@ -353,7 +354,7 @@ fn slices_of_one_make_the_pairs_one_slice_makes() -> Result<()> {
     assert_eq!((sliced.files, sliced.pairs), (whole.files, whole.pairs));
     assert_eq!(state::pairs(&c).unwrap(), pairs);
     assert_eq!(c.owed_pairs().unwrap(), 0);
-    assert_eq!(state::cache_kib(&c).unwrap(), 8_192, "the catalog's own cache, after the pass");
+    assert_eq!(state::cache_size(&c).unwrap(), 8 * u64::MIB, "the catalog's own cache, after the pass");
     Ok(())
 }
 
@@ -391,7 +392,7 @@ fn a_write_that_fails_while_the_next_join_runs_stops_it_and_is_the_error() -> Re
     state::fail_pair_writes(&c)?;
     assert!(pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl).is_err());
     assert!(state::pairs(&c).unwrap().is_empty());
-    assert_eq!(state::cache_kib(&c).unwrap(), 8_192, "the catalog's own cache, after a failed pass");
+    assert_eq!(state::cache_size(&c).unwrap(), 8 * u64::MIB, "the catalog's own cache, after a failed pass");
     state::allow_pair_writes(&c)?;
     let made = pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl).unwrap();
     assert!(made.complete);

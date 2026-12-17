@@ -204,7 +204,8 @@ module graph and a text scan, `tools/modgraph`), with an empty allowlist; CI run
   alone, `spill` on `model` and `platform`, and `dbfile` on `model`, `platform` and `span`. `wording` depends on `client`
   and `model`.
 - A size in bytes is written in the units of `pg_model::bytes` (`4 * u64::MIB`): no shift, no `* 1024`, no unit defined
-  anywhere else. `tools/boundaries.py` checks it, with the numbers that are not sizes listed in `tools/size-allow.txt`.
+  anywhere else. SQLite's page cache is sized in bytes too, through `pg_dbfile::set_cache_size` alone.
+  `tools/boundaries.py` checks both, with the numbers that are not sizes listed in `tools/size-allow.txt`.
 - `desktop` is the only crate that links Qt. It depends on `app`, the application layer the window uses, and on
   `client`, `log`, `model`, `platform`, `render`, `span`, `trace` and `wording`; it does not depend on `catalog`, `library`, `jobs`,
   `thumbcache`, `yandex` or `codec`. It reaches what it needs of them through `app`'s typed methods, and through

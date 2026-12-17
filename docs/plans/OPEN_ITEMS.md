@@ -54,9 +54,9 @@ Checked against the code and the eval outputs on 2026-11-12. Items that name 202
   **Open.** This needs a live check with the desktop app (`--find-similar`). A search of the Rust code found no cap on the
   other sizes, and REVERSE_SEARCH.md records 18 for the one photo.
 - Page cache per catalog connection (formerly the start profile's lead 6). **Open.** The premise changed on 2026-11-18.
-  `SETTINGS` (in `crates/catalog/src/schema.rs`) now sets `cache_size = -8192` (8 MB) on each connection, not 256 MB.
-  `Catalog::prepare` sets `PREPARE_CACHE_KIB`, 16 MB (in `crates/catalog/src/core.rs`). The grid reader raises its
-  own connection to 256 MB (`GRID_CACHE_KIB` in `crates/app/src/reader.rs`), and drops the pages its jobs
+  `apply_settings` (in `crates/catalog/src/schema.rs`) now sets `DEFAULT_CACHE` (8 MiB) on each connection, not 256 MB.
+  `Catalog::prepare` sets `PREPARE_CACHE`, 16 MiB (in `crates/catalog/src/types.rs`). The grid reader's
+  own connection has 256 MiB (`GRID_CACHE` in `crates/catalog/src/role.rs`), and drops the pages its jobs
   read after each job (in `run`, `crates/app/src/reader.rs`). The thumbnail reader sets -131072 (`ReaderPool` in `crates/thumbcache/src/reader.rs`) and only
   reads a few rows each. SQLite's memory is outside dhat, so this has not been measured. Measure the resident
   set of the start with the grid reader's 256 MB cache before changing it.

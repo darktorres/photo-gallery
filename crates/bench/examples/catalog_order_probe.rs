@@ -175,7 +175,7 @@ mod probe {
 
     /// `ram`: every present name in memory, sorted by the upcase key, then by the locale key.
     fn ram(db: &str, locale: &Locale) -> Result<(), Box<dyn Error>> {
-        let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 65_536)?;
+        let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 64 * u64::MIB)?;
         say!("ram: user locale {}", user_locale())?;
         let (rows_count, total): (i64, i64) =
             conn.query_row("SELECT count(*), sum(length(name)) FROM links WHERE missing = 0", [], |r| {
@@ -280,7 +280,7 @@ mod probe {
         register_locale_key(&write)?;
         write.execute_batch("DROP INDEX IF EXISTS links_locale;")?;
         drop(write);
-        let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 262_144)?;
+        let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 256 * u64::MIB)?;
         register_locale_key(&conn)?;
         let mid: i64 = if mid == "top" {
             conn.query_row(
@@ -314,7 +314,7 @@ mod probe {
         write.execute_batch("CREATE INDEX links_locale ON links(mid, missing, locale_key(name));")?;
         say!("  links_locale rebuilt for this run: {:.0} ms", ms(started.elapsed()))?;
         drop(write);
-        let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 262_144)?;
+        let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 256 * u64::MIB)?;
         register_locale_key(&conn)?;
 
         // The same links ordered by SQL: the upcase index, then the locale index.
@@ -375,7 +375,7 @@ mod probe {
     /// `tree`: the folder tree of the copy, read in one query, each folder's locale key, the folders sorted by (parent,
     /// locale key), and the pre-order walk the client makes over the result. Read-only.
     fn tree(db: &str, locale: &Locale) -> Result<(), Box<dyn Error>> {
-        let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 65_536)?;
+        let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 64 * u64::MIB)?;
         say!("tree: user locale {}", user_locale())?;
         let started = Instant::now();
         let mut rows: Vec<(i64, i64, Vec<u8>)> = Vec::new();

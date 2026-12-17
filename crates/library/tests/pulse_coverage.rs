@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use common::{Result, opts, scanned};
 use pg_catalog::{Catalog, PASS_BATCH};
-use pg_import::pairs::{CACHE_KIB, Settings};
+use pg_import::pairs::{CACHE, Settings};
 use pg_jobs::control::Control;
 use pg_jobs::service::Service;
 use pg_span::Pulse;
@@ -335,7 +335,7 @@ fn a_bump_on_a_scan_part_thread_resolves_to_the_pairing_pass() {
     let window = open();
     let span = pg_span::pg_span!(tracing::Level::INFO, "pass.pairing", pass = "pairing");
     let entered = span.enter();
-    let work = c.reader(CACHE_KIB).expect("a reader").pairing_work_split(2, &|| {}).expect("the split scan");
+    let work = c.reader(CACHE).expect("a reader").pairing_work_split(2, &|| {}).expect("the split scan");
     drop(entered);
     assert!(work.owed.iter().any(|owed| *owed), "the pictures are owed their pairs");
     assert!(!window.movers().is_empty(), "the parts moved their pulses");

@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
 use crate::error::{Error, Result};
 use crate::maintenance::heal_is_due;
+use pg_model::bytes::ByteUnits;
 use pg_model::notice::StartOverReason;
 use pg_model::versions::CACHE_VERSION;
 
@@ -127,6 +128,9 @@ const SEEDS: &[(&str, &str)] = &[("limits", "one"), ("totals", "one")];
 /// (this code never replaces entries; anything else writing the file might).
 pub(crate) const CONNECTION_PRAGMAS: &str =
     "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA recursive_triggers = ON;";
+
+/// The writer's page cache, in bytes: a 200-thumbnail batch fits in it, so its transaction doesn't go to the file for each.
+const WRITER_CACHE: u64 = 16 * u64::MIB;
 
 /// What a file this build can't use is moved aside as, until it is deleted: `<name>.stale`, or the first free
 /// `<name>.stale.<n>`.
@@ -524,8 +528,7 @@ fn open_file(path: &Path, catalog_id: &str, cap_bytes: Option<i64>) -> Result<Co
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
     }
     conn.execute_batch(CONNECTION_PRAGMAS)?;
-    // The writer's pages: a 200-thumbnail batch fits in them, so its transaction doesn't go to the file for each.
-    conn.execute_batch("PRAGMA cache_size = -16384;")?;
+    pg_dbfile::set_cache_size(&conn, WRITER_CACHE)?;
     let empty = |c: &Connection| -> Result<bool> { Ok(Schema::read(c, &[])?.is_empty()) };
     if empty(&conn)? {
         // The setting takes effect only in a file SQLite has not written: an empty file that was written (a

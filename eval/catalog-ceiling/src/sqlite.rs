@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use pg_model::bytes::ByteUnits;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
 
@@ -165,8 +166,9 @@ pub struct Opts {
 pub const PLAIN: Opts = Opts { tuned: false, auto_vacuum: "INCREMENTAL", indexes: true };
 pub const TUNED: Opts = Opts { tuned: true, auto_vacuum: "INCREMENTAL", indexes: true };
 
-/// One bulk-built file: the folders in `shard` (by `shard_of`) get their files and links, read in order from `rx`.
-fn build_one(path: &Path, ds: &Dataset, shard: u32, shard_of: &[u32], rx: Ordered, threads: u32, cache_kib: u64, opts: Opts) -> Res<Built> {
+/// One bulk-built file, on a page cache of `cache` bytes: the folders in `shard` (by `shard_of`) get their files and
+/// links, read in order from `rx`.
+fn build_one(path: &Path, ds: &Dataset, shard: u32, shard_of: &[u32], rx: Ordered, threads: u32, cache: u64, opts: Opts) -> Res<Built> {
     let mut phases = Vec::new();
     let t0 = Instant::now();
     let conn = Connection::open(path)?;
@@ -180,9 +182,10 @@ fn build_one(path: &Path, ds: &Dataset, shard: u32, shard_of: &[u32], rx: Ordere
         "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA locking_mode = EXCLUSIVE; PRAGMA foreign_keys = OFF;"
     };
     conn.execute_batch(&format!(
-        "PRAGMA page_size = 4096; PRAGMA auto_vacuum = {}; {durability} PRAGMA cache_size = -{cache_kib}; PRAGMA threads = {threads};",
+        "PRAGMA page_size = 4096; PRAGMA auto_vacuum = {}; {durability} PRAGMA threads = {threads};",
         opts.auto_vacuum
     ))?;
+    pg_dbfile::set_cache_size(&conn, cache)?;
     conn.execute_batch("BEGIN")?;
     schema(&conn, ds, |id| if shard_of[id as usize] == shard { ds.folders[id as usize - 1].files } else { 0 }, true, opts.tuned)?;
     conn.execute_batch("COMMIT")?;
@@ -239,7 +242,9 @@ pub fn bulk(dir: &Path, ds: &Dataset, shards: usize, gens: usize, opts: Opts) ->
     std::fs::create_dir_all(dir)?;
     let shard_of = ds.folder_ranges(shards);
     let threads = (12 / shards).clamp(1, 8) as u32;
-    let cache_kib = if opts.tuned { (1_048_576 / shards as u64).max(524_288) } else { (1_048_576 / shards as u64).max(65_536) };
+    // The files share 1 GiB, and each has at least this.
+    let least = if opts.tuned { 512 * u64::MIB } else { 64 * u64::MIB };
+    let cache = (u64::GIB / shards as u64).max(least);
     let paths: Vec<PathBuf> = (0..shards).map(|s| dir.join(format!("shard{s:02}.sqlite"))).collect();
     let (tx, rx) = util::channels(shards);
     let built = std::thread::scope(|s| {
@@ -248,7 +253,7 @@ pub fn bulk(dir: &Path, ds: &Dataset, shards: usize, gens: usize, opts: Opts) ->
             .enumerate()
             .map(|(k, rx)| {
                 let (path, shard_of) = (&paths[k], &shard_of);
-                s.spawn(move || build_one(path, ds, k as u32, shard_of, Ordered::new(rx), threads, cache_kib, opts))
+                s.spawn(move || build_one(path, ds, k as u32, shard_of, Ordered::new(rx), threads, cache, opts))
             })
             .collect();
         util::feed(ds, &shard_of, gens, tx);
@@ -271,7 +276,8 @@ pub fn live(dir: &Path, ds: &Dataset, writers: usize, gens: usize, multiwriter: 
     {
         let conn = Connection::open(&path)?;
         register(&conn)?;
-        conn.execute_batch("PRAGMA page_size = 4096; PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = OFF; PRAGMA cache_size = -262144;")?;
+        conn.execute_batch("PRAGMA page_size = 4096; PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = OFF;")?;
+        pg_dbfile::set_cache_size(&conn, 256 * u64::MIB)?;
         conn.execute_batch("BEGIN")?;
         schema(&conn, ds, |id| ds.folders[id as usize - 1].files, false, false)?;
         let triggers: Vec<String> = conn
@@ -307,7 +313,8 @@ pub fn live(dir: &Path, ds: &Dataset, writers: usize, gens: usize, multiwriter: 
                     let conn = Connection::open_with_flags(uri, flags)?;
                     register(&conn)?;
                     conn.busy_timeout(std::time::Duration::from_secs(30))?;
-                    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; PRAGMA cache_size = -65536;")?;
+                    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;")?;
+                    pg_dbfile::set_cache_size(&conn, 64 * u64::MIB)?;
                     let begin = if multiwriter { "BEGIN" } else { "BEGIN IMMEDIATE" };
                     let mut retries = 0;
                     for recs in Ordered::new(rx) {

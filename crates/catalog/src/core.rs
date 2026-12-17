@@ -13,6 +13,7 @@ use std::time::Duration;
 use pg_dbfile::CheckpointMode;
 use rusqlite::{Connection, OpenFlags};
 
+use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
 
 use crate::cache::CacheTally;
@@ -171,10 +172,10 @@ impl Catalog {
         Ok(self.conn.release_memory()?)
     }
 
-    /// Set this connection's page cache to `kib` KiB. Every connection starts with a small one (`SETTINGS`); the grid
-    /// reader's raises it, since its reads touch most of the catalog, and it gives the pages back after each read.
-    pub fn set_cache_kib(&self, kib: u32) -> Result<()> {
-        Ok(self.conn.pragma_update(None, "cache_size", -i64::from(kib))?)
+    /// Set this connection's page cache to `bytes`. Every connection starts with its role's (`Role::cache_size`); the grid
+    /// reader's is large, since its reads touch most of the catalog, and it gives the pages back after each read.
+    pub fn set_cache_size(&self, bytes: u64) -> Result<()> {
+        Ok(pg_dbfile::set_cache_size(&self.conn, bytes)?)
     }
 
     /// How long a statement on this connection waits for a lock another connection holds before it fails with
@@ -184,16 +185,16 @@ impl Catalog {
         Ok(self.conn.busy_timeout(timeout)?)
     }
 
-    /// A connection of its own for one long read ([`Reader`]), whose page cache is at most `cache_kib` KiB and goes when
+    /// A connection of its own for one long read ([`Reader`]), whose page cache is at most `cache` bytes and goes when
     /// it is dropped: a read of a whole table (the pairing pass's) leaves neither its pages in this connection's cache
-    /// (the catalog's own, `SETTINGS`) nor the cache in the process. It opens the same file read-only, so it needs no
+    /// (the catalog's own, its role's) nor the cache in the process. It opens the same file read-only, so it needs no
     /// check of the schema (this connection's open made it), and this catalog's shared hold on the file keeps a rebuild
     /// out. An in-memory catalog (the tests') has no file another connection could open: its reads run on this one.
-    pub fn reader(&self, cache_kib: u32) -> Result<Reader<'_>> {
+    pub fn reader(&self, cache: u64) -> Result<Reader<'_>> {
         let Some(file) = self.file() else {
-            return Ok(Reader { catalog: self, own: None, cache_kib });
+            return Ok(Reader { catalog: self, own: None, cache });
         };
-        Ok(Reader { catalog: self, own: Some(read_only(file, self.rules, cache_kib)?), cache_kib })
+        Ok(Reader { catalog: self, own: Some(read_only(file, self.rules, cache)?), cache })
     }
 
     /// The catalog's file, `None` in memory: what a [`crate::roots::FolderRowReader`] opens.
@@ -201,46 +202,39 @@ impl Catalog {
         self.conn.path().filter(|f| !f.is_empty())
     }
 
-    /// Bound this connection's page cache to `kib` KiB until the guard is dropped, which restores the cache's size and
+    /// Bound this connection's page cache to `bytes` until the guard is dropped, which restores the cache's size and
     /// gives back the pages over it (`sqlite3_db_release_memory`), however the holder leaves (an error, a stop, a panic).
     /// The pairing pass's writes read every owed analysis through this connection, which would otherwise fill its cache
     /// and keep it filled after the pass (the app keeps its catalog open across passes).
-    pub fn bounded_cache(&mut self, kib: u32) -> Result<BoundedCache<'_>> {
-        let app: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
-        self.conn.pragma_update(None, "cache_size", -i64::from(kib))?;
-        Ok(BoundedCache { catalog: self, app })
+    pub fn bounded_cache(&mut self, bytes: u64) -> Result<BoundedCache<'_>> {
+        let before = pg_dbfile::cache_size(&self.conn)?;
+        pg_dbfile::set_cache_size(&self.conn, bytes)?;
+        Ok(BoundedCache { catalog: self, before })
     }
 
-    /// Raise this connection's page cache to at least `kib` KiB until the guard is dropped, which restores and gives back
+    /// Raise this connection's page cache to at least `bytes` until the guard is dropped, which restores and gives back
     /// as [`Catalog::bounded_cache`] does; a cache already that large is left as it is. A walk holds it (`pg_scan`): its
     /// batches insert into the tables' and indexes' pages across the catalog, which a writer's small cache keeps reading
     /// again and spilling (FAST_FIRST_IMPORT_PLAN step K). A fixed size chosen for speed, held only for the walk.
-    pub fn cache_at_least(&mut self, kib: u32) -> Result<BoundedCache<'_>> {
-        let app: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
-        // `cache_size` is in KiB when negative, in pages when positive.
-        let app_kib = if app < 0 {
-            app.saturating_neg()
-        } else {
-            let page: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-            app.saturating_mul(page) / 1024
-        };
-        if app_kib < i64::from(kib) {
-            self.conn.pragma_update(None, "cache_size", -i64::from(kib))?;
+    pub fn cache_at_least(&mut self, bytes: u64) -> Result<BoundedCache<'_>> {
+        let before = pg_dbfile::cache_size(&self.conn)?;
+        if before < bytes {
+            pg_dbfile::set_cache_size(&self.conn, bytes)?;
         }
-        Ok(BoundedCache { catalog: self, app })
+        Ok(BoundedCache { catalog: self, before })
     }
 }
 
-/// A read-only connection to the catalog's `file` with a cache of `cache_kib` KiB: a [`Reader`]'s. It has the catalog's
-/// functions (its reads seek and order by the name key), under the catalog's `rules`.
-pub(crate) fn read_only(file: &str, rules: PathRules, cache_kib: u32) -> Result<Connection> {
+/// A read-only connection to the catalog's `file` with a page cache of `cache` bytes: a [`Reader`]'s. It has the
+/// catalog's functions (its reads seek and order by the name key), under the catalog's `rules`.
+pub(crate) fn read_only(file: &str, rules: PathRules, cache: u64) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     pg_dbfile::configure_sqlite();
     let mut conn =
         Connection::open_with_flags(file, flags).map_err(|e| Error::step(format!("catalog {file}: opening it"), e))?;
     pg_dbfile::install_progress(&mut conn, None)?;
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
-    conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
+    pg_dbfile::set_cache_size(&conn, cache)?;
     register(&conn, rules)?;
     Ok(conn)
 }
@@ -250,8 +244,8 @@ pub struct Reader<'c> {
     catalog: &'c Catalog,
     /// The read-only connection; `None` for an in-memory catalog, whose reads run on its own connection.
     own: Option<Connection>,
-    /// Its cache, in KiB: the budget a read on several connections shares ([`Reader::opener`]).
-    cache_kib: u32,
+    /// Its page cache, in bytes: the budget a read on several connections shares ([`Reader::opener`]).
+    cache: u64,
 }
 
 impl Reader<'_> {
@@ -264,8 +258,8 @@ impl Reader<'_> {
     /// reader's cache, so the read's connections share its budget. `None` in memory, where there is one connection.
     pub(crate) fn opener(&self, n: usize) -> Option<ReadOnly> {
         let file = self.own.as_ref().and(self.catalog.file())?;
-        let share = self.cache_kib / u32::try_from(n.max(1)).unwrap_or(u32::MAX);
-        Some(ReadOnly { file: file.to_owned(), rules: self.catalog.rules, cache_kib: share.max(1) })
+        let share = self.cache / count_u64(n.max(1));
+        Some(ReadOnly { file: file.to_owned(), rules: self.catalog.rules, cache: share })
     }
 }
 
@@ -273,12 +267,13 @@ impl Reader<'_> {
 pub(crate) struct ReadOnly {
     file: String,
     rules: PathRules,
-    cache_kib: u32,
+    /// Each connection's page cache, in bytes.
+    cache: u64,
 }
 
 impl ReadOnly {
     pub(crate) fn open(&self) -> Result<Connection> {
-        read_only(&self.file, self.rules, self.cache_kib)
+        read_only(&self.file, self.rules, self.cache)
     }
 }
 
@@ -286,8 +281,8 @@ impl ReadOnly {
 /// `Deref`. Dropping it restores the cache.
 pub struct BoundedCache<'c> {
     catalog: &'c mut Catalog,
-    /// The cache's size before (`PRAGMA cache_size`: pages, or KiB when negative).
-    app: i64,
+    /// The cache's size before, in bytes.
+    before: u64,
 }
 
 impl Deref for BoundedCache<'_> {
@@ -307,7 +302,7 @@ impl DerefMut for BoundedCache<'_> {
 impl Drop for BoundedCache<'_> {
     /// Nothing to report from a drop: a pragma that fails leaves the cache bounded, which costs only speed.
     fn drop(&mut self) {
-        let _ = self.catalog.conn.pragma_update(None, "cache_size", self.app);
+        let _ = pg_dbfile::set_cache_size(&self.catalog.conn, self.before);
         let _ = self.catalog.conn.release_memory();
     }
 }
@@ -319,6 +314,8 @@ mod tests {
     use crate::fixture::{self, raw};
     use crate::test_support::*;
     use crate::{Error, ScannedFile, queue};
+    use pg_dbfile::cache_size;
+    use pg_model::bytes::ByteUnits;
     use pg_model::ids::{FileId, FileIdentity, FolderId};
     use pg_model::media::{Ext, Kind};
     use pg_model::name::Name;
@@ -573,11 +570,6 @@ mod tests {
         files_marked_are_imported_again_once_posix
     );
 
-    /// The cache size of a connection, in KiB (`PRAGMA cache_size` as the catalog sets it: negative).
-    fn cache_kib(conn: &rusqlite::Connection) -> i64 {
-        -conn.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap()
-    }
-
     /// A PASSIVE checkpoint leaves the frames a reader's snapshot still needs in the WAL, and is not an error: the frames
     /// written after the snapshot stay until the reader ends, and the next checkpoint moves them.
     #[test]
@@ -742,15 +734,19 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
         c.conn.execute("UPDATE meta SET value = 'just before' WHERE key = 'taken_zone'", []).unwrap();
-        let reader = c.reader(1024).unwrap();
+        let reader = c.reader(u64::MIB).unwrap();
         assert!(reader.own.is_some());
         let zone: String =
             reader.conn().query_row("SELECT value FROM meta WHERE key = 'taken_zone'", [], |r| r.get(0)).unwrap();
         assert_eq!(zone, "just before");
-        assert_eq!(cache_kib(reader.conn()), 1024);
-        assert_eq!(cache_kib(&c.conn), 8_192, "the catalog's own cache is left as it is: a writer's, small");
-        c.set_cache_kib(262_144).unwrap();
-        assert_eq!(cache_kib(&c.conn), 262_144, "the grid reader's is set by the holder");
+        assert_eq!(cache_size(reader.conn()).unwrap(), u64::MIB);
+        assert_eq!(
+            cache_size(&c.conn).unwrap(),
+            8 * u64::MIB,
+            "the catalog's own cache is left as it is: a writer's, small"
+        );
+        c.set_cache_size(256 * u64::MIB).unwrap();
+        assert_eq!(cache_size(&c.conn).unwrap(), 256 * u64::MIB, "the grid reader's is set by the holder");
         assert!(
             reader.conn().execute("UPDATE meta SET value = 'x' WHERE key = 'taken_zone'", []).is_err(),
             "read-only"
@@ -760,7 +756,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let memory = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
-        let reader = memory.reader(1024).unwrap();
+        let reader = memory.reader(u64::MIB).unwrap();
         assert!(reader.own.is_none());
         assert!(std::ptr::eq(reader.conn(), &memory.conn));
     }
@@ -770,18 +766,18 @@ mod tests {
     fn a_bounded_cache_is_restored_when_its_guard_goes() {
         let mut c = Catalog::prepare(Path::new(":memory:"), versions(), pg_platform::native::PATH_RULES).unwrap();
         let fails = |c: &mut Catalog| -> crate::error::Result<()> {
-            let bounded = c.bounded_cache(2048)?;
-            assert_eq!(cache_kib(&bounded.conn), 2048);
+            let bounded = c.bounded_cache(2 * u64::MIB)?;
+            assert_eq!(cache_size(&bounded.conn).unwrap(), 2 * u64::MIB);
             bounded.conn.execute("SELECT * FROM no_such_table", [])?;
             Ok(())
         };
         assert!(fails(&mut c).is_err());
-        assert_eq!(cache_kib(&c.conn), 8_192, "restored after an error");
+        assert_eq!(cache_size(&c.conn).unwrap(), 8 * u64::MIB, "restored after an error");
         let panics = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _bounded = c.bounded_cache(2048).unwrap();
+            let _bounded = c.bounded_cache(2 * u64::MIB).unwrap();
             panic!("the holder panics");
         }));
         assert!(panics.is_err());
-        assert_eq!(cache_kib(&c.conn), 8_192, "restored after a panic");
+        assert_eq!(cache_size(&c.conn).unwrap(), 8 * u64::MIB, "restored after a panic");
     }
 }

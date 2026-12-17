@@ -54,6 +54,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::ids::{FileId, FolderId, RootId};
 use pg_model::notice::FilePass;
 use pg_model::path::FolderCache;
@@ -98,8 +99,8 @@ pub(crate) const WHOLE_LINK: &str = work_link!();
 /// The most rows a page examines: the bound of a fetch, whatever the list. A feed asks for at most this many.
 pub const PAGE_ROWS: usize = 4096;
 
-/// The cache of a cursor's connection, in KiB: its reads are one page of index rows and one probe a row.
-const CACHE_KIB: u32 = 4096;
+/// The page cache of a cursor's connection, in bytes: its reads are one page of index rows and one probe a row.
+const CACHE: u64 = 4 * u64::MIB;
 
 /// The width of a hashes row's sort key: a volume, a record and a file id, eight bytes each, big-endian.
 const KEY_BYTES: usize = 24;
@@ -1018,7 +1019,7 @@ impl Catalog {
                 "a work cursor reads the catalog's own file, and this catalog is in memory",
             )));
         };
-        let conn = read_only(file, self.rules(), CACHE_KIB)?;
+        let conn = read_only(file, self.rules(), CACHE)?;
         let tx = conn.unchecked_transaction()?;
         let s0: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?;
         let run: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'run'", [], |r| r.get(0))?;

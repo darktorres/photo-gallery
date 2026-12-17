@@ -15,7 +15,7 @@
 //!
 //! Options, each a change from today's path:
 //! - `cache=KIB`: the lane connection's page cache, in KiB (today 8,192). The walk raises it to at least
-//!   `pg_scan::WALK_CACHE_KIB` for its run, so only a larger size changes the walk's.
+//!   `pg_scan::WALK_CACHE` for its run, so only a larger size changes the walk's.
 //! - `drop=NAME,...`: these indexes are dropped before the walk and built after it, each timed with the WAL it wrote.
 //!   `drop=links_mn` is the walk without the name index (M7): its expression calls `path_name_key` per new link, and no
 //!   statement of a first import's walk reads it (the pairing's tiers that name it read fresh rows, which a settled first
@@ -121,7 +121,7 @@ fn main() -> Result<()> {
     let mut opts = Opts::default();
     for option in args.iter().skip(3) {
         match option.split_once('=') {
-            Some(("cache", kib)) => opts.cache_kib = Some(kib.parse::<u32>()?),
+            Some(("cache", kib)) => opts.cache = Some(kib.parse::<u64>()? * u64::KIB),
             Some(("drop", names)) => opts.drop.extend(names.split(',').map(str::to_string)),
             Some(("droptrig", names)) => opts.drop_triggers.extend(names.split(',').map(str::to_string)),
             Some(("batch", n)) => opts.batch = Some(n.replace('_', "").parse()?),
@@ -321,7 +321,8 @@ fn say(line: String) -> Result<()> {
 /// The probe's options (the module doc lists them).
 #[derive(Default)]
 struct Opts {
-    cache_kib: Option<u32>,
+    /// The lane connection's page cache, in bytes.
+    cache: Option<u64>,
     drop: Vec<String>,
     notrig: bool,
     rebuild: bool,
@@ -338,8 +339,7 @@ struct Opts {
 }
 
 fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
-    let (cache_kib, drop, notrig, rebuild, abort) =
-        (opts.cache_kib, &opts.drop[..], opts.notrig, opts.rebuild, opts.abort);
+    let (cache, drop, notrig, rebuild, abort) = (opts.cache, &opts.drop[..], opts.notrig, opts.rebuild, opts.abort);
     let path = dir.join("catalog.sqlite");
     let root = RULES.parse(r"E:\library").ok_or("the root does not parse")?;
     let location = Location::new(VOLUME, root.parts.clone());
@@ -353,8 +353,8 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         // The first import, of the tree less `pct` percent of its files; the timed walk below is the rescan that finds them.
         let (mut first, _, names) = generate(&root, files, VOLUME, pct)?;
         let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
-        if let Some(kib) = cache_kib {
-            catalog.set_cache_kib(kib)?;
+        if let Some(cache) = cache {
+            catalog.set_cache_size(cache)?;
         }
         let t = Instant::now();
         let stats = pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut first)?;
@@ -374,8 +374,8 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     // The lane's catalog is opened first: its open checks the schema and would refuse a dropped object as drift (the
     // plan's first binding fact). Nothing on the walk's path opens it again with the check: its readers open read-only.
     let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
-    if let Some(kib) = cache_kib {
-        catalog.set_cache_kib(kib)?;
+    if let Some(cache) = cache {
+        catalog.set_cache_size(cache)?;
     }
     // What the walk runs without: these objects' DDL, kept to put them back.
     let raw = pg_catalog::fixture::open_raw(&path, RULES)?;
@@ -460,7 +460,7 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         stats.files,
         stats.folders,
         stats.complete,
-        cache_kib.unwrap_or(8 * 1024).max(pg_scan::WALK_CACHE_KIB),
+        cache.unwrap_or(8 * u64::MIB).max(pg_scan::WALK_CACHE) / u64::KIB,
         opts.batch.map_or_else(|| "10000".to_string(), |b| b.to_string()),
         opts.ceiling_mb.unwrap_or(512),
         if dropped.is_empty() { "-".to_string() } else { dropped.join(",") },
@@ -531,8 +531,8 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         let location2 = Location::new(VOLUME + 1, root2.parts.clone());
         let (mut tree2, _, names) = generate(&root2, n, VOLUME + 1, 0)?;
         let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
-        if let Some(kib) = cache_kib {
-            catalog.set_cache_kib(kib)?;
+        if let Some(cache) = cache {
+            catalog.set_cache_size(cache)?;
         }
         catalog.add_root(&location2)?;
         let t = Instant::now();

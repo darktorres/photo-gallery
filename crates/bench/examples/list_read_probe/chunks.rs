@@ -125,7 +125,7 @@ fn index_leaves(file: &std::fs::File, conn: &Connection) -> Result<Vec<(i64, u32
 impl Plan {
     pub(super) fn new(probe: &Probe) -> Result<Plan> {
         let start = Instant::now();
-        let conn = probe.open(65_536)?;
+        let conn = probe.open(64 * u64::MIB)?;
         let file = std::fs::File::open(&probe.file)?;
         let index = index_leaves(&file, &conn)?;
         let links = keyed_leaves(&file, &conn, "links")?;

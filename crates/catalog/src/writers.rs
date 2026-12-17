@@ -1686,6 +1686,7 @@ mod tests {
     use crate::writers::PairsWritten;
     use crate::{Catalog, PairingWork, PairsBatch, Recorded, ScannedFile, WorkItem, queue};
     use pg_model::analysis::{Analysis, FileHash, ImageHashes, PixelHashes, Taken};
+    use pg_model::bytes::ByteUnits;
     use pg_model::detection::Detection;
     use pg_model::ids::{FileId, FileIdentity, FolderId, ScanId};
     use pg_model::location::Location;
@@ -3432,7 +3433,7 @@ mod tests {
         c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 8", []).unwrap();
         c.mark_pending(&[FileId::new(9)]).unwrap();
         let work = c.pairing_work().unwrap();
-        let read = c.reader(1024).unwrap().pairing_work().unwrap();
+        let read = c.reader(u64::MIB).unwrap().pairing_work().unwrap();
         assert_eq!(columns(&read), columns(&work), "the reader reads what the catalog's connection does");
         let ids: Vec<i64> = work.ids.iter().map(|id| id.get()).collect();
         assert_eq!(ids, vec![1, 2, 5, 6]);
@@ -3513,7 +3514,7 @@ mod tests {
             let (c, _) = random_catalog(rules, seed, &path);
             let expected = joined(&c);
             for threads in [1, 2, 3, 5, 64] {
-                let work = c.reader(1024).unwrap().pairing_work_split(threads, &|| {}).unwrap();
+                let work = c.reader(u64::MIB).unwrap().pairing_work_split(threads, &|| {}).unwrap();
                 assert_eq!(loaded(&work), expected, "seed {seed}, {threads} threads");
             }
             drop(c);

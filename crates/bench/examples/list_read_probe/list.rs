@@ -40,6 +40,8 @@ use std::io::Write as _;
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
+use pg_model::bytes::ByteUnits;
+use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
 use pg_testrng::Rng;
 use rusqlite::types::ValueRef;
@@ -59,8 +61,8 @@ mod paging;
 #[path = "sorts.rs"]
 mod sorts;
 
-/// The grid reader's page cache (`role::GRID_KIB`).
-const GRID_KIB: u32 = 256 * 1024;
+/// The grid reader's page cache, in bytes (`role::GRID_CACHE`).
+const GRID_CACHE: u64 = 256 * u64::MIB;
 
 /// A stage: its name, the columns it adds, and the join it adds.
 const STAGES: [(&str, &str, &str); 6] = [
@@ -136,12 +138,13 @@ struct Probe {
 }
 
 impl Probe {
-    fn open(&self, kib: u32) -> Result<Connection> {
-        Ok(pg_catalog::fixture::open_read_only(&self.file, PathRules::Windows, kib)?)
+    /// A read-only connection with a page cache of `cache` bytes.
+    fn open(&self, cache: u64) -> Result<Connection> {
+        Ok(pg_catalog::fixture::open_read_only(&self.file, PathRules::Windows, cache)?)
     }
 
     fn places(&self, n: usize, rng: &mut Rng) -> Result<Vec<Place>> {
-        let conn = self.open(8192)?;
+        let conn = self.open(8 * u64::MIB)?;
         let max: i64 = conn.query_row("SELECT max(id) FROM links", [], |r| r.get(0))?;
         let mut stmt = conn.prepare(
             "SELECT l.id, l.mid, mf.key, path_name_key(l.name) FROM links l CROSS JOIN mfolders mf ON mf.id = l.mid
@@ -157,11 +160,11 @@ impl Probe {
             .collect()
     }
 
-    /// `rows` rows from `place` on, in name order, with the first `stages` stages' tables.
-    fn named(&self, place: &Place, rows: usize, stages: usize, kib: u32) -> Result<Took> {
+    /// `rows` rows from `place` on, in name order, with the first `stages` stages' tables, on a cache of `cache` bytes.
+    fn named(&self, place: &Place, rows: usize, stages: usize, cache: u64) -> Result<Took> {
         let (columns, joins) = built(stages);
         let hide = if stages == STAGES.len() { " AND v.verdict IS NOT 1" } else { "" };
-        let conn = self.open(kib)?;
+        let conn = self.open(cache)?;
         let mut kept = Vec::with_capacity(rows);
         let (wall, cpu0) = (Instant::now(), cpu());
         take(
@@ -194,7 +197,7 @@ impl Probe {
     /// `rows` rows from `place` on, in the order the links are stored.
     fn stored(&self, place: &Place, rows: usize) -> Result<Took> {
         let (columns, joins) = built(STAGES.len());
-        let conn = self.open(GRID_KIB)?;
+        let conn = self.open(GRID_CACHE)?;
         let mut kept = Vec::with_capacity(rows);
         let (wall, cpu0) = (Instant::now(), cpu());
         take(
@@ -271,8 +274,8 @@ fn stages(probe: &Probe, places: &[Place], rows: usize) -> Result<()> {
     let mut warm = cold;
     for place in places {
         for n in 0..STAGES.len() {
-            cold[n].add(probe.named(place, rows, n + 1, GRID_KIB)?);
-            warm[n].add(probe.named(place, rows, n + 1, GRID_KIB)?);
+            cold[n].add(probe.named(place, rows, n + 1, GRID_CACHE)?);
+            warm[n].add(probe.named(place, rows, n + 1, GRID_CACHE)?);
         }
     }
     say!("us a row: the first read's wall; the wait this table adds; the processor time it adds; pages it adds");
@@ -302,7 +305,7 @@ fn threads(probe: &Probe, rounds: usize, rows: usize, rng: &mut Rng) -> Result<(
         for n in [1_usize, 2, 4, 8, 12] {
             let places = probe.places(n, rng)?;
             let barrier = Barrier::new(n);
-            let kib = GRID_KIB / u32::try_from(n)?;
+            let cache = GRID_CACHE / count_u64(n);
             let start = Instant::now();
             let took = std::thread::scope(|s| {
                 let running: Vec<_> = places
@@ -311,7 +314,7 @@ fn threads(probe: &Probe, rounds: usize, rows: usize, rng: &mut Rng) -> Result<(
                         let barrier = &barrier;
                         s.spawn(move || {
                             barrier.wait();
-                            probe.named(place, rows, STAGES.len(), kib)
+                            probe.named(place, rows, STAGES.len(), cache)
                         })
                     })
                     .collect();
@@ -336,7 +339,7 @@ fn threads(probe: &Probe, rounds: usize, rows: usize, rng: &mut Rng) -> Result<(
 fn id_order(probe: &Probe, places: usize, rows: usize, rng: &mut Rng) -> Result<()> {
     let (mut named, mut stored) = (Took::default(), Took::default());
     for _ in 0..places {
-        named.add(probe.named(&probe.places(1, rng)?[0], rows, STAGES.len(), GRID_KIB)?);
+        named.add(probe.named(&probe.places(1, rng)?[0], rows, STAGES.len(), GRID_CACHE)?);
         stored.add(probe.stored(&probe.places(1, rng)?[0], rows)?);
     }
     for (name, t) in [("name order", named), ("stored order", stored)] {
@@ -355,8 +358,8 @@ fn first(probe: &Probe, places: &[Place]) -> Result<()> {
     let mut ms = Vec::new();
     let mut again = Vec::new();
     for place in places {
-        ms.push(probe.named(place, 500, STAGES.len(), GRID_KIB)?.wall.as_secs_f64() * 1e3);
-        again.push(probe.named(place, 500, STAGES.len(), GRID_KIB)?.wall.as_secs_f64() * 1e3);
+        ms.push(probe.named(place, 500, STAGES.len(), GRID_CACHE)?.wall.as_secs_f64() * 1e3);
+        again.push(probe.named(place, 500, STAGES.len(), GRID_CACHE)?.wall.as_secs_f64() * 1e3);
     }
     for (name, v) in [("first read", &mut ms), ("again", &mut again)] {
         v.sort_by(f64::total_cmp);
@@ -366,7 +369,7 @@ fn first(probe: &Probe, places: &[Place]) -> Result<()> {
 }
 
 fn joined(probe: &Probe) -> Result<()> {
-    let conn = probe.open(8192)?;
+    let conn = probe.open(8 * u64::MIB)?;
     for table in ["ratings", "file_writes", "border_marks", "verdicts", "fixes"] {
         let n: i64 =
             conn.query_row(&format!("SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT 100000)"), [], |r| r.get(0))?;
@@ -436,7 +439,7 @@ fn tree(file: &std::fs::File, conn: &Connection, name: &'static str) -> Result<T
 
 /// Where the list's pages are in the file, and what reading them ahead in blocks gives.
 fn layout(probe: &Probe, rng: &mut Rng) -> Result<()> {
-    let conn = probe.open(8192)?;
+    let conn = probe.open(8 * u64::MIB)?;
     let file = std::fs::File::open(&probe.file)?;
     let start = Instant::now();
     let mut all = 0;
@@ -546,7 +549,7 @@ fn processor(probe: &Probe, places: &[Place], rows: usize) -> Result<()> {
     let mut totals = vec![Took::default(); kinds.len()];
     let mut reopened = Took::default();
     for place in places {
-        let conn = probe.open(1024 * 1024)?;
+        let conn = probe.open(u64::GIB)?;
         let run = |conn: &Connection, (columns, joins): &(String, String), read: bool| -> Result<Took> {
             let (before, cpu0, wall) = (misses(conn), cpu(), Instant::now());
             let mut kept = Vec::with_capacity(rows);
@@ -572,7 +575,7 @@ fn processor(probe: &Probe, places: &[Place], rows: usize) -> Result<()> {
         for ((_, statement, read), total) in kinds.iter().zip(&mut totals) {
             total.add(run(&conn, statement, *read)?);
         }
-        reopened.add(run(&probe.open(GRID_KIB)?, &kinds[0].1, true)?);
+        reopened.add(run(&probe.open(GRID_CACHE)?, &kinds[0].1, true)?);
     }
     for ((name, ..), t) in kinds.iter().zip(&totals) {
         say!(

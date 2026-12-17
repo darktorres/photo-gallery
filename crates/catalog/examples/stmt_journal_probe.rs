@@ -33,14 +33,15 @@ mod variants;
 
 use context::Context;
 use pg_catalog::{Catalog, Versions};
+use pg_model::bytes::ByteUnits;
 use pg_model::media::Ext;
 use pg_platform::native::PATH_RULES;
 use result::Result;
 use rusqlite::{Connection, Statement, ffi, params};
 use variants::chosen;
 
-/// The page cache the probe gives each connection (`-262144` KiB, 256 MiB), in place of the catalog's 8 MiB.
-const PROBE_CACHE: &str = "PRAGMA cache_size = -262144";
+/// The page cache the probe gives each connection, in bytes, in place of the catalog's 8 MiB.
+const PROBE_CACHE: u64 = 256 * u64::MIB;
 
 const FOLDERS: usize = 80;
 const PER_FOLDER: usize = 50;
@@ -257,7 +258,7 @@ fn run(path: &std::path::Path, variant: &Variant, files: &[File]) -> Result<()> 
         ensure!(rc == ffi::SQLITE_OK, "sqlite3_db_config(LOOKASIDE) returned {rc}");
     }
     // The probe's own page cache, and the automatic checkpoint at SQLite's default (1000 pages): the catalog turns it off.
-    conn.execute_batch(PROBE_CACHE)?;
+    pg_dbfile::set_cache_size(&conn, PROBE_CACHE)?;
     conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
     let ctx = setup(&conn, files)?;
     if variant.prefill {

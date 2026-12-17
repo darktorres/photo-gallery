@@ -90,9 +90,8 @@ pub fn reindex(dir: &Path, ds: &Dataset, sessions: usize) -> Res<(PathBuf, Vec<(
                     let conn = Connection::open_with_flags(uri, flags)?;
                     sqlite::register(&conn)?;
                     conn.busy_timeout(std::time::Duration::from_secs(600))?;
-                    conn.execute_batch(&format!(
-                        "PRAGMA synchronous = OFF; PRAGMA cache_size = -524288; PRAGMA threads = {threads};"
-                    ))?;
+                    conn.execute_batch(&format!("PRAGMA synchronous = OFF; PRAGMA threads = {threads};"))?;
+                    pg_dbfile::set_cache_size(&conn, 512 * u64::MIB)?;
                     let mut out = Vec::new();
                     loop {
                         let Some(name) = queue.lock().unwrap().next() else { return Ok(out) };
@@ -142,7 +141,8 @@ pub fn reindex(dir: &Path, ds: &Dataset, sessions: usize) -> Res<(PathBuf, Vec<(
 pub fn integrity(path: &Path, table: Option<&str>) -> Res<f64> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     sqlite::register(&conn)?;
-    conn.execute_batch("PRAGMA cache_size = -1048576; PRAGMA threads = 8;")?;
+    conn.execute_batch("PRAGMA threads = 8;")?;
+    pg_dbfile::set_cache_size(&conn, u64::GIB)?;
     let t = Instant::now();
     let sql = match table {
         Some(t) => format!("PRAGMA integrity_check({t})"),
@@ -342,8 +342,9 @@ pub fn pagewriter(dir: &Path, ds: &Dataset, workers: usize) -> Res<(PathBuf, Vec
     sqlite::register(&conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA locking_mode = EXCLUSIVE;
-         PRAGMA cache_size = -524288; PRAGMA threads = 8;",
+         PRAGMA threads = 8;",
     )?;
+    pg_dbfile::set_cache_size(&conn, 512 * u64::MIB)?;
     let t = Instant::now();
     conn.execute_batch("CREATE INDEX links_name ON links(folder_id, name)")?;
     phases.push(("SQLite CREATE INDEX links_name (reads the table)".into(), t.elapsed().as_secs_f64()));

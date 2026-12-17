@@ -20,12 +20,14 @@
 
 use pg_dbfile::{Damage, Expected, Schema};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::rules::PathRules;
 use rusqlite::{Connection, Transaction};
 
 use crate::convert::Source;
 use crate::error::{Error, Result};
 use crate::progress::{UNWATCHED, go_on};
+use crate::role::DEFAULT_CACHE;
 use crate::transaction::write_transaction;
 use pg_model::progress::{PreparePhase, PrepareWatch};
 
@@ -155,8 +157,10 @@ const SEEDS: &[(&str, &str)] = &[("meta", "key")];
 /// sets it first (`pg_dbfile::BUSY_TIMEOUT`), so a statement that finds the catalog locked by another connection (the
 /// background job's writer, a scan) waits up to that for it, including the journal-mode switch, instead of failing at
 /// once with "database is locked".
-/// `cache_size` (8 MiB) is the writers' and the thumbs' cache: the writes touch a batch's rows and their index pages, and
-/// keep no more. The grid reader raises its own (`Catalog::set_cache_kib`), since its reads touch most of the catalog.
+/// The two sizes are not in this batch either: [`apply_settings`] sets them from their constants, the page cache
+/// ([`DEFAULT_CACHE`], 8 MiB: the writers' and the thumbs', whose writes touch a batch's rows and their index pages, and
+/// keep no more; a role with another size sets its own after, [`crate::role::Role::cache_size`]) and the WAL file's
+/// ([`WAL_KEPT`]).
 /// `synchronous = NORMAL`: a commit is not synced, so a power loss can drop the last commits. The changes that a rerun
 /// can't remake are the exception: their transactions are durable (`transaction::durable_transaction`, FULL for their
 /// commit), and everything else (derived data) is remade.
@@ -168,16 +172,20 @@ const SEEDS: &[(&str, &str)] = &[("meta", "key")];
 /// `temp_store = FILE`: SQLite's temporary data (sorters, temp tables such as the scan's seen set) lives on disk, never
 /// in RAM, so no temp structure grows the process (BOUNDED_MEMORY_PLAN D2). The compile-time default is the fork's to
 /// set (`SQLITE_TEMP_STORE=0`); this pragma makes every catalog connection take it regardless of that default.
-/// `journal_size_limit = 64 MiB`: after a reset the WAL file is truncated to at most this, instead of keeping its
-/// largest size for the life of the process (BOUNDED_MEMORY_PLAN D18).
 pub(crate) const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
-     PRAGMA cache_size = -8192; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864;";
+     PRAGMA temp_store = FILE;";
 
-/// Give `conn` the busy timeout (`pg_dbfile::BUSY_TIMEOUT`), run [`SETTINGS`] on it, and turn the file's automatic
-/// checkpoint off.
+/// The bytes the WAL file keeps after a reset (`journal_size_limit`): it is truncated to at most this, instead of keeping
+/// its largest size for the life of the process (BOUNDED_MEMORY_PLAN D18).
+const WAL_KEPT: i64 = 64 * i64::MIB;
+
+/// Give `conn` the busy timeout (`pg_dbfile::BUSY_TIMEOUT`), run [`SETTINGS`] on it, set its page cache and the WAL's
+/// size, and turn the file's automatic checkpoint off.
 pub(crate) fn apply_settings(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     conn.execute_batch(SETTINGS)?;
+    pg_dbfile::set_cache_size(conn, DEFAULT_CACHE)?;
+    conn.pragma_update(None, "journal_size_limit", WAL_KEPT)?;
     pg_dbfile::set_wal_autocheckpoint(conn, 0);
     Ok(())
 }

@@ -33,17 +33,3 @@ tools/profiling/callgraph/symbolize.py | wintypes.WCHAR * 1024 | an array of cha
 # Scripts that run on the standard library alone, without `tools/` to take the units from.
 eval/ann/cpu_worker.py | .ru_maxrss * 1024 | Linux gives the peak in KiB; the worker runs in the container, with no eval import
 eval/checkpoint.py | _CHUNK = 64 * 1024 | the module is imported by scripts that have only `eval/` on their path
-
-# SQLite cache sizes counted in KiB: gone with the change that counts them in bytes.
-crates/bench/examples/first_import_probe.rs | cache_kib.unwrap_or(8 * 1024) | KiB
-crates/bench/examples/list_read_probe/list.rs | const GRID_KIB: u32 = 256 * 1024 | KiB
-crates/bench/examples/list_read_probe/list.rs | probe.open(1024 * 1024) | KiB
-crates/catalog/examples/pairs_load_probe.rs | open(db, 1 << 20) | KiB
-crates/catalog/src/core.rs | app.saturating_mul(page) / 1024 | KiB
-crates/catalog/src/rebuild.rs | _KIB: i64 = | KiB
-crates/catalog/src/role.rs | _KIB: u32 = | KiB
-crates/catalog/src/role.rs | r.cache_kib() >= 2 * 1024 | KiB
-crates/catalog/src/types.rs | PREPARE_CACHE_KIB: i64 = 16 * 1024 | KiB
-crates/import/src/pairs.rs | CACHE_KIB: u32 = 16 * 1024 | KiB
-crates/scan/src/pace.rs | WALK_CACHE_KIB: u32 = 64 * 1024 | KiB
-eval/catalog-ceiling/src/sqlite.rs | let cache_kib = | KiB

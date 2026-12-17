@@ -1,497 +1,689 @@
-# Ledger: keyboard focus
+# Keyboard focus: the keys always go where the user is looking
 
-> Record: content as of commit `384640ff`, 2026-12-17.
-> Every finding of the focus audit, and the most proper fix for each. Churn was not a criterion. Nothing here is built.
-> The fixes are designs: only the one-line form of F01 was tried, in a scratch copy of the QML.
+> Record: content as of commit `498d3cab`, 2026-12-17.
+> Nothing here is built. Each design point says how it is known: **tried in the app** (the real `gallery.exe`, offscreen, on
+> a made-up library, with a scratch copy of the QML), **tried in the harness** (the page's real QML with stand-ins for the
+> Rust objects), **tried in Rust** (a scratch crate), or **not tried**.
 
-## How to read it
+**Goal.** At any moment exactly one thing has the keyboard, it is visible, and it is in the panel on top. Everything the mouse
+can do can be done with the keys. A key held down never does more than the user meant.
 
-**Evidence**, strongest first:
+**Why.** At startup the arrow keys do nothing until a photo is clicked, because a hidden folder dialog has the keys (F01). The
+audit that followed found 50 faults. Most have one of five causes, so the plan fixes the causes and not each place.
 
-- **App**: seen in the real `gallery.exe` (built 2026-12-16), run offscreen on a made-up library of 900 photos, with real
-  key and mouse events.
-- **Harness**: seen with the real QML of the page, offscreen, with stand-ins for the Rust objects.
-- **Code**: read in the code, not reproduced.
+**How, in short.**
 
-**Folders**: `desktop/` is `crates/desktop/qml`; `shared/`, `gallery/`, `library/` and `search/` are the `qml` folder of
-`crates/desktop-shared`, `-gallery`, `-library` and `-search`.
-
-**M1 to M5** are the shared mechanisms, described after the status table. Most findings are one of five causes, so the
-proper fix is the mechanism, not a patch at each place.
+| Cause today | Fix |
+|---|---|
+| Each panel takes and gives back the keys with its own code | One panel type, on Qt's `Popup` |
+| Each button, list and field decides for itself when it takes the keys | One set of controls |
+| Nothing notices when the item with the keys hides, turns off or goes away | A focus guard in the window |
+| Three lists, all different, say which keys repeat | The key map says it, and a filter in the window spots held keys |
+| No test looks at the whole page | A page test, and a run of the real app with real key events |
 
 ## Status
 
-| # | Finding | Severity | Evidence | Fix | State |
+A row changes state only when its evidence (a commit, a test or a log) is in the row. A finding is closed when every task
+that names it is done.
+
+| ID | Task | Closes | State | Evidence | Next |
 |---|---|---|---|---|---|
-| F01 | At startup a hidden folder picker has the keys | High | App | M1 | Open |
-| F02 | Tab leaves the viewer, which can then get stuck open | High | App | M1 | Open |
-| F03 | Tab leaves the open panels | High | App, Harness | M1 | Open |
-| F04 | A drop-down opened by mouse leaves the keys with the grid | High | App, Harness | M2 | Open |
-| F05 | Space presses rating bar buttons that are hidden | High | Harness | M3 | Open |
-| F06 | The log's delete question: sent twice, dead arrows, survives a reopen | High | App, Harness | Own, M1 | Open |
-| F07 | A clicked command button keeps the keys | Medium | App, Harness | M2 | Open |
-| F08 | The Views menu, closed with Escape, leaves the keys on its button | Medium | App | M2 | Open |
-| F09 | A focused control that goes away takes the keys with it | Medium | Harness | M3 | Open |
-| F10 | The size box can't be left with Enter or Escape | Medium | App | M2 | Open |
-| F11 | The filter fields can't be left with Enter or Escape | Medium | App, Harness | M2 | Open |
-| F12 | A held key carries on into the next surface | Medium | App | M4 | Open |
-| F13 | A held key repeats grid actions that should act once | Medium | App, Code | M4 | Open |
-| F14 | Tab never reaches the photo grid | Medium | Harness | Own | Open |
-| F15 | The folder tree can't be used from the keyboard | Medium | Harness | Own | Open |
-| F16 | Most of the log's controls can't be reached by Tab | Medium | Harness | M1 | Open |
-| F17 | Enter doesn't press a focused button | Medium | App, Harness | M2 | Open |
-| F18 | Fast Space presses on a rating button are dropped | Medium | Harness | Own, M2 | Open |
-| F19 | Clicks on empty places leave the keys in a text field | Medium | Harness | Own | Open |
-| F20 | In the log, a click on a control or a row leaves the list without the keys | Medium | Harness | M2, own | Open |
-| F21 | Similar search: the focused result is off screen, and its place is lost | Medium | Harness | Own | Open |
-| F22 | The app's own folder dialog: no keyboard, and dead keys after it | Medium | Harness | M1, own | Open |
-| F23 | Filter and top bar controls used by keyboard jump to the grid | Medium | Harness | M2 | Open |
-| F24 | The inbox: Reveal takes the keys, and a reopened inbox starts in the wrong list | Low | App, Harness | M1, M2 | Open |
-| F25 | No PageUp or PageDown in the grid | Low | Code | Own | Open |
-| F26 | Nothing shows whether the grid has the keys | Low | Code | Own | Open |
-| F27 | A refused shortcut says nothing | Low | App, Code | Own | Open |
-| F28 | Little support for screen readers | Low | Code | Own, M2 | Open |
-| F29 | Tab goes to the status bar before the filter bar | Low | Harness | Own | Open |
-| F30 | Seeking, the volume and "Mark unavailable" need the mouse | Low | Code | Own | Open |
-| F31 | Each failed file in the inbox is its own Tab stop | Low | Code | Own | Open |
-| F32 | With nothing selected, the first arrow goes to the first photo | Low | Code | Own | Open |
-| F33 | Closing the library gives the keys to the grid even under the viewer | Low | Code | M1 | Open |
-| F34 | Buttons that turn off while they work drop the keys | Low | Code | M2 | Open |
-
-## The shared mechanisms
-
-### M1. One modal mechanism, on Qt's `Popup`
-
-**Now.** The dialogs are Qt `Popup`s. The panels are hand-made: `ModalOverlay` is a `FocusScope`, and the viewer, the
-similar search and its preview are plain `Rectangle`s. A `FocusScope` doesn't confine Tab, and a hidden one keeps the
-focus. So each panel has its own code to take the keys and give them back, and each has its own hole.
-
-**Fix.** A `ModalPanel.qml` in `desktop-shared`, based on `Popup` (`modal: true`, `focus: true`), replaces `ModalOverlay`.
-The library, inbox, log, folder dialog, similar search, preview and viewer are all made from it.
-
-- Qt then does what the hand-made code tries to. Every popup is a Tab fence (`qquickpopupitem.cpp`,
-  `isTabFence = true`). Closing one gives the focus to the popup under it, else to what had it before
-  (`qquickpopup.cpp`, "restore focus to the next popup in chain"). A closed popup has no focus.
-- Each panel names its `home`: the item that has the keys when it opens (the list, or the panel itself). It is set at every
-  opening, so what was focused last time doesn't matter.
-- The viewer sets `closePolicy: Popup.NoAutoClose` and keeps its own keys. The similar search ignores an outside press while
-  its `openGuard` runs, as now.
-- `ModalOverlay`, its `hidden` signal, `GalleryPage.refocus()` and every `onHidden` and `onClosed` handler that calls it go.
-- The `KeyNavigation` loops in `InboxPanel` and `LogPanel` go: the fence wraps Tab.
-
-**Check first**, with the viewer, because it is the largest change: its wheel, drag, pinch and video inside a popup; the
-order of `featurePopup` over it; and the screenshot references. `ModalOverlay` says it is an item so that window grabs
-include it, but `screenshot.cpp` says its grab has popups and menus in it.
-
-**Not chosen:**
-
-- The one-line guard in `ModalOverlay` alone: it fixes F01 and leaves F02, F03, F16, F22 and F33.
-- More `KeyNavigation` loops: they are what hides the log's controls (F16).
-- Turning off what is behind a panel (`enabled: false`): it greys the page under the dimmed backdrop.
-
-### M2. One set of controls
-
-**Now.** Each use of a Qt control sets its own `focusPolicy`, or forgets to. The rating bar, the inbox's buttons and the
-drop-downs take the keys by Tab only. The top bar, filter bar, status bar, library and log buttons take them on a click.
-
-**Fix.** A small set of app controls in `desktop-shared`, used everywhere instead of the raw ones:
-
-| Control | Rule |
-|---|---|
-| Button, check box, chip | Takes the keys by Tab, not by a click. Enter and Space both press it, once per press. It never hands the keys on itself. |
-| Drop-down | Opening its list gives it the keys, however it was opened. Closing it gives them back to where they were. |
-| Text field, number box | Takes the keys on a click. Enter accepts and gives them back. Escape gives them back without accepting. |
-| Slider | Takes the keys by Tab. Escape gives them back. |
-
-- "Back" is the `home` of the layer it is in: the grid for the page, the panel's `home` in a panel.
-- Each shows a visible ring for keyboard focus, and requires an accessible name when its text is a symbol (F28).
-- A control that is busy stays enabled and ignores the press, so it doesn't lose the keys (F34).
-- A source test beside `no_colour_literal_outside_theme` (`crates/desktop-shared/src/qml_text.rs`) refuses a raw `Button`,
-  `ToolButton`, `CheckBox`, `ComboBox`, `TextField`, `SpinBox` or `Slider` outside these files. Without it, the next new
-  button brings F07 back.
-
-### M3. A rule for where the focus may be
-
-**Now.** Qt leaves the focus on an item that is hidden, and drops it from one that is disabled or destroyed. Nothing
-notices.
-
-**Fix.** One `FocusGuard` in the window. The item with the keys must be visible, enabled, and inside the top open layer.
-When it isn't, the guard gives the keys to that layer's `home`. It watches the window's `activeFocusItem` and that item's
-`visible` and `enabled`.
-
-Where a better target exists, the control's owner still moves the keys itself, before it hides. The guard covers the cases
-nobody thought of. In debug builds it also logs each rescue, so a test can fail on one.
-
-### M4. The key map says which keys repeat
-
-**Now.** Three places decide it, each in its own way: a list in `shell.rs:266`, one in `Viewer.qml:359` and one in
-`YandexPreview.qml:108`. The shell's list names what must *not* repeat, so anything left out of it repeats.
-
-**Fix.** Two rules, in `pg_client::keys`:
-
-1. `repeats()` on `GridKey`, `Viewer` and `Panel`, each an exhaustive `match`, so a new action must say. Only moves, zoom and
-   size steps repeat.
-2. A repeat counts only on the surface that saw the key go down. Each surface notes the key of its last real press, and
-   ignores repeats of any other. It forgets it when it opens or gets the keys.
-
-`key_pressed` already has `auto_repeat`. `viewerAction` and `panelAction` get it too, and the two QML lists go.
-
-### M5. Tests at the level of the page
-
-**Now.** The 29 QML test files each test one component alone. F01 needs the whole page: the picker that takes the keys isn't
-in any test of the grid.
-
-**Fix.**
-
-1. A page test in `crates/desktop/tests/qml` that makes the real `Main.qml` with the stubs. It checks that the grid has the
-   keys after the start, then goes through every state and every control, by click and by key. After each it checks M3's rule,
-   and that Escape closes one layer at a time down to the grid.
-2. A run of the real app, offscreen, on a scratch library, with real key events. The audit did this with a small Qt plugin
-   loaded through `QT_QPA_GENERIC_PLUGINS`, so the app needed no change. It is worth keeping under `crates/desktop/tests`: it
-   is what found that the viewer gets stuck (F02).
-
-## High
-
-### F01. At startup a hidden folder picker has the keys
-
-- **Where:** `shared/ModalOverlay.qml:20`. The two pickers are `desktop/GalleryPage.qml:221` and `:229`.
-- **What happens:** the arrows do nothing until a photo is clicked. This is the bug first reported: an image selected, the
-  grid scrolled away, and the arrows not scrolling back.
-- **Cause:** `Component.onCompleted: forceActiveFocus()` runs whether or not the overlay is open. The page makes two folder
-  dialogs, closed, and the last one made takes the keys from the grid.
-- **Fix:** M1. A closed popup can't take the focus. The page also gives the grid the keys itself when it is made, so the
-  start doesn't depend on the order things are made in. M5's first test covers it.
-- **Interim:** `Component.onCompleted: if (visible) forceActiveFocus()`. Tried in a scratch copy: the grid has the keys after
-  a fast, a slow and a failed-then-retried start.
-
-### F02. Tab leaves the viewer, which can then get stuck open
-
-- **Where:** `gallery/Viewer.qml:209-211`; `crates/desktop/src/shell.rs:257-261`.
-- **What happens:** Tab in the viewer goes to "Include subfolders" in the top bar behind it. Space there toggles it and
-  gives the keys to the grid. The grid ignores every key while the viewer is open, and the viewer no longer has them. So
-  the arrows and Escape do nothing, and only the mouse closes the viewer.
-- **Fix:** M1 confines Tab. M3 is the second line: with the viewer open, the grid isn't in the top layer, so the keys go back
-  to the viewer.
-
-### F03. Tab leaves the open panels
-
-- **Where:** every user of `ModalOverlay`, `search/YandexPanel.qml:98-101` and `search/YandexPreview.qml:100-103`.
-- **What happens:** Tab goes to the controls behind the panel, which then work from the keyboard. Escape no longer closes the
-  panel.
-  - App: the library, and the inbox when its list of failed files has the keys.
-  - Harness: the similar search, its preview and the app's own folder dialog.
-- **Fix:** M1.
-
-### F04. A drop-down opened by mouse leaves the keys with the grid
-
-- **Where:** `shared/TopBar.qml:125`; `search/FilterBar.qml:271`, `:397` and `:452`.
-- **What happens:** with the list open, the arrows move the photo selection, Escape doesn't close the list, and 1 **rejects
-  the selected photo**. Seen in the app with the sort box, the reject included; in the harness with the other three. Opened
-  with Space, the box works.
-- **Cause:** `focusPolicy: Qt.TabFocus` keeps the keys off the box on purpose, so that a pick by mouse leaves them with the
-  grid. But the list is open in between, and it needs them.
-- **Fix:** M2's drop-down. It also serves the log's run and verbosity boxes.
-
-### F05. Space presses rating bar buttons that are hidden
-
-- **Where:** `shared/RatingBar.qml:117-133` (the buttons that come and go); the whole bar when H hides it.
-- **What happens:** a button reached by Tab keeps the keys when it hides. Space then searches for images similar to a
-  video, or marks the borders of a photo that has none. After H, the hidden button still acts instead of the viewer
-  stepping. Clicking a button doesn't cause this: they take the keys by Tab only.
-- **Fix:** M3. When the bar or a button hides, the viewer takes the keys.
-
-### F06. The log's delete question
-
-- **Where:** `library/LogPanel.qml:34` and `:238-266`.
-- **What happens:**
-  - App: after "Delete older runs" is clicked, the hidden button has the keys and the arrows don't move the list. The
-    question is still there when the log is opened again.
-  - Harness: Cancel doesn't bring the arrows back. After the delete is confirmed, Space sends it again.
-- **Cause:** the question is made of buttons that swap places in the row, and its state (`confirmingDelete`) belongs to the
-  panel, which is kept.
-- **Fix:** ask with the app's own `ConfirmDialog`, as the cut, the folder removal and the view's delete do.
-  `confirmingDelete` and the three swapped items go, and all the symptoms with them. The dialog opens with Cancel focused
-  and gives the keys back to the list.
-
-## Medium
-
-### F07. A clicked command button keeps the keys
-
-- **Where and evidence:**
-  - App: Pause and Resume (`shared/LaneRow.qml:119`); "Save cropped copies" with nothing to save
-    (`search/FilterBar.qml:471`).
-  - Harness: "Cut borders from originals" (`:486`); "N rejected hidden" in the top bar (`shared/TopBar.qml:86`) and in the
-    empty grid (`gallery/GalleryGrid.qml:247`); "Save cropped copies" after the system's folder dialog, which was simulated.
-- **What happens:** the arrows do nothing, and Space presses the button again.
-- **Fix:** M2's button. A click leaves the keys where they were, so there is nothing to give back.
-
-### F08. The Views menu, closed with Escape, leaves the keys on its button
-
-- **Where:** `shared/ViewsMenu.qml:9` and `:34`.
-- **Cause:** the click focuses the button, the menu opens, and closing it gives the focus back to the button. Qt is right:
-  the button should not have had it.
-- **Fix:** M2's button. Opened by mouse, the menu gives the keys back to the grid; opened by keyboard, to the button.
-
-### F09. A focused control that goes away takes the keys with it
-
-- **Where and evidence** (all harness):
-  - "N rejected hidden", pressed by keyboard, hides itself.
-  - A lane's Pause or "N failed" link, when the lane's row ends. The keys end up on the status bar.
-  - The inbox's Retry, Dismiss and Clear, pressed by keyboard, hide or turn off. The arrows stop; Escape still works.
-- **Fix:** M3. The inbox's owner also moves the keys itself: after Dismiss, Retry or Clear the list takes them, so the next
-  arrow continues from there.
-
-### F10. The size box can't be left with Enter or Escape
-
-- **Where:** `shared/TopBar.qml:173`.
-- **What happens:** Up and Down change the size, which is right for a number box. But Enter and Escape leave the keys in it.
-- **Fix:** M2's number box. Escape also puts back the size it had when it got the keys.
-
-### F11. The filter fields can't be left with Enter or Escape
-
-- **Where:** `search/FilterBar.qml:117` (the ranges and dates) and `:510` (the name).
-- **What happens:** after typing a name, Enter, Escape and Down all leave the keys in the field. The results can't be
-  reached without the mouse.
-- **Fix:** M2's text field. Down in the name field also goes to the grid, as from a search box. See decision D1 for what
-  Escape does to the text.
-
-### F12. A held key carries on into the next surface
-
-- **Where:** `crates/desktop/src/shell.rs:257`; `gallery/Viewer.qml:353`.
-- **What happens:**
-  - Space held in the grid opens the viewer, and the repeats then step it: 12 repeats moved 12 photos.
-  - Enter held in the viewer closes it, and the repeat then opens it again.
-- **Fix:** M4, rule 2.
-
-### F13. A held key repeats grid actions that should act once
-
-- **Where:** `crates/desktop/src/shell.rs:266`.
-- **What happens:**
-  - App: F, held, opens and closes the filter bar again and again.
-  - Code: B does the same with the borders. 0, 1, 2, 4 and 5 write the same rating or verdict at each repeat.
-- **Note:** the comment above the function says the verdict is not repeated. The code doesn't list it.
-- **Fix:** M4, rule 1.
-
-### F14. Tab never reaches the photo grid
-
-- **Where:** `gallery/GalleryGrid.qml:131`.
-- **What happens:** with the filter bar open, Tab goes round 37 controls and never stops at the photos.
-- **Fix:** three parts.
-  1. The grid's list is a Tab stop (`activeFocusOnTab: true`).
-  2. Each group of chips is one Tab stop, with the arrows moving inside it. Otherwise the grid is dozens of presses away.
-  3. Escape on any control of the page gives the keys to the grid (decision D3).
-
-### F15. The folder tree can't be used from the keyboard
-
-- **Where:** `library/FolderTree.qml:11` and `:41`.
-- **What happens:** Tab never stops at it, and its rows answer only the mouse.
-- **Fix:** the tree is one Tab stop, with the keys a tree has. Up and Down move, Right expands or goes to the first child,
-  Left collapses or goes to the parent, Home and End go to the ends, and Enter lists the folder.
-  - The row with the keys and the folder listed become two things. `currentIndex` is both today, so moving would highlight
-    the wrong folder.
-  - What Left and Right do is the `FolderModel`'s to answer (a row's parent and first child), so it is tested in Rust.
-  - Decision D2 is whether moving also lists.
-
-### F16. Most of the log's controls can't be reached by Tab
-
-- **Where:** `library/LogPanel.qml:337` and `:497`; the test `test_tab_wraps_within_the_panel` in `tst_log_panel.qml`.
-- **What happens:** Tab goes between the list and Close only. The run, the delete, the verbosity, the levels and the snapshots
-  need the mouse.
-- **Cause:** the two `KeyNavigation` links that keep Tab inside the panel also skip everything above the list. The test
-  expects it.
-- **Fix:** M1, and the links go. The test changes to expect every control, and no item outside the panel.
-
-### F17. Enter doesn't press a focused button
-
-- **Where:** every button but "Try again" (`shared/OpenFailed.qml:67`) and the lane's failed link.
-- **What happens:** App: Enter on Cancel in the "Remove folder" question does nothing. Harness: the same for the others tried.
-- **Cause:** Qt takes the keys that press a button from the platform's theme
-  (`QQuickAbstractButtonPrivate::acceptKeyClick`), and Enter isn't among them here.
-- **Fix:** M2's button. The confirm dialogs stay safe: Cancel has the keys when they open, so Enter cancels, as the comment in
-  `ConfirmDialog.qml` already assumes. The separate handling in `OpenFailed` goes.
-
-### F18. Fast Space presses on a rating button are dropped
-
-- **Where:** `shared/RatingBar.qml:46-61`.
-- **What happens:** four presses on Pick, 120 ms apart, set one verdict.
-- **Cause:** `takeClick` drops a second click within the double-click time. It is there for the mouse, but it can't tell a
-  click from a key.
-- **Fix:** M2's button says what pressed it, and the guard applies to the pointer only. A held Space is already one press.
-
-### F19. Clicks on empty places leave the keys in a text field
-
-- **Where:** the empty parts of the grid, tree, top bar, filter bar and status bar; the grid's scroll bar
-  (`gallery/GalleryGrid.qml:264`); the mascot.
-- **What happens:** with the name field focused, clicking any of these leaves the keys in the field.
-- **Fix:** a press outside a focused text field ends the edit and gives the keys to the grid. One passive handler on the page
-  does it, so no area needs its own. The empty part of the grid and its scroll bar also take the keys on a press. The wheel
-  doesn't: scrolling to look at something isn't leaving the field.
-
-### F20. In the log, a click on a control or a row leaves the list without the keys
-
-- **Where:** `library/LogPanel.qml:224`, `:279`, `:305`, `:313` and `:426`.
-- **What happens:** after a click on a level, the snapshots or the verbosity, the arrows don't move the list. Clicking a row
-  doesn't bring them back.
-- **Fix:** M2 for the controls. A row's tap also focuses the list and makes the row current, as the inbox's does
-  (`shared/InboxPanel.qml:260`), so the arrows go on from it.
-- **Left as it is:** a click in the detail text takes the keys, because Ctrl+C copies the selection there.
-
-### F21. Similar search: the focused result is off screen, and its place is lost
-
-- **Where:** `search/YandexPanel.qml:224-289` and `:319`; `search/ResultTile.qml:15-19`.
-- **What happens:** Tab moves to results below the view, and the view doesn't follow. After the preview closes, the keys are
-  on the panel, not on the result that was shown.
-- **Fix:**
-  - The results are one Tab stop. The arrows move between the tiles by their layout, and the search's model finds the
-    neighbour, as the gallery's does.
-  - The view follows the focused tile.
-  - The preview closes onto the tile it last showed, which may not be the one it opened on.
-
-### F22. The app's own folder dialog
-
-- **Where:** `shared/FolderPickerDialog.qml:104-135`; `desktop/GalleryPage.qml:508-511`. Only where the system's dialog isn't
-  used.
-- **What happens:** a folder can't be opened from the keyboard. Closing the dialog over the library in any way (a choice,
-  Cancel, Escape) leaves the keys on the hidden dialog, and Escape no longer closes the library.
-- **Cause of the second:** `refocus()` sets `library.focus = true`, which doesn't take the keys from the hidden dialog.
-- **Fix:** M1 gives the keys back to the library. In the dialog, the list has the keys: Up and Down move, Enter opens the
-  folder, Backspace goes up, and Tab goes to "Choose this folder". Going up puts the keys on the folder it came from.
-
-### F23. Filter and top bar controls used by keyboard jump to the grid
-
-- **Where:** `search/FilterBar.qml:52` and the handlers that send `focusGridRequested`; `desktop/GalleryPage.qml`, the
-  top bar's `onRecursiveToggled`, `onFiltersToggled` and `onDescendingToggled`.
-- **What happens:** toggling a chip by keyboard moves the keys to the grid, so choosing two chips means tabbing there twice.
-- **Cause:** the jump makes up for the click having taken the keys (F07). It can't tell a click from a key.
-- **Fix:** M2. With no focus taken on a click, there is nothing to make up for: `focusGridRequested` and the three
-  `takeFocus()` calls go. Clear turns itself off, and M3 covers that.
-
-## Low
-
-### F24. The inbox: Reveal, and where it starts
-
-- **Where:** `shared/InboxPanel.qml:375` and `:318`.
-- **What happens:**
-  - Harness: a click on Reveal takes the keys from the list. It matters only when the reveal fails: a successful one closes
-    the inbox and focuses the grid (App).
-  - App: opened again later, the inbox starts in its list of failed files, or in that list while it is hidden.
-- **Fix:** M2 for the button. M1's `home` starts every opening in the list of notices.
-
-### F25. No PageUp or PageDown in the grid
-
-- **Where:** `crates/client/src/keys.rs` (`Key`, `grid`); `crates/desktop-shared/src/keymap.rs` (`key_of`).
-- **Fix:** a `GridKey::Page { forward }` that moves the selection by the rows that fit in the view, keeping its column. The
-  model finds the item, as it does for a step. The log and the inbox already have these keys.
-
-### F26. Nothing shows whether the grid has the keys
-
-- **Where:** `gallery/GridCell.qml:297-303`.
-- **What happens:** the selected photo's frame looks the same whether or not the arrows will move it. F01 was hard to
-  recognise because of this.
-- **Fix:** a second colour in `Theme.qml` for the frame while the grid doesn't have the keys, as file managers do.
-
-### F27. A refused shortcut says nothing
-
-- **Where:** `crates/desktop/src/shell.rs:979`; `crates/client/src/controller.rs:583` and `:588`.
-- **What happens:** Ctrl+Shift+N, L or D over the library, a dialog or a menu is only logged, and so is L outside developer
-  mode.
-- **Fix:** `GlobalRefused` carries its reason (a panel is open, or developer mode is off), and the window says it in
-  `featurePopup`, as it does for the borders.
-
-### F28. Little support for screen readers
-
-- **What is missing:**
-  - The photos: no name, and the selected one isn't marked (`gallery/GridCell.qml:426`).
-  - The symbol buttons with no name: ✕ (`gallery/Hud.qml:145`); ≈ ▭ ⟲ ⟳ ☆ ⭐ (`shared/RatingBar.qml`); play and mute
-    (`shared/VideoTransport.qml`); the sort direction (`shared/TopBar.qml:135`).
-  - The fields whose label is a separate text: the sort box, the size slider and box, and everything in the filter bar.
-- **Fix:**
-  - A cell says its file's name, with its rating, verdict and fix mark in words, and whether it is selected. The words are
-    `pg_wording`'s, given by the model with the row.
-  - M2's controls require a name where the text is a symbol, and take their caption's.
-  - What only shows for a moment (the rating popup, `featurePopup`, the toast) is also announced
-    (`Accessible.announce`, Qt 6.8 and later).
-  - It needs a check with a real screen reader (Narrator or NVDA).
-
-### F29. Tab goes to the status bar before the filter bar
-
-- **Where:** `desktop/GalleryPage.qml:574`, `:632`, `:659` and `:679`.
-- **Cause:** Tab follows the order the items are declared in: top bar, status bar, filter bar, then the tree and grid.
-- **Fix:** declare them as they are seen: top bar, filter bar, tree, grid, status bar.
-
-### F30. Seeking, the volume and "Mark unavailable" need the mouse
-
-- **Where:** `shared/VideoTransport.qml:67-111`; `search/YandexPreview.qml:170-194` and `:310`;
-  `search/ResultTile.qml:213-224`.
-- **What happens:** the transport's controls are kept out of Tab on purpose, so they can't hold the keys when they hide. K
-  and M play and mute, but nothing seeks or changes the volume. "Mark unavailable" has no key either.
-- **Fix:**
-  - With M3 the reason is gone, so these controls can be Tab stops.
-  - Keys of their own for seeking and the volume, in the key map and its hint line. Left, Right, Up and Down are taken:
-    Shift+Left and Shift+Right for seeking, Shift+Up and Shift+Down for the volume.
-  - The menu key and Shift+F10 open a tile's menu and the preview's.
-
-### F31. Each failed file in the inbox is its own Tab stop
-
-- **Where:** `shared/InboxPanel.qml:318-387`.
-- **What happens:** the list is kept out of Tab, but each row's Reveal button isn't. Tab goes through all of them to reach
-  Retry.
-- **Fix:** the list is one Tab stop. Up and Down move in it, and Enter reveals the row's file.
-
-### F32. With nothing selected, the first arrow goes to the first photo
-
-- **Where:** `crates/desktop-gallery/src/gallery/nav.rs:29`.
-- **What happens:** scrolled deep into the library with nothing selected, an arrow jumps back to the top. The comment says the
-  first item is meant; what it doesn't weigh is where the user is looking.
-- **Fix:** the first arrow selects the first photo in view.
-
-### F33. Closing the library gives the keys to the grid even under the viewer
-
-- **Where:** `desktop/GalleryPage.qml:806`, where the other panels call `refocus()`.
-- **What happens:** with the viewer open behind the library, closing the library would leave the viewer stuck, as in F02. The
-  library only opens over the viewer through F02's hole.
-- **Fix:** M1 removes the handler.
-
-### F34. Buttons that turn off while they work drop the keys
-
-- **Where:** `shared/InboxPanel.qml:379` (Reveal) and `:428` (Copy); `search/YandexPanel.qml:93` and `:185`.
-- **What happens:** pressed by keyboard, the button is disabled while its work runs, and Qt takes the keys from it.
-- **Fix:** M2: a busy control stays enabled, shows that it is busy, and ignores presses.
-
-## Decisions to make
-
-| # | Question | Recommendation |
+| **Phase 0. The start, and the tests** | | | | | |
+| 0.1 | A hidden overlay no longer takes the keys | F01, for now | Not started | — | One line. It can go in alone |
+| 0.2 | The page test | | Not started | — | Every later task adds its checks here or in 0.3 |
+| 0.3 | The run of the real app | | Not started | — | The only test that can hold a key |
+| **Phase 1. Held keys** | | | | | |
+| 1.1 | The key map: what repeats, and no stray modifiers | F13, F41 | Not started | — | — |
+| 1.2 | The window's key filter | F12, F37, F42 | Not started | — | — |
+| 1.3 | The handlers that stay in QML | F36 | Not started | — | — |
+| **Phase 2. Controls, and the page** | | | | | |
+| 2.1 | One set of controls | F04, F07, F08, F10, F11, F17, F20, F24, F34, F35 | Not started | — | After 1.2 |
+| 2.2 | A press outside a field leaves it | F19 | Not started | — | Before 2.3 |
+| 2.3 | The page's Tab stops and Escape | F14, F23, F29 | Not started | — | — |
+| 2.4 | The divider | F45 | Not started | — | — |
+| 2.5 | The check for raw controls, with a list of exceptions | | Not started | — | — |
+| **Phase 3. Panels** | | | | | |
+| 3.1 | Every panel and the viewer on one panel type | F01, F02, F03, F16, F22, F24, F33, F40 | Not started | — | One change; after Phase 2 |
+| 3.2 | The log's delete question | F06 | Not started | — | With 3.1 |
+| 3.3 | The rating bar keeps the keys | F18 | Not started | — | With 3.1 |
+| **Phase 4. The guard** | | | | | |
+| 4.1 | Layers register themselves | F46 | Not started | — | After 3.1 |
+| 4.2 | The focus guard | F05, F09, F23, F38 | Not started | — | — |
+| **Phase 5. Area by area** | | | | | |
+| 5.1 | The inbox, and the status bar's message | F09, F31, F44, F50 | Not started | — | — |
+| 5.2 | The log | F20, F47, F48 | Not started | — | F47 and F48 depend on nothing |
+| 5.3 | The library | F38, F43 | Not started | — | — |
+| 5.4 | The folder tree | F15, F49 | Not started | — | — |
+| 5.5 | The similar search | F21, F30, F39 | Not started | — | — |
+| 5.6 | The app's own folder dialog | F22 | Not started | — | — |
+| 5.7 | Video keys | F30 | Not started | — | — |
+| 5.8 | The frame shows whether the grid has the keys | F26 | Not started | — | — |
+| 5.9 | Screen readers | F28 | Not started | — | — |
+| 5.10 | Page keys, the first arrow, refused shortcuts | F25, F27, F32 | Not started | — | Settle with `PAGED_GRID_PLAN.md` first |
+| **Phase 6. Close** | | | | | |
+| 6.1 | No exception left in 2.5's list, and the other plans point here | | Not started | — | — |
+
+## Findings
+
+"Seen in" is the strongest evidence for the fault in today's app. **App** and **Harness** are the two set-ups named above.
+**Code** means read and not reproduced.
+
+| # | Finding | Severity | Seen in | Task |
+|---|---|---|---|---|
+| F01 | At startup a hidden folder dialog has the keys | High | App | 0.1, 3.1 |
+| F02 | Tab leaves the viewer, which can then get stuck open | High | App | 3.1 |
+| F03 | Tab leaves the open panels | High | App, Harness | 3.1 |
+| F04 | A drop-down opened by mouse leaves the keys with the grid | High | App, Harness | 2.1 |
+| F05 | Space presses rating bar buttons that are hidden | High | Harness | 4.2 |
+| F06 | The log's delete question: sent twice, dead arrows, survives a reopen | High | App, Harness | 3.2 |
+| F35 | Space held on a focused button presses it at every repeat | High | App | 2.1 |
+| F07 | A clicked button keeps the keys | Medium | App, Harness | 2.1 |
+| F08 | The Views menu, closed with Escape, leaves the keys on its button | Medium | App | 2.1 |
+| F09 | A focused control that goes away takes the keys with it | Medium | App, Harness | 4.2, 5.1 |
+| F10 | The size box can't be left with Enter or Escape | Medium | App | 2.1 |
+| F11 | The filter fields can't be left with Enter or Escape | Medium | App, Harness | 2.1 |
+| F12 | A held key carries on into the viewer, or out of it | Medium | App | 1.2 |
+| F13 | A held key repeats grid actions that should act once | Medium | App, Code | 1.1 |
+| F14 | Tab never reaches the photo grid | Medium | Harness | 2.3 |
+| F15 | The folder tree can't be used from the keyboard | Medium | Harness | 5.4 |
+| F16 | Most of the log's controls can't be reached by Tab | Medium | Harness | 3.1 |
+| F17 | Enter doesn't press a focused button | Medium | App, Harness | 2.1 |
+| F19 | Clicks on empty places leave the keys in a text field | Medium | App, Harness | 2.2 |
+| F20 | In the log, a click on a control or a row leaves the list without the keys | Medium | Harness | 2.1, 5.2 |
+| F21 | Similar search: the focused result is off screen, and its place is lost | Medium | Harness | 5.5 |
+| F22 | The app's own folder dialog: no keyboard, and dead keys after it | Medium | Harness | 3.1, 5.6 |
+| F23 | Filter and top bar controls used by keyboard jump to the grid | Medium | Harness | 2.3, 4.2 |
+| F31 | The inbox's failed files: a Tab stop each, and most can't be reached | Medium | App, Harness | 5.1 |
+| F41 | Ctrl, Alt or Shift with an arrow, Enter or Space acts as the plain key | Medium | App, Code | 1.1 |
+| F42 | A held chord becomes another action when its modifier goes up first | Medium | App, Code | 1.2 |
+| F43 | Folders below the library list's view can't be reached by Tab | Medium | Harness | 5.3 |
+| F47 | The log: after Page Down, the next arrow jumps back to the old row | Medium | App | 5.2 |
+| F49 | Collapsing a folder over the listed one highlights a wrong folder | Medium | App | 5.4 |
+| F18 | After a pick made with a rating button by key, the next Space steps | Low | App | 3.3 |
+| F24 | The inbox: Reveal takes the keys, and a reopened inbox starts in the wrong list | Low | App, Harness | 2.1, 3.1 |
+| F25 | No Page Up or Page Down in the grid | Low | Code | 5.10 |
+| F26 | Nothing shows whether the grid has the keys | Low | Code | 5.8 |
+| F27 | A refused shortcut says nothing | Low | App, Code | 5.10 |
+| F28 | Little support for screen readers | Low | Code | 5.9 |
+| F29 | Tab goes to the status bar before the filter bar | Low | Harness | 2.3 |
+| F30 | Seeking, the volume and "Mark unavailable" need the mouse | Low | Code | 5.5, 5.7 |
+| F32 | With nothing selected, the first arrow goes to the first photo | Low | Code | 5.10 |
+| F33 | Closing the library gives the keys to the grid even under the viewer | Low | Code | 3.1 |
+| F34 | Buttons that turn off while they work are without the keys meanwhile | Low | App, Code | 2.1 |
+| F36 | Keys handled outside the key map repeat too | Low | Code | 1.3 |
+| F37 | Escape held closes one layer after another | Low | App | 1.2 |
+| F38 | The library's folder rows are made again at each change, and drop the keys | Low | Code | 4.2, 5.3 |
+| F39 | Similar search: "Mark unavailable" removes the tile that has the keys | Low | Code | 5.5 |
+| F40 | Similar search: a click on the status text takes the keys from the results | Low | Harness | 3.1 |
+| F44 | The inbox: Ctrl+C copies the whole notice, whatever is selected | Low | Harness | 5.1 |
+| F45 | The divider between the tree and the grid needs the mouse | Low | Code | 2.4 |
+| F46 | A field's right-click menu isn't reported as an open panel | Low | App | 4.1 |
+| F48 | The log: the arrows stop at the edge of the loaded records | Low | Harness | 5.2 |
+| F50 | The status bar's message can only be opened with the mouse | Low | Code | 5.1 |
+
+## Decisions
+
+All by the user, 2026-12-17. The most proper design is chosen; how much code changes is no criterion.
+
+| ID | Question | Decision |
 |---|---|---|
-| D1 | What does Escape do to the text in a filter field? | Keep it and leave the field. The filter is applied as it is typed, and Clear already removes it. |
-| D2 | In the tree, do the arrows list each folder they pass? | No: they move, and Enter lists. Listing at each step would load a large folder for every key press. |
-| D3 | Does Escape on a top, filter or status bar control go to the grid? | Yes. It is the quick way back, and Escape does nothing there today. |
-| D4 | Does the viewer become a popup too? | Yes, if the check in M1 passes. If it doesn't, the viewer stays an item, and the page behind it is turned off while it is open: it covers the window, so nothing is seen greyed. |
+| D1 | What does Escape do to the text in a field? | It leaves the field and keeps what is applied. Only text that isn't applied, such as a half-typed date, goes back. One rule for every field, the size box too |
+| D2 | In the tree, do the arrows list each folder they pass? | No. They move, and Enter or Space lists. Each listing replaces the grid, so looking round the tree would lose the selected photo and its place |
+| D3 | Does Escape on a control of the page go to the grid? | Yes, from every one, the tree and the divider too. An open list or menu closes first |
+| D4 | Does the viewer become a popup too? | Yes, with all the panels. If it fails on a real touch screen, the viewer stays an item, and the page behind it is turned off while it is open. It still counts as a layer |
+| D5 | Which keys seek and change the volume of a video? | J and L seek, beside K, which plays and pauses: the usual three in video players. + and − change the volume. Comma and full stop stay free for stepping one frame, which `VIDEO_PLAYER.md` plans |
+| D6 | Is a refused shortcut shown in the window? | Yes, with its reason |
+| D7 | After a button is pressed by key, who has the keys? | The button, the rating bar's too. Space then picks photo after photo |
+| D8 | Do the viewer's + and − work with a modifier? | With Ctrl or Shift, yes: Ctrl with them already sizes the grid's rows, and many keyboards need Shift for +. With Alt or the Windows key, no |
+| D9 | How far does one press of J or L seek, and how much do + and − change the volume? | 5 seconds, and 5% of the full volume |
+
+## The design
+
+**Folders.** `desktop/` is `crates/desktop/qml`. `shared/`, `gallery/`, `library/` and `search/` are the `qml` folders of
+`crates/desktop-shared`, `-gallery`, `-library` and `-search`.
+
+**Layer.** The page, the opening screens, a panel, a dialog, the open viewer or an open menu. They stack in the order they
+open. Each has a *home*: the item that gets the keys when nothing better is known. The page's home is the grid.
+
+### The rules
+
+1. The keys are in the top layer, on an item that is visible, enabled and a real Tab stop.
+2. Opening a layer gives the keys to its home. Closing it gives them back to where they were.
+3. A click on a button, check box or chip takes no keys. A click in a field does.
+4. A control never hands the keys on. If it hides, turns off or goes, the guard gives them to the layer's home.
+5. Escape closes the top layer, one for each press. On the page it goes to the grid.
+6. A list or a group is one Tab stop, and the arrows move inside it.
+7. A held key repeats only what is meant to repeat, and only in the layer where it went down.
+
+### Panels
+
+`ModalPanel.qml` in `desktop-shared`, on Qt's `Popup`, replaces `ModalOverlay.qml`. The library, inbox, log, folder dialog,
+similar search, its preview and the viewer are all made from it. Qt then does what the hand-made code tries to:
+
+- A popup keeps Tab inside it (`qquickpopupitem.cpp`, `isTabFence`).
+- Closing it gives the keys to the popup under it, else to what had them before (`qquickpopup.cpp`).
+- A closed popup has no focus.
+
+Its core, as tried in the app and the harness:
+
+```qml
+Popup {
+    id: panel
+    property bool shown: false      // The page's flag (libraryOpen, logOpen, inboxOpen). Not `open`: Popup has an open().
+    property Item home: null
+    signal dismissed                // Escape or a click outside: the page clears its flag.
+    parent: Overlay.overlay
+    width: parent ? parent.width : 0
+    height: parent ? parent.height : 0
+    padding: 0
+    modal: true
+    dim: false
+    focus: true
+    closePolicy: Popup.NoAutoClose
+    visible: shown
+    onOpened: (home ?? contentItem).forceActiveFocus()
+    background: Rectangle { … }     // The scrim, its click (dismissed) and its wheel (taken), as in ModalOverlay.
+    contentItem: Item {
+        focus: true
+        Keys.onEscapePressed: panel.dismissed()
+    }
+}
+```
+
+What it depends on. Each point broke something in a trial, or would:
+
+| Point | Otherwise |
+|---|---|
+| The page gives the grid the keys when it is made: `grid.takeFocus()` in `GalleryPage`'s `Component.onCompleted` | Today they come by accident, from code this step deletes. The arrows would be dead from the start. `focus: true` on the grid doesn't replace it |
+| The panel never closes itself | What is open is the page's flag. It would stay set, and the panel would not open again |
+| `home` is a list or a plain `Item`, never another `FocusScope` | A scope gives the keys to whatever had them last in it. The library opened on the last used row button, which can be "Remove" |
+| All the panels change in one step, the viewer with them | Popups are drawn over every item of the page. With the viewer alone as a popup, the inbox opens under it and can't be clicked |
+| The controls (2.1) come first | Closing a panel would give the keys to the button that opened it |
+| `Keys` and anchors stay on an `Item` inside | They don't attach to a `Popup`. The viewer, the similar search and the preview stay `Item`s, each held by a panel |
+| The viewer reports its own `visible` to the shell, not the popup's | A closed popup sends no change when it is made. After a live reload with the viewer open, the grid would ignore every key |
+| `featurePopup` has a higher `z` | The order over one another is the order of opening |
+
+### Controls
+
+A small set in `desktop-shared`, used everywhere instead of Qt's own:
+
+| Control | Takes the keys | Keys |
+|---|---|---|
+| Button, check box, chip | By Tab, not by a click | Enter, the keypad's Enter and Space press it, once however long they are held. Everything else goes on to the layer |
+| Drop-down | When its list opens, however it was opened. They go back where they were when it closes, unless something else took them | As Qt's. A repeated Space or Enter does nothing |
+| Text field, number box | By a click and by Tab | Enter and Escape leave it (D1) |
+| Slider | By Tab | The arrows move it. Escape leaves it |
+| Text that can be selected | By a click, never by Tab | Ctrl+C. A press anywhere else leaves it |
+| Menu | While open | As Qt's |
+| Group (chips, results) | One Tab stop | The arrows move inside it |
+
+- **The layer gives the keys back, not the control.** A field, a slider or a button leaves Escape alone, and a field leaves
+  Enter alone too. On the page, one handler at the root takes both and gives the grid the keys. In a panel, Escape closes it.
+- **A field puts unapplied text back first, and then lets Escape go on.** The text has to go back before the keys move: a
+  `SpinBox` applies its typed text when it loses the focus.
+- **A field in a dialog** leaves Escape to the dialog, and its Enter only sends `accepted`. Otherwise the save-view dialog
+  could not be closed with Escape.
+- **A button must take Enter** (`accepted = true`). When it didn't, Enter on ⟲ turned the photo and then closed the viewer.
+- **A button must take both events of a repeat.** Windows sends a held key as release and press pairs, both marked as repeats
+  (`qwindowskeymapper.cpp`), and `AbstractButton` clicks at each release without looking.
+- **A group is a `FocusScope` that is the Tab stop, and its items never are.** Qt brings the keys back to the item that had
+  them last, and Shift+Tab leaves it. The scope holds the group's items and nothing else. The first time, and when its item
+  goes, the scope passes the keys to the item in that place, or to the layer's home when the group is empty.
+- **A busy control stays enabled,** shows that it is busy, and ignores presses. A disabled one loses the keys (F34).
+- **Each shows a ring for keyboard focus,** and needs an accessible name when its text is a symbol.
+
+Tried in the app: the button, the drop-down, the fields, the group of chips and the Views menu. In the harness: the group of
+results and the status text. Not tried: the busy state, Escape as D1 now has it, and a drop-down that ignores a repeated Space
+by itself (in the trial, the filter took its list for a layer).
+
+### The guard
+
+Qt leaves the keys on an item that is hidden. From one that is turned off or destroyed, it moves them to a container that
+does nothing with them. One `FocusGuard` in the window watches the window's `activeFocusItem`, and that item's `visible` and
+`enabled`. The item passes if it is:
+
+1. visible and enabled;
+2. a layer's home, a control that Tab stops at, an item inside a list or a group that is one of those, or text that can be
+   selected;
+3. inside the top layer.
+
+Otherwise the guard gives the keys to the top layer's home.
+
+- **It looks after the event is over** (`Qt.callLater`). A popup drops the keys a moment before it gives them back.
+- **It acts only while the window is active.** An inactive window has no such item.
+- **It rests while a menu is open.** A field's own menu comes from Qt and opens in a window of its own.
+- **An open drop-down is not a layer.** It keeps the keys on its box, outside its list. `featurePopup` and the tooltips are
+  popups that never have them.
+- **Layers register themselves** when they open, and leave when they close or are destroyed. The base types do it. In the
+  trials a list kept by hand missed the log's question and the results' menu, and the guard took the keys out of both.
+- **The page registers when it is made,** not when the library is ready, so it is always the lowest.
+- **It counts its rescues** in a property in debug builds, so a test can fail on one. (No function of it can be called
+  `layer`: every `Item` has that property.)
+
+Where there is a better target than the home, the owner moves the keys itself first. The tiles of a group do (F39).
+
+### Held keys
+
+**The key map says which actions repeat.** `repeats()` on `GridKey`, `Viewer` and `Panel` (`crates/client/src/keys.rs`), each
+an exhaustive `match`, so a new action must say. Steps, zoom, row size, seeking and volume repeat. Nothing else does.
+
+**A filter says which presses are repeats.** An event filter in C++, in `crates/desktop-shared/cpp`, installed on the
+application so that it survives a live reload. It looks at the windows' `ShortcutOverride`, `KeyPress` and `KeyRelease`, and
+holds the set of keys that are down.
+
+- **A press of a key that was never let go is sent on as a repeat,** whatever its flag says. Qt marks the key as newly pressed
+  when a modifier changes while it is held (`qwindowskeymapper.cpp`), so the flag alone isn't enough. The override of the
+  same press comes first, so the question is whether the key was down before that.
+- **When a layer opens or closes, the keys that are down are spent.** Their repeats go nowhere until they are let go.
+- **It knows a key by its scan code.** With Shift let go first, Shift+Tab is pressed as Backtab and released as Tab. An event
+  with no scan code, as Qt Test sends, goes by its Qt key.
+- **It empties when the window loses the focus.**
+
+The shell tells it of every change of layer (`set_panel_shown` and `set_viewer_open` in `crates/desktop/src/shell.rs`). From
+4.1 on the register does.
+
+**Every handler then reads `isAutoRepeat` and nothing else.** Recorded sessions don't change: repeats are dropped before
+`Event::Key`.
+
+Tried in the app on today's QML, with nothing but the filter added. Space held in the grid opens the viewer and stops, where
+today it runs through 12 photos. Enter held closes it and stops. Escape held over the "Remove folder" question leaves the
+library open. Ctrl+Shift+L, with Ctrl and Shift let go first, doesn't turn the loupe on. A held arrow goes on stepping. In
+those trials the filter saw the layers change by itself; being told by the shell is not tried.
+
+## Phase 0. The start, and the tests
+
+**0.1 The start (F01).** `shared/ModalOverlay.qml:20` takes the keys when it is made, open or not. The page makes two folder
+dialogs, closed (`desktop/GalleryPage.qml:221` and `:229`), and the last one takes the keys from the grid. The line becomes
+`Component.onCompleted: if (visible) forceActiveFocus()`. Tried in the app, and in the harness after a fast, a slow and a
+failed start. 3.1 replaces it.
+
+**0.2 The page test.** In `crates/desktop/tests/qml`, on the real `Main.qml` with stubs. It checks that the grid has the keys
+after the start. Then it goes through every state and every control, by click and by key, checks rule 1 after each, and
+checks that Escape closes one layer at a time down to the grid.
+
+- It needs stubs that don't exist: `FolderModel`, `Library`, `LaneModel`, `FailedFiles`, `Stages`, `CommandLine`, `Filters`,
+  `FacetChoices`, `YandexSearch`, and most of `Shell`. They are made from the modules' `plugin.qmltypes`, which keeps them in
+  step with the Rust.
+- The `KeyMap` stub has to grow: its `panelAction` always answers -1, and it has no Enter, Space or letters.
+- The test shows and activates the window itself. The app does that from C++.
+
+**0.3 The run of the real app.** Offscreen, on a made-up library in a scratch `PG_HOME`, with real key and mouse events. A
+small Qt plugin loaded through `QT_QPA_GENERIC_PLUGINS` sends them, so the app needs no change. It lives in
+`crates/desktop/tests`. Its sweep uses every control of a layer by click, Space and Enter, and checks where the keys are
+after each.
+
+It alone can hold a key. Qt Test can't send a repeat from QML (`qtestkeyboard.h` fixes the flag to false), and the QML tests
+don't have the window's filter. It sends held keys as Windows does, as release and press pairs: presses alone hide F35.
+
+Each check goes in with the task that makes it pass, so both stay green.
+
+## Phase 1. Held keys
+
+**1.1 The key map (F13, F41).** Today F held opens and closes the filter bar again and again, and the digits write the same
+rating at each repeat. Three places decide what repeats: `key_pressed` in `crates/desktop/src/shell.rs`, `gallery/Viewer.qml:359`
+and `search/YandexPreview.qml:108`. And Ctrl+Up in the viewer picks the photo and moves on, because the arrows, Enter, Space
+and Backspace don't look at the modifiers.
+
+- `repeats()` is added, and the three lists go.
+- `KeyMap` gets `viewerRepeats(action)` and `panelRepeats(action)`. A repeat of an action that doesn't repeat is taken and
+  does nothing. `viewerAction`, `panelAction` and the enums shared with QML stay as they are.
+- `Mods::none()`, no modifier at all, guards the arrows, Home, End, Enter, Space and Backspace in `grid`, `viewer` and `panel`.
+  `Mods::plain()` lets Shift through, for Shift+R, and stays for the letters and digits.
+- The viewer's + and − refuse Alt and the Windows key only (D8).
+- Escape has no such rule. In `viewer` it is split from Enter, which shares its line today.
+
+Tried in Rust but for D8: the 18 tests of `keys.rs` pass unchanged. None of them covers a modifier with these keys, so each
+key needs one.
+
+**1.2 The filter (F12, F37, F42).** As in [Held keys](#held-keys). It closes all three with no change to the QML.
+
+**1.3 The handlers that stay in QML (F36).** The inbox's list (`shared/InboxPanel.qml:159`), a result tile
+(`search/ResultTile.qml:23`) and a lane's failed link (`shared/LaneRow.qml:94`) look at `isAutoRepeat`: moves repeat, the rest
+doesn't. Delete matters most: from 5.1 on, a held one would dismiss every notice. The inbox's list and the lane's link also
+refuse a modifier (F41). Shift+Space on a result stays: it picks a range.
+
+**Done when** 0.3 holds Space, Enter, Escape, F, Delete, a digit and an arrow in every layer, and lets go of Shift first in
+Ctrl+Shift+L, Ctrl+Shift+N and Shift+Tab.
+
+## Phase 2. Controls, and the page
+
+**2.1 The controls.** As in [Controls](#controls). What goes wrong today:
+
+| Control | Where | Today |
+|---|---|---|
+| Button (F07, F08) | `shared/LaneRow.qml:119`, `search/FilterBar.qml:471` and `:486`, `shared/TopBar.qml:86`, `shared/ViewsMenu.qml:9`, `gallery/GalleryGrid.qml:247` | After a click it has the keys. The arrows do nothing, and Space presses it again |
+| Button (F17, F35) | Every one | Enter does nothing, as it isn't among the keys Qt takes from the platform. Space held on ⟲ turns the photo at each repeat, and each turn is written into the file |
+| Button that works (F34) | `shared/InboxPanel.qml:379` and `:428`, `search/YandexPanel.qml:93` and `:185`, `search/FilterBar.qml:490` | It turns off while it works, and has no keys until it turns on |
+| Drop-down (F04) | `shared/TopBar.qml:125`, `search/FilterBar.qml:271`, `:397` and `:452` | Opened by mouse, the arrows move the photo selection behind it, Escape doesn't close it, and 1 **rejects the selected photo** |
+| Number box (F10) | `shared/TopBar.qml:173` | Enter and Escape leave the keys in it |
+| Text field (F11) | `search/FilterBar.qml:117` and `:510` | The same, and Down too. The results can't be reached without the mouse |
+| The log's and the inbox's (F20, F24) | `library/LogPanel.qml:224`, `:279`, `:305` and `:313`, `shared/InboxPanel.qml:375` | A click takes the keys from the list |
+
+- In the name field, Down also goes to the grid, as from a search box.
+- A half-typed date isn't applied: the filter still holds the bound before it (`set_bound` in
+  `crates/desktop-search/src/filters.rs`). Escape shows that one again, through the field's `reload()`.
+- The separate Enter handling in `shared/OpenFailed.qml:67` goes.
+- The confirm dialogs stay safe. Cancel has the keys when they open, so Enter cancels.
+
+**2.2 A press outside a field (F19).** With the name field focused, a click on an empty part of the grid, the tree or a bar
+leaves the keys in it. One `PointHandler`, in an empty `Item` on top of the page, sees every press and takes none. If the same
+field still has the keys once the event is over, they go to the grid.
+
+- On top, not on the page's root: there it never sees a press on a pane, a button, a list or a scroll bar.
+- After the event, or it takes the keys from the field or drop-down just clicked.
+- The wheel isn't a press. Scrolling to look at something doesn't leave the field.
+- Until 3.1 it does nothing while a panel is open. The panels are still items of the page, and a press in the log would send
+  the keys to the grid behind it. From 3.1 on each panel has its own, as a popup is drawn over the page.
+
+Tried in the app, and in the harness for the panels.
+
+**2.3 The page's Tab stops and Escape (F14, F23, F29).** With the filter bar open, Tab goes round 37 controls and never stops
+at the photos.
+
+- The grid's list is a Tab stop (`activeFocusOnTab: true`).
+- Each group of chips is one stop. In the import row the group holds the chips only.
+- Enter and Escape, where no control took them, go to the grid from anywhere on the page (D3).
+- The page declares its parts as they are seen: top bar, filter bar, tree, grid, status bar
+  (`desktop/GalleryPage.qml:574`, `:632`, `:659` and `:679`). Tab follows that order. Not tried.
+- The jumps to the grid go: `focusGridRequested` (`search/FilterBar.qml:52`), and the `takeFocus()` calls in the page's
+  `onRecursiveToggled`, `onFiltersToggled` and `onDescendingToggled`. They made up for the click having taken the keys. Without
+  2.2 they can't go: a click on "Filters" would hide the bar with the name field still focused in it. The Clear button turns
+  itself off, so its call stays until 4.2.
+
+Tried in the app, but for the order: Left and Right move in a row of chips and stop at its ends, Space and Enter pick and leave
+the keys on the chip, and Shift+Tab comes back to it.
+
+**2.4 The divider (F45).** Qt's `SplitView` has no keys. A `handle` of our own (`desktop/GalleryPage.qml:679`) is a Tab stop
+with a ring, and Left and Right change the tree column's preferred width. Tried in the app.
+
+**2.5 The check for raw controls.** A source test beside `no_colour_literal_outside_theme` (`crates/desktop-shared/src/qml_text.rs`).
+It refuses Qt's own `Button`, `ToolButton`, `CheckBox`, `ComboBox`, `TextField`, `TextArea`, `TextEdit`, `SpinBox`, `Slider`,
+`ItemDelegate`, `Menu`, `MenuItem`, `Dialog` and `Popup` outside the new files, in an inline component
+(`component BarButton: ToolButton`) too. It starts with a list of the files still to change. The list only gets shorter.
+
+**Done when** 0.3's sweep of the page and the panels finds no item without the keys it should have, and 0.2 reaches every
+control of the page by Tab, in the order it is seen.
+
+## Phase 3. Panels
+
+**3.1 Every panel on `ModalPanel`.** As in [Panels](#panels). What goes wrong today:
+
+- **F01:** a panel that isn't open can take the keys. 0.1 stops it at the start, and a closed popup can't at all.
+- **F02:** Tab in the viewer goes to "Include subfolders" behind it. Space there gives the keys to the grid, which ignores
+  every key while the viewer is open. Only the mouse closes the viewer then.
+- **F03:** in the library, the inbox, the similar search, its preview and the folder dialog, Tab goes to the controls behind.
+  Escape no longer closes the panel.
+- **F16:** two `KeyNavigation` links (`library/LogPanel.qml:337` and `:497`) keep Tab in the log, and skip everything above its
+  list.
+- **F22:** closing the folder dialog over the library leaves the keys on the hidden dialog.
+- **F24:** opened again, the inbox starts in its list of failed files, or in that list while it is hidden.
+- **F33:** closing the library gives the keys to the grid, even with the viewer open behind it.
+
+`ModalOverlay`, its `hidden` signal, `GalleryPage.refocus()`, every `onHidden` and `onClosed` that calls it, and the
+`KeyNavigation` loops of the inbox and the log go.
+
+| Panel | Home |
+|---|---|
+| Inbox | Its list of notices |
+| Log, library, folder dialog | Their list. The panel's inner item until 5.3 and 5.6 make the last two usable by key |
+| Similar search, its preview, viewer | Themselves. The similar search's is the current tile from 5.5 on |
+| Confirm dialogs, save-view dialog | Cancel; the name field. As today |
+
+- Each panel gets 2.2's handler, which gives the keys to its home. This closes F40: a press beside the similar search's status
+  text gives the keys back to the results.
+- The similar search still ignores a click outside while its `openGuard` runs.
+
+**The tests that change.** Of the repository's 259 QML tests, 256 pass on the trial's copy once three files follow the new
+type: `open` becomes `shown`, and `waitForRendering` and `findChild` take the panel's `contentItem`. Three change for real:
+`test_tab_wraps_within_the_panel` (F16) and `test_delete_older_runs_asks_twice` (F06) in `tst_log_panel.qml`, and
+`test_the_dialog_sits_above_the_page` in `tst_folder_picking.qml`, which checks a `z` that a popup doesn't need.
+
+**3.2 The log's delete question (F06).** "Delete older runs" swaps buttons in its row (`library/LogPanel.qml:34` and
+`:238-266`). The clicked button hides with the keys, the question is still there when the log is opened again, and after it is
+confirmed Space sends it again. The app's own `ConfirmDialog` asks instead, as the cut and the folder removal do, and
+`confirmingDelete` and the swapped buttons go. It is reported as `PanelKind.Confirm`, or Ctrl+Shift+L would close the log under
+its own question. The log has no shell, so it tells the page through a property, as `TopBar.viewsMenuOpen` does.
+
+**3.3 The rating bar keeps the keys (F18, D7).** Today Space on Pick picks, and the next Space steps: `show` in
+`gallery/Viewer.qml:213` takes the keys at each move.
+
+- `show` takes them no more. The panel gives them to the viewer when it opens.
+- `takeClick` (`shared/RatingBar.qml`) drops a second press on the same button within the double-click time. For a press by
+  key, that ends as soon as the bar shows another photo. On the same photo it stays, as the verdict may not be written yet. A
+  click keeps the whole time: the second half of a double click lands on the next photo.
+- The arrows still step, as a button leaves them to the viewer.
+
+Not tried.
+
+**Done when** the sweep is right in every panel, also over the viewer, and the screenshot scenarios show no change.
+
+## Phase 4. The guard
+
+**4.1 The register (F46).** Layers register as in [The guard](#the-guard), and the register tells 1.2's filter of each change.
+
+A field's right-click menu is Qt's own, and nothing reports it, so Ctrl+Shift+N opens the inbox under it. The field registers
+its menu while it is open, and the page reports it to the shell from the register, in one place. It needs a new member at the
+end of `PanelKind`, which recorded sessions don't notice. Reporting it this way is not tried.
+
+**4.2 The guard (F05, F09, F23, F38).** As in [The guard](#the-guard). It closes:
+
+- **F05:** a rating button reached by Tab keeps the keys when H hides the bar, or when the next item has no use for it. Space
+  then searches for images similar to a video.
+- **F09:** "N rejected hidden" hides when it is pressed, a lane's Pause goes with its row, and the inbox's Retry and Clear hide
+  or turn off.
+- **F38, the keys:** a changed library list makes every row again, with the button that has the keys.
+- **F23, the rest:** Clear's `focusGridRequested` goes.
+- It is also the second line for F02: with the viewer open, the grid isn't in the top layer. And it covers a popup that closes
+  while the window is inactive, which may not give the keys back.
+
+Tried in the app and the harness, also after the window is made again by a live reload with a panel open.
+
+**Done when** the sweep runs with no rescue, except where a task above names one.
+
+## Phase 5. Area by area
+
+**5.1 The inbox (F09, F31, F44), and the status bar's message (F50).**
+
+- **Dismiss goes on to the next notice.** `dismiss_selected` (`crates/desktop-library/src/notices.rs`) clears the selection
+  today, and the next arrow goes to the top. It selects the notice that takes the place, or the last one. The details close, as
+  today. Dismiss then stays enabled and keeps the keys (D7), so Space dismisses one after another. When none is left, the guard
+  gives them to the list.
+- **A double click on Dismiss must still remove one.** Today the first click turns the button off. It now ignores a second
+  click within the double-click time, as the rating bar does.
+- **The failed files are one Tab stop.** Today each row's Reveal is a stop, and a list makes only the rows near its view: Tab
+  reached 13 of 40 (`shared/InboxPanel.qml:318-387`). Up and Down move in it, and Enter reveals the row's file. Tried in the
+  harness.
+- **Ctrl+C copies the selected part** of the details when there is one, else the whole notice. The list keeps the keys. Tried in
+  the harness.
+- **The status bar's message** (`shared/StatusBar.qml:118`) is a button drawn as text, and a Tab stop while it shows.
+
+Dismiss as written here and the message are not tried.
+
+**5.2 The log (F20, F47, F48).** Not tried.
+
+- Page Up and Page Down move the current row, not the view alone (`library/LogPanel.qml:127`). Today one press of Down after two
+  pages jumps back to the row after the old one. Where the next records are read first, the row is set when they arrive.
+- Up and Down at the first or last loaded record ask for more, as `edges` does (`:119`), and go on when they arrive.
+- A click on a row gives the list the keys and makes the row current (`:426`), as in the inbox. A click in the detail text still
+  takes them, for Ctrl+C.
+
+**5.3 The library (F38, F43).** A list makes only the rows near its view, so with 40 folders Tab reached the buttons of 25
+(`shared/LibraryPanel.qml:71-98`).
+
+- The list is one Tab stop and the panel's home. Up and Down move, the view follows, and Tab goes on to the current row's two
+  buttons. An arrow pressed on one of those gives the keys to the list **before** it moves, or Qt leaves the old button in the Tab
+  order. Tried in the harness.
+- The rows come from a model that changes them in place, as the inbox's does, instead of a list of strings (`:74` and `:117`).
+  `MOUNT_POINTS_PLAN.md` adds `rootNotes` and `rootKinds` beside that list: here they are roles. Not tried.
+
+**5.4 The folder tree (F15, F49).** Tab never stops at it, and its rows answer only the mouse. And with `m01/s2` listed,
+collapsing `m01` highlights `m02`.
+
+- **Two things, not one.** `currentIndex` is today both the row with the keys and the folder listed. It becomes the first only:
+  the view keeps it on its row as rows come and go. The folder listed is a role of `FolderModel`, which the pinned rows use too.
+  While it is inside a collapsed folder, the nearest folder shown above it is highlighted.
+- **Keys.** One Tab stop. Up, Down, Home and End move. Right expands or goes to the first child, Left collapses or goes to the
+  parent. Enter and Space list the folder, and the keys stay in the tree. A click lists it and gives them to the grid, as today.
+- **Parent and first child** are answered by `crates/client/src/tree.rs`, with tests. `parent_of` in
+  `crates/desktop-library/src/folders.rs` moves there.
+- **The rows pass their keys to the tree first** (`Keys.forwardTo`). They are buttons, and Space would click them.
+- **The pinned rows** lie over the view (`library/FolderTree.qml:140`). Moving up scrolls the row clear of them, by their count
+  (`pinnedRows.length`). Their column's height is a step late.
+- **A folder collapsed by mouse** takes the keys if the row that had them was inside it.
+- **A scan and a reveal make the whole tree again,** so the row is kept by its folder, not its number.
+
+Tried in the app, over 76 rows: the keys but for Space, and the pinned rows. Not tried: the role, and a scan while the tree has
+the keys.
+
+**5.5 The similar search (F21, F30, F39).** Tab goes to results below the view, which doesn't follow. After the preview closes,
+the keys are on the panel and not on the result it showed (`search/YandexPanel.qml:224-289`).
+
+- Each of the two blocks of results is a group, after its own "Select all". The arrows move by the tiles' layout, from one block
+  into the other, and the view follows. A click on a tile makes it current.
+- The neighbour comes from a new function beside `compute_layout` (`crates/desktop-search/src/yandex.rs`), with tests. The
+  gallery's `Placement::neighbor` needs rows, and the search has only each block's frames.
+- The panel's home is the current tile. While there is none it is the panel itself, and the first results take the keys when
+  they arrive, if the panel still has them.
+- The preview closes onto the tile it last showed. `YandexPreview.close()` clears `item` before it sends `closed`, so it sends
+  the tile's number along.
+- "Mark unavailable" removes the tile with the keys. The group gives them to the tile that takes the place, the last one, or the
+  panel.
+- The menus of a tile and of the preview open through Qt's `ContextMenu`, which answers the menu key, Shift+F10 and the right
+  button. A `Keys` handler never sees Shift+F10 on Windows. The `MouseArea`s for the right button go.
+
+Tried in the harness, the new function aside: it was stood in for. The menu key was tried in the app.
+
+**5.6 The app's own folder dialog (F22).** Used only where the system's dialog isn't (`shared/FolderPickerDialog.qml`).
+
+- The list has the keys: Up and Down move, Enter opens the folder, Backspace goes up, and Tab goes to "Choose this folder". The
+  rows' own "Choose" buttons leave the Tab order. A held Enter opens one folder.
+- Going up puts the keys on the folder it came from. The picker in Rust says which row that is, or -1, and sets it before
+  `names`, because the list reacts to `names`. `GUI_THREAD_PLAN.md` moves that listing off the window's thread, and the row has
+  to come with it.
+
+Tried in the harness, but for the row it came from.
+
+**5.7 Video keys (F30, D5, D9).** Nothing seeks or changes the volume without the mouse.
+
+- J and L seek 5 seconds back and on, and + and − change the volume by 5%, in the key map and its hint line. Both stop at
+  their ends. They act only while a video is shown. L is the loupe and + and − zoom, which work on a still only, so in
+  `keys::viewer` those ask `shown.still` and the new ones `shown.video`. All four repeat.
+- The viewer can ask `MediaView` to play or pause (`playRequests`). It needs the same for seeking and the volume.
+- `Hint::ALL`, the viewer's enum shared with QML, and the tests of the exact hint lines grow with them.
+- Play and mute become Tab stops, as the guard takes the keys when they hide. The two sliders stay out: a focused slider takes the
+  arrows, which step the viewer. So do the preview's buttons.
+
+Not tried.
+
+**5.8 The frame (F26).** The selected photo's frame (`gallery/GridCell.qml:297`) gets a second colour in `Theme.qml` while the grid
+doesn't have the keys, as in file managers. That includes an open panel or menu and an inactive window, so the screenshot
+references change. Not tried.
+
+**5.9 Screen readers (F28).** Not tried.
+
+- **The photos.** A cell says its file's name, its rating, verdict and fix mark in words (`pg_wording`), and whether it is
+  selected. The grid's `Entry` has no name, on purpose (`crates/model/src/grid.rs`), so names are read for the rows in view and
+  never kept for the whole list.
+- **A change of photo is announced.** An arrow within a row moves no focus, so a reader may say nothing.
+- **Names** for the symbol buttons (✕, ≈ ▭ ⟲ ⟳ ☆ ⭐, play, mute, the sort direction), for the fields whose label is a separate
+  text, for the tree's rows and for the search's results. The controls of 2.1 require them.
+- **What shows for a moment** (the rating popup, `featurePopup`, the status message) is announced with `Accessible.announce`.
+- It is checked with a real reader, Narrator or NVDA.
+
+**5.10 Page keys, the first arrow, refused shortcuts (F25, F27, F32).** One change, because each touches what a recorded session
+holds: `REPLAY_FORMAT_VERSION` goes up once for all three. Not tried.
+
+- **Page Up and Page Down** (`GridKey::Page { forward }`) move the selection by the rows that fit, in its column. The grid sends
+  the view's height and place with the key, as the model doesn't know them. The controller handles it with `Step`, `First` and
+  `Last`, which save the session.
+- **The first arrow with nothing selected** selects the first photo in view, not the first of the library
+  (`crates/desktop-gallery/src/gallery/nav.rs:29`).
+- **A refused shortcut says why** (D6). Ctrl+Shift+N, L or D over the library, a dialog or a menu is only logged today.
+  `GlobalRefused` carries its reason, and `featurePopup` shows over the panel what to do: close it first, or turn developer mode
+  on.
+- **What changes with them:** `Key`, `key_of`, the hints and the bridge for the page keys; new text in the app's wording; the tests
+  in `crates/client/tests/controller/panels.rs`; `a_recording_of_another_format_is_refused_by_its_version` in
+  `crates/client/tests/replay.rs`, which uses 2 as a format from the future; and the format number in `session.jsonl`.
+
+## Phase 6. Close
+
+**6.1** 2.5's list of exceptions is empty and goes. The plans below point here where they overlap.
+
+## Other plans
+
+| Plan | What to agree |
+|---|---|
+| `PAGED_GRID_PLAN.md`, 5.4 | It changes how the keys move in the grid, and names neither the page keys nor the first arrow. If it comes first, they belong there. A photo is named by its link, never by its number |
+| `LIVE_SCAN_VIEW_PLAN.md`, steps 7 and 9 | Step 7 raises `REPLAY_FORMAT_VERSION` too: the second to land takes the next number. Step 9 updates the tree in place, and then only a reveal makes it again |
+| `GUI_THREAD_PLAN.md` | Its "saving" state blocks input like a panel, so it is a `ModalPanel`, with two differences: it refuses Escape and a click outside, and its buttons show only after 200 ms. Its home is its inner item until they do. 5.6 needs the row with the listing |
+| `MOUNT_POINTS_PLAN.md` | Its `rootNotes` and `rootKinds` are roles of 5.3's model |
+| `VIDEO_PLAYER.md` | 5.7's keys go through `MediaView`, so they outlive a change of player. Comma and full stop are kept for its frame step |
+| `LIBRARY_FEATURES_PLAN.md`, 12.6 and 12.7 | 12.7 plans names and focus rings, which 2.1 and 5.9 do. 12.6 lists every action with its key, from the same key map |
 
 ## Order of work
 
-1. F01's one line, so the arrows work now.
-2. M5's page test. It fails for most of this list, and each later step turns part of it green.
-3. M1: F01 for good, F02, F03, F16, F22's keys and F33. Start with the viewer (D4).
-4. M2 and M3: F04, F05, F07 to F11, F17, F18, F20, F23, F24 and F34. F06 goes with them.
-5. M4: F12 and F13.
-6. The rest, each on its own: F14, F15, F19, F21, F22's keyboard, F25 to F32.
+1. 0.1, on its own.
+2. 0.2 and 0.3.
+3. Phase 1. It depends on nothing else.
+4. Phase 2, in its order.
+5. Phase 3 in one change.
+6. Phase 4.
+7. Phase 5. The faults of Medium severity first: 5.1 to 5.6. 5.10 waits for `PAGED_GRID_PLAN.md`.
+8. Phase 6.
 
-## Checked, and right
+Panels can't come before controls: closing one would leave the keys on the button that opened it. The guard can't come before
+the panels, as they are its layers. F47 and F48 can be fixed at any time.
 
-- With the grid focused, the arrows scroll back to the selected photo from anywhere: up to 26 million rows in the harness, and
-  in the app.
-- The focus survives a reload of the list, an emptied list, the wheel, a drag of the scroll bar, and switching to another
-  window and back (harness).
-- The confirm and save-view dialogs confine Tab and give the keys back.
-- A click outside the library, inbox, log or similar search closes it and gives the keys back.
-- The inbox and log, opened over the viewer and closed with Escape, give the keys back to the viewer.
-- A saved view picked from the menu, by mouse or by keys, gives the keys to the grid.
-- Ctrl+Shift+N, L and D are picked up from the grid, the text fields, the viewer, the panels, the dialogs and open lists.
-- A live reload tells the controller that the viewer is closed.
+## What was tried
 
-## Not covered
+**Phases 1 to 4 together, in the app**, but for what is marked as not tried, with 5.1's failed files and copy, 5.3's list and
+5.4's keys in one scratch copy. Every control was used once by click, once with Space and once with Enter. After each, the item with the keys had to be visible
+and enabled, and Escape had to bring them back.
 
-- The real app with a visible window: the system's folder dialog, Alt+Tab, touch, and a screen reader.
-- Similar search in the real app: a search uploads the photo. The harness covers its keys.
+| Layer | By click | By Space and Enter | Wrong |
+|---|---|---|---|
+| The page, with the filter bar open | 47 | 29, and 18 chips that only the arrows reach | 0 |
+| Library | 9 | 7, and the 2 buttons of the row that isn't current | 0 |
+| Log | 9 | 9 | 0 |
+| Inbox | 2 | 2 or 3 | 0 |
+| Viewer | 8 | 8 | 0 |
+
+Left out: "Add folder…" (the system's dialog), Reveal (it opens the file manager), ≈ (it uploads the photo), and in the last
+round the two crop buttons, which an earlier one had used. That copy had an earlier form of the held keys, and its layers were a
+list kept by hand. Registering themselves was tried in the harness.
+
+**The viewer as a popup, in the app.** The wheel, the drag, the zoom, a pinch, a swipe, a tap and a switch to another window work as
+today. A video plays, stops when it closes and plays again when it opens. The inbox opens over it and gives the keys back.
+
+**Pictures.** 20 screenshot scenarios (`tools/compare_shots.py`) are the same to the pixel as today's, but for the divider, whose
+trial colour was another grey.
+
+**Right today, and to stay so.**
+
+- With the grid focused, the arrows scroll back to the selected photo from anywhere, up to 26 million rows.
+- The focus survives a reload of the list, an emptied list, the wheel, a drag of the scroll bar and a switch to another window.
+- A saved view picked from the menu gives the keys to the grid.
+- Ctrl+Shift+N, L and D work from the grid, the fields, the viewer, the inbox and the log.
+
+## Alternatives rejected
+
+| | Why not |
+|---|---|
+| Only 0.1's line | It leaves F02, F03, F16, F22 and F33 |
+| More `KeyNavigation` loops to keep Tab in | They are what hides the log's controls (F16) |
+| Turning off what is behind a panel (`enabled: false`) | It greys the page under the scrim |
+| Each surface remembers which key went down in it | The `KeyMap` has no state and the window makes six of them. The filter needs no such memory |
+| Dialogs and panels that each ignore a repeated Escape | It works, and the filter does it once for all |
+| A flag on the item of a group that is the Tab stop now | Qt refuses to take it from an item that has the keys, so a second stop stays behind. If that item goes, the group can't be reached |
+| Seeking with Shift and an arrow | With Shift let go first, the key becomes the plain arrow, which picks, rejects or steps |
+
+## Not checked
+
+- A visible window: the system's folder dialog, Alt+Tab, whether Escape closes a field's own menu, a real touch screen, a
+  screen reader.
+- A real keyboard. That Windows goes on repeating a key after its modifier is let go was read in Qt's source and simulated.
+- The similar search in the real app, as a search uploads the photo.
+- The plan's Rust but for `keys.rs`, and the filter outside the trial's plugin.
+- Whether Enter right after the first arrow, with nothing selected before, is dropped. `key_pressed` asks whether a photo is
+  selected, and may not know of it yet.
 - Linux.
-- The grid's display changes made after the build of 2026-12-16 were covered in the harness only.

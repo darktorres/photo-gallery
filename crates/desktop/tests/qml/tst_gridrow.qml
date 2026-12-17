@@ -4,6 +4,7 @@
 // again. Run by `just qmltest`.
 import QtQuick
 import QtTest
+import Qt.labs.qmlmodels
 import pg.gallery
 import pg.gallery.view
 
@@ -49,7 +50,14 @@ TestCase {
             property int rowVolume: 0
             property var legend: []
             model: 1
+            // The cells' layer, as GalleryGrid has it: a child of the view, not of its content item.
+            Item {
+                id: listLayer
+                parent: list
+                anchors.fill: parent
+            }
             delegate: GridRow {
+                cellLayer: listLayer
                 first: list.rowSpan.x
                 count: list.rowSpan.y
                 volumeIds: tc.perCell(() => list.rowVolume)
@@ -101,9 +109,9 @@ TestCase {
         return r;
     }
 
-    // The row's cells: its children that are cells (the Repeater's delegates; the Repeater is a child of the Row too).
+    // The row's cells: the children of its Row that are cells (the Repeater's delegates; the Repeater is a child of it too).
     function cellsOf(r) {
-        const all = r.children[0].children;
+        const all = r.cellRow.children;
         const cells = [];
         for (let i = 0; i < all.length; i++) {
             if (all[i].itemThumbUrl !== undefined)
@@ -358,6 +366,197 @@ TestCase {
         compare(rowOf(list).width, list.width);
     }
 
+    // A list as long as a big library's (24.4 million rows of 292 px, about 7e9 px), with a click counted by its item.
+    Component {
+        id: longC
+        ListView {
+            id: longList
+            width: 400
+            height: 600
+            spacing: 4
+            cacheBuffer: 1500
+            reuseItems: true
+            model: 24400000
+            // Each item clicked, in order.
+            property var clicks: []
+            // The rows made so far.
+            property int made: 0
+            // The rows whose cells showed as they were made, before the view placed them.
+            property int shownUnplaced: 0
+            Item {
+                id: longLayer
+                parent: longList
+                anchors.fill: parent
+            }
+            delegate: GridRow {
+                cellLayer: longLayer
+                // The row's values come from its place, which a reset does not change: the view sets every index to -1 before it
+                // drops the rows, and the gallery's values (the model's roles) stay as they are then.
+                property int place: 0
+                onIndexChanged: if (index >= 0)
+                    place = index
+                Component.onCompleted: {
+                    place = index;
+                    longList.made++;
+                    if (cellRow.visible && cellRow.opacity > 0)
+                        longList.shownUnplaced++;
+                }
+                first: place * 2
+                count: 2
+                volumeIds: [0, 0]
+                volumeStates: []
+                volumeNotes: []
+                ids: [place * 2, place * 2 + 1]
+                badges: ["", ""]
+                ratings: [0, 0]
+                verdicts: [0, 0]
+                fixes: [false, false]
+                bordersMarked: [false, false]
+                animated: [false, false]
+                playerTurns: [0, 0]
+                playerMirrored: [false, false]
+                viewTop: longList.contentY
+                viewHeight: longList.height
+                mayPlay: false
+                imageAspects: [0.5, 0.5]
+                aspects: [0.5, 0.5]
+                contentX: [0, 0]
+                contentY: [0, 0]
+                contentWidth: [100, 100]
+                contentHeight: [100, 100]
+                thumbUrls: ["", ""]
+                thumbhashUrls: ["", ""]
+                rowHeight: 288
+                gap: 4
+                showBorders: false
+                current: -1
+                settling: false
+                onCellClicked: itemIndex => longList.clicks.push(itemIndex)
+            }
+        }
+    }
+
+    // The long list, at `row`, with its rows made.
+    function longListAt(row) {
+        const list = createTemporaryObject(longC, tc);
+        verify(list !== null);
+        list.positionViewAtIndex(row, ListView.Beginning);
+        tryVerify(() => list.itemAtIndex(row) !== null && cellsOf(list.itemAtIndex(row)).length === 2);
+        return list;
+    }
+
+    // Far down a long list, no item between a cell and the view has a position the scene graph's 32-bit floats round off (it
+    // adds up each item's position in them), and each row's cells are at the row's own place in the view.
+    function test_the_cells_of_a_far_row_are_placed_by_small_numbers() {
+        const list = longListAt(4850000);
+        verify(list.contentY > 1e9, "the list is far down");
+        const rows = visibleRows(list);
+        verify(rows.length >= 2, "some rows are on screen");
+        for (const r of rows) {
+            compare(cellsOf(r)[0].mapToItem(list, 0, 0).y, r.y - list.contentY, "row " + r.index + "'s cells are at its place");
+            for (let item = cellsOf(r)[0]; item !== list; item = item.parent)
+                verify(Math.abs(item.y) < 65536, "row " + r.index + ": an item at " + item.y);
+        }
+    }
+
+    // A row's cells show while the row is in the view, and a row in the view's cache does not draw its own.
+    function test_only_the_rows_in_the_view_show_their_cells() {
+        const list = longListAt(50);
+        let hidden = 0;
+        tryVerify(() => list.itemAtIndex(54) !== null, 5000, "the view made rows ahead");
+        for (let step = 0; step < 20; step++) {
+            list.contentY += 97;
+            const kids = list.contentItem.children;
+            for (let i = 0; i < kids.length; i++) {
+                const r = kids[i];
+                if (r.firstItem === undefined || r.pooled)
+                    continue;
+                const inView = r.y + r.height > list.contentY && r.y < list.contentY + list.height;
+                compare(r.cellRow.visible && r.cellRow.opacity > 0, inView, "row " + r.index);
+                hidden += inView ? 0 : 1;
+            }
+            wait(5);
+        }
+        verify(hidden > 0, "some rows were out of the view");
+    }
+
+    // At the top of the list, a row made ahead is not shown before the view places it: it would show over the first row.
+    function test_a_row_is_not_shown_before_it_is_placed() {
+        const list = longListAt(0);
+        tryVerify(() => list.itemAtIndex(5) !== null, 5000, "the view made rows ahead");
+        verify(list.made > 5, "rows were made");
+        compare(list.shownUnplaced, 0);
+    }
+
+    // A model that resets when its rows are set, as the gallery's does for a new list (another `model` is not a reset: the
+    // view drops its rows in another way then).
+    Component {
+        id: resetC
+        TableModel {
+            TableModelColumn {
+                display: "n"
+            }
+        }
+    }
+
+    // The mouse is held on a cell while the list is replaced, and let go at once: the click is dropped. It must not reach the
+    // new list (the item at the old place is another file), and the view must not make the whole list's rows as it drops the
+    // ones it has (in a long list that is a hang).
+    function test_a_press_held_while_the_list_is_replaced_clicks_nothing() {
+        const rowsOf = tag => Array.from({
+                length: 3000
+            }, (_, i) => ({
+                        n: tag + i
+                    }));
+        const model = createTemporaryObject(resetC, tc);
+        const list = createTemporaryObject(longC, tc, {
+            model: model
+        });
+        verify(model !== null && list !== null);
+        const resets = createTemporaryObject(spyC, tc, {
+            target: model,
+            signalName: "modelReset"
+        });
+        model.rows = rowsOf(0);
+        for (let n = 1; n <= 12; n++) {
+            // The press is on row 2000, at another part of it each time.
+            list.positionViewAtIndex(2000, ListView.Beginning);
+            list.contentY += n * 5;
+            wait(50);
+            list.clicks = [];
+            mouseClick(list, 20, 100);
+            compare(list.clicks, [4000], "a click reaches its cell");
+            list.clicks = [];
+            // Between two whole pixels, as in the middle of a scroll. The view goes to a whole one when a press on it ends:
+            // a press that ends while the rows are dropped moves the view then, and it makes rows down the list.
+            list.contentY += 0.4;
+            mousePress(list, 20, 100);
+            wait(20);
+            verify(list.contentY % 1 !== 0, "the view is between two whole pixels");
+            resets.clear();
+            list.made = 0;
+            model.rows = rowsOf(n * 10000);
+            verify(list.made < 100, "the reset made " + list.made + " rows");
+            compare(resets.count, 1, "the model was reset");
+            list.positionViewAtIndex(2000, ListView.Beginning);
+            mouseRelease(list, 20, 100);
+            compare(list.clicks, [], "replaced " + n + " times");
+        }
+    }
+
+    // The mouse is held on a cell while the view jumps away, and let go: its row is pooled, and used again for another row, so
+    // the click is dropped.
+    function test_a_press_held_while_the_view_jumps_clicks_nothing() {
+        const list = longListAt(2000);
+        for (let n = 1; n <= 10; n++) {
+            mousePress(list, 20, 100);
+            list.positionViewAtIndex(2000 + n * 500, ListView.Beginning);
+            mouseRelease(list, 20, 100);
+            wait(20);
+            compare(list.clicks, [], "jumped " + n + " times");
+        }
+    }
+
     // Randomized: a view of 40 rows, pooled and reused as it scrolls, each row given random spans, counts, files,
     // thumbnail tags and settling. After each operation, every visible row (when the list is not settling) shows its
     // current items: its cell count, each cell's item, and each cell's own thumbnail.
@@ -383,7 +582,13 @@ TestCase {
             // What each visible row showed at the last check: its delegate, the state's key, and its cells.
             property var lastRecords: []
             model: 40
+            Item {
+                id: fuzzLayer
+                parent: fz
+                anchors.fill: parent
+            }
             delegate: GridRow {
+                cellLayer: fuzzLayer
                 readonly property var st: fz.rows[index]
                 first: st.first
                 count: st.count
@@ -419,8 +624,8 @@ TestCase {
                 playerMirrored: Array.from({
                     length: st.count
                 }, () => false)
-                viewTop: 0
-                viewHeight: 100000
+                viewTop: fz.contentY
+                viewHeight: fz.height
                 mayPlay: false
                 imageAspects: Array.from({
                     length: st.count

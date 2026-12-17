@@ -46,6 +46,8 @@ Item {
     required property real rowHeight
     // From the grid: the gap, the borders and selection, and whether the list is settling (see GalleryGrid).
     required property real gap
+    // The item the cells are drawn in: over the view, and not scrolled with its rows (see cellRow).
+    required property Item cellLayer
     required property bool showBorders
     required property int current
     required property bool settling
@@ -58,6 +60,9 @@ Item {
     final readonly property int firstItem: rowItem.shownFirst
     width: ListView.view.width
     height: rowHeight
+    // Far above any view until the view places the row. A row made ahead of the scroll is built over several frames before it
+    // is placed, and the view hides it meanwhile, but not its cells, which are in cellLayer: at 0 they would show over the first row.
+    y: -1e15
 
     signal cellClicked(int itemIndex)
     signal cellDoubleClicked(int itemIndex)
@@ -212,7 +217,25 @@ Item {
     // not a row on screen, with its values held back, until it is reused).
     visible: !rowItem.pooled
 
+    // The row's cells. They are in cellLayer, placed by the row's distance from the view's top, and not in the row: the scene
+    // graph adds up positions in 32-bit floats, and in a long list the row's place and the scroll are too big for them (past
+    // 2^24 px they lose whole pixels; at 1e9 px, rows overlap or leave gaps of 64 px). The difference is taken here, in 64 bits,
+    // and is small.
+    //
+    // The view hides and drops its rows, so each way it does is followed here. These are not interchangeable:
+    // - A row it drops has no parent any more: the cells go back to the row, and Qt ends their mouse press as it does for any
+    //   item that leaves the window. Hidden with `visible` in the layer instead, the press's end reaches the view while it is
+    //   still dropping its rows, and it makes row after row down the list (in a long one, a hang); not hidden, a release
+    //   then clicks an item of the new list.
+    // - A pooled row hides them with `visible`, which ends a press too, so the row is not clicked when it is used again.
+    // - A row out of the view (the view's cache) hides them with `opacity`, which keeps a press, as the view's own hiding does.
+    final readonly property Item cellRow: cellRowItem
     Row {
+        id: cellRowItem
+        parent: rowItem.parent !== null ? rowItem.cellLayer : rowItem
+        y: rowItem.y - rowItem.viewTop
+        visible: !rowItem.pooled
+        opacity: cellRowItem.y + rowItem.height > 0 && cellRowItem.y < rowItem.viewHeight ? 1 : 0
         spacing: rowItem.gap
         Repeater {
             id: cells

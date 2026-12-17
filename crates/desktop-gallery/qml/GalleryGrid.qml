@@ -112,7 +112,17 @@ Item {
             }
         }
 
+        // Where the rows' cells are drawn (see GridRow.cellRow): a child of the view itself, beside its content item, so it does
+        // not scroll. An Item declared in a ListView goes into the content item, hence the parent set here. Inside the view, so
+        // the view clips the cells, and takes the drags and wheels that start on them.
+        Item {
+            id: rowLayer
+            parent: grid
+            anchors.fill: parent
+        }
+
         delegate: GridRow {
+            cellLayer: rowLayer
             gap: root.gap
             showBorders: root.showBorders
             current: root.current

@@ -70,6 +70,9 @@ Item {
         when: !cell.retrying
     }
 
+    // Which use of its row the cell is in (GridRow.use): another number once the row has been in the view's pool.
+    property int rowUse: 0
+
     signal cellClicked(int itemIndex)
     signal cellDoubleClicked(int itemIndex)
     // The mark's note, for the grid's tooltip (GalleryGrid shows one for all the cells): the pointer came onto the mark (the
@@ -423,9 +426,15 @@ Item {
     Accessible.role: Accessible.ListItem
     Accessible.description: cell.volumeNote
 
+    // A press counts only for the use of the row it was made in (rowUse): a row can be taken out of the view with the mouse held
+    // on it, and used again elsewhere.
     MouseArea {
+        property int pressedUse: -1
         anchors.fill: parent
-        onClicked: cell.cellClicked(cell.item)
-        onDoubleClicked: cell.cellDoubleClicked(cell.item)
+        onPressed: pressedUse = cell.rowUse
+        onClicked: if (pressedUse === cell.rowUse)
+            cell.cellClicked(cell.item)
+        onDoubleClicked: if (pressedUse === cell.rowUse)
+            cell.cellDoubleClicked(cell.item)
     }
 }

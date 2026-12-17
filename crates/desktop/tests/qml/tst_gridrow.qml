@@ -459,25 +459,32 @@ TestCase {
         }
     }
 
-    // A row's cells show while the row is in the view, and a row in the view's cache does not draw its own.
+    // A row's cells show while the row is in the view. A row in the view's cache or its pool does not draw its own, and they
+    // are off the screen for a screen reader too, which gets their place as an integer.
     function test_only_the_rows_in_the_view_show_their_cells() {
         const list = longListAt(50);
         let hidden = 0;
+        let pooled = 0;
         tryVerify(() => list.itemAtIndex(54) !== null, 5000, "the view made rows ahead");
-        for (let step = 0; step < 20; step++) {
-            list.contentY += 97;
+        for (let step = 0; step < 24; step++) {
+            list.contentY += step % 6 === 5 ? 4000 : 97;
             const kids = list.contentItem.children;
             for (let i = 0; i < kids.length; i++) {
                 const r = kids[i];
-                if (r.firstItem === undefined || r.pooled)
+                if (r.firstItem === undefined)
                     continue;
-                const inView = r.y + r.height > list.contentY && r.y < list.contentY + list.height;
+                const inView = !r.pooled && r.y + r.height > list.contentY && r.y < list.contentY + list.height;
                 compare(r.cellRow.visible && r.cellRow.opacity > 0, inView, "row " + r.index);
-                hidden += inView ? 0 : 1;
+                if (inView)
+                    continue;
+                const at = r.cellRow.mapToItem(list, 0, 0).y;
+                verify(Math.abs(at) < 1e6 && (at + r.height <= 0 || at >= list.height), "row " + r.index + "'s hidden cells are at " + at);
+                hidden++;
+                pooled += r.pooled ? 1 : 0;
             }
             wait(5);
         }
-        verify(hidden > 0, "some rows were out of the view");
+        verify(hidden > pooled && pooled > 0, "rows were in the cache (" + (hidden - pooled) + ") and in the pool (" + pooled + ")");
     }
 
     // At the top of the list, a row made ahead is not shown before the view places it: it would show over the first row.
@@ -542,6 +549,63 @@ TestCase {
             mouseRelease(list, 20, 100);
             compare(list.clicks, [], "replaced " + n + " times");
         }
+    }
+
+    // The mouse is held on a cell while its row is taken out of the list, and let go before the view's next layout: the row is
+    // still on screen, and the list has another file in its place. The click is dropped.
+    function test_a_press_held_while_its_row_is_removed_clicks_nothing() {
+        const model = createTemporaryObject(resetC, tc);
+        const list = createTemporaryObject(longC, tc, {
+            model: model
+        });
+        verify(model !== null && list !== null);
+        model.rows = Array.from({
+            length: 3000
+        }, (_, i) => ({
+                    n: i
+                }));
+        for (let n = 1; n <= 5; n++) {
+            list.positionViewAtIndex(2000, ListView.Beginning);
+            wait(50);
+            list.clicks = [];
+            mouseClick(list, 20, 100);
+            compare(list.clicks, [4000], "a click reaches its cell");
+            list.clicks = [];
+            mousePress(list, 20, 100);
+            model.removeRow(2000, 4);
+            mouseRelease(list, 20, 100);
+            compare(list.clicks, [], "removed " + n + " times");
+        }
+    }
+
+    // A settling row keeps showing the items it had, while the list has others in its place: a click on it is dropped.
+    function test_a_click_on_a_row_behind_its_list_is_dropped() {
+        const list = createTemporaryObject(viewC, tc);
+        verify(list !== null);
+        wait(20);
+        const r = rowOf(list);
+        const clicks = createTemporaryObject(spyC, tc, {
+            target: r,
+            signalName: "cellClicked"
+        });
+        mouseClick(list, 20, 50);
+        compare(clicks.count, 1, "a click reaches its cell");
+        list.rowSettling = true;
+        mouseClick(list, 20, 50);
+        compare(clicks.count, 2, "the list is still what the row shows");
+        // Another file in the same place, and then another place.
+        list.rowFiles = 500;
+        mouseClick(list, 20, 50);
+        compare(clicks.count, 2, "another file is there now");
+        list.rowFiles = 100;
+        list.rowSpan = Qt.point(8, 2);
+        mouseClick(list, 20, 50);
+        compare(clicks.count, 2, "the row has another place now");
+        list.rowSettling = false;
+        wait(20);
+        mouseClick(list, 20, 50);
+        compare(clicks.count, 3, "the row shows its list again");
+        compare(clicks.signalArguments[2][0], 8);
     }
 
     // The mouse is held on a cell while the view jumps away, and let go: its row is pooled, and used again for another row, so

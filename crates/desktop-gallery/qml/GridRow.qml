@@ -55,7 +55,7 @@ Item {
     // pictures are asked for one row at a time, from the top: a row asks once the row above has its pictures (aboveWaiting,
     // from GalleryGrid), and then goes on asking (loadStarted).
     final required property int index
-    property bool aboveWaiting: false
+    final property bool aboveWaiting: false
 
     final readonly property int firstItem: rowItem.shownFirst
     width: ListView.view.width
@@ -99,6 +99,8 @@ Item {
     property list<real> shownContentWidth: []
     property list<real> shownContentHeight: []
     property bool pooled: false
+    // Counts the row's uses: one more each time it goes into the view's pool (see GridCell.rowUse).
+    property int use: 0
     readonly property bool live: !rowItem.pooled && !rowItem.settling
     // The number of cells: the shown count (see take for when the cells are made anew).
     property int cellCount: 0
@@ -142,6 +144,13 @@ Item {
                 return false;
         }
         return true;
+    }
+
+    // Whether the cells show what the list has in their places now. They can be behind it: a row taken out of the list stays on
+    // screen until the view's next layout (its index is -1 by then), and a settling row keeps the items it had. A click goes by
+    // the item's place in the list, so on such a row it would reach another file, and is dropped.
+    function showsTheList(): bool {
+        return rowItem.index >= 0 && rowItem.shownFirst === rowItem.first && rowItem.sameFiles(rowItem.shownIds, rowItem.ids);
     }
 
     function take() {
@@ -209,6 +218,7 @@ Item {
     onContentWidthChanged: take()
     onContentHeightChanged: take()
     ListView.onPooled: {
+        rowItem.use++;
         rowItem.pooled = true;
         rowItem.loadStarted = false;
     }
@@ -227,14 +237,17 @@ Item {
     //   item that leaves the window. Hidden with `visible` in the layer instead, the press's end reaches the view while it is
     //   still dropping its rows, and it makes row after row down the list (in a long one, a hang); not hidden, a release
     //   then clicks an item of the new list.
-    // - A pooled row hides them with `visible`, which ends a press too, so the row is not clicked when it is used again.
-    // - A row out of the view (the view's cache) hides them with `opacity`, which keeps a press, as the view's own hiding does.
+    // - A pooled row, and a row out of the view (the view's cache), hide them with `opacity`, which keeps a press. `visible` would
+    //   end it, and that can move the view (to a whole pixel), which uses pooled rows again: this one, while it is being hidden.
+    //   The press does not count once the row has been pooled (GridCell.rowUse).
+    //
+    // Hidden cells are kept at 1e5 px above the view at most: a screen reader is still told of them (Qt goes by a cell's own
+    // opacity, not its row's), with their place as an integer, and a bigger number comes out as a place on the screen.
     final readonly property Item cellRow: cellRowItem
     Row {
         id: cellRowItem
         parent: rowItem.parent !== null ? rowItem.cellLayer : rowItem
-        y: rowItem.y - rowItem.viewTop
-        visible: !rowItem.pooled
+        y: rowItem.pooled ? -1e5 : Math.max(-1e5, rowItem.y - rowItem.viewTop)
         opacity: cellRowItem.y + rowItem.height > 0 && cellRowItem.y < rowItem.viewHeight ? 1 : 0
         spacing: rowItem.gap
         Repeater {
@@ -273,8 +286,15 @@ Item {
                 volumeNotes: rowItem.volumeNotes
                 showBorders: rowItem.showBorders
                 current: rowItem.current
-                onCellClicked: itemIndex => rowItem.cellClicked(itemIndex)
-                onCellDoubleClicked: itemIndex => rowItem.cellDoubleClicked(itemIndex)
+                rowUse: rowItem.use
+                onCellClicked: itemIndex => {
+                    if (rowItem.showsTheList())
+                        rowItem.cellClicked(itemIndex);
+                }
+                onCellDoubleClicked: itemIndex => {
+                    if (rowItem.showsTheList())
+                        rowItem.cellDoubleClicked(itemIndex);
+                }
                 onVolumeHovered: (shown, note, sceneX, sceneY) => rowItem.volumeHovered(shown, note, sceneX, sceneY)
                 onVolumeLeft: shown => rowItem.volumeLeft(shown)
             }

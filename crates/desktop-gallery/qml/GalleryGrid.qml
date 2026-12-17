@@ -48,12 +48,15 @@ Item {
     // The button under the empty-list message asks for the rejected files too (the hide off).
     signal showRejectedRequested
 
-    // The first item of the topmost visible row, to keep the view anchored across relayouts. A probe in the gap between
-    // two rows finds no row, so the probe moves down past the gap.
+    // The topmost visible row (-1: none). A probe in the gap between two rows finds no row, so the probe moves down past the gap.
+    function topRow(): int {
+        const row = grid.indexAt(10, grid.contentY + 1);
+        return row >= 0 ? row : grid.indexAt(10, grid.contentY + 1 + grid.spacing);
+    }
+
+    // The first item of the topmost visible row, to keep the view anchored across relayouts.
     function topItem(): int {
-        let row = grid.indexAt(10, grid.contentY + 1);
-        if (row < 0)
-            row = grid.indexAt(10, grid.contentY + 1 + grid.spacing);
+        const row = root.topRow();
         const del = row >= 0 ? grid.itemAtIndex(row) as GridRow : null;
         return del ? del.firstItem : -1;
     }
@@ -61,15 +64,56 @@ Item {
     // The scroll bar is being dragged: the view follows the drag, not the list's placement.
     readonly property bool dragging: gridBar.pressed
 
-    // Bumped when a row's waiting, place or pooling changes: the rows read the row above again (waitsForAbove), as they
-    // would not do on the row above's own change alone.
-    property int pendingRevision: 0
-
     // Whether the row above `row` still waits for its pictures: a row asks for its own only after that one has them (see
-    // GridRow). A row above that is not made (out of the view's cache) waits for nothing.
+    // GridRow.aboveWaiting). A row above that is not made (out of the view's cache) waits for nothing. Asked when something
+    // changes, and not bound: see passTurns.
     function waitsForAbove(row: int): bool {
         const above = row > 0 ? grid.itemAtIndex(row - 1) as GridRow : null;
         return above !== null && above.pendingLoad;
+    }
+
+    // Looks again at the rows `from` to `to`, whose turn to load may have changed. A row whose pictures are at hand has them as
+    // soon as it has its turn, and passes it on from inside that assignment, so a pass under way only takes the new rows into
+    // its range: done by each row's binding on the row above, the rows ran inside each other down the view, which Qt cuts short
+    // (a binding loop), and a tall view of small rows ran out of stack. The view does not find a row it is still making, so a
+    // row looks at its own turn itself then (the delegate's handlers).
+    property int turnFrom: -1
+    property int turnTo: -1
+    property bool turning: false
+    function passTurns(from: int, to: int) {
+        const first = Math.max(0, from);
+        if (to < first)
+            return;
+        root.turnFrom = root.turnFrom < 0 ? first : Math.min(root.turnFrom, first);
+        root.turnTo = Math.max(root.turnTo, to);
+        if (root.turning)
+            return;
+        root.turning = true;
+        while (root.turnFrom >= 0) {
+            const row = root.turnFrom;
+            const last = row >= root.turnTo;
+            root.turnFrom = last ? -1 : row + 1;
+            if (last)
+                root.turnTo = -1;
+            const item = grid.itemAtIndex(row) as GridRow;
+            if (item !== null)
+                item.aboveWaiting = root.waitsForAbove(row);
+        }
+        root.turning = false;
+    }
+
+    // Every made row's turn: the rows around the view's top, up and down to where none is made.
+    function passAllTurns() {
+        const top = root.topRow();
+        if (top < 0)
+            return;
+        let from = top;
+        while (from > 0 && grid.itemAtIndex(from - 1) !== null)
+            from--;
+        let to = top;
+        while (grid.itemAtIndex(to + 1) !== null)
+            to++;
+        root.passTurns(from, to);
     }
 
     function positionAt(row: int, mode: int) {
@@ -98,8 +142,8 @@ Item {
         reuseItems: true
         boundsBehavior: Flickable.StopAtBounds
         onWidthChanged: root.gridResized(width)
-        // Rows made or dropped by a change of the model: the rows above them are read again.
-        onCountChanged: root.pendingRevision++
+        // Rows dropped by a change of the model: the rows under them wait for nothing now.
+        onCountChanged: root.passAllTurns()
         Keys.onPressed: e => root.keyPressed(e)
 
         // Ctrl+wheel: a notch (120 units of angleDelta) is one step of 1.1, a finer wheel a part of one. A wheel with no
@@ -131,11 +175,21 @@ Item {
             viewTop: grid.contentY
             viewHeight: grid.height
             mayPlay: root.animate && root.gallery.viewing < 0 && !root.settling && !grid.moving
-            aboveWaiting: root.pendingRevision >= 0 && root.waitsForAbove(index)
-            onPendingLoadChanged: root.pendingRevision++
-            onIndexChanged: root.pendingRevision++
-            onPooledChanged: root.pendingRevision++
-            Component.onCompleted: root.pendingRevision++
+            // The row's turn to load (see passTurns). It waits until it has looked at the row above: when it is made, when the view
+            // places it (the row above may have got its pictures while this one was made), and when it is used again.
+            readonly property bool placed: y > -1e14
+            aboveWaiting: true
+            onPendingLoadChanged: root.passTurns(index + 1, index + 1)
+            onIndexChanged: root.passTurns(index, index + 1)
+            onPlacedChanged: aboveWaiting = root.waitsForAbove(index)
+            onPooledChanged: {
+                aboveWaiting = pooled || root.waitsForAbove(index);
+                root.passTurns(index + 1, index + 1);
+            }
+            Component.onCompleted: {
+                aboveWaiting = root.waitsForAbove(index);
+                root.passTurns(index + 1, index + 1);
+            }
             // The drives' legend: each cell reads its own by its file's volume id.
             volumeStates: root.volumeStatesOfGallery
             volumeNotes: root.gallery.volumeNotes

@@ -34,6 +34,67 @@ TestCase {
         }
     }
 
+    // A row's values, as the gallery's roles give them: 60 px high, with two items and their thumbnails.
+    Component {
+        id: rowC
+        QtObject {
+            property int first: 0
+            property int count: 2
+            property list<real> ids: [first, first + 1]
+            property list<string> thumbUrls: ["image://thumb/turns" + first + "/60", "image://thumb/turns" + (first + 1) + "/60"]
+            property list<string> thumbhashUrls: ["", ""]
+            property list<string> badges: ["", ""]
+            property list<int> ratings: [0, 0]
+            property list<int> verdicts: [0, 0]
+            property list<bool> fixes: [false, false]
+            property list<bool> bordersMarked: [false, false]
+            property list<bool> animated: [false, false]
+            property list<int> playerTurns: [0, 0]
+            property list<bool> playerMirrored: [false, false]
+            property list<int> volumeIds: [0, 0]
+            property list<real> imageAspects: [1, 1]
+            property list<real> aspects: [1, 1]
+            property list<real> contentX: [0, 0]
+            property list<real> contentY: [0, 0]
+            property list<real> contentWidth: [1, 1]
+            property list<real> contentHeight: [1, 1]
+            property real rowHeight: 60
+        }
+    }
+
+    // The rows load from the top, each once the one above it has its pictures. Rows whose pictures are at hand pass the turn on
+    // at once: down a tall view of small rows that is a long chain, which must not run as bindings inside each other (Qt cuts
+    // those short, with a warning, and they ran out of stack).
+    function test_the_turn_to_load_goes_down_a_tall_view() {
+        failOnWarning(/Binding loop|call stack/);
+        const grid = createTemporaryObject(gridC, tc, {
+            height: 2160
+        });
+        verify(grid !== null);
+        const view = Array.from(grid.children).find(child => child.positionViewAtIndex !== undefined);
+        verify(view !== undefined);
+        const rows = Array.from({
+            length: 200
+        }, (_, i) => createTemporaryObject(rowC, tc, {
+                first: i * 2
+            }));
+        const made = () => Array.from(view.contentItem.children).filter(r => r.loadStarted !== undefined && !r.pooled && r.index >= 0).sort((a, b) => a.index - b.index);
+        view.model = rows;
+        view.forceLayout();
+        verify(made().length >= 30, "the view made its rows");
+        compare(made().filter(r => r.loadStarted).length, 1, "only the first row has its turn at first");
+        for (let step = 0; step < 4; step++) {
+            tryVerify(() => made().every(r => r.loadStarted && !r.pendingLoad), 5000, "step " + step + ": every row has its pictures");
+            // The list given again, with a new picture in the first row only: the rows under it have theirs at hand, and wait
+            // for that one.
+            rows[0].thumbUrls = ["image://thumb/new" + step + "/60", "image://thumb/turns1/60"];
+            view.model = [];
+            view.model = rows;
+            view.forceLayout();
+            compare(made().filter(r => r.loadStarted).length, 1, "step " + step + ": the rows wait for the first one");
+        }
+    }
+
     // The same text read two ways, to tell the tooltip's reading from a bold one: the widths differ when the markup is read.
     Component {
         id: refC

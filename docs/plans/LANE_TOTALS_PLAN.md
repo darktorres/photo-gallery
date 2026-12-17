@@ -11,9 +11,8 @@
 | Open | What                                                                  | Needs                                                   |
 |------|-----------------------------------------------------------------------|---------------------------------------------------------|
 | 1    | The callgrind gate (`just perf`, ±1%): the cost of the count triggers | a request                                               |
-| 2    | `just check-linux` on the work since `40f88a10`                       | a request                                               |
-| 3    | Rounds that failed with "database is locked"                          | the gate timings of a run's trace; deferred by the user |
-| 4    | Whether a Windows device request can never return                     | a drive that stops responding, or a silent server       |
+| 2    | Rounds that failed with "database is locked"                          | the gate timings of a run's trace; deferred by the user |
+| 3    | Whether a Windows device request can never return                     | a drive that stops responding, or a silent server       |
 
 Status is kept here only. A row goes when it is closed.
 
@@ -22,13 +21,13 @@ Status is kept here only. A row goes when it is closed.
 - **The callgrind gate (1).** The import and store paths are hot, and the triggers' cost is what the gate checks. If the change is
   intended, the baseline is recorded again by the repo's rule. If the cost is not acceptable, the fallback is to show only "done", with
   no total: it gives no remaining work, and the bar still resets on a restart.
-- **"Database is locked" round failures (3).** In run `20261214-010811-203-37980`, lane 0 (E:) had rounds fail with "database is
+- **"Database is locked" round failures (2).** In run `20261214-010811-203-37980`, lane 0 (E:) had rounds fail with "database is
   locked", backing off 5, 10, 20 and 40 s. Writers take a turn at each catalog file's write gate (`crates/catalog/src/transaction.rs`),
   and a write that waits longer than `BUSY_TIMEOUT` (5 s, `crates/dbfile/src/lock.rs`) fails with "the write gate's line did not reach
   this write in time", which ends the round. The cause of the long waits is not found; it needs the gate timings from the run's trace,
   read with `pg-driver`. Frequent failures would cause frequent restarts, and the carried progress would hide that. `C13` in
   `FIRST_IMPORT_FOLLOWUPS_PLAN.md` changes how a write waits behind a long holder.
-- **Can a Windows device request never return? (4)** Not confirmed. Local disk requests normally fail after the storage stack's
+- **Can a Windows device request never return? (3)** Not confirmed. Local disk requests normally fail after the storage stack's
   timeout: Storport times out a request whose device stops responding (Event 129) and resets the unit, and a reset fails the
   outstanding requests (Event 153 article). Sources:
   [Understanding storage timeouts and Event 129](https://learn.microsoft.com/en-us/archive/blogs/ntdebugging/understanding-storage-timeouts-and-event-129-errors) and

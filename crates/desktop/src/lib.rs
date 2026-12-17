@@ -12,14 +12,14 @@
     reason = "cxx and cxx-qt write `pub` on the items they generate, and the state structs they name are `pub` (E0446)"
 )]
 mod bridges;
+mod catalog_refusal;
+mod log_run;
 mod shell;
 mod startup;
 mod test_hooks;
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::sync::mpsc;
-use std::time::Duration;
 
 use cxx_qt::casting::Upcast;
 #[cfg(debug_assertions)]
@@ -28,46 +28,6 @@ use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 use pg_desktop_media::{bridges::gpu_device_bridge, gpu_device};
 use pg_desktop_search::{bridges::providers_bridge, providers};
 use pg_desktop_shared::{bridges::app_icon, command_line, gui_app, instance, screenshot, trace};
-use pg_log::pipeline::Attach;
-
-/// Ends the log's run when `run` returns, on any path. It is declared first in `run`, so it is dropped last: after the
-/// window, the engine and `app::shutdown`, so the session's end is the last record written.
-struct LogRun;
-
-impl Drop for LogRun {
-    fn drop(&mut self) {
-        // A log with no file yet gets one more try, and not for long: without it the warnings go to the fallback file.
-        if let Some(attached) = attach_log_meanwhile() {
-            let _ = attached.recv_timeout(LOG_WAIT);
-        }
-        pg_log::pipeline::shutdown();
-    }
-}
-
-/// How long the end of a run waits for a log that has no file yet.
-const LOG_WAIT: Duration = Duration::from_secs(2);
-
-/// Attaches the log to the data folder, if the folder exists now (`attach` says no until it does: a first run makes it as
-/// the app opens). Idempotent. Not on the GUI thread, as the folder's drive can be slow to answer: the opening calls it once
-/// the app is open (or is not), and [`attach_log_meanwhile`] at the start and the end.
-fn attach_log() {
-    if let Some(home) = pg_desktop_core::log_place::home() {
-        // A folder that is still missing is tried again by the next call; nothing is logged about it.
-        let _ = pg_log::pipeline::attach(home);
-    }
-}
-
-/// [`attach_log`] on a thread of its own: the receiver hears when it is over. `None` when the data folder isn't known, or no
-/// thread can be started. What is logged meanwhile waits in memory.
-fn attach_log_meanwhile() -> Option<mpsc::Receiver<()>> {
-    pg_desktop_core::log_place::home()?;
-    let (done, attached) = mpsc::channel();
-    let started = std::thread::Builder::new().name("log-attach".into()).spawn(move || {
-        attach_log();
-        let _ = done.send(());
-    });
-    started.ok().map(|_| attached)
-}
 
 // The bridges the window's own code names come in here, by their path under `bridges`. The files that name a bridge
 // import it there themselves, so nothing below the root names the root.
@@ -183,9 +143,8 @@ pub fn run(args: &[OsString]) -> i32 {
     // SAFETY: no other thread is running yet: this is the first thing `run` does.
     let no_pipewire = unsafe { pg_platform::qt_env::prepare() };
     // The log's subscriber comes next, before the stage trace and any record: it holds what is logged until the run file can
-    // be made (`attach_log`). Its watchdog thread starts here, so it comes after the environment's writes, which need none.
-    pg_log::pipeline::install(&format!("gallery {}", env!("CARGO_PKG_VERSION")), Attach::Now);
-    let _run = LogRun;
+    // be made (`log_run`). Its watchdog thread starts here, so it comes after the environment's writes, which need none.
+    let _run = log_run::begin();
     if no_pipewire {
         tracing::warn!("PipeWire can't start here, or doesn't answer: the sound goes through PulseAudio");
     }
@@ -226,7 +185,7 @@ pub fn run(args: &[OsString]) -> i32 {
     pg_desktop_core::panic_log::install();
     // From here on nothing on this thread waits for a drive: the folders are looked at by the threads started below. The
     // run's file goes under the data folder, if the folder is there (a first run's is made as the app opens).
-    drop(attach_log_meanwhile());
+    drop(log_run::attach_meanwhile());
     // Meanwhile the app opens, Qt starts and the QML loads. Started once the panic hook is in (a panic on this thread
     // is logged, and a recovered one is not shown).
     let gpu_making = gpu_device::make_in_background();
@@ -315,55 +274,6 @@ fn refusal(bad: &[command_line::BadOption], out: &mut impl Write) -> i32 {
         let _ = writeln!(out, "screenshot: refused: {bad}");
     }
     2
-}
-
-/// What the window says of a catalog file that was refused: worded by its kind, and the file is left as it was. `None` for
-/// any other failure to open the catalog, which keeps its own text.
-fn catalog_refusal_message(e: &pg_app::Error) -> Option<pg_wording::Message> {
-    use pg_model::refusal::CatalogRefusal;
-    use pg_wording::Message;
-    if let pg_app::Error::FolderMissing(folder) = e {
-        return Some(Message::CatalogFolderMissing { path: folder.display().to_string() });
-    }
-    let (path, refusal) = e.catalog_refusal()?;
-    let path = path.to_string();
-    Some(match refusal {
-        CatalogRefusal::NewerSchema { found, current, written_by } => Message::CatalogNewerSchema {
-            path,
-            found: found.to_string(),
-            current: current.to_string(),
-            built_by: written_by
-                .as_deref()
-                .filter(|b| !b.is_empty())
-                .map(|b| format!(" by build {b}"))
-                .unwrap_or_default(),
-        },
-        CatalogRefusal::Drift { found, why } => {
-            Message::CatalogDrift { path, found: found.to_string(), detail: why.clone() }
-        }
-        CatalogRefusal::PredatesKeyVersion => Message::CatalogPredatesKeyVersion { path },
-        CatalogRefusal::VolumesUnknown => Message::CatalogVolumesUnknown { path },
-        CatalogRefusal::PathRules { detail, wanted } => {
-            Message::CatalogPathRules { path, detail: detail.clone(), wanted: wanted.to_string() }
-        }
-        CatalogRefusal::OlderSchema { found, current } => {
-            Message::CatalogOlderSchema { path, found: found.to_string(), current: current.to_string() }
-        }
-        CatalogRefusal::NewerMark { mark, found, current, written_by } => Message::CatalogNewerMark {
-            path,
-            mark: mark.to_string(),
-            found: found.to_string(),
-            current: current.to_string(),
-            built_by: written_by
-                .as_deref()
-                .filter(|b| !b.is_empty())
-                .map(|b| format!(" by build {b}"))
-                .unwrap_or_default(),
-        },
-        CatalogRefusal::InUse => Message::CatalogInUse { path },
-        CatalogRefusal::PathTooLong => Message::CatalogPathTooLong { path },
-        CatalogRefusal::ReadOnly => Message::CatalogReadOnly { path },
-    })
 }
 
 /// A GUI program has nowhere to print: log the error, show it, then quit. The log comes first, so the record is there

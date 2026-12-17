@@ -112,7 +112,7 @@ SUBSCRIBER_USE = re.compile(r"\btracing_subscriber\b")
 # are the only callers of the runtime calls: a window's panic callback is registered by `panic_log::install`, which `run`
 # calls, so that file is listed too.
 PG_LOG_CALLERS: dict[str, str] = {
-    "crates/desktop/src/lib.rs": "the window's entry point: install, attach (`attach_log`), and shutdown when `run` ends",
+    "crates/desktop/src/log_run.rs": "the log of the window's run: install, attach, and shutdown when `run` ends",
     "crates/driver/src/main.rs": "the driver's entry point: install, the session filter, attach, and shutdown at exit",
     "crates/desktop-core/src/panic_log.rs": (
         "the window's panic callback, registered once by `panic_log::install`, which `run` calls"

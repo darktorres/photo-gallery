@@ -15,7 +15,6 @@
 | 4    | A mapped network share is refused at add, and gets no lane (D-L9, D-L20)              | a mapped share                          |
 | 5    | A real two-drive run (`V5` in `MULTI_DRIVE_LANES_PLAN.md`)                            | the user's drives, an explicit request  |
 | 6    | A removed root that is added again can start a second probe while the first is blocked | the user's decision on the proposed fix |
-| 7    | `just check-linux` on the work since `40f88a10`                                       | a request                               |
 
 Status is kept here only. A row goes when it is closed.
 

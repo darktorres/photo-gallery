@@ -25,6 +25,7 @@ use pg_model::progress::{PreparePhase, PrepareUnit, PrepareWatch};
 
 use crate::bridges::startup_bridge::qobject;
 use crate::bridges::startup_state::StartupRust;
+use crate::{catalog_refusal, log_run};
 
 /// The opening in progress, or the last one.
 static OPENING: Mutex<Option<Arc<Opening<App>>>> = Mutex::new(None);
@@ -180,7 +181,7 @@ fn open(config: Config, watch: &Watch<App>) -> Outcome<App> {
     }
     let opened = App::open_with(config, watch);
     // The folder the open made, if this run was the first: the log attaches to it now.
-    crate::attach_log();
+    log_run::attach();
     match opened {
         Ok(app) => {
             pg_trace::pg_stage_init_done();
@@ -188,7 +189,7 @@ fn open(config: Config, watch: &Watch<App>) -> Outcome<App> {
         }
         Err(e) if e.is_stop() => Err(Unopened::Stopped),
         Err(e) => {
-            let message = crate::catalog_refusal_message(&e)
+            let message = catalog_refusal::message(&e)
                 .unwrap_or_else(|| pg_wording::Message::CatalogUnopened { error: pg_model::error::chain(&e) });
             Err(failed(&message, &folder))
         }

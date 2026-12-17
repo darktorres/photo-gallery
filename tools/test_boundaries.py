@@ -98,11 +98,11 @@ class EnvironmentReads(unittest.TestCase):
         env = REPO / "crates" / "env" / "src" / "lib.rs"
         self.assertEqual(self.failures(env, ENV_OK), [])
 
-    def test_the_audio_write_is_read_inside_set_env_only(self):
-        audio = REPO / "crates" / "platform" / "src" / "audio.rs"
-        write = "unsafe fn set_env(name: &str, value: &str) {\n    std::env::set_var(name, value)\n}\n"
-        self.assertEqual(self.failures(audio, write), [])
-        self.assertEqual(len(self.failures(audio, write + 'fn other() {\n    std::env::set_var("A", "B");\n}\n')), 1)
+    def test_the_one_write_of_the_environment_is_inside_set_only(self):
+        qt_env = REPO / "crates" / "platform" / "src" / "qt_env.rs"
+        write = "unsafe fn set(name: &str, value: &str) {\n    std::env::set_var(name, value)\n}\n"
+        self.assertEqual(self.failures(qt_env, write), [])
+        self.assertEqual(len(self.failures(qt_env, write + 'fn other() {\n    std::env::set_var("A", "B");\n}\n')), 1)
 
     def test_a_stray_read_in_the_registry_file_fails(self):
         env = REPO / "crates" / "env" / "src" / "lib.rs"

@@ -2,6 +2,8 @@
 //! starts, and the 64-bit serial. With record 0's `$DATA` runs (the MFT's extents), it is all a reader needs to find
 //! every record, with no file system call.
 
+use pg_model::bytes::ByteUnits;
+
 use crate::bytes::{i64_at, u8_at, u16_at, u64_at};
 use crate::error::{Error, Result};
 
@@ -70,7 +72,7 @@ fn unit_size(raw: u8, bytes_per_cluster: u64, what: &'static str) -> Result<u32>
         (shift < 32).then(|| 1u64 << shift)
     };
     match size.and_then(|s| u32::try_from(s).ok()) {
-        Some(s) if s.is_power_of_two() && (256..=65536).contains(&s) => Ok(s),
+        Some(s) if s.is_power_of_two() && (256..=64 * u32::KIB).contains(&s) => Ok(s),
         _ => Err(Error::Malformed { what }),
     }
 }
@@ -96,7 +98,7 @@ mod tests {
     fn a_large_cluster_is_a_negative_exponent() {
         let mut sector = synth::boot_sector(512, 8, 4, -10, 1);
         sector[0x0D] = 0xF8; // 2^8 sectors: 128 KiB clusters
-        assert_eq!(parse(&sector).unwrap().bytes_per_cluster, 128 * 1024);
+        assert_eq!(parse(&sector).unwrap().bytes_per_cluster, 128 * u64::KIB);
     }
 
     #[test]

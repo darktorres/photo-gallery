@@ -168,7 +168,7 @@ _lint-tools:
     {{ py }} tools/check_lint_tools.py --cargo-deny {{ cargo_deny_version }} --cargo-machete {{ cargo_machete_version }} --just {{ just_version }} --cargo-modules {{ cargo_modules_version }} --uv {{ uv_version }}
 
 # Every check: formatting, clippy, the crate boundaries (tools/boundaries.py: the crate layers, acyclic dev
-# edges, re-exports, platform code), the Python, the Markdown and the QML (tools/lint.py, every OS). cargo-machete reads
+# edges, re-exports, platform code, the units of sizes), the Python, the Markdown and the QML (tools/lint.py, every OS). cargo-machete reads
 # only our crates: vendor/ keeps the upstream's lints.
 lint: _qt _lint-tools && lint-qml
     {{ py }} tools/lint.py

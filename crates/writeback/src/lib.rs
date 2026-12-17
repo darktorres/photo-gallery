@@ -1129,6 +1129,7 @@ mod tests {
     use pg_catalog::queue::ROOT_ABSENT;
     use pg_jobs::events::Subscription;
     use pg_jobs_testkit::{Call, Quiet, RecordingSink};
+    use pg_model::bytes::ByteUnits;
     use pg_model::ids::RootId;
     use pg_platform::mounts::MountsWriter;
     use pg_platform::native::PATH_RULES;
@@ -1146,7 +1147,7 @@ mod tests {
         let cache = ThumbCache::open(
             &dir.join("thumbs.sqlite"),
             "a catalog",
-            pg_model::cache::ThumbCap::from_bytes(1 << 20),
+            pg_model::cache::ThumbCap::from_bytes(i64::MIB),
             pg_model::versions::THUMBS_VERSION,
             events,
         )

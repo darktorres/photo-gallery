@@ -19,6 +19,7 @@ The helpers, one line each:
 - docker_problem(): why Docker cannot run the container, or None.
 - remove_tree(path): removes a folder tree (read-only files included); a failure ends the program.
 - atomic_path(path) / write_text_atomic(path, text): a file replaced whole, never half-written.
+- KIB, MIB, GIB: the units a size in bytes is written in (`8 * MIB`), as `pg_model::bytes` gives them to the crates.
 """
 
 import contextlib
@@ -54,6 +55,11 @@ if sys.version_info < (3, 13):  # noqa: UP036 (the target is the floor; this gua
 
 REPO = Path(__file__).resolve().parent.parent
 WINDOWS = os.name == "nt"
+# The units a size in bytes is written in: the one definition of the Python scripts (eval/common.py passes them on).
+# tools/boundaries.py fails on a size written as a shift or as `* 1024`.
+KIB = 1024
+MIB = 1024 * KIB
+GIB = 1024 * MIB
 # The MSVC toolset of the static builds (vcvars64 -vcvars_ver): the one place it is pinned in code.
 MSVC_TOOLSET = "14.44.35207"
 # The default Visual Studio Build Tools and MSYS2 folders of the static builds.
@@ -418,7 +424,7 @@ def sha256(path: Path) -> str:
     """The file's SHA-256 in upper case, as the pins and the manifests write it."""
     digest = hashlib.sha256()
     with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1 << 20), b""):
+        for chunk in iter(lambda: file.read(MIB), b""):
             digest.update(chunk)
     return digest.hexdigest().upper()
 

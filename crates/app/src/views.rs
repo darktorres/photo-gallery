@@ -8,6 +8,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::query::{Query, Sort};
 use pg_model::view::{Listing, SavedView};
 use pg_query::from_json;
@@ -17,7 +18,7 @@ use crate::error::{Error, Result};
 
 /// The WAL size above which a session save checkpoints it (4 MiB, about 1,000 small commits). Below it a save costs one
 /// page of WAL and nothing else.
-pub(crate) const WAL_CHECKPOINT_OVER: u64 = 4 << 20;
+pub(crate) const WAL_CHECKPOINT_OVER: u64 = 4 * u64::MIB;
 
 /// A filter query from its JSON (the command line's `--query=`). Text that doesn't read is an error, for the caller to report.
 pub fn query_from_json(json: &str) -> serde_json::Result<Query> {

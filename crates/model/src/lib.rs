@@ -3,7 +3,8 @@
 //!
 //! - A file and its analysis: the record (`analysis`), the borders found (`detection`), the EXIF orientation and the
 //!   catalog's turns (`orientation`, `turns`), PDQ (`pdq`), formats and media kinds (`format`, `media`), civil dates
-//!   (`date`), ratings (`rating`), verdicts (`verdict`), the numeric conversions and the Qt edge's numbers (`num`).
+//!   (`date`), ratings (`rating`), verdicts (`verdict`), the numeric conversions and the Qt edge's numbers (`num`), and
+//!   the units every size in bytes is written in (`bytes`).
 //! - Names and paths: exact names (`name`), the path rules (`rules`) and the upcase table of their Windows keys
 //!   (`upcase`), a volume and a place on it (`location`), the catalog's row ids (`ids`), the passes' work lists and
 //!   folder cache (`path`).
@@ -30,6 +31,7 @@ extern crate std;
 
 pub mod addition;
 pub mod analysis;
+pub mod bytes;
 pub mod cache;
 pub mod date;
 pub mod details;

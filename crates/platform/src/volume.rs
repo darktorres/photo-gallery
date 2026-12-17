@@ -28,7 +28,8 @@ pub(crate) fn volume_root(path: &[Unit]) -> io::Result<Vec<Unit>> {
     // The path as it was typed: the volume calls are given the plain form.
     let mut wide = NativePath::default();
     wide.set_plain(&[path]);
-    let mut out = vec![0; 32 * 1024];
+    // The longest path Windows takes, in UTF-16 units.
+    let mut out = vec![0; 32_768];
     let len = u32::try_from(out.len()).map_err(io::Error::other)?;
     // SAFETY: `wide` is NUL-terminated and outlives the call; `out` is writable for its length.
     if unsafe { GetVolumePathNameW(wide.units().as_ptr(), out.as_mut_ptr(), len) } == 0 {

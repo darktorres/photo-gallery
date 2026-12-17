@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::num::index;
 use pg_model::pdq::{Hash, MATCH_DISTANCE, ORIENTATIONS, transpose_rows};
 
@@ -1012,7 +1013,7 @@ fn low_probes(l: usize) -> [usize; 9] {
 }
 
 /// A core's L2 cache when the CPU does not report it: the i7-8700's, 256 KiB.
-const L2_FALLBACK: usize = 256 * 1024;
+const L2_FALLBACK: usize = 256 * usize::KIB;
 
 /// A core's L2 cache, as the CPU reports it, or the fallback. Intel and AMD (from Zen) describe their caches in the same
 /// form, CPUID leaf 4 and leaf 0x8000_001D: per subleaf a cache's type (EAX bits 4 - 0, 1 data, 3 unified, 0 the end),

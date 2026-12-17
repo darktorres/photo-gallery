@@ -6,11 +6,13 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
+use pg_model::bytes::ByteUnits;
+
 use super::generated::AVIOContext;
 use super::load::Api;
 
 /// The size of the buffer FFmpeg reads a file through (its own file protocol uses 32 KiB; a larger one saves calls).
-pub(super) const IO_BUFFER: usize = 256 * 1024;
+pub(super) const IO_BUFFER: usize = 256 * usize::KIB;
 /// `AVSEEK_SIZE` and `AVSEEK_FORCE`: macros in the headers, which bindgen doesn't emit (as `NOPTS_VALUE`).
 const AVSEEK_SIZE: c_int = 0x10000;
 const AVSEEK_FORCE: c_int = 0x20000;

@@ -19,6 +19,7 @@ use clap::{Parser, Subcommand};
 use pg_driver::{Headless, Home, Setup};
 use pg_library::mask::{PassKind, PassMask};
 use pg_log::pipeline::{Attach, read, reports, summary, trace};
+use pg_model::bytes::ByteUnits;
 use pg_model::progress::{PreparePhase, PrepareUnit, PrepareWatch};
 use pg_model::size::ThumbHeight;
 use serde_json::{Value, json};
@@ -48,7 +49,7 @@ const WALK_TALLIES: &[&str] = &[
 const WALK_GAUGES: &[&str] = &["scan.pool_held", "scan.pool_pending", "catalog.wal_bytes"];
 
 /// The most bytes a `log tail` or `log open` reads from the end of a run file.
-const TAIL_BYTES: u64 = 8 * 1024 * 1024;
+const TAIL_BYTES: u64 = 8 * u64::MIB;
 
 #[derive(Parser)]
 #[command(name = "pg-driver", about = "The developer's headless driver of the photo gallery's library. Not shipped.")]

@@ -316,6 +316,7 @@ pub fn stats() -> ProcessStats {
 /// (`sysconf`); a file that can't be read leaves its figures at 0.
 #[cfg(target_os = "linux")]
 pub fn stats() -> ProcessStats {
+    use pg_model::bytes::ByteUnits;
     let mut out = ProcessStats::default();
     let stat = proc_text("/proc/self/stat");
     let fields = stat_fields(&stat);
@@ -326,7 +327,7 @@ pub fn stats() -> ProcessStats {
     out.working_set = stat_field(&fields, 24).saturating_mul(page_size());
     let status = proc_text("/proc/self/status");
     // VmData is reported in kibibytes.
-    out.private_bytes = keyed(&status, "VmData:").saturating_mul(1024);
+    out.private_bytes = keyed(&status, "VmData:").saturating_mul(u64::KIB);
     let io = proc_text("/proc/self/io");
     out.io = IoCounters {
         read_bytes: keyed(&io, "read_bytes:"),
@@ -622,10 +623,11 @@ pub(crate) fn thread_stats_of(pid: u32) -> Vec<ThreadStat> {
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "FFI: NtQuerySystemInformation into the buffer")]
 fn query_processes(records: &mut Vec<u64>) -> Option<usize> {
+    use pg_model::bytes::ByteUnits;
     use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
     use windows_sys::Win32::Foundation::{STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH};
     /// The first size tried: room for a few hundred processes, so a first call usually fills at once.
-    const FIRST_BYTES: usize = 512 * 1024;
+    const FIRST_BYTES: usize = 512 * usize::KIB;
     /// The tries before the call is counted as failed.
     const TRIES: usize = 8;
     if records.is_empty() {

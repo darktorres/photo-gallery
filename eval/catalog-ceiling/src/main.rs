@@ -26,6 +26,8 @@ mod util;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use pg_model::bytes::ByteUnits;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let variant = args[1].as_str();
@@ -121,7 +123,7 @@ fn main() {
         "RESULT variant={variant} k={k} n={n} wall={wall:.1}s rate={:.0}/s cpu={cpu:.1}s cpu_per_rec={:.2}us peak={peak:.0}MiB disk={:.2}GiB bytes_per_rec={:.0} retries={retries}",
         n as f64 / wall,
         cpu * 1e6 / n as f64,
-        bytes as f64 / (1u64 << 30) as f64,
+        bytes as f64 / f64::GIB,
         bytes as f64 / n as f64,
     );
     let t = Instant::now();
@@ -166,7 +168,7 @@ fn postgres_variant(variant: &str, n: u64, dir: &std::path::Path, k: usize) {
     }
     let data = dir.join("data");
     let (base, wal) = (util::dir_bytes(&data.join("base")), util::dir_bytes(&data.join("pg_wal")));
-    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let gib = |b: u64| b as f64 / f64::GIB;
     let cpu = after.cpu_s - before.cpu_s;
     println!(
         "RESULT variant={variant} k={k} sessions={sessions} workers={workers} n={n} wall={wall:.1}s rate={:.0}/s cpu={cpu:.1}s cpu_per_rec={:.2}us peak={:.0}MiB disk={:.2}GiB bytes_per_rec={:.0} wal={:.2}GiB written={:.1}GiB processes={}",

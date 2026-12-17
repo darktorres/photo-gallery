@@ -11,12 +11,13 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use pg_model::bytes::ByteUnits;
 use serde_json::{Value, json};
 
 use super::watch::Config;
 
 /// How much a backward scan reads at a time.
-const CHUNK: u64 = 64 * 1024;
+const CHUNK: u64 = 64 * u64::KIB;
 
 /// The records of a file's bytes, one per line. Only lines a newline ends are read: a last piece with no newline is a
 /// line still being written, and is dropped. Blank lines and NUL runs are skipped; a line that is not a JSON object is
@@ -62,10 +63,10 @@ pub fn tail_records(path: &Path, max_records: usize, max_bytes: u64) -> io::Resu
 }
 
 /// How far a window looks back, and then forward, for the line a byte offset falls in.
-const RESYNC: u64 = 64 * 1024;
+const RESYNC: u64 = 64 * u64::KIB;
 
 /// How far into a file the session record is looked for.
-const HEAD: u64 = 64 * 1024;
+const HEAD: u64 = 64 * u64::KIB;
 
 /// One record of a window: where its line starts in the file, and the record.
 #[derive(Debug, Clone, PartialEq)]
@@ -383,7 +384,7 @@ impl OpenScan {
 /// `{"text": ...}`, and a last line with no newline (still being written) is left out.
 pub fn for_each_record(path: &Path, each: &mut dyn FnMut(Value)) -> io::Result<()> {
     use std::io::BufRead;
-    let mut input = io::BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut input = io::BufReader::with_capacity(usize::MIB, File::open(path)?);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -498,17 +499,17 @@ mod tests {
             text.push_str(&line("event", 6_000 + i));
         }
         let path = file_with("snapshot", text.as_bytes());
-        let found = last_snapshot(&path, 4 * 1024).unwrap().expect("the newest snapshot is in the tail");
+        let found = last_snapshot(&path, 4 * u64::KIB).unwrap().expect("the newest snapshot is in the tail");
         assert_eq!(found["t"], json!(5_000), "the newer of the two");
         let old_only = file_with("snapshot_old", line("snapshot", 1).as_bytes());
-        assert!(last_snapshot(&old_only, 1 << 20).unwrap().is_some(), "a snapshot within the budget is found");
+        assert!(last_snapshot(&old_only, u64::MIB).unwrap().is_some(), "a snapshot within the budget is found");
         let mut far = line("snapshot", 1);
         for i in 0..20_000 {
             far.push_str(&line("event", i));
         }
         let beyond = file_with("snapshot_beyond", far.as_bytes());
-        assert!(last_snapshot(&beyond, 64 * 1024).unwrap().is_none(), "a snapshot before the budget is not read");
-        assert!(last_snapshot(&beyond, 1 << 30).unwrap().is_some(), "and is with a larger budget");
+        assert!(last_snapshot(&beyond, 64 * u64::KIB).unwrap().is_none(), "a snapshot before the budget is not read");
+        assert!(last_snapshot(&beyond, u64::GIB).unwrap().is_some(), "and is with a larger budget");
     }
 
     #[test]
@@ -516,7 +517,7 @@ mod tests {
         let mut text = line("event", 1);
         text.push_str(line("snapshot", 2).trim_end());
         let path = file_with("torn_snapshot", text.as_bytes());
-        assert!(last_snapshot(&path, 1 << 20).unwrap().is_none());
+        assert!(last_snapshot(&path, u64::MIB).unwrap().is_none());
     }
 
     fn snapshot_with(verdict: &str, interval_ms: u64, t: u64) -> Value {
@@ -610,10 +611,10 @@ mod tests {
         let (text, offsets) = numbered(10);
         let path = file_with("window_anchor", text.as_bytes());
         let inside = offsets[3] + 5;
-        let window = window_from(&path, inside, 100, 1 << 20).unwrap();
+        let window = window_from(&path, inside, 100, u64::MIB).unwrap();
         assert_eq!(window.start, offsets[3], "the line the anchor is in starts the window");
         assert_eq!(msgs(&window.records)[0], "n3");
-        let at_a_start = window_from(&path, offsets[7], 100, 1 << 20).unwrap();
+        let at_a_start = window_from(&path, offsets[7], 100, u64::MIB).unwrap();
         assert_eq!(at_a_start.start, offsets[7], "an anchor at a line's start is that line");
     }
 
@@ -621,7 +622,7 @@ mod tests {
     fn a_window_is_bounded_by_its_records_and_by_its_bytes() {
         let (text, offsets) = numbered(10);
         let path = file_with("window_bounds", text.as_bytes());
-        let by_records = window_from(&path, 0, 4, 1 << 20).unwrap();
+        let by_records = window_from(&path, 0, 4, u64::MIB).unwrap();
         assert_eq!(msgs(&by_records.records), ["n0", "n1", "n2", "n3"]);
         assert_eq!(by_records.end, offsets[4], "the window ends where the next record begins");
         let by_bytes = window_from(&path, 0, 100, offsets[3]).unwrap();
@@ -633,11 +634,11 @@ mod tests {
     fn paging_forward_and_back_meets_without_a_gap_or_an_overlap() {
         let (text, _) = numbered(10);
         let path = file_with("window_paging", text.as_bytes());
-        let first = window_from(&path, 0, 4, 1 << 20).unwrap();
-        let second = window_from(&path, first.end, 4, 1 << 20).unwrap();
+        let first = window_from(&path, 0, 4, u64::MIB).unwrap();
+        let second = window_from(&path, first.end, 4, u64::MIB).unwrap();
         assert_eq!(second.start, first.end, "the next window starts where the last one ended");
         assert_eq!(msgs(&second.records), ["n4", "n5", "n6", "n7"]);
-        let before = window_before(&path, second.start, 4, 1 << 20).unwrap();
+        let before = window_before(&path, second.start, 4, u64::MIB).unwrap();
         assert_eq!(before.end, second.start, "the window before ends where the next one starts");
         assert_eq!(msgs(&before.records), ["n0", "n1", "n2", "n3"]);
         assert_eq!(before.start, first.start);
@@ -647,10 +648,10 @@ mod tests {
     fn the_tail_is_the_newest_records_and_a_torn_last_line_is_left_out() {
         let (complete, _) = numbered(10);
         let path = file_with("window_tail", format!("{complete}{{\"kind\":\"event\",\"msg\":\"torn").as_bytes());
-        let tail = window_before(&path, u64::MAX, 2, 1 << 20).unwrap();
+        let tail = window_before(&path, u64::MAX, 2, u64::MIB).unwrap();
         assert_eq!(msgs(&tail.records), ["n8", "n9"], "the newest two");
         assert_eq!(tail.end, u64::try_from(complete.len()).unwrap_or(0), "the torn line is not in the window");
-        let all = window_from(&path, 0, usize::MAX, 1 << 20).unwrap();
+        let all = window_from(&path, 0, usize::MAX, u64::MIB).unwrap();
         assert_eq!(all.records.len(), 10);
     }
 

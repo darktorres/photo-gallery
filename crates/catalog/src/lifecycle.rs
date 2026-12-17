@@ -6,6 +6,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
 use pg_platform::volume::Space;
@@ -386,7 +387,7 @@ const MIGRATION_ROOM: u64 = 2;
 /// The free bytes a migration that keeps no copy needs (`schema::Migration::keeps_copy`), whatever the catalog's size: the
 /// pages of its new, empty objects and of the schema's own table, in the WAL and then in the file. A round number with
 /// plenty to spare over those few pages, not a measurement.
-const ADDITIVE_ROOM: u64 = 16 << 20;
+const ADDITIVE_ROOM: u64 = 16 * u64::MIB;
 /// The free space a `VACUUM` needs on the catalog's volume, in multiples of the file's size: it writes the whole new file
 /// through the WAL.
 const VACUUM_ROOM: u64 = 1;
@@ -1042,6 +1043,7 @@ mod tests {
 
     use crate::{Catalog, Result, ScannedFile};
     use pg_model::analysis::Taken;
+    use pg_model::bytes::ByteUnits;
     use pg_model::ids::{FileId, FileIdentity, FolderId};
     use pg_model::media::Ext;
     use pg_model::name::Name;
@@ -1986,7 +1988,7 @@ mod tests {
     fn a_migration_needs_twice_the_file_only_to_keep_a_copy() {
         let dir = run_folder(SCRATCH, "migration-room").unwrap();
         let path = dir.join("catalog.sqlite");
-        let len: u64 = 64 << 20;
+        let len: u64 = 64 * u64::MIB;
         std::fs::File::create(&path).unwrap().set_len(len).unwrap();
         let fits = |keeps_copy: bool, free: u64| {
             super::ensure_room_to_migrate(&path, keeps_copy, Some(&move |_: &std::path::Path| Some(free))).is_ok()

@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use pg_model::bytes::ByteUnits;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::bucket::{self, Res};
@@ -21,8 +22,8 @@ use crate::sqlite::{self, Opts};
 use crate::util;
 
 const PAGE: usize = 4096;
-/// The lock-byte page (the page holding byte offset 2^30), which never holds data.
-const LOCK_PAGE: u32 = (1 << 30) / PAGE as u32 + 1;
+/// The lock-byte page (the page holding the byte at 1 GiB), which never holds data.
+const LOCK_PAGE: u32 = u32::GIB / PAGE as u32 + 1;
 
 /// The tables, loaded with no index, journal off, auto_vacuum NONE, the stored name key.
 fn load(dir: &Path, ds: &Dataset) -> Res<(PathBuf, Vec<(String, String, String)>, Vec<(String, f64)>)> {

@@ -52,6 +52,7 @@ use pg_desktop_core::rows::{qt_int, to_row};
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QStringList, QVariant};
 use pg_log::pipeline::read;
+use pg_model::bytes::ByteUnits;
 use pg_platform::live::Liveness;
 use serde_json::Value;
 
@@ -66,7 +67,7 @@ const ROLE_DETAIL: i32 = 261;
 const POLL: Duration = Duration::from_millis(500);
 
 /// The most bytes read from the file at once while following it; the rest come on the next poll.
-const FOLLOW_CHUNK: u64 = 1024 * 1024;
+const FOLLOW_CHUNK: u64 = u64::MIB;
 
 /// The warning for a reader thread that couldn't be spawned.
 fn reader_didnt_start(e: &io::Error) {

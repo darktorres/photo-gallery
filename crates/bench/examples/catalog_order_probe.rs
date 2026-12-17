@@ -38,6 +38,7 @@ mod probe {
     use std::time::{Duration, Instant};
 
     use pg_catalog::{Catalog, Role};
+    use pg_model::bytes::ByteUnits;
     use pg_model::name::Name;
     use pg_model::num::{count, count_u64, index, signed, size};
     use pg_model::query::{Query, Sort};
@@ -108,7 +109,7 @@ mod probe {
         };
         // SAFETY: the current process handle is always valid, and `counters` is a PROCESS_MEMORY_COUNTERS of `size` bytes.
         unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
-        count(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)
+        count(counters.PeakWorkingSetSize) / f64::MIB
     }
 
     /// The sort key of `text` in `locale`, appended to `out` (`LCMapStringEx`: sized, then filled; sizes are bytes).
@@ -181,7 +182,7 @@ mod probe {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
         let n = usize::try_from(rows_count)?;
-        say!("  {n} names, {:.1} GiB of name bytes", signed(total) / size(1u64 << 30))?;
+        say!("  {n} names, {:.1} GiB of name bytes", signed(total) / f64::GIB)?;
 
         let started = Instant::now();
         let mut bytes: Vec<u8> = Vec::with_capacity(usize::try_from(total)?);
@@ -236,7 +237,7 @@ mod probe {
         report("locale", "sort", started.elapsed())?;
         say!(
             "  locale keys: {:.1} GiB; peak working set after the locale sort: {:.0} MiB",
-            size(count_u64(lkeys.len())) / size(1u64 << 30),
+            size(count_u64(lkeys.len())) / f64::GIB,
             peak_mib()
         )?;
         Ok(())
@@ -254,13 +255,9 @@ mod probe {
             let started = Instant::now();
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             let checkpoint = started.elapsed();
-            let size: String = conn
-                .query_row(
-                    "SELECT printf('%.1f MiB', sum(pgsize) / 1048576.0) FROM dbstat WHERE name = ?1",
-                    params![label],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|_| "dbstat unavailable".into());
+            let size = conn
+                .query_row("SELECT total(pgsize) FROM dbstat WHERE name = ?1", params![label], |r| r.get::<_, f64>(0))
+                .map_or_else(|_| "dbstat unavailable".into(), |bytes| format!("{:.1} MiB", bytes / f64::MIB));
             say!("  {label}: built {:.0} ms, checkpoint {:.0} ms, {size}", ms(built), ms(checkpoint))?;
             Ok(())
         };
@@ -451,7 +448,7 @@ mod probe {
         let walk = started.elapsed();
 
         say!("  {n} folders read in {:.0} ms", ms(read))?;
-        say!("  locale keys: {:.0} ms, {:.1} MiB", ms(keyed), count(keys.len()) / count(1usize << 20))?;
+        say!("  locale keys: {:.0} ms, {:.1} MiB", ms(keyed), count(keys.len()) / f64::MIB)?;
         say!("  sibling sort by (parent, locale key): {:.0} ms", ms(sorted))?;
         say!(
             "  pre-order walk: {:.0} ms, {walked} of {n} folders reached, {} parents with children, widest {widest}",

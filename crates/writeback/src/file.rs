@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use pg_model::analysis::FileHash;
+use pg_model::bytes::ByteUnits;
 use pg_model::location::{Location, ShowLocation};
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_model::write::WriteKind;
@@ -14,7 +15,7 @@ use pg_platform::mounts::MountTable;
 
 /// The buffer the streamed copy and hash read through. A file of any size is held a buffer at a time: the copy and the
 /// hash of a write never hold the whole file.
-pub(crate) const STREAM_BUF: usize = 1 << 20;
+pub(crate) const STREAM_BUF: usize = usize::MIB;
 
 /// The bytes a format is sniffed from: the magic of every format the app reads is within the first of them.
 pub(crate) const SNIFF_BYTES: usize = 4096;
@@ -259,7 +260,7 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_writeback", "gigabyte").unwrap();
         let temp = dir.join(".big.bin.rating.pg-write");
         let original = dir.join("big.bin");
-        let gigabyte: usize = 1 << 30;
+        let gigabyte = usize::GIB;
         {
             let mut out = File::create(&temp).unwrap();
             let chunk: Vec<u8> = (0..STREAM_BUF).map(|i| u8::try_from(i % 253).unwrap()).collect();
@@ -301,7 +302,7 @@ mod tests {
         assert_eq!(copied, u64::try_from(gigabyte).unwrap());
         assert_eq!(std::fs::metadata(&original).unwrap().len(), u64::try_from(gigabyte).unwrap());
         let grew = peak.load(Ordering::SeqCst).saturating_sub(before);
-        assert!(grew < 64 << 20, "the working set grew by {grew} bytes");
+        assert!(grew < 64 * u64::MIB, "the working set grew by {grew} bytes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

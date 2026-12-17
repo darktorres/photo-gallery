@@ -28,6 +28,7 @@ from pathlib import Path
 from pgtools import (
     DEFAULT_BUILD_TOOLS,
     DEFAULT_MSYS,
+    MIB,
     MSVC_TOOLSET,
     WINDOWS,
     atomic_path,
@@ -152,7 +153,7 @@ def fetch_package(name: str, version: str, digest: str, folder: Path) -> Path:
             urllib.request.urlopen(url, timeout=60) as response,  # noqa: S310 (MSYS2's repository, an https URL)
             temporary.open("wb") as file,
         ):
-            shutil.copyfileobj(response, file, 1 << 20)
+            shutil.copyfileobj(response, file, MIB)
             file.close()
             actual = sha256(temporary)
             if actual != digest:

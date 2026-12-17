@@ -29,7 +29,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   folder ending in a dot or a space); `names::path_buf` is private to the crate.
 - `trace` (`pg-trace`): the startup stages, as plain C-named functions, for measuring them; the stage times are written to the run file as one `startup` record (`docs/reference/PROFILING.md`).
 - `span` (`pg-span`): the emitting side of the logging pipeline: the `pg_span!` macro (a span with the standard counters `items`, `bytes`, `failed`, `paused_ms` and `total`), each thread's pulse (the movement counters the watchdog reads), tallies, gauges and `adopt`. Emitters use `tracing`'s macros directly for everything else. On `platform` alone.
-- `spill` (`pg-spill`): the disk-backed working storage of the passes: the external sort (`extsort`, fan-in 64, a fixed buffer), the spill queue and stack (`spill`), the paged file (`paged`), the walk frames' block codec (`codec`), the reorder buffer of ordered results (`reorder`), and the scratch root `<catalog>.scratch/` with its disk reservations and owners (`scratch`). On `platform` alone.
+- `spill` (`pg-spill`): the disk-backed working storage of the passes: the external sort (`extsort`, fan-in 64, a fixed buffer), the spill queue and stack (`spill`), the paged file (`paged`), the walk frames' block codec (`codec`), the reorder buffer of ordered results (`reorder`), and the scratch root `<catalog>.scratch/` with its disk reservations and owners (`scratch`). On `model` and `platform` alone.
 - `volume` (`pg-volume`): the NTFS structures the MFT read parses (`docs/plans/NTFS_MFT_SCAN_PLAN.md`): the boot sector, the update sequence fixups, file records and their attributes, run lists, `$Secure:$SDS`'s descriptors, and the MFT and a file's records read at random through a `Device` trait (following attribute lists). No directory index is read: the MFT read takes every value from the file records. Safe Rust over untrusted bytes, no I/O of its own (the raw volume reads are `pg_platform::mft`'s). Its tests parse records captured raw from real volumes against the `mft` crate; its example `measure`, run elevated, measures the MFT read's parts on a volume. No internal dependency yet.
 - `log` (`pg-log`): the subscriber side of the pipeline (`pg_log::pipeline`): the file layer and its filter, the run file and its writer, install and attach, the panic hook, the watchdog and the readers of the run files. Only an entry point starts it. Each run writes `<home>/logs/<start>-<pid>.log`, always on; the format and the levels are in [LOGGING.md](../docs/reference/LOGGING.md). The driver prints to stdout and stderr; the window's log view reads the same file.
 - `container` (`pg-container`): a file's containers walked without allocating: JPEG segments, PNG, RIFF (WebP) and
@@ -200,9 +200,11 @@ and environment rules above, and the logging rules (`tracing_subscriber` only in
 pipeline started only by an entry point; `stderr()` and `stdout()` only in their owners). Module cycles inside a crate are `just modgraph`'s (the compiler's
 module graph and a text scan, `tools/modgraph`), with an empty allowlist; CI runs it on both targets.
 
-- `model` and `container` depend on no crate here. `platform`, `client` and `yandex` depend on `model` alone, `span` on
-  `platform` alone, `dbfile` on `platform` and `span`, and `log` on `model`, `platform` and `span`. `wording` depends on
-  `client` and `model`.
+- `model` depends on no crate here. `container`, `volume` and `client` depend on `model` alone, `span` on `platform`
+  alone, `spill` on `model` and `platform`, and `dbfile` on `model`, `platform` and `span`. `wording` depends on `client`
+  and `model`.
+- A size in bytes is written in the units of `pg_model::bytes` (`4 * u64::MIB`): no shift, no `* 1024`, no unit defined
+  anywhere else. `tools/boundaries.py` checks it, with the numbers that are not sizes listed in `tools/size-allow.txt`.
 - `desktop` is the only crate that links Qt. It depends on `app`, the application layer the window uses, and on
   `client`, `log`, `model`, `platform`, `render`, `span`, `trace` and `wording`; it does not depend on `catalog`, `library`, `jobs`,
   `thumbcache`, `yandex` or `codec`. It reaches what it needs of them through `app`'s typed methods, and through

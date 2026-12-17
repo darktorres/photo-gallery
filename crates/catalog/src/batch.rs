@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pg_dbfile::CheckpointMode;
+use pg_model::bytes::ByteUnits;
 use pg_sqlite::{cache_writes, flush_cache, wal_frames};
 use rusqlite::{Connection, Transaction};
 
@@ -27,7 +28,7 @@ use crate::transaction::{WriteTx, checkpoint, patience_stop, write_transaction};
 
 /// F: the bytes one batch's transaction may write to the WAL before it commits. The page count it stands for is this over
 /// the page size.
-pub(crate) const FRAME_BUDGET: u64 = 16 * 1024 * 1024;
+pub(crate) const FRAME_BUDGET: u64 = 16 * u64::MIB;
 /// P: the pages a driving row writes at most, with its indexes and triggers. Pinned at 40, the value at which the bound
 /// `F + 64·P` pages comes to the 26 MiB of plan §1.4 at 4 KiB pages; the census of step 3.8 is to confirm it.
 pub(crate) const PAGES_PER_ROW: u64 = 40;
@@ -36,7 +37,7 @@ const FLUSH_EVERY: u64 = 64;
 /// The age a batch's transaction may reach before its next write commits it.
 const MAX_AGE: Duration = Duration::from_millis(250);
 /// The WAL ceiling (D18): a batch's transaction begins only while the WAL is under it, a checkpoint making room first.
-pub(crate) const WAL_CEILING: u64 = 512 * 1024 * 1024;
+pub(crate) const WAL_CEILING: u64 = 512 * u64::MIB;
 /// The busy budget of the RESTART checkpoint that follows the PASSIVE one.
 const RESTART_BUSY: Duration = Duration::from_millis(50);
 /// The pause after a ceiling checkpoint whose RESTART was busy, which lets the readers in its way finish.
@@ -326,7 +327,7 @@ mod tests {
     fn a_batch_commits_at_the_frame_budget() {
         let (path, conn) = file_with_rows("batch-frames");
         let mut batch = WriteBatch::new(&conn, 1_000_000, true);
-        let blob = vec![7u8; 1024 * 1024];
+        let blob = vec![7u8; usize::MIB];
         for _ in 0..FLUSH_EVERY {
             batch.with(|tx| tx.execute("INSERT INTO t (pad) VALUES (?1)", [&blob]).map(drop)).unwrap();
         }
@@ -355,7 +356,7 @@ mod tests {
         let batch = WriteBatch::new(&conn, 1, true);
         let page = page_size(&conn).unwrap();
         assert_eq!(batch.page_bound().unwrap(), FRAME_BUDGET / page + FLUSH_EVERY * PAGES_PER_ROW);
-        assert!(batch.page_bound().unwrap() * page <= 27 * 1024 * 1024, "about 26 MiB at 4 KiB pages");
+        assert!(batch.page_bound().unwrap() * page <= 27 * u64::MIB, "about 26 MiB at 4 KiB pages");
     }
 
     /// A set stop flag ends the ceiling's work before its checkpoints and pause. Clear, over a zero ceiling, the work runs

@@ -155,6 +155,7 @@ pub(crate) mod tests {
 
     use std::path::Path;
 
+    use pg_model::bytes::ByteUnits;
     use pg_platform::native::PATH_RULES;
 
     use crate::core::Catalog;
@@ -240,7 +241,7 @@ pub(crate) mod tests {
         written_by_an_older_build(&path);
         let recorder = Recorder::default();
         let set = schema_and(ADDITIVE);
-        let sixteen_mib = |_: &Path| Some(16_u64 << 20);
+        let sixteen_mib = |_: &Path| Some(16 * u64::MIB);
         let catalog = Catalog::preparing(&path, versions(), PATH_RULES)
             .schemas(&set)
             .watch(&recorder)

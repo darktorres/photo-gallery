@@ -61,6 +61,7 @@ use std::time::Instant;
 
 use pg_catalog::{Catalog, Role, Versions};
 use pg_jobs::control::Control;
+use pg_model::bytes::ByteUnits;
 use pg_model::location::Location;
 use pg_model::name::Name;
 use pg_model::num::{count_u64, f64_to_u64, signed, size};
@@ -127,7 +128,7 @@ fn main() -> Result<()> {
             Some(("ceiling", mb)) => {
                 let mb: u64 = mb.parse()?;
                 opts.ceiling_mb = Some(mb);
-                pg_catalog::fixture::set_wal_ceiling(mb.saturating_mul(1024 * 1024));
+                pg_catalog::fixture::set_wal_ceiling(mb.saturating_mul(u64::MIB));
             }
             Some(("rescan", pct)) => opts.rescan_pct = Some(pct.parse()?),
             Some(("second", n)) => opts.second = Some(n.replace('_', "").parse()?),

@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::versions;
 use pg_span::{TraceOp, Unit};
 
@@ -53,10 +54,10 @@ const NAMES: u8 = b'N';
 const RECORDS: u8 = b'R';
 
 /// The uncompressed size at which a records block is written out (a drain also writes its last, smaller one).
-const BLOCK_BYTES: usize = 1 << 20;
+const BLOCK_BYTES: usize = usize::MIB;
 
 /// The largest block a reader accepts (a length beyond it is a torn or foreign file).
-const MAX_BLOCK: usize = 64 << 20;
+const MAX_BLOCK: usize = 64 * usize::MIB;
 
 /// The zstd level: fast, and still several times smaller than the raw records.
 const LEVEL: i32 = 3;

@@ -18,9 +18,10 @@ from PIL import Image, ImageOps
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # The repository's .env is read by the one shared loader (tools/pgtools.py): a variable already set wins, quotes are
-# stripped, and an empty value is unset. It runs before any PG_* variable below is read.
+# stripped, and an empty value is unset. It runs before any PG_* variable below is read. The units of a size are pgtools'
+# too, and the eval's scripts take them from here.
 sys.path.insert(0, str(REPO_ROOT / "tools"))
-from pgtools import load_env_file  # noqa: E402 (after the path insert above)
+from pgtools import GIB, KIB, MIB, load_env_file  # noqa: E402, F401 (after the path insert above; the units are passed on)
 
 load_env_file()
 

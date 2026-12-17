@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pg_catalog::{Catalog, Versions};
+use pg_model::bytes::ByteUnits;
 use rusqlite::{Connection, OpenFlags};
 
 /// The row count of every table in the file, read without changing it.
@@ -34,7 +35,7 @@ fn counts(path: &Path) -> rusqlite::Result<Vec<(String, i64)>> {
 
 /// The file's size in whole mebibytes.
 fn mebibytes(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |m| m.len() / (1 << 20))
+    std::fs::metadata(path).map_or(0, |m| m.len() / u64::MIB)
 }
 
 /// The id high-water marks of the `AUTOINCREMENT` tables (`sqlite_sequence`), read without changing the file.

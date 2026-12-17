@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pg_model::bytes::ByteUnits;
 use pg_platform::diag;
 use pg_platform::file::beside;
 use pg_platform::live::{LiveFile, Liveness, liveness};
@@ -32,10 +33,10 @@ const SCRATCH_SUFFIX: &str = ".scratch";
 const SIDECAR: &str = ".live";
 
 /// The free room a pass claim leaves for interactive claims.
-pub const PASS_HEADROOM: u64 = 64 * 1024 * 1024;
+pub const PASS_HEADROOM: u64 = 64 * u64::MIB;
 
 /// The free room a maintenance claim leaves, for the pass and interactive claims above it. It is more than [`PASS_HEADROOM`].
-pub const MAINTENANCE_HEADROOM: u64 = 256 * 1024 * 1024;
+pub const MAINTENANCE_HEADROOM: u64 = 256 * u64::MIB;
 
 /// The folder names of claims, numbered within the process by this counter (with the process id, across processes).
 static CLAIM_SEQ: AtomicU64 = AtomicU64::new(0);

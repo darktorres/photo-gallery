@@ -5,11 +5,13 @@
 //! The parser takes one block at a time ([`block_entries`]), so a reader streams the `$SDS` and holds one block, never
 //! the whole stream.
 
+use pg_model::bytes::ByteUnits;
+
 use crate::bytes::{offset, slice, u32_at, u64_at};
 use crate::error::{Error, Result};
 
 /// The size of an `$SDS` block, and of its mirror.
-pub const BLOCK: usize = 256 * 1024;
+pub const BLOCK: usize = 256 * usize::KIB;
 
 /// The size of an entry's header.
 const HEADER: usize = 20;

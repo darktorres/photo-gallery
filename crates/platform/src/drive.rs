@@ -375,6 +375,7 @@ mod windows {
     use super::types::{DiskId, Drive, DriveKey, Kind, Unsupported};
     use super::windows_facts as wf;
     use crate::native::Unit;
+    use pg_model::bytes::ByteUnits;
     use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::io;
@@ -570,7 +571,7 @@ mod windows {
 
     /// The disk numbers of the volume `volume` is (its extents), with a bigger buffer when the first is too small.
     fn disk_numbers(volume: &OwnedHandle) -> io::Result<Vec<u32>> {
-        for size in [1024usize, 64 * 1024] {
+        for size in [usize::KIB, 64 * usize::KIB] {
             let mut buf = vec![0u8; size];
             match control(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, &mut buf) {
                 Ok(n) => return wf::parse_extents(buf.get(..n).unwrap_or_default()),
@@ -585,7 +586,7 @@ mod windows {
     /// is `FILE_ANY_ACCESS` (0x0007_0050, a test checks it), so the zero-access handle may send it. `None` for a RAW disk,
     /// which has no table. A failed query is an error answer (D-L16), never a disk with no identity.
     fn table_of_disk(disk: &OwnedHandle) -> io::Result<Option<DiskId>> {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * usize::KIB];
         let n = control(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, None, &mut buf)?;
         Ok(wf::table_of(wf::parse_layout(buf.get(..n).unwrap_or_default())?))
     }

@@ -16,6 +16,7 @@
 //! No URL query, cookie or token may be put in a field. The emitters (the crates that call `tracing`) own that rule: this
 //! module writes what it is given, and it does not look for secrets.
 
+use pg_model::bytes::ByteUnits;
 use serde_json::{Map, Number, Value, json};
 
 /// The version of the record's shape, as the `session` record's `schema` field carries it. Version 1 (no field) had a
@@ -25,10 +26,10 @@ use serde_json::{Map, Number, Value, json};
 pub const SCHEMA: u64 = 2;
 
 /// A field value (or the message) over this many bytes, serialised, is replaced by its elided text.
-pub(crate) const FIELD_CAP: usize = 64 * 1024;
+pub(crate) const FIELD_CAP: usize = 64 * usize::KIB;
 
 /// A record line over this many bytes has its largest fields elided until it is under the cap.
-pub(crate) const LINE_CAP: usize = 1024 * 1024;
+pub(crate) const LINE_CAP: usize = usize::MIB;
 
 /// A record's level, as the file holds it. Ordered from the most severe: `Level::Error < Level::Warn` and so on, so
 /// `level <= Level::Warn` means "warn or error".

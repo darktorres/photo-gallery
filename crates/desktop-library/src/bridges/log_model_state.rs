@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use cxx_qt_lib::{QString, QStringList};
+use pg_model::bytes::ByteUnits;
 
 /// The most rows the view holds: the window's records, after the level and snapshot filters.
 pub const WINDOW_RECORDS: usize = 5000;
 
 /// The most bytes of the file the view holds: the window's bytes, from its start to its end.
-pub const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+pub const WINDOW_BYTES: u64 = 4 * u64::MIB;
 
 /// The byte offsets a JavaScript number holds exactly: below 2^53. A record at or past it has no offset the QML can name, so
 /// it is not shown.

@@ -10,6 +10,8 @@ description = "Speed and output of PNG decoders on the library's PNGs"
 
 [dependencies]
 anyhow = "1"
+# The units its sizes are written in (`pg_model::bytes`), by path. It inherits its fields from the root workspace.
+pg-model = { path = "../../crates/model" }
 # The app's PNG decoder: the fork pinned in the root Cargo.toml's [patch.crates-io].
 png = { git = "https://github.com/darktorres/image-png", rev = "0ca39082965c6cfb13d19fee1a337a069f6eac63" }
 # The fork's upstream, as crates.io has it.

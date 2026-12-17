@@ -8,6 +8,8 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use pg_model::bytes::ByteUnits;
+
 use crate::gen::{Dataset, Rec};
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -43,7 +45,7 @@ impl Spill {
             std::fs::create_dir_all(&d)?;
             writers.push(
                 (0..buckets)
-                    .map(|b| Ok(BufWriter::with_capacity(64 * 1024, File::create(d.join(format!("{b:05}-{worker:02}.bin")))?)))
+                    .map(|b| Ok(BufWriter::with_capacity(64 * usize::KIB, File::create(d.join(format!("{b:05}-{worker:02}.bin")))?)))
                     .collect::<Res<Vec<_>>>()?,
             );
         }
@@ -74,7 +76,7 @@ pub fn sorted(dir: &Path, stream: &str, bucket: usize, workers: usize) -> Res<Ve
     let mut out = Vec::new();
     for w in 0..workers {
         let path = dir.join("spill").join(stream).join(format!("{bucket:05}-{w:02}.bin"));
-        let mut r = BufReader::with_capacity(256 * 1024, File::open(&path)?);
+        let mut r = BufReader::with_capacity(256 * usize::KIB, File::open(&path)?);
         let mut head = [0u8; 8];
         loop {
             match r.read_exact(&mut head) {

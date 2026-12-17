@@ -11,6 +11,8 @@
 use alloc::format;
 use alloc::string::String;
 
+use crate::bytes::ByteUnits;
+
 // `usize` holds every `u32`, so `index` never saturates.
 const _: () = assert!(usize::BITS >= 32);
 
@@ -171,10 +173,9 @@ pub fn round_half_away(x: f64) -> f64 {
     if rounded == 0.0 { 0.0_f64.copysign(x) } else { rounded }
 }
 
-/// The most bytes a catalog holds: SQLite's page numbers are `u32`, and a page is at most 65,536 bytes, so the bound is
-/// 2^32 × 2^16 = 2^48. A count the Qt edge carries (a rank, a row) is below it, so it is exact as a `real` (D29).
-pub const MAX_CATALOG_BYTES: u64 = 1 << 48;
-const _: () = assert!(MAX_CATALOG_BYTES == 4_294_967_296 * 65_536, "u32 page numbers times the largest page");
+/// The most bytes a catalog holds: SQLite's page numbers are `u32` (2^32 of them), and a page is at most 64 KiB, so the
+/// bound is 2^48. A count the Qt edge carries (a rank, a row) is below it, so it is exact as a `real` (D29).
+pub const MAX_CATALOG_BYTES: u64 = 4_294_967_296 * 64 * u64::KIB;
 
 /// 2^53: the integers an `f64` (a QML `real`) holds exactly. Below it a whole number round-trips; from it up one may not.
 const QML_EXACT: u64 = 1 << 53;

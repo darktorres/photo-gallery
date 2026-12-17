@@ -22,6 +22,7 @@ use pg_codec::pixels::Rgb;
 use pg_jobs::control::Control;
 use pg_jobs_testkit::Quiet;
 use pg_model::analysis::Taken;
+use pg_model::bytes::ByteUnits;
 use pg_model::date::wall_clock_seconds;
 use pg_model::turns::Turns;
 use pg_thumbcache::ThumbCache;
@@ -242,7 +243,7 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
     let cache = ThumbCache::open(
         &dir.join("thumbs.sqlite"),
         &catalog.catalog_id().unwrap(),
-        pg_model::cache::ThumbCap::from_bytes(1 << 30),
+        pg_model::cache::ThumbCap::from_bytes(i64::GIB),
         pg_model::versions::THUMBS_VERSION,
         events,
     )

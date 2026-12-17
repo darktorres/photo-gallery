@@ -17,7 +17,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 IDENTITY_KEY = "identity"
-_CHUNK = 1 << 16
+_CHUNK = 64 * 1024
 
 
 def run_identity(items: Iterable[object], **options: object) -> str:

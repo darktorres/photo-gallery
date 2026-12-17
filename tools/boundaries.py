@@ -38,6 +38,11 @@
    `FILE_OPENERS`, each with its reason. Every read of an original goes through pg-platform's
    `open_read_keep_times` (or its `open_path_keep_times` and `read_keep_times` forms), which leaves the file's
    last-access time alone (`docs/plans/DISK_ORDER_READS_PLAN.md` A4); a std open would update it.
+10. Sizes: a size in bytes is written in the shared units, `4 * u64::MIB` in Rust (`pg_model::bytes`) and `4 * MIB` in
+   Python (`tools/pgtools.py`). No shift (`4 << 20`, `bytes >> 20`), no `* 1024` or `/ 1024`, no 1,048,576 or
+   1,073,741,824 spelled out, and no unit defined in another file. This rule reads every Rust and Python file of the
+   repository, the tests, the examples and the evaluation projects too. A number that has such a form and is no size (a
+   bit mixer, an id, a fixed-point one) is a line of `tools/size-allow.txt`, with its reason.
 
 Production code is a crate's `src/` and its build script, without `#[cfg(test)]` items (an inline module, or a
 `mod name;` whose file is then left out too). The test helpers are checked like the rest: pg-testkit's folders are pg-platform's
@@ -47,17 +52,21 @@ Usage: python tools/boundaries.py. Needs cargo (`cargo metadata --no-deps`, whic
 nothing). Standard library only.
 """
 
+import io
 import json
 import re
 import subprocess
 import sys
+import tokenize
 from pathlib import Path
+from typing import NamedTuple
 
-from pgtools import function_body
-from rustsrc import split_tests
+from pgtools import fail, function_body
+from rustsrc import mask, split_tests
 
 REPO = Path(__file__).resolve().parents[1]
 LAYERS = REPO / "tools" / "crate-layers.txt"
+SIZES_ALLOWED = REPO / "tools" / "size-allow.txt"
 
 # Production code outside pg-platform that may name a platform, with the reason (ground rule 6).
 PLATFORM_GLUE: dict[str, str] = {}
@@ -89,11 +98,13 @@ FOREIGN_BLOCK = re.compile(r'\bextern\s+"(?:system|C)"\s*\{')
 # themselves (trace, video) or hold the Qt front end's C shims (desktop).
 FOREIGN_CRATES = {"platform", "trace", "video", "desktop", "desktop-shared"}
 # A re-export: a `use` with a visibility (`pub`, `pub(crate)`, `pub(super)`, ...), its visibility and its body.
-PUB_USE = re.compile(r"^\s*(pub(?:\([^)]*\))?)\s+use\s+([^;]+);", re.MULTILINE)
+# The indentation is spaces and tabs of the item's own line: `^\s*` would rescan every blanked comment from each of its
+# lines, which took minutes over the workspace.
+PUB_USE = re.compile(r"^[ \t]*(pub(?:\([^)]*\))?)\s+use\s+([^;]+);", re.MULTILINE)
 # A `macro_rules!` definition, whose single-name `use` (in the same file) is a re-export the rule allows.
 MACRO_DEF = re.compile(r"\bmacro_rules!\s*(\w+)")
 # A child module declaration, with its visibility (`pub`, `pub(crate)`, or none) and its name.
-CHILD_MOD = re.compile(r"^\s*(pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*[;{]", re.MULTILINE)
+CHILD_MOD = re.compile(r"^[ \t]*(pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*[;{]", re.MULTILINE)
 # A Windows-only inline module: `#[cfg(windows)]` on a `mod name {`. `cfg(any(windows, test))` is not matched: such a
 # module holds pure decisions that are tested on every platform.
 WINDOWS_MOD = re.compile(r"#\[cfg\(windows\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{")
@@ -527,6 +538,101 @@ def check_temp_store(files):
     return failures
 
 
+# The files that define the units (rule 10): the one of the Rust crates, and the one of the Python scripts.
+UNIT_OWNERS = {"crates/model/src/bytes.rs", "tools/pgtools.py"}
+# 1,024 as a number, with Rust's separator, suffix and float forms.
+_1024 = r"1_?024(?:\.0)?(?:_?[iuf]\w+)?(?![\w.])"
+# A size that is not written in the units: a number shifted left by 10 to 30 or by 40 bits (`16 << 20`), anything
+# shifted by a whole unit (`bytes >> 20`), a factor or a divisor of 1,024, and a MiB or a GiB spelled out.
+SIZE_FORM = re.compile(
+    r"(?<![\w.])\d[\d_]*(?:_?[iu]\w+)?\s*<<\s*(?:1\d|2\d|30|40)\b"
+    r"|(?:<<|>>)\s*(?:10|20|30|40)\b"
+    rf"|[*/]\s*(?:\(\s*)?{_1024}|(?<![\w.]){_1024}\s*\*|\b\w*(?:mul|div)\(\s*{_1024}"
+    r"|(?<![\w.])(?:1_?048_?576|1_?073_?741_?824)(?!_?\d)"
+)
+# A unit defined in a file of its own: a Rust constant, or a Python name at the start of a line.
+UNIT_DEFINITION = re.compile(r"\bconst\s+[KMG]I?B\s*:|^[ \t]*[KMG]I?B\s*=(?!=)", re.MULTILINE)
+
+
+class AllowedSize(NamedTuple):
+    """A line of `size-allow.txt`: the numbers of `path` whose line holds `code` are no sizes, for `reason`."""
+
+    path: str
+    code: str
+    reason: str
+
+
+def load_allowed_sizes(text):
+    """The entries of `size-allow.txt`: `path | code | reason`, one a line. A line of another form is an error."""
+    entries = []
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split(" | ")]
+        if len(parts) != 3 or not all(parts):
+            fail(f"tools/size-allow.txt: not `path | code | reason`: {line}")
+        entries.append(AllowedSize(*parts))
+    return entries
+
+
+def python_code(text):
+    """`text` with its comments and its strings blanked, the lines kept (the expressions in an f-string are code)."""
+    lines = [list(line) for line in text.splitlines(keepends=True)]
+    blanked = {tokenize.COMMENT, tokenize.STRING, tokenize.FSTRING_MIDDLE}
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type not in blanked:
+            continue
+        (first, start), (last, end) = token.start, token.end
+        for row in range(first, last + 1):
+            line = lines[row - 1]
+            for column in range(start if row == first else 0, end if row == last else len(line)):
+                if line[column] not in "\r\n":
+                    line[column] = " "
+    return "".join("".join(line) for line in lines)
+
+
+def size_files():
+    """{file: code} for every Rust and Python file of the repository, the ones not committed yet included, with the
+    comments and the strings blanked."""
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs", "*.py"],
+        cwd=REPO,
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8")
+    out = {}
+    for name in sorted(set(filter(None, listed.split("\0")))):
+        path = REPO / name
+        if path.is_file():  # a deletion that is not committed yet is still listed
+            text = path.read_text(encoding="utf-8")
+            out[path] = mask(text) if path.suffix == ".rs" else python_code(text)
+    return out
+
+
+def check_sizes(files, allowed):
+    """Rule 10: a size is written in the shared units, and only `UNIT_OWNERS` define them. `allowed` names the numbers
+    that are no sizes, and an entry that no line needs any more is a failure too."""
+    failures, used = [], set()
+    for path, text in files.items():
+        key = rel(path)
+        if key in UNIT_OWNERS:
+            continue
+        lines = text.splitlines()
+        found = {text.count("\n", 0, m.start()) for m in SIZE_FORM.finditer(text)}
+        for at in sorted(found):
+            code = lines[at].strip()
+            entry = next((a for a in allowed if a.path == key and a.code in code), None)
+            if entry is None:
+                failures.append(f"{key}:{at + 1}: {code} (write a size in the units of pg_model::bytes or pgtools)")
+            else:
+                used.add(entry)
+        for m in UNIT_DEFINITION.finditer(text):
+            at = text.count("\n", 0, m.end())
+            failures.append(f"{key}:{at + 1}: {lines[at].strip()} (the units are defined in pg_model::bytes and pgtools)")
+    failures.extend(f"tools/size-allow.txt: {a.path} | {a.code}: no line needs it, remove it" for a in allowed if a not in used)
+    return failures
+
+
 def main():
     graph = metadata()
     files = production_files()
@@ -545,6 +651,10 @@ def main():
         ("logging pipeline started only by an entry point", check_pg_log_calls(files)),
         ("standard streams written only by their owners", check_stdio(files)),
         ("files opened with std only by their owners (originals keep their last-access time)", check_file_opens(files)),
+        (
+            "sizes written in the shared units (tools/size-allow.txt)",
+            check_sizes(size_files(), load_allowed_sizes(SIZES_ALLOWED.read_text(encoding="utf-8"))),
+        ),
     ]
     failed = 0
     for title, failures in sections:

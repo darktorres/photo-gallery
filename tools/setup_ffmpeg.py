@@ -17,13 +17,13 @@ import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from pgtools import REPO, fail, sha256
+from pgtools import MIB, REPO, fail, sha256
 
 # A shared FFmpeg build has these headers; the check that the archive is one.
 HEADER = Path("include") / "libavcodec" / "avcodec.h"
 # The pin the build was fetched at, written beside it. The header alone says only that a build is there, not which.
 PIN_FILE = ".pin"
-CHUNK = 1 << 20
+CHUNK = MIB
 
 
 def download(url: str, target: Path) -> None:

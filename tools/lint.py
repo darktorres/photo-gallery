@@ -88,7 +88,7 @@ def main() -> None:
         # `cargo metadata` prints the whole graph; the check is only that it resolves.
         run(resolved(step), env, quiet=step[:2] == ["cargo", "metadata"])
     # The crate boundaries (tools/boundaries.py): the crate layers, acyclic dev edges, re-exports, and the platform rule
-    # (the OS calls and branches are in pg-platform).
+    # (the OS calls and branches are in pg-platform), and the units of sizes (no shift and no `* 1024`).
     run([sys.executable, str(Path(__file__).resolve().parent / "boundaries.py")])
     # Every feature of the workspace is compiled by a step above, by a dependency, or named as allowed
     # (check_feature_coverage.py).

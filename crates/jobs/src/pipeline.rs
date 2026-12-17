@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 // crossbeam-channel rather than std::sync::mpsc: the readers and workers share one receiver each (`raw_rx.clone()`), and
 // std's `Receiver` cannot be cloned. Every one-to-one handoff elsewhere in the workspace uses std::sync::mpsc.
 use crossbeam_channel::{Receiver, SendError, Sender, TrySendError, bounded, unbounded};
+use pg_model::bytes::ByteUnits;
 use pg_model::num::count_u64;
 use pg_platform::native::NativePath;
 use pg_platform::priority::{self, Priority};
@@ -66,7 +67,7 @@ const OUTLIER_MS: u32 = 2_000;
 
 /// The bytes a whole read asks of the file at a time: the reader ticks between them, so a large file's read shows
 /// movement, and its reads are counted.
-const READ_CHUNK: u64 = 4 << 20;
+const READ_CHUNK: u64 = 4 * u64::MIB;
 
 // The steps of a pass's threads (`pg_span::Class`). Exclusive steps partition a thread's time; nested ones are inside one.
 /// The feed thread: one page of the feed (items: the items it yielded).
@@ -3036,9 +3037,9 @@ mod tests {
             pool.pass(1);
             assert!(waiter.join().unwrap().unwrap() >= 50);
         });
-        let mut big = pool.take(3, 50 << 20).unwrap();
-        big.grow_to(50 << 20).unwrap();
-        assert!(big.bytes.capacity() >= 50 << 20, "a large file is granted beside the others");
+        let mut big = pool.take(3, 50 * usize::MIB).unwrap();
+        big.grow_to(50 * usize::MIB).unwrap();
+        assert!(big.bytes.capacity() >= 50 * usize::MIB, "a large file is granted beside the others");
         check(&pool, &[&a, &big]);
     }
 
@@ -3069,19 +3070,19 @@ mod tests {
     #[test]
     fn a_pool_lends_no_more_buffers_than_slots() {
         let pool = pool(3);
-        let leases: Vec<Lease> = (0..3).map(|i| pool.take(i, 16 << 10).unwrap()).collect();
+        let leases: Vec<Lease> = (0..3).map(|i| pool.take(i, 16 * usize::KIB).unwrap()).collect();
         check(&pool, &leases.iter().collect::<Vec<_>>());
         std::thread::scope(|s| {
             let waiter = s.spawn(|| {
-                pool.take(3, 16 << 10).map(|mut l| {
-                    l.grow_to(16 << 10).unwrap();
+                pool.take(3, 16 * usize::KIB).map(|mut l| {
+                    l.grow_to(16 * usize::KIB).unwrap();
                     l.bytes.capacity()
                 })
             });
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert!(!waiter.is_finished(), "a fourth buffer while three are lent");
             drop(leases);
-            assert!(waiter.join().unwrap().unwrap() >= 16 << 10);
+            assert!(waiter.join().unwrap().unwrap() >= 16 * usize::KIB);
         });
         check(&pool, &[]);
         assert_eq!(pool.state.lock().unwrap().idle.len(), 3);
@@ -3453,12 +3454,12 @@ mod tests {
             _volume: Option<u64>,
         ) -> std::io::Result<crate::source::Opened> {
             let file = SlowFile {
-                data: std::io::Cursor::new(vec![7; 64 << 10]),
+                data: std::io::Cursor::new(vec![7; 64 * usize::KIB]),
                 delay: self.delay,
                 flight: self.flight.clone(),
                 slept: false,
             };
-            Ok(crate::source::Opened { file: Box::new(file), size: 64 << 10 })
+            Ok(crate::source::Opened { file: Box::new(file), size: 64 * usize::KIB })
         }
     }
 

@@ -35,6 +35,7 @@ from atomic import atomic_bytes, atomic_path, atomic_write
 from common import (
     CACHE_DIR,
     DATA_ROOT,
+    GIB,
     GROUPS_DIR,
     IMAGE_EXTS,
     NEGATIVES_DIR,
@@ -209,7 +210,7 @@ def build_engine(onnx: Path, path: Path, shapes: tuple[tuple[int, ...], ...]) ->
     if not parser.parse_from_file(str(onnx)):
         raise RuntimeError("; ".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
     config = builder.create_builder_config()
-    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 * GIB)
     profile = builder.create_optimization_profile()
     profile.set_shape(network.get_input(0).name, *shapes)
     config.add_optimization_profile(profile)
@@ -326,7 +327,7 @@ def _ort_session(path: Path, provider: str, precision: str, size: int):
             "trt_timing_cache_enable": True,
             "trt_fp16_enable": precision != "fp32",
             "trt_int8_enable": precision == "int8",
-            "trt_max_workspace_size": 2 << 30,
+            "trt_max_workspace_size": 2 * GIB,
             "trt_profile_min_shapes": shape(1),
             "trt_profile_opt_shapes": shape(OPT_BATCH),
             "trt_profile_max_shapes": shape(MAX_BATCH),

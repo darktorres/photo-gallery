@@ -18,8 +18,9 @@ instrumented = []
 # file, its move aside and deletion with its sidecars, whose renames never replace a file (`pg-platform`), and the progress
 # handler every connection installs (the statement ticks of `pg-span`, and the cancel check), with the statement profile
 # (SQLite's `sqlite3_trace_v2`, plan F11: each finished statement's time and rows go to `pg_span::sql_stat`) and the WAL
-# marks.
+# marks. `pg-model` gives the units of its sizes (`pg_model::bytes`).
 [dependencies]
+pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-span = { path = "../span" }
 rusqlite.workspace = true

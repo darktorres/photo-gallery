@@ -1,0 +1,49 @@
+# The numbers that look like a size and are not one (rule 10 of `tools/boundaries.py`): `path | code | reason`, one a line.
+# An entry covers the lines of the file that hold its code, as the check reads them (comments and strings left out).
+# `python tools/boundaries.py` fails on a size form that no entry covers, and on an entry that no line needs any more.
+
+# Bit mixers: the shifts of splitmix64, and a random number's high bits.
+crates/bench/examples/first_import_probe.rs | z >> 30 | splitmix64
+crates/codec/src/codecs/convert.rs | rng.next_u64() >> 40 | the high 24 bits of a random number
+crates/scan/src/pool.rs | id >> 30 | splitmix64 over a folder's id
+crates/testrng/src/lib.rs | z >> 30 | splitmix64
+eval/catalog-ceiling/src/gen.rs | x >> 30 | splitmix64
+
+# Ids: values past 32 bits, chosen to be far apart.
+crates/bench/examples/first_import_probe.rs | (volume - 1) << 40 | the volume's part of a made-up file id
+crates/bench/examples/list_read_probe/sorts.rs | let mut link = 1_i64 << 40 | the first id of the links the probe adds
+crates/catalog/src/writers.rs | ids.extend([1 << 40 | a large file id
+crates/desktop-core/src/rows.rs | 1 << 40, 1 << 53 | large ids a QML number holds
+
+# Text: a surrogate pair's halves are 10 bits each.
+crates/model/src/name.rs | - 0xD800) << 10 | a high surrogate's bits
+crates/spill/src/codec.rs | - 0xD800) << 10 | a high surrogate's bits
+crates/spill/src/codec.rs | 0xD800 + (offset >> 10) | a high surrogate's bits
+
+# Counts and fixed-point numbers.
+crates/dedup/src/join.rs | const VALUES: usize = 1 << 16 | the values of a 16-bit chunk
+crates/jobs/src/pipeline.rs | const MAX_SLOTS: usize = 1 << 16 | a count of buffers
+crates/jobs/tests/tuner_laws.rs | 0u64..1 << 40 | the ranges of generated samples
+crates/video/src/lib.rs | const ONE: i32 = 1 << 16 | 1.0 in a display matrix's 16.16 fixed point
+crates/video/src/lib.rs | 0, 0, 0, 1 << 30] | 1.0 in a display matrix's 2.30 fixed point
+crates/volume/src/synth.rs | (1u64 << 30).to_le_bytes() | a volume's count of sectors
+eval/png-decoders/src/lib.rs | set_max_width(1 << 20) | a picture's sides, in pixels
+tools/profiling/callgraph/symbolize.py | wintypes.WCHAR * 1024 | an array of characters
+
+# Scripts that run on the standard library alone, without `tools/` to take the units from.
+eval/ann/cpu_worker.py | .ru_maxrss * 1024 | Linux gives the peak in KiB; the worker runs in the container, with no eval import
+eval/checkpoint.py | _CHUNK = 64 * 1024 | the module is imported by scripts that have only `eval/` on their path
+
+# SQLite cache sizes counted in KiB: gone with the change that counts them in bytes.
+crates/bench/examples/first_import_probe.rs | cache_kib.unwrap_or(8 * 1024) | KiB
+crates/bench/examples/list_read_probe/list.rs | const GRID_KIB: u32 = 256 * 1024 | KiB
+crates/bench/examples/list_read_probe/list.rs | probe.open(1024 * 1024) | KiB
+crates/catalog/examples/pairs_load_probe.rs | open(db, 1 << 20) | KiB
+crates/catalog/src/core.rs | app.saturating_mul(page) / 1024 | KiB
+crates/catalog/src/rebuild.rs | _KIB: i64 = | KiB
+crates/catalog/src/role.rs | _KIB: u32 = | KiB
+crates/catalog/src/role.rs | r.cache_kib() >= 2 * 1024 | KiB
+crates/catalog/src/types.rs | PREPARE_CACHE_KIB: i64 = 16 * 1024 | KiB
+crates/import/src/pairs.rs | CACHE_KIB: u32 = 16 * 1024 | KiB
+crates/scan/src/pace.rs | WALK_CACHE_KIB: u32 = 64 * 1024 | KiB
+eval/catalog-ceiling/src/sqlite.rs | let cache_kib = | KiB

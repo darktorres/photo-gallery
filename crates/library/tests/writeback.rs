@@ -21,6 +21,7 @@ use pg_jobs::control::Control;
 use pg_jobs::events::Bus;
 use pg_jobs_testkit::{Call, Quiet, RecordingSink};
 use pg_metadata::{Meta, MetaScratch};
+use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
 use pg_model::ids::FileId;
 use pg_model::notice::{Notice, Trigger};
@@ -98,7 +99,7 @@ fn thumbs(dir: &Path, c: &Catalog) -> Result<(Arc<ThumbCache>, Quiet<pg_thumbcac
     let thumbs = Arc::new(ThumbCache::open(
         &dir.join("thumbs.sqlite"),
         &c.catalog_id()?,
-        pg_model::cache::ThumbCap::from_bytes(1 << 30),
+        pg_model::cache::ThumbCap::from_bytes(i64::GIB),
         pg_model::versions::THUMBS_VERSION,
         events,
     )?);

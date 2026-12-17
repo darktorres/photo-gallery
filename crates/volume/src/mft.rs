@@ -8,6 +8,8 @@
 
 use std::io;
 
+use pg_model::bytes::ByteUnits;
+
 use crate::boot::{self, Boot};
 use crate::record::{self, Body};
 use crate::runs::{self, Run};
@@ -34,7 +36,7 @@ pub trait Device {
 
 /// The largest value a resident-sized read takes (an attribute list): an attribute that says it is larger is malformed.
 /// The MFT itself is read in pieces, never whole.
-pub const MAX_SMALL_VALUE: u64 = 16 << 20;
+pub const MAX_SMALL_VALUE: u64 = 16 * u64::MIB;
 
 /// A volume's MFT: its geometry and where its records are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,7 +283,7 @@ mod tests {
             0,
             &[
                 synth::resident(record::ATTRIBUTE_LIST, &[], &list),
-                synth::non_resident(record::DATA, &[], 0, 7, &synth::encode_runs(&first), 64 * 1024),
+                synth::non_resident(record::DATA, &[], 0, 7, &synth::encode_runs(&first), 64 * u64::KIB),
             ],
         );
         // Each segment's runs start their deltas from cluster 0.
@@ -295,7 +297,7 @@ mod tests {
         );
         let put = |img: &mut Vec<u8>, at: usize, bytes: &[u8]| img[at..at + bytes.len()].copy_from_slice(bytes);
         put(&mut img, 4 * cluster, &rec0);
-        put(&mut img, 4 * cluster + 3 * 1024, &rec3);
+        put(&mut img, 4 * cluster + 3 * rec0.len(), &rec3);
         // Record 40 is in the second extent: byte 40 KiB of the MFT, cluster 10 of it, the third cluster of the extent.
         let rec40 = synth::record(
             1024,

@@ -38,6 +38,7 @@ mod windows_probe {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
+    use pg_model::bytes::ByteUnits;
     use pg_model::name::Name;
     use pg_model::rules::PathRules;
     use rusqlite::functions::FunctionFlags;
@@ -378,7 +379,7 @@ mod windows_probe {
         }
         tx.commit()?;
         let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-        let mib = |pages: i64| pg_model::num::signed(pages) * pg_model::num::signed(page_size) / (1024.0 * 1024.0);
+        let mib = |pages: i64| pg_model::num::signed(pages) * pg_model::num::signed(page_size) / f64::MIB;
 
         let base = pages(&conn)?;
         let started = Instant::now();

@@ -36,6 +36,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pg_model::bytes::ByteUnits;
 use pg_model::notice::Carried;
 use pg_model::rules::PathRules;
 use pg_platform::file::{
@@ -74,8 +75,8 @@ const CACHE_COPY_KIB: i64 = 64 * 1024;
 const CACHE_INDEX_KIB: i64 = 128 * 1024;
 /// The kept file's cache while its rows are read, in KiB.
 const CACHE_SOURCE_KIB: i64 = 16 * 1024;
-/// One GiB, the room a rebuild keeps free beyond what it writes.
-const GIB: u64 = 1 << 30;
+/// The room a rebuild keeps free beyond what it writes.
+const SPARE_ROOM: u64 = u64::GIB;
 /// The manifest's format: the first line, and the digest's first input. A file of another format is not resumed.
 const FORMAT: u32 = 1;
 /// The copy's own shape: what its steps write, in what order, and what the building file's progress tables hold. A digest
@@ -215,7 +216,7 @@ fn kept_copy(catalog: &str, file: &str) -> Option<Kept> {
 /// (`PreparePhase::Fsync`) before this returns, so a rename of it after is durable.
 fn copy_flushed(from: &Path, to: &Path, watch: &dyn PrepareWatch) -> Result<()> {
     use std::io::Read as _;
-    const CHUNK: u64 = 1 << 20;
+    const CHUNK: u64 = u64::MIB;
     let mut src = std::fs::File::open(from)?;
     let total = src.metadata()?.len();
     let mut dst = std::fs::File::create(to)?;
@@ -564,7 +565,7 @@ fn building_state(building: &Path) -> Result<Building> {
 /// already holds, and a phase that writes little (the checks, the counts, the triggers) asks for little.
 fn room_left(phase: Phase, kept: u64, built: u64) -> u64 {
     let indexes = if phase <= Phase::Index { kept.saturating_mul(2) } else { 0 };
-    kept.saturating_sub(built).saturating_add(indexes).saturating_add(GIB)
+    kept.saturating_sub(built).saturating_add(indexes).saturating_add(SPARE_ROOM)
 }
 
 /// The one step of a rebuild that a failure is classified by ([`data_error`], [`corrupt`], [`out_of_space`]).
@@ -3584,13 +3585,13 @@ mod tests {
     /// the phases after the indexes ask for no sort.
     #[test]
     fn the_room_asked_for_is_what_is_left_to_do() {
-        let (kept, half) = (40 * GIB, 20 * GIB);
-        assert_eq!(room_left(Phase::Start, kept, 0), 121 * GIB, "the rows, the largest index twice, and one");
-        assert_eq!(room_left(Phase::Copy, kept, half), 101 * GIB, "a copy half made");
-        assert_eq!(room_left(Phase::Index, kept, kept), 81 * GIB, "the rows are there");
+        let (kept, half) = (40 * u64::GIB, 20 * u64::GIB);
+        assert_eq!(room_left(Phase::Start, kept, 0), 121 * u64::GIB, "the rows, the largest index twice, and one");
+        assert_eq!(room_left(Phase::Copy, kept, half), 101 * u64::GIB, "a copy half made");
+        assert_eq!(room_left(Phase::Index, kept, kept), 81 * u64::GIB, "the rows are there");
         for phase in [Phase::Verify, Phase::Derive, Phase::Finish] {
-            assert_eq!(room_left(phase, kept, kept), GIB, "{phase:?}");
-            assert_eq!(room_left(phase, kept, 2 * kept), GIB, "{phase:?}: a file larger than the old one");
+            assert_eq!(room_left(phase, kept, kept), SPARE_ROOM, "{phase:?}");
+            assert_eq!(room_left(phase, kept, 2 * kept), SPARE_ROOM, "{phase:?}: a file larger than the old one");
         }
         assert_eq!(room_left(Phase::Copy, u64::MAX, 0), u64::MAX);
     }

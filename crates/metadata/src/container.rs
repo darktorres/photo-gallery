@@ -224,6 +224,7 @@ mod tests {
     use crate::test_support::png_chunk;
     use crate::xmp::NS_XMP;
     use pg_container::JPEG_XMP_EXTENSION;
+    use pg_model::bytes::ByteUnits;
     use pg_testrng::Rng;
 
     #[test]
@@ -346,7 +347,7 @@ mod tests {
     fn an_inflated_packet_over_the_limit_is_absent() {
         // A bomb: 16 MB of zeros packs to a few kilobytes, and inflates past the limit.
         let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; max_inflated() + 1], 6);
-        assert!(zlib.len() < 1 << 20, "{}", zlib.len());
+        assert!(zlib.len() < usize::MIB, "{}", zlib.len());
         let mut out = b"before".to_vec();
         assert!(inflate_zlib(&zlib, &mut DecompressorOxide::default(), &mut out, max_inflated()).is_none());
         assert_eq!(out, b"before");
@@ -365,7 +366,8 @@ mod tests {
     #[test]
     fn many_compressed_packets_share_one_budget() {
         // Over 4 MiB in each, a few kilobytes packed: 3 fit in the budget, the rest don't.
-        let packet = [&b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"[..], &vec![b' '; 4 << 20], b"</x:xmpmeta>"].concat();
+        let packet =
+            [&b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"[..], &vec![b' '; 4 * usize::MIB], b"</x:xmpmeta>"].concat();
         let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&packet, 6);
         let itxt = [&b"XML:com.adobe.xmp\0"[..], &[1, 0], b"\0\0", &zlib].concat();
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();

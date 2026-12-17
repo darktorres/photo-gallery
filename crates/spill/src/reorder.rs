@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
 
+use pg_model::bytes::ByteUnits;
 use pg_platform::file::{read_at, write_at};
 
 use crate::dir::SpillDir;
@@ -14,7 +15,7 @@ use crate::paged::PagedFile;
 use crate::record::{advance, read_len, record_len, widen};
 
 /// The size a segment reaches before it is closed and the next one begun.
-const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+const SEGMENT_BYTES: u64 = 64 * u64::MIB;
 
 /// A table entry: the segment's number plus one as a `u32` (zero when the index has no row here), then the offset of the
 /// row's length word in the segment as a `u64`.

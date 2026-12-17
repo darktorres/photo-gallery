@@ -48,6 +48,7 @@ use pg_analysis::Failures;
 use pg_analysis::analyze::Analyzer;
 use pg_catalog::{Catalog, Cursor, PAGE_ROWS, Tx, WorkItem};
 use pg_model::analysis::Analysis;
+use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
 use pg_model::ids::RootId;
 use pg_model::media::{Ext, Kind};
@@ -171,15 +172,15 @@ impl From<Error> for Failed {
 /// The admission a JPEG takes before it is read: its header's first block (`pg_container::jpeg_import_bytes` reads 16 KiB,
 /// then on to the header's end; the median header of a wallpaper set is under 1 KiB, the 99th percentile under 100 KiB). A
 /// JPEG no longer than this is read whole.
-const JPEG_HINT: usize = 16 << 10;
+const JPEG_HINT: usize = 16 * usize::KIB;
 
 /// The bytes a PNG's gather is expected to need (its chunks before the image data, and the metadata after it): the
 /// admission a PNG takes before it is read.
-const PNG_HINT: usize = 64 << 10;
+const PNG_HINT: usize = 64 * usize::KIB;
 
 /// A PNG no longer than this is read whole: one read, where its gather makes two (the file's head and tail). The gather
 /// is measured on larger files only.
-const PNG_GATHER_FROM: usize = 256 << 10;
+const PNG_GATHER_FROM: usize = 256 * usize::KIB;
 
 /// How the import reads an image named `name` of `size` bytes: the one rule, so a bench reads a file as the pass does.
 /// The gathers are for the JPEG and PNG names: the format the name's last extension is (`Ext`, case-blind). The read is

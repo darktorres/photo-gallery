@@ -8,6 +8,7 @@
 
 use super::debug_id;
 use super::stack::{Located, MAX_FRAMES, Module, ModuleTable, Stack};
+use pg_model::bytes::ByteUnits;
 use std::ffi::{OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -35,7 +36,7 @@ use windows_sys::Win32::System::Threading::{
 
 /// The words kept past a stack copy's end. The unwinder may read a little past the copied top while it unwinds the
 /// outermost frame; those reads land in this buffer rather than in memory that may not be mapped.
-const SLACK_WORDS: usize = 64 * 1024 / 8;
+const SLACK_WORDS: usize = 64 * usize::KIB / 8;
 
 /// The suspensions tried for one sample when the stack outgrows the copy buffer between one and the next.
 const COPY_TRIES: usize = 4;

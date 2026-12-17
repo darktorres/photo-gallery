@@ -47,6 +47,7 @@ mod windows {
 
     use pg_jobs::control::Control;
     use pg_jobs::pipeline::{self, Options, Pass, Readers};
+    use pg_model::bytes::ByteUnits;
     use pg_platform::priority::Priority;
     use windows_sys::Win32::Foundation::{FILETIME, GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -180,7 +181,7 @@ mod windows {
     fn swept(file: &Path, items: &[Item]) -> Result<BTreeMap<i64, i64>> {
         let wanted: BTreeSet<i64> = items.iter().map(|item| item.file_ref).collect();
         let mut found = BTreeMap::new();
-        let mut reader = BufReader::with_capacity(1 << 20, std::fs::File::open(file)?);
+        let mut reader = BufReader::with_capacity(usize::MIB, std::fs::File::open(file)?);
         let mut row = [0u8; 16];
         loop {
             match reader.read_exact(&mut row) {
@@ -239,10 +240,10 @@ mod windows {
     /// serial orders, which differ from each other only in how a file is opened.
     fn serial(items: &[Item], open: impl Fn(&Item) -> std::io::Result<std::fs::File>, tally: &Tally) -> Duration {
         let start = Instant::now();
-        let mut buf = Vec::with_capacity(16 << 10);
+        let mut buf = Vec::with_capacity(16 * usize::KIB);
         for item in items {
             buf.clear();
-            match open(item).and_then(|file| file.take(16 << 10).read_to_end(&mut buf)) {
+            match open(item).and_then(|file| file.take(16 * u64::KIB).read_to_end(&mut buf)) {
                 Ok(n) => {
                     tally.files.fetch_add(1, Ordering::Relaxed);
                     tally.bytes.fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);

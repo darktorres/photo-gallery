@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use pg_dbfile::WriteHolder;
 use pg_jobs::events::Bus;
 use pg_jobs::service::{Service, Waker, Woke};
+use pg_model::bytes::ByteUnits;
 use pg_model::ids::FileId;
 use pg_model::num::count_u64;
 use pg_model::size::ThumbHeight;
@@ -108,7 +109,7 @@ use crate::types::{Event, FORMAT_JPEG, Made, Snapshot, Thumb, WalkKey};
 
 /// Eviction frees this much more than it must (1% of the cap, at most this), so a full cache doesn't evict on
 /// every batch.
-const EVICT_SLACK_MAX: i64 = 64 << 20;
+const EVICT_SLACK_MAX: i64 = 64 * i64::MIB;
 
 /// How many thumbnails made on demand (`Op::PutOne`) one transaction stores. A grid that fills with misses queues one
 /// op each: a transaction (and its commit) per thumbnail was the writer's overhead.
@@ -117,7 +118,7 @@ pub(crate) const PUT_ONES_MAX: usize = 32;
 /// The payload bytes of the thumbnails made on demand that the queue may hold. Past it the oldest are dropped: a thumbnail
 /// still shown is made again when it is next needed (`ThumbCache::put` is a best-effort store), so a writer that stalls
 /// costs work, not memory. (A deviation from the plan's bound only in that a drop is not an error: nothing is reported.)
-pub(crate) const PUT_ONE_BYTES_MAX: usize = 32 << 20;
+pub(crate) const PUT_ONE_BYTES_MAX: usize = 32 * usize::MIB;
 
 /// Entries deleted per step of an eviction (`evict`): one step's victims are held together in RAM, and a step is one bounded
 /// run of deletes.
@@ -125,7 +126,7 @@ const EVICT_STEP_VICTIMS: usize = 1024;
 
 /// No transaction evicts much more than this: a cache far over its cap (the cap lowered) is brought down in slices,
 /// each its own transaction, so the file is never locked for long (another process waits `pg_dbfile::BUSY_TIMEOUT` at most).
-pub(crate) const EVICT_SLICE: i64 = if cfg!(test) { 1000 } else { 256 << 20 };
+pub(crate) const EVICT_SLICE: i64 = if cfg!(test) { 1000 } else { 256 * i64::MIB };
 
 pub(crate) struct Store {
     /// The cache file's read connections, shared by every reader (`ReaderPool`).
@@ -1104,9 +1105,8 @@ mod tests {
     fn the_queued_puts_are_capped_and_the_oldest_go_first() {
         let inbox = Inbox::new();
         assert!(inbox.push(Op::Touch(7)));
-        let mib = 1 << 20;
         for i in 0..40 {
-            assert!(inbox.push(Op::PutOne(thumb_of(i, mib))));
+            assert!(inbox.push(Op::PutOne(thumb_of(i, usize::MIB))));
         }
         let mut ops = Vec::new();
         while let Some(op) = inbox.next() {

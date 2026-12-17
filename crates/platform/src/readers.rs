@@ -36,6 +36,7 @@ fn read_capped(file: &mut File, max_bytes: u64) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::testing::run_folder;
+    use pg_model::bytes::ByteUnits;
 
     #[test]
     fn a_tail_longer_than_the_bound_is_exactly_the_last_bytes() {
@@ -101,7 +102,7 @@ mod tests {
         bytes.extend_from_slice(&[0; 16]);
         bytes.extend_from_slice(b"{\"n\":2}\n");
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(tail(&path, 1 << 20).unwrap(), bytes);
+        assert_eq!(tail(&path, u64::MIB).unwrap(), bytes);
         let (run, len) = read_range(&path, 8, 16).unwrap();
         assert_eq!((run, len), (vec![0_u8; 16], u64::try_from(bytes.len()).unwrap()));
     }

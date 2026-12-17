@@ -24,6 +24,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use strum::IntoEnumIterator;
 
+use pg_model::bytes::ByteUnits;
 use pg_model::group_distance;
 use pg_model::media::{Ext, MediaType};
 use pg_model::name::Name;
@@ -91,9 +92,6 @@ macro_rules! pair {
         )
     };
 }
-
-/// The bytes in a size-filter megabyte: binary (2^20), as Explorer counts file sizes, so the filter's "MB" is a MiB.
-const MB: f64 = 1_048_576.0;
 
 /// The condition of a type's value.
 fn media_sql(media: MediaType) -> &'static str {
@@ -337,7 +335,8 @@ pub fn condition_without(query: &Query, skip: Option<Counted>) -> Condition {
             }
         }
     };
-    range("f.size", &query.size_mb, MB);
+    // The size filter's "MB" is a MiB, as Explorer counts file sizes.
+    range("f.size", &query.size_mb, f64::MIB);
     range("a.width * a.height", &query.megapixels, 1e6);
     range("a.duration_ms", &query.duration_s, 1e3);
     if !query.shapes.is_empty() {

@@ -1,7 +1,7 @@
 """The checks of `boundaries.py` that take a file's text: the one-public-path rule (`check_public_paths`), the re-export
 rule (`check_reexports`), the environment reads (`check_env`), the foreign-function blocks of the platform rule
-(`check_platform`), the subscriber's use (`check_subscriber`), the logging pipeline's runtime calls (`check_pg_log_calls`)
-and the standard streams (`check_stdio`)."""
+(`check_platform`), the subscriber's use (`check_subscriber`), the logging pipeline's runtime calls (`check_pg_log_calls`),
+the standard streams (`check_stdio`) and the sizes' units (`check_sizes`)."""
 
 import unittest
 
@@ -205,6 +205,72 @@ class StandardStreams(unittest.TestCase):
     def test_every_owner_exists(self):
         for key in boundaries.STDIO_OWNERS:
             self.assertTrue((REPO / key).is_file(), key)
+
+
+class Sizes(unittest.TestCase):
+    def failures(self, line, allowed=(), path=LIB):
+        return boundaries.check_sizes({path: line + "\n"}, allowed)
+
+    def test_a_size_in_the_units_is_fine(self):
+        for line in ("const A: u64 = 4 * u64::MIB;", "let mib = size(bytes) / f64::MIB;", "file.take(16 * u64::KIB)"):
+            self.assertEqual(self.failures(line), [], line)
+
+    def test_every_other_form_of_a_size_fails(self):
+        for line in (
+            "const A: u64 = 4 << 20;",
+            "let a = 1u64 << 30;",
+            "let a = 1_i64<<30;",
+            "let a = sums(1 << 24);",
+            "let mb = bytes >> 20;",
+            "const A: usize = 64 * 1024;",
+            "const A: usize = 1024 * 1024;",
+            "let a = 1_024 * 4;",
+            "let a = kib.saturating_mul(1024);",
+            "let a = bytes / (1024.0 * 1024.0);",
+            "let a = bytes / 1_048_576.0;",
+            "let a = gib * 1_073_741_824;",
+            "let a = 1048576;",
+        ):
+            self.assertEqual(len(self.failures(line)), 1, line)
+
+    def test_other_numbers_are_fine(self):
+        for line in (
+            "const WINDOW: usize = 1_024;",
+            "let a = [0u8; 1024];",
+            "let key = (volume << 32) | id;",
+            "self.0 ^= self.0 << 13;",
+            "const JS_EXACT: u64 = 1 << 53;",
+            "let flags = 1 << 5;",
+            "let a = x * 10240;",
+            "let a = n * 1_048_576_000;",
+        ):
+            self.assertEqual(self.failures(line), [], line)
+
+    def test_a_unit_defined_in_another_file_fails(self):
+        for line in ("const MIB: u64 = u64::MIB;", "pub(crate) const GB: usize = 1;", "    KIB = common.KIB"):
+            self.assertEqual(len(self.failures(line)), 1, line)
+
+    def test_the_units_own_files_may_define_them(self):
+        for key in boundaries.UNIT_OWNERS:
+            self.assertTrue((REPO / key).is_file(), key)
+            self.assertEqual(self.failures("const MIB: u64 = 1024 * 1024;", path=REPO / key), [])
+
+    def test_an_allowed_number_passes_and_a_stale_entry_fails(self):
+        entry = boundaries.load_allowed_sizes("# a comment\n\ncrates/demo/src/lib.rs | z >> 30 | a bit mixer\n")
+        self.assertEqual(self.failures("z = z ^ (z >> 30);", entry), [])
+        self.assertEqual(len(self.failures("let z = 1;", entry)), 1)
+        self.assertEqual(len(self.failures("z = z ^ (z >> 30);", entry, REPO / "crates" / "demo" / "src" / "b.rs")), 2)
+
+    def test_an_entry_without_a_reason_is_refused(self):
+        with self.assertRaises(SystemExit):
+            boundaries.load_allowed_sizes("crates/demo/src/lib.rs | z >> 30\n")
+
+    def test_python_is_read_without_its_comments_and_strings(self):
+        text = 'A = 1  # 4 * 1024\nB = "64 * 1024"\nC = f"{n / 1024} 1 << 20"\n"""1 <<\n20"""\nD = 2 << 20\n'
+        code = boundaries.python_code(text)
+        self.assertEqual(len(code), len(text))
+        found = boundaries.check_sizes({REPO / "tools" / "demo.py": code}, ())
+        self.assertEqual([f.split(" ")[0] for f in found], ["tools/demo.py:3:", "tools/demo.py:6:"])
 
 
 if __name__ == "__main__":

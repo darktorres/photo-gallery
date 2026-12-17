@@ -10,6 +10,8 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
+use pg_model::bytes::ByteUnits;
+
 /// The signature of an APP1 segment that holds a chunk of an extended XMP packet.
 pub const JPEG_XMP_EXTENSION: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 
@@ -124,7 +126,7 @@ pub fn jpeg_exif(s: &Segment) -> Option<std::ops::Range<usize>> {
 /// The most bytes a decode takes from one file, the one cap the containers and the metadata share: 16 MiB. Past it, a
 /// gather gives up and the file is read whole, and a compressed packet that would inflate past what is left is absent
 /// (`pg_metadata`).
-pub const DECODE_CAP: u64 = 16 << 20;
+pub const DECODE_CAP: u64 = 16 * u64::MIB;
 
 /// Most bytes [`jpeg_import_bytes`] and [`png_import_bytes`] read of a file: past them, the file is read whole. This is
 /// [`DECODE_CAP`].
@@ -132,7 +134,7 @@ pub const GATHER_CAP: u64 = DECODE_CAP;
 
 /// The bytes the import's reads take at a time: a JPEG's first read (its header, as a rule), a PNG's head and tail.
 /// Measured, cold: about as fast as 4 or 32 KiB on an NVMe disk, and as 64 KiB on a hard disk.
-const READ_BLOCK: usize = 16 << 10;
+const READ_BLOCK: usize = 16 * usize::KIB;
 
 /// What a JPEG's first bytes tell of its header: its marker segments up to and through the scan header, all that the
 /// metadata reader and the decoders' header reads look at (nothing past the scan), so the file's first bytes up to the
@@ -289,9 +291,9 @@ const PNG_FRAMING: usize = 12;
 /// An `IEND` chunk: no data, and its CRC.
 const PNG_IEND: [u8; PNG_FRAMING] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 /// Room for the chunks after the image data when the tail is read again, wider.
-const PNG_SLACK: usize = 64 << 10;
+const PNG_SLACK: usize = 64 * usize::KIB;
 /// The widest tail read.
-const PNG_TAIL_CAP: usize = 4 << 20;
+const PNG_TAIL_CAP: usize = 4 * usize::MIB;
 /// The most runs of image data chunks of one length [`png_import_bytes`] searches through.
 const PNG_RUNS: usize = 16;
 
@@ -1332,8 +1334,8 @@ mod tests {
         gathered_as_the_whole(&png_of(&[], &[[65_243].as_slice(), &[65_524; 40], &[12_000]].concat(), &[]));
         gathered_as_the_whole(&png_of(&[], &[[4096; 500].as_slice(), &[3398, 6]].concat(), &text));
         // The last chunk full, or the chunks large (the last one's header is before the tail).
-        gathered_as_the_whole(&png_of(&[], &[1 << 20; 4], &text));
-        gathered_as_the_whole(&png_of(&[], &[[1 << 20; 4].as_slice(), &[300_000]].concat(), &[]));
+        gathered_as_the_whole(&png_of(&[], &[usize::MIB; 4], &text));
+        gathered_as_the_whole(&png_of(&[], &[[usize::MIB; 4].as_slice(), &[300_000]].concat(), &[]));
         // A long chunk before the image data (past the head), and after it (past the tail).
         gathered_as_the_whole(&png_of(&[(b"iCCP", 600_000)], &[8192; 100], &[(b"iTXt", 200_000)]));
         // The grid starting again after a short chunk.

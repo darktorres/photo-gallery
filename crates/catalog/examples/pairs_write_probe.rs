@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use context::Context;
 use kib::cache_kib;
+use pg_model::bytes::ByteUnits;
 use result::Result;
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
@@ -139,7 +140,7 @@ fn main() -> Result<()> {
         let stmts = ms(&|x| x.0.as_secs_f64() * 1e3);
         let commits = ms(&|x| x.1.as_secs_f64() * 1e3);
         let total = ms(&|x| (x.0 + x.1).as_secs_f64() * 1e3);
-        let wal = ms(&|x| f64::from(u32::try_from(x.2 >> 10).unwrap_or(u32::MAX)) / 1024.0);
+        let wal = ms(&|x| pg_model::num::size(x.2) / f64::MIB);
         writeln!(out, "{variant}: {stmts:.1}, {commits:.1}, {total:.1}; WAL {wal:.1}")?;
     }
     drop(out);

@@ -29,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
-from common import IMAGE_EXTS, LIBRARY_SIZE, WORK_DIR
+from common import IMAGE_EXTS, KIB, LIBRARY_SIZE, MIB, WORK_DIR
 
 # The Win32 calls are bound only on Windows, so the module's pure helpers (dense_samples, which test_benches tests on every
 # OS) import anywhere. The functions that use kernel32 run only where the benchmark runs: on Windows.
@@ -75,7 +75,7 @@ FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
 INVALID_HANDLE = wintypes.HANDLE(-1).value
 FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073
 ERROR_MORE_DATA = 234
-CHUNK = 1 << 20  # unbuffered reads must be sector multiples into sector-aligned memory
+CHUNK = MIB  # unbuffered reads must be sector multiples into sector-aligned memory
 
 
 def open_file(path: str, access: int, flags: int = 0) -> int:
@@ -90,7 +90,7 @@ def cluster_map(path: str) -> tuple[int, int]:
     h = open_file(path, FILE_READ_ATTRIBUTES)
     try:
         start_vcn = ctypes.c_longlong(0)
-        out = ctypes.create_string_buffer(64 * 1024)
+        out = ctypes.create_string_buffer(64 * KIB)
         returned = wintypes.DWORD()
         ok = kernel32.DeviceIoControl(
             h, FSCTL_GET_RETRIEVAL_POINTERS, ctypes.byref(start_vcn), 8, out, len(out), ctypes.byref(returned), None

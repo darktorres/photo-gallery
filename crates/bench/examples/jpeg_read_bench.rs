@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use pg_container::JpegHeader;
+use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
 use pg_model::media::Ext;
 use pg_platform::file::ReadHint;
@@ -35,7 +36,7 @@ fn one(strategy: &str, hint: Option<ReadHint>, prefix_kb: u64, path: &Path) -> i
             whole(&mut file)?;
         }
         "prefix" => {
-            let prefix = prefix_kb * 1024;
+            let prefix = prefix_kb * u64::KIB;
             let mut bytes = Vec::new();
             (&mut file).take(prefix).read_to_end(&mut bytes)?;
             // The file goes on past the prefix: read on when the header is not complete in it.

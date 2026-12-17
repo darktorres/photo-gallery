@@ -8,6 +8,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::bytes::ByteUnits;
 use crate::ids::FolderId;
 
 /// Paths kept end to end in one buffer of bytes, each named by its range ([`PathRef`]). It grows by doubling, so a
@@ -125,7 +126,7 @@ impl<T> Default for WorkList<T> {
 
 /// The path bytes a [`FolderCache`] holds at most: a working set for speed (8 MiB), not a cap on the library. A path
 /// that is longer than this is kept alone.
-pub const FOLDER_CACHE_BYTES: usize = 8 << 20;
+pub const FOLDER_CACHE_BYTES: usize = 8 * usize::MIB;
 
 /// Folder paths by folder id, in an LRU of at most [`FOLDER_CACHE_BYTES`] of path bytes. A folder that was dropped is
 /// read again when it is asked for, so the RAM a pass spends on folders is fixed, whatever the library holds. A path is
@@ -285,14 +286,12 @@ mod tests {
         assert_eq!(list.folder_paths.len(), 1);
     }
 
-    const MIB: usize = 1 << 20;
-
     /// The path of `folder` in `cache`, a MiB long, recording in `reads` each folder that had to be read.
     fn fetch(cache: &mut FolderCache, folder: i64, reads: &mut Vec<i64>) -> usize {
         cache
             .get_or_insert_with(FolderId::new(folder), || {
                 reads.push(folder);
-                Ok::<_, ()>(alloc::vec![b'x'; MIB])
+                Ok::<_, ()>(alloc::vec![b'x'; usize::MIB])
             })
             .unwrap()
             .len()
@@ -333,11 +332,11 @@ mod tests {
             fetch(&mut cache, folder, &mut reads);
         }
         assert_eq!(reads, [0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!((cache.len(), cache.bytes()), (8, 8 * MIB));
+        assert_eq!((cache.len(), cache.bytes()), (8, 8 * usize::MIB));
         // Folder 0 is used again, so folder 1 is now the least recently used.
         fetch(&mut cache, 0, &mut reads);
         fetch(&mut cache, 8, &mut reads);
-        assert_eq!((cache.len(), cache.bytes()), (8, 8 * MIB));
+        assert_eq!((cache.len(), cache.bytes()), (8, 8 * usize::MIB));
         reads.clear();
         fetch(&mut cache, 0, &mut reads);
         assert!(reads.is_empty(), "folder 0 is still cached");
@@ -350,13 +349,13 @@ mod tests {
         let mut cache = FolderCache::default();
         let mut reads = Vec::new();
         let long = cache
-            .get_or_insert_with(FolderId::new(1), || Ok::<_, ()>(alloc::vec![b'y'; FOLDER_CACHE_BYTES + MIB]))
+            .get_or_insert_with(FolderId::new(1), || Ok::<_, ()>(alloc::vec![b'y'; FOLDER_CACHE_BYTES + usize::MIB]))
             .unwrap()
             .len();
-        assert_eq!(long, FOLDER_CACHE_BYTES + MIB);
-        assert_eq!((cache.len(), cache.bytes()), (1, FOLDER_CACHE_BYTES + MIB));
+        assert_eq!(long, FOLDER_CACHE_BYTES + usize::MIB);
+        assert_eq!((cache.len(), cache.bytes()), (1, FOLDER_CACHE_BYTES + usize::MIB));
         // The next folder pushes the long one out.
         fetch(&mut cache, 2, &mut reads);
-        assert_eq!((cache.len(), cache.bytes()), (1, MIB));
+        assert_eq!((cache.len(), cache.bytes()), (1, usize::MIB));
     }
 }

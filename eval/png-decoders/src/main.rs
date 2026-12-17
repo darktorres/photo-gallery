@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use pg_model::bytes::ByteUnits;
 use png_decoders::{Dec, Decoders, Dims};
 
 /// Counts every heap call of the process while the `allocs` command runs. Counting is off otherwise, so the timed
@@ -383,11 +384,11 @@ fn inflate_once(d: &mut fdeflate::Decompressor, stream: &[u8], buf: &mut [u8]) -
 }
 
 /// The input is fed to the inflater in pieces of this size, as a streaming reader feeds it.
-const IN_CHUNK: usize = 16 << 10;
+const IN_CHUNK: usize = 16 * usize::KIB;
 /// The output window a streamed inflate writes into, and the history it keeps when the window is full (back-references
 /// reach 32 KiB back, so fdeflate needs that much before it can write further; zlib keeps its own history).
-const WINDOW: usize = 96 << 10;
-const HISTORY: usize = 32 << 10;
+const WINDOW: usize = 96 * usize::KIB;
+const HISTORY: usize = 32 * usize::KIB;
 
 /// The stream inflated through fdeflate as a streaming reader does it: input in `IN_CHUNK` pieces, output into a
 /// `WINDOW` that is rolled, keeping the last `HISTORY` bytes, when it can't take another piece. The output itself is
@@ -435,8 +436,8 @@ fn median_ms(budget: Duration, mut f: impl FnMut() -> Result<()>) -> Result<f64>
 fn inflate_stream(files: &[(String, Vec<u8>)], budget: Duration) -> Result<()> {
     println!(
         "Inflate, streamed (fdeflate, input in {} KiB pieces, output in a {} KiB rolled window), median ms per decode.",
-        IN_CHUNK >> 10,
-        WINDOW >> 10
+        IN_CHUNK / usize::KIB,
+        WINDOW / usize::KIB
     );
     let width = files.iter().map(|f| f.0.len()).max().unwrap_or(0);
     println!("{:width$}  {:>22}  {:>22}", "", "reset, reused", "new per decode");
@@ -516,8 +517,8 @@ fn allocs(decoders: &mut Decoders, files: &[(String, Vec<u8>)]) -> Result<()> {
             REQUESTED.store(0, Relaxed);
             black_box(decoders.decode(dec, black_box(bytes), &mut out)?);
             let calls = CALLS.load(Relaxed);
-            let requested = REQUESTED.load(Relaxed) as f64 / 1024.0;
-            let peak = (PEAK.load(Relaxed) - start) as f64 / 1024.0;
+            let requested = REQUESTED.load(Relaxed) as f64 / f64::KIB;
+            let peak = (PEAK.load(Relaxed) - start) as f64 / f64::KIB;
             print!("  {}: {calls} calls, {requested:.0} KiB, peak {peak:.0} KiB", dec.name());
         }
         println!();

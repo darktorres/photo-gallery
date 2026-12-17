@@ -885,6 +885,7 @@ mod tests {
 
     use pg_catalog::fixture::state;
     use pg_jobs_testkit::Quiet;
+    use pg_model::bytes::ByteUnits;
     use pg_model::ids::{FileId, RootId};
     use pg_platform::file::ReadFailed;
     use pg_platform::priority::Priority;
@@ -996,7 +997,7 @@ mod tests {
     #[test]
     fn the_pass_is_covered_by_its_steps_and_its_flows_balance() {
         let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_dir, catalog_path, _c, cache, _quiet) = imported("thumbs-coverage", &["a.png", "b.png"], 1 << 30);
+        let (_dir, catalog_path, _c, cache, _quiet) = imported("thumbs-coverage", &["a.png", "b.png"], i64::GIB);
         let (ran, records) = pg_testkit::capture_records(|| {
             run(
                 &cache,
@@ -1044,7 +1045,7 @@ mod tests {
         let cache = ThumbCache::open(
             &dir.join("thumbs.sqlite"),
             &c.catalog_id().unwrap(),
-            pg_model::cache::ThumbCap::from_bytes(1 << 30),
+            pg_model::cache::ThumbCap::from_bytes(i64::GIB),
             pg_model::versions::THUMBS_VERSION,
             events,
         )
@@ -1173,7 +1174,7 @@ mod tests {
         // More files than one batch (`BATCH`), so the stop leaves some.
         let names: Vec<String> = (0..=BATCH).map(|i| format!("{i:03}.png")).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let (_dir, catalog_path, c, cache, _quiet) = imported("thumbs-stop", &refs, 1 << 30);
+        let (_dir, catalog_path, c, cache, _quiet) = imported("thumbs-stop", &refs, i64::GIB);
         let opts = Options::new(Priority::Normal);
         let stopped = run_while(
             &cache,
@@ -1218,7 +1219,7 @@ mod tests {
     #[test]
     fn a_ledger_that_cant_be_written_fails_the_ledger_and_not_the_pass() {
         let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_dir, catalog_path, c, cache, _quiet) = imported("thumbs-ledger-fails", &["a.png", "b.png"], 1 << 30);
+        let (_dir, catalog_path, c, cache, _quiet) = imported("thumbs-ledger-fails", &["a.png", "b.png"], i64::GIB);
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = Some(state::file_id(&c, "a.png").unwrap());
         let opts = Options::new(Priority::Normal);
         let failing = pg_catalog::fixture::LedgerWritesFail::on(&c).unwrap();
@@ -1282,7 +1283,7 @@ mod tests {
     #[test]
     fn the_ledger_is_written_when_the_pass_is_stopped() {
         let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_dir, catalog_path, c, cache, _quiet) = imported("thumbs-ledger-stop", &["a.png", "b.png"], 1 << 30);
+        let (_dir, catalog_path, c, cache, _quiet) = imported("thumbs-ledger-stop", &["a.png", "b.png"], i64::GIB);
         let a = state::file_id(&c, "a.png").unwrap();
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = Some(a);
         let ctl = Arc::new(Control::new());
@@ -1313,7 +1314,7 @@ mod tests {
     #[test]
     fn a_pass_that_errors_writes_its_failures_before_it_returns_the_error() {
         let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (dir, catalog_path, c, cache, _quiet) = imported("thumbs-pass-error", &["a.png", "b.png"], 1 << 30);
+        let (dir, catalog_path, c, cache, _quiet) = imported("thumbs-pass-error", &["a.png", "b.png"], i64::GIB);
         let a = state::file_id(&c, "a.png").unwrap();
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = Some(a);
         // The cache's data table refuses every thumbnail: the store's error comes back to the pass.
@@ -1395,7 +1396,7 @@ mod tests {
     #[test]
     fn a_maker_that_cant_start_is_the_passes_render_error() {
         let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_dir, catalog_path, _c, cache, _quiet) = imported("thumbs-no-maker", &["a.png"], 1 << 30);
+        let (_dir, catalog_path, _c, cache, _quiet) = imported("thumbs-no-maker", &["a.png"], i64::GIB);
         let failing = || -> Result<Maker> { Err(Error::Render(pg_render::Error::Invalid("no maker here"))) };
         let opts = Options::new(Priority::Normal);
         let stopped = run_while(
@@ -1457,7 +1458,7 @@ mod tests {
         let cache = ThumbCache::open(
             &dir.join("thumbs.sqlite"),
             &c.catalog_id().unwrap(),
-            pg_model::cache::ThumbCap::from_bytes(1 << 30),
+            pg_model::cache::ThumbCap::from_bytes(i64::GIB),
             pg_model::versions::THUMBS_VERSION,
             events,
         )
@@ -1542,7 +1543,7 @@ mod tests {
     #[test]
     fn a_placeholder_whose_cached_thumbnail_doesnt_read_is_made_from_the_original() {
         let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (dir, catalog_path, mut c, cache, _quiet) = imported("placeholder-bad-row", &["a.png", "b.png"], 1 << 30);
+        let (dir, catalog_path, mut c, cache, _quiet) = imported("placeholder-bad-row", &["a.png", "b.png"], i64::GIB);
         let height = ThumbHeight::of::<256>();
         let made = pass_at(&cache, &catalog_path, height).unwrap();
         assert_eq!((made.made, made.complete), (2, true));
@@ -1561,7 +1562,7 @@ mod tests {
     #[test]
     fn a_cache_that_cant_be_read_is_the_passes_cache_read_error() {
         let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (dir, catalog_path, mut c, cache, _quiet) = imported("cache-read", &["a.png"], 1 << 30);
+        let (dir, catalog_path, mut c, cache, _quiet) = imported("cache-read", &["a.png"], i64::GIB);
         let file = dir.join("thumbs.sqlite");
         let height = ThumbHeight::of::<256>();
         pg_thumbcache::fault::break_marks(&file).unwrap();
@@ -1603,7 +1604,7 @@ mod tests {
         let cache = ThumbCache::open(
             &dir.join("thumbs.sqlite"),
             &c.catalog_id().unwrap(),
-            pg_model::cache::ThumbCap::from_bytes(1 << 30),
+            pg_model::cache::ThumbCap::from_bytes(i64::GIB),
             pg_model::versions::THUMBS_VERSION,
             events,
         )

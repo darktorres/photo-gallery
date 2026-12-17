@@ -15,6 +15,7 @@ use crate::Role;
 use crate::core::Catalog;
 use crate::error::Result;
 use pg_model::analysis::{THUMBHASH_MAX, ThumbHash};
+use pg_model::bytes::ByteUnits;
 use pg_model::date::Day;
 use pg_model::detection;
 use pg_model::grid::{Borders, Entry};
@@ -1082,7 +1083,7 @@ fn facets_filter(rules: PathRules) {
     assert!(q(&|q| q.shapes = vec![Shape::Portrait]).is_empty());
     assert_eq!(q(&|q| q.megapixels.min = Some(5e-6)), with_sub(&[2, 6, 1, 3]));
     assert_eq!(q(&|q| q.megapixels.max = Some(1e-5)), [6]);
-    assert_eq!(q(&|q| q.size_mb = Range { min: Some(20.0 / 1_048_576.0), max: Some(40.0 / 1_048_576.0) }), [1, 3, 4]);
+    assert_eq!(q(&|q| q.size_mb = Range { min: Some(20.0 / f64::MIB), max: Some(40.0 / f64::MIB) }), [1, 3, 4]);
     assert_eq!(q(&|q| q.duration_s.min = Some(10.0)), [5]);
     assert_eq!(q(&|q| q.duplicates = Some(true)), [2, 1, 3, 4]);
     assert_eq!(q(&|q| q.duplicates = Some(false)), [6, 5]);

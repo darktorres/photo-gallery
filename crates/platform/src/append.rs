@@ -56,6 +56,7 @@ mod tests {
     use super::*;
     use crate::readers;
     use crate::testing::{ChildGuard, run_folder};
+    use pg_model::bytes::ByteUnits;
 
     #[test]
     fn lines_are_appended_and_read_back() {
@@ -159,6 +160,6 @@ mod tests {
         let path = dir.join("run.log");
         let mut child = ChildGuard::start("append::tests::child_appends_a_torn_line", "PLATFORM_CHILD_APPEND", &path);
         child.kill().unwrap();
-        assert_eq!(readers::tail(&path, 1 << 20).unwrap(), b"{\"n\":1}\n{\"n\":2,\"msg\":\"hal".to_vec());
+        assert_eq!(readers::tail(&path, u64::MIB).unwrap(), b"{\"n\":1}\n{\"n\":2,\"msg\":\"hal".to_vec());
     }
 }

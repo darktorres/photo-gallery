@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use pg_model::bytes::ByteUnits;
 use pg_platform::append::{self, AppendFile};
 use pg_platform::dirs;
 use pg_platform::live::{self, LiveFile, Liveness};
@@ -39,7 +40,7 @@ const QUEUE_CAP: usize = 4096;
 
 /// The writer gathers this many bytes of lines before it writes them in one call (a batch ends earlier when the queue is
 /// empty).
-const BATCH_BYTES: usize = 1 << 20;
+const BATCH_BYTES: usize = usize::MIB;
 
 /// How many write failures are kept for the reporter; later ones are counted only.
 const FAILURE_CAP: usize = 64;
@@ -657,10 +658,10 @@ pub(crate) fn sweep_side_files(logs: &Path, current: &Path) -> io::Result<usize>
 const SESSION_END_NEEDLE: &[u8] = br#""kind":"session_end""#;
 
 /// The chunk size of the backward scan for a session end.
-const SCAN_CHUNK: u64 = 256 * 1024;
+const SCAN_CHUNK: u64 = 256 * u64::KIB;
 
 /// How far back the scan for a session end reads. A file with no end within it is treated as ended (never claimed).
-const SCAN_BUDGET: u64 = 1 << 30;
+const SCAN_BUDGET: u64 = u64::GIB;
 
 /// Whether the run file has a `session_end` record, by a chunked scan backward from its end, reading at most
 /// [`SCAN_BUDGET`] bytes. A file the scan could not finish in its budget counts as having one.

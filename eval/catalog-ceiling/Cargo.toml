@@ -10,6 +10,8 @@ description = "Write ceilings of catalog engines for a fresh import of a 100M-fi
 [dependencies]
 rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "5fc63db15abf03df2a9a8a9894800cc8b4a9a7e8", features = ["bundled", "photo-gallery-defaults", "functions", "load_extension"] }
 rocksdb = "0.25"
+# The units its sizes are written in (`pg_model::bytes`).
+pg-model = { path = "../../crates/model" }
 pg-spill = { path = "../../crates/spill" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 postgres = "0.19"

@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+use pg_model::bytes::ByteUnits;
 use serde_json::{Map, Value, json};
 
 /// The target of every record this module emits.
@@ -108,7 +109,7 @@ impl Default for Config {
             busy_fraction: 0.5,
             busy_ticks: 1,
             quiet_fraction: 0.05,
-            io_quiet_bytes: 64 * 1024,
+            io_quiet_bytes: 64 * u64::KIB,
             fault_quiet: 16,
             main_quiet_ms: 5_000,
             sample_step_ms: 60_000,
@@ -1330,8 +1331,8 @@ mod tests {
                 io_bytes: self.io,
                 io_other_bytes: 0,
                 page_faults: self.faults,
-                working_set: 4 << 30,
-                private_bytes: 3 << 30,
+                working_set: 4 * u64::GIB,
+                private_bytes: 3 * u64::GIB,
             };
             let readings = Readings {
                 now,
@@ -1848,7 +1849,7 @@ mod tests {
         assert_eq!(snap.fields["threads_more"], json!(THREADS - 64));
         assert_eq!(snap.fields["spans"][0]["thread_count"], json!(THREADS), "the count is the whole subtree");
         let bytes = serde_json::to_vec(&snap.fields).map_or(0, |b| b.len());
-        assert!(bytes < 64 * 1024, "a snapshot of 4096 threads is {bytes} bytes");
+        assert!(bytes < 64 * usize::KIB, "a snapshot of 4096 threads is {bytes} bytes");
     }
 
     #[test]

@@ -16,11 +16,13 @@
 //! The fixed parts are at most 43 bytes and the name at most 2 bytes per unit, so a worst frame is 43 + 2·units bytes, and
 //! a name of at most [`MAX_NAME_UNITS`] units always fits a block by itself.
 
+use pg_model::bytes::ByteUnits;
+
 use crate::error::{Error, Result};
 use crate::record::widen;
 
 /// The size of a block: a block closes before a frame would take it past this.
-pub const BLOCK_BYTES: usize = 64 * 1024;
+pub const BLOCK_BYTES: usize = 64 * usize::KIB;
 
 /// The longest name the codec takes, in UTF-16 code units. It is sized so that the worst frame fits an empty block.
 pub const MAX_NAME_UNITS: usize = 32_000;

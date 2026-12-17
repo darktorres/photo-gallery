@@ -894,6 +894,7 @@ mod tests {
     }
 
     use super::*;
+    use pg_model::bytes::ByteUnits;
     use pg_model::notice::StartOverReason;
 
     use crate::maintenance::heal_all;
@@ -909,7 +910,7 @@ mod tests {
     #[test]
     fn a_read_on_another_thread_closes_with_the_cache() {
         let dir = run_folder(SCRATCH, "close-wal-thread").unwrap();
-        let cache = open(&dir, 1 << 20);
+        let cache = open(&dir, i64::MIB);
         cache.put(thumb(3, 100, 5, 30));
         cache.flush();
         let read = std::thread::scope(|s| s.spawn(|| cache.totals()).join().unwrap());
@@ -925,7 +926,7 @@ mod tests {
     #[test]
     fn close_merges_the_wal_and_leaves_no_files() {
         let dir = run_folder(SCRATCH, "close-wal").unwrap();
-        let cache = open(&dir, 1 << 20);
+        let cache = open(&dir, i64::MIB);
         cache.put(thumb(3, 100, 5, 30));
         cache.flush();
         assert_eq!(cache.totals().unwrap(), (30, 1));
@@ -1107,7 +1108,7 @@ mod tests {
     #[test]
     fn a_memo_matches_its_state_and_a_walk_is_kept_only_while_evictions_agree() {
         let dir = run_folder(SCRATCH, "memo-walk").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         let height = ThumbHeight::of::<100>();
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
         cache.record_full(7).unwrap();
@@ -1137,7 +1138,7 @@ mod tests {
     #[test]
     fn nearest_height_and_staleness() {
         let dir = run_folder(SCRATCH, "nearest").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(1, 300, 5, 30)], None).unwrap());
         // The smallest at least as high, else the largest below.
         assert_eq!(
@@ -1192,7 +1193,7 @@ mod tests {
             ("last-used", "UPDATE entries SET last_used = 'text' WHERE file_id = 1 AND height = 100"),
         ] {
             let dir = run_folder(SCRATCH, &format!("bad-row-{name}")).unwrap();
-            let cache = open(&dir, 1 << 30);
+            let cache = open(&dir, i64::GIB);
             cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(1, 300, 5, 30), thumb(2, 100, 5, 10)], None).unwrap();
             for height in [low, high] {
                 let evictions = cache.pending_marks(height, &[1]).unwrap().evictions;
@@ -1224,7 +1225,7 @@ mod tests {
         ];
         for (name, reads) in readers {
             let dir = run_folder(SCRATCH, &format!("bad-height-{name}")).unwrap();
-            let cache = open(&dir, 1 << 30);
+            let cache = open(&dir, i64::GIB);
             cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(2, 100, 5, 10)], None).unwrap();
             let c = Connection::open(cache_path(&dir)).unwrap();
             c.execute_batch(
@@ -1246,7 +1247,7 @@ mod tests {
     #[test]
     fn a_cache_that_doesnt_read_is_an_error_and_forgets_nothing() {
         let dir = run_folder(SCRATCH, "read-error").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
         let c = Connection::open(cache_path(&dir)).unwrap();
         c.execute_batch("ALTER TABLE data RENAME TO data_away").unwrap();
@@ -1308,7 +1309,7 @@ mod tests {
     fn a_stale_cache_is_moved_aside_and_deleted_later() {
         let dir = run_folder(SCRATCH, "stale-aside").unwrap();
         let path = cache_path(&dir);
-        let first = open(&dir, 1 << 30);
+        let first = open(&dir, i64::GIB);
         assert!(first.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap());
         drop(first);
         std::fs::write(dir.join("thumbs.sqlite.stale"), b"an earlier run's").unwrap();
@@ -1316,7 +1317,7 @@ mod tests {
         let cache = ThumbCache::opening(&path);
         cache.fill("another-catalog", None, pg_model::versions::THUMBS_VERSION, bus).unwrap();
         assert_eq!(cache.totals().unwrap(), (0, 0), "made anew");
-        assert_eq!(cache.cap().unwrap(), 1 << 30, "with the cap it had");
+        assert_eq!(cache.cap().unwrap(), i64::GIB, "with the cap it had");
         let mut stale = ThumbCache::stale_files(&path);
         stale.sort();
         assert_eq!(stale, [dir.join("thumbs.sqlite.stale"), dir.join("thumbs.sqlite.stale.1")]);
@@ -1331,7 +1332,7 @@ mod tests {
     #[test]
     fn batches_come_back_and_hits_are_read_into_the_callers_buffer() {
         let dir = run_folder(SCRATCH, "back").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         let mut batch = vec![thumb(1, 100, 5, 10), thumb(2, 100, 5, 20)];
         assert!(cache.put_batch(&mut batch, None).unwrap());
         assert_eq!(
@@ -1357,7 +1358,7 @@ mod tests {
     #[test]
     fn suspended_serves_and_keeps_nothing_until_it_is_back_on() {
         let dir = run_folder(SCRATCH, "suspended").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         assert!(!cache.suspended());
         assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(2, 100, 5, 20)], None).unwrap());
         cache.set_suspended(true);
@@ -1381,7 +1382,7 @@ mod tests {
     #[test]
     fn replacing_keeps_each_jpeg_with_its_file() {
         let dir = run_folder(SCRATCH, "replace").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
         cache.put_batch(&mut vec![thumb(2, 100, 5, 20)], None).unwrap();
         // Re-put file 1 after file 2 was inserted: an upsert that updates. With last_insert_rowid() this put file 1's
@@ -1434,7 +1435,7 @@ mod tests {
     #[test]
     fn far_over_a_lowered_cap_comes_down() {
         let dir = run_folder(SCRATCH, "lowered").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         assert!(cache.put_batch(&mut (0..40).map(|i| thumb(i, 50, 1, 100)).collect(), None).unwrap());
         drop(cache);
         // 4000 bytes against a cap of 500: brought down in slices (1000 bytes in tests), then the put.
@@ -1471,7 +1472,7 @@ mod tests {
     #[test]
     fn shrink_gives_pages_back() {
         let dir = run_folder(SCRATCH, "shrink").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         assert!(cache.put_batch(&mut (0..200).map(|i| thumb(i, 50, 1, 8000)).collect(), None).unwrap());
         let c = Connection::open(cache_path(&dir)).unwrap();
         c.execute("DELETE FROM entries", []).unwrap();
@@ -1490,7 +1491,7 @@ mod tests {
     #[test]
     fn touches_are_written_together() {
         let dir = run_folder(SCRATCH, "touch").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
         let c = Connection::open(cache_path(&dir)).unwrap();
         let last_used = || -> i64 { c.query_row("SELECT last_used FROM entries", [], |r| r.get(0)).unwrap() };
@@ -1515,7 +1516,7 @@ mod tests {
     #[test]
     fn retag_follows_the_file() {
         let dir = run_folder(SCRATCH, "retag").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(1, 200, 5, 10), thumb(2, 100, 5, 10)], None).unwrap();
         cache.retag(FileId::new(1), made(5, 1), made(9, 2)).unwrap();
         assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src_at(9, 2)).unwrap().is_some());
@@ -1531,10 +1532,10 @@ mod tests {
     #[test]
     fn reopened_it_keeps_what_it_held() {
         let dir = run_folder(SCRATCH, "reopen").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
         drop(cache);
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
         assert_eq!(cache.totals().unwrap(), (10, 1));
     }
@@ -1545,7 +1546,7 @@ mod tests {
         let open = ThumbCache::open(
             &cache_path(dir),
             CATALOG_ID,
-            ThumbCap::from_bytes(1 << 30),
+            ThumbCap::from_bytes(i64::GIB),
             pg_model::versions::THUMBS_VERSION,
             bus,
         );
@@ -1931,8 +1932,8 @@ mod tests {
     #[test]
     fn two_writers_share_one_file() {
         let dir = run_folder(SCRATCH, "two").unwrap();
-        let a = open(&dir, 1 << 30);
-        let b = open(&dir, 1 << 30);
+        let a = open(&dir, i64::GIB);
+        let b = open(&dir, i64::GIB);
         std::thread::scope(|s| {
             for (cache, base) in [(&a, 0), (&b, 1000)] {
                 s.spawn(move || {
@@ -2000,7 +2001,7 @@ mod tests {
     #[ignore = "builds a 1M-entry cache and times the open: run on its own, in release, with --ignored"]
     fn open_returns_quickly_on_a_big_cache() {
         let dir = run_folder(SCRATCH, "big-open").unwrap();
-        drop(open(&dir, 1 << 40));
+        drop(open(&dir, 1_000 * i64::GIB));
         {
             let file = Connection::open(cache_path(&dir)).unwrap();
             file.execute_batch(
@@ -2061,7 +2062,7 @@ mod tests {
     #[test]
     fn heal_fixes_drifted_totals() {
         let dir = run_folder(SCRATCH, "heal").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         wait_healed(&dir);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(2, 100, 5, 20)], None).unwrap();
         let mut file = Connection::open(cache_path(&dir)).unwrap();
@@ -2078,7 +2079,7 @@ mod tests {
     #[test]
     fn the_check_is_exact_under_puts_from_another_instance() {
         let dir = run_folder(SCRATCH, "heal-concurrent").unwrap();
-        drop(open(&dir, 1 << 30));
+        drop(open(&dir, i64::GIB));
         wait_healed(&dir);
         {
             // Entries in four chunks (ids 1, 70,000, 140,000 and 200,000 are chunks 0 to 3), by the triggers.
@@ -2119,7 +2120,7 @@ mod tests {
     #[test]
     fn a_closed_cache_takes_no_more_writes_and_still_reads() {
         let dir = run_folder(SCRATCH, "closed").unwrap();
-        let cache = open(&dir, 1 << 20);
+        let cache = open(&dir, i64::MIB);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
         cache.close();
         let refused = cache.put_batch(&mut vec![thumb(2, 100, 5, 20)], None).unwrap_err();
@@ -2131,7 +2132,7 @@ mod tests {
     #[test]
     fn a_check_queued_at_open_publishes_the_fix_it_makes() {
         let dir = run_folder(SCRATCH, "fix-event").unwrap();
-        drop(open(&dir, 1 << 30));
+        drop(open(&dir, i64::GIB));
         wait_healed(&dir);
         // A day on (the last check is put back a day), so this open queues a check, which fixes the totals.
         let file = Connection::open(cache_path(&dir)).unwrap();
@@ -2142,7 +2143,7 @@ mod tests {
         let cache = ThumbCache::open(
             &cache_path(&dir),
             CATALOG_ID,
-            ThumbCap::from_bytes(1 << 30),
+            ThumbCap::from_bytes(i64::GIB),
             pg_model::versions::THUMBS_VERSION,
             bus,
         )
@@ -2161,7 +2162,7 @@ mod tests {
     #[test]
     fn the_totals_are_checked_at_most_once_a_day() {
         let dir = run_folder(SCRATCH, "heal-daily").unwrap();
-        drop(open(&dir, 1 << 30));
+        drop(open(&dir, i64::GIB));
         wait_healed(&dir);
         Connection::open(cache_path(&dir)).unwrap().execute("UPDATE totals SET bytes = 999, count = 7", []).unwrap();
         // Within the day of the last check, an open doesn't queue one: the drift stays until the next day's open.
@@ -2170,7 +2171,7 @@ mod tests {
         let cache = ThumbCache::open(
             &cache_path(&dir),
             CATALOG_ID,
-            ThumbCap::from_bytes(1 << 30),
+            ThumbCap::from_bytes(i64::GIB),
             pg_model::versions::THUMBS_VERSION,
             bus,
         )
@@ -2193,9 +2194,9 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let alias = pg_platform::sqlite::openable_folder(&folder, &dir.join("aliases")).unwrap();
         assert_ne!(alias, folder, "SQLite can't name the folder: it is opened through an alias");
-        drop(open(&alias, 1 << 30));
+        drop(open(&alias, i64::GIB));
         assert!(cache_path(&folder).exists(), "the cache file is in the folder");
-        drop(open(&alias, 1 << 30));
+        drop(open(&alias, i64::GIB));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2204,7 +2205,7 @@ mod tests {
     #[test]
     fn the_entry_ids_stream_each_file_once_in_order_up_to_the_bound() {
         let dir = run_folder(SCRATCH, "sweep").unwrap();
-        let cache = open(&dir, 1 << 30);
+        let cache = open(&dir, i64::GIB);
         // Entries for three files, written out of id order: the stream is in id order all the same.
         let mut batch: Vec<Thumb> = [3, 1, 2].into_iter().map(|id| thumb(id, 100, 5, 95)).collect();
         assert!(cache.put_batch(&mut batch, Some(ThumbHeight::of::<100>())).unwrap());
@@ -2238,7 +2239,7 @@ mod tests {
     #[test]
     fn read_usage_is_refused_while_a_start_over_holds_the_cache() {
         let dir = run_folder(SCRATCH, "usage-held").unwrap();
-        drop(open(&dir, 1 << 30));
+        drop(open(&dir, i64::GIB));
         let held = pg_dbfile::Live::exclusive(&cache_path(&dir)).unwrap().expect("free");
         assert!(ThumbCache::read_usage(&cache_path(&dir)).is_err(), "held for a start over: not read");
         drop(held);

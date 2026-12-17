@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use pg_model::bytes::ByteUnits;
 use pg_platform::live::{self, Liveness};
 use pg_platform::process;
 use pg_platform::volume::{self, Space};
@@ -60,10 +61,7 @@ const SPACE_CHECK_MS: u64 = 30_000;
 const PERMANENT_MS: u64 = 3_600_000;
 
 /// The read budget of a dead run's last snapshot (the restart story's chunked backward scan).
-const RESTART_READ_BUDGET: u64 = 1 << 30;
-
-/// One gibibyte, in bytes.
-const GIB: u64 = 1 << 30;
+const RESTART_READ_BUDGET: u64 = u64::GIB;
 
 /// The holders as one text (`db: holder; ...`), or `None` when no database's write lock is held. The holders are
 /// `pg_span`'s: the catalog sets them around its write transactions, as `held by pulse N since X ms, thread T, span S,
@@ -142,7 +140,7 @@ impl FreeSpace for VolumeSpace {
 
 /// The free-space threshold of a volume of `total` bytes: `max(10 GiB, 2%)`.
 pub(crate) fn threshold(total: u64) -> u64 {
-    (10 * GIB).max(total / 50)
+    (10 * u64::GIB).max(total / 50)
 }
 
 /// What the free-space guard does on a check.
@@ -682,27 +680,30 @@ fn spawn_watchdog() {
 mod tests {
     use super::*;
 
-    const GIB_100: u64 = 100 * GIB;
+    const GIB_100: u64 = 100 * u64::GIB;
 
     #[test]
     fn the_threshold_is_ten_gibibytes_or_two_percent_whichever_is_larger() {
-        assert_eq!(threshold(GIB_100), 10 * GIB, "2 GiB is under the 10 GiB floor of the threshold");
-        assert_eq!(threshold(1024 * GIB), 1024 * GIB / 50, "2% of a 1 TiB volume is more than 10 GiB");
+        assert_eq!(threshold(GIB_100), 10 * u64::GIB, "2 GiB is under the 10 GiB floor of the threshold");
+        assert_eq!(threshold(1_000 * u64::GIB), 20 * u64::GIB, "2% of 1,000 GiB is more than 10 GiB");
     }
 
     #[test]
     fn the_free_space_guard_has_hysteresis() {
         let mut guard = FreeGuard::default();
         let total = GIB_100;
-        assert_eq!(guard.step(0, 50 * GIB, total), GuardStep::Nothing);
-        assert!(matches!(guard.step(1, 5 * GIB, total), GuardStep::Floor { .. }), "under the threshold: the floor");
+        assert_eq!(guard.step(0, 50 * u64::GIB, total), GuardStep::Nothing);
+        assert!(
+            matches!(guard.step(1, 5 * u64::GIB, total), GuardStep::Floor { .. }),
+            "under the threshold: the floor"
+        );
         assert_eq!(
-            guard.step(2, 12 * GIB, total),
+            guard.step(2, 12 * u64::GIB, total),
             GuardStep::Nothing,
             "above the threshold but under 1.5x: still floored"
         );
         assert!(
-            matches!(guard.step(3, 16 * GIB, total), GuardStep::Restore { .. }),
+            matches!(guard.step(3, 16 * u64::GIB, total), GuardStep::Restore { .. }),
             "above 1.5x the threshold: restored"
         );
     }
@@ -711,10 +712,10 @@ mod tests {
     fn a_floor_that_lasts_an_hour_is_reported_once_as_permanent() {
         let mut guard = FreeGuard::default();
         let total = GIB_100;
-        assert!(matches!(guard.step(0, GIB, total), GuardStep::Floor { .. }));
-        assert_eq!(guard.step(PERMANENT_MS - 1, GIB, total), GuardStep::Nothing);
-        assert!(matches!(guard.step(PERMANENT_MS, GIB, total), GuardStep::Permanent { .. }));
-        assert_eq!(guard.step(PERMANENT_MS + 1, GIB, total), GuardStep::Nothing, "once only");
+        assert!(matches!(guard.step(0, u64::GIB, total), GuardStep::Floor { .. }));
+        assert_eq!(guard.step(PERMANENT_MS - 1, u64::GIB, total), GuardStep::Nothing);
+        assert!(matches!(guard.step(PERMANENT_MS, u64::GIB, total), GuardStep::Permanent { .. }));
+        assert_eq!(guard.step(PERMANENT_MS + 1, u64::GIB, total), GuardStep::Nothing, "once only");
     }
 
     #[test]
@@ -877,20 +878,20 @@ mod tests {
     fn the_free_space_guard_reads_at_most_every_thirty_seconds_and_follows_the_volume() {
         use std::sync::atomic::Ordering::SeqCst;
         let _serial = FREE_SPACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let volume = Volume { total: GIB_100, free: std::sync::atomic::AtomicU64::new(50 * GIB) };
+        let volume = Volume { total: GIB_100, free: std::sync::atomic::AtomicU64::new(50 * u64::GIB) };
         let mut dog = Watchdog::new(Config::default());
         let dir = Path::new("scratch-logs");
         dog.free_space(0, dir, &volume);
         assert!(dog.guard.floored_since.is_none(), "plenty of space: no floor");
-        volume.free.store(GIB, SeqCst);
+        volume.free.store(u64::GIB, SeqCst);
         dog.free_space(10_000, dir, &volume);
         assert!(dog.guard.floored_since.is_none(), "the volume is not read again within 30 s");
         dog.free_space(30_000, dir, &volume);
         assert!(dog.guard.floored_since.is_some(), "under the 10 GiB threshold: the floor");
-        volume.free.store(12 * GIB, SeqCst);
+        volume.free.store(12 * u64::GIB, SeqCst);
         dog.free_space(60_000, dir, &volume);
         assert!(dog.guard.floored_since.is_some(), "above the threshold but under 1.5 times it: still the floor");
-        volume.free.store(16 * GIB, SeqCst);
+        volume.free.store(16 * u64::GIB, SeqCst);
         dog.free_space(90_000, dir, &volume);
         assert!(dog.guard.floored_since.is_none(), "above 1.5 times the threshold: the detail is back");
     }
@@ -964,18 +965,18 @@ mod tests {
         filter::set_in_force("pg_scan=debug");
         filter::install_control(handle.clone());
         let directives = || handle.with_current(|env| env.to_string()).unwrap_or_default();
-        let volume = Volume { total: GIB_100, free: std::sync::atomic::AtomicU64::new(50 * GIB) };
+        let volume = Volume { total: GIB_100, free: std::sync::atomic::AtomicU64::new(50 * u64::GIB) };
         let mut dog = Watchdog::new(Config::default());
         let dir = Path::new("scratch-logs");
         dog.free_space(0, dir, &volume);
         assert!(directives().contains("pg_scan"), "plenty of space: the session's directives are in force");
-        volume.free.store(GIB, SeqCst);
+        volume.free.store(u64::GIB, SeqCst);
         dog.free_space(30_000, dir, &volume);
         assert!(!directives().contains("pg_scan"), "under the threshold: the floor replaces the directives");
-        volume.free.store(12 * GIB, SeqCst);
+        volume.free.store(12 * u64::GIB, SeqCst);
         dog.free_space(60_000, dir, &volume);
         assert!(!directives().contains("pg_scan"), "above the threshold but under 1.5 times it: still the floor");
-        volume.free.store(16 * GIB, SeqCst);
+        volume.free.store(16 * u64::GIB, SeqCst);
         dog.free_space(90_000, dir, &volume);
         assert!(directives().contains("pg_scan"), "above 1.5 times the threshold: the directives come back");
     }

@@ -4,7 +4,8 @@
 # bottom layer up. `python tools/boundaries.py` (in `just lint` and CI) checks it against the manifests: a new
 # internal dependency fails until its line changes in the same commit.
 
-# Leaves: the environment registry (the reader of every `PG_*` variable), the shared model and the file formats.
+# Leaves: the environment registry (the reader of every `PG_*` variable) and the shared model (the domain data, and the
+# units every size is written in, `pg_model::bytes`).
 env:
 model:
 # The SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame count). A leaf: it
@@ -14,12 +15,13 @@ sqlite:
 platform: env model
 # The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
 span: platform
-# The disk-backed working storage of the passes (the sorts, the spill queues and stacks, the codec, the scratch root): a leaf
-# on the platform alone, below the catalog and the jobs.
-spill: platform
-# The NTFS structures the MFT read parses (docs/plans/NTFS_MFT_SCAN_PLAN.md): parsers over bytes, no I/O, so a leaf.
-volume:
-container:
+# The disk-backed working storage of the passes (the sorts, the spill queues and stacks, the codec, the scratch root): on the
+# model and the platform alone, below the catalog and the jobs.
+spill: model platform
+# The file formats, on the model alone: the NTFS structures the MFT read parses (docs/plans/NTFS_MFT_SCAN_PLAN.md), parsers
+# over bytes with no I/O, and the image containers.
+volume: model
+container: model
 # The tests' generator: no dependencies, so any crate may take it as a dev-dependency.
 testrng:
 
@@ -34,7 +36,7 @@ query: model
 yandex: model platform
 
 # A database file's lifecycle, the catalog, the codecs' users and the job layer.
-dbfile: platform span
+dbfile: model platform span
 log: env model platform span
 # The tests' capture runs the real file layer (`capture_records`), so the test kit sits above the log.
 testkit: env log platform span

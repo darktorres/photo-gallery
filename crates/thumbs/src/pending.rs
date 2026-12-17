@@ -903,6 +903,7 @@ mod tests {
 
     use pg_catalog::fixture::{File, insert, state};
     use pg_jobs_testkit::Quiet;
+    use pg_model::bytes::ByteUnits;
     use pg_model::cache::ThumbCap;
     use pg_model::ids::FolderId;
     use pg_model::versions::THUMBS_VERSION;
@@ -1028,7 +1029,7 @@ mod tests {
     fn a_made_thumbnail_is_not_listed_and_a_missing_file_is_not_listed_at_all() {
         let dir = run_folder(SCRATCH, "pending-made").unwrap();
         let c = catalog_of_four(&dir);
-        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let (cache, _quiet) = cache_of(&dir, &c, i64::GIB);
         // File 1 is current at 100 px; file 3 was turned since its thumbnail; file 4 is missing.
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(3, 100, 5, 10)], None).unwrap();
         let (items, snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
@@ -1044,7 +1045,7 @@ mod tests {
     fn a_complete_pass_is_where_the_next_one_starts() {
         let dir = run_folder(SCRATCH, "pending-watermark").unwrap();
         let c = catalog_of_four(&dir);
-        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let (cache, _quiet) = cache_of(&dir, &c, i64::GIB);
         let (first, first_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
         assert_eq!(ids(&first), vec![2, 3, 1]);
         // Done, but file 2 couldn't be made: it stays in the work.
@@ -1141,7 +1142,7 @@ mod tests {
     fn a_new_thumbnailer_forgets_how_far_each_height_was_checked() {
         let dir = run_folder(SCRATCH, "pending-thumbs-version").unwrap();
         let c = catalog_of_four(&dir);
-        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let (cache, _quiet) = cache_of(&dir, &c, i64::GIB);
         let (_, pass_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
         cache.checked(&pass_snapshot, None).unwrap();
         drop(cache);
@@ -1230,7 +1231,7 @@ mod tests {
     fn the_walk_and_the_changes_are_todays_merge_at_any_page_size() {
         let dir = run_folder(SCRATCH, "pending-differential").unwrap();
         let c = catalog_of_four(&dir);
-        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let (cache, _quiet) = cache_of(&dir, &c, i64::GIB);
         let height = ThumbHeight::of::<100>();
         let (whole, snapshot) = listed_at(&cache, &c, height, PAGE);
         assert_eq!(ids(&whole), vec![2, 3, 1], "file_ref order: 10, 20, 30");
@@ -1260,7 +1261,7 @@ mod tests {
     fn a_stopped_walk_resumes_where_it_stopped() {
         let dir = run_folder(SCRATCH, "pending-walk-resume").unwrap();
         let c = catalog_of_four(&dir);
-        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let (cache, _quiet) = cache_of(&dir, &c, i64::GIB);
         let height = ThumbHeight::of::<100>();
         let shared = Shared::default();
         let ctl = Control::new();
@@ -1307,7 +1308,7 @@ mod tests {
     fn a_stop_after_every_page_still_advances() {
         let dir = run_folder(SCRATCH, "pending-stop-every-page").unwrap();
         let c = catalog_of_four(&dir);
-        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let (cache, _quiet) = cache_of(&dir, &c, i64::GIB);
         let height = ThumbHeight::of::<100>();
         let mut rounds = 0;
         let mut seen = Vec::new();

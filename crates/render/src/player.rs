@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_codec::animation::{self, Frame};
+use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
 use pg_model::player::PlayerError;
 
@@ -18,7 +19,7 @@ pub fn animated(bytes: &[u8], format: Format) -> bool {
 
 /// The bytes of decoded frames an animation keeps for its loops after the first: an animation whose frames fit is decoded
 /// once, and a larger one is decoded again at each loop. (A 480 × 270 GIF of 200 frames is about 100 MB, so it fits.)
-const FRAME_BUDGET: usize = 128 << 20;
+const FRAME_BUDGET: usize = 128 * usize::MIB;
 
 /// Where the frames go. `present` and `failed` may be called from the player's thread. `close` is called once, by the
 /// player's `Drop`, and no `present` is called after it (a frame is presented under the lock `Drop` takes to close).

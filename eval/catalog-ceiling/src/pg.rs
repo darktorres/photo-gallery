@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use pg_model::bytes::ByteUnits;
 use postgres::binary_copy::BinaryCopyInWriter;
 use postgres::types::{ToSql, Type};
 use postgres::{Client, NoTls};
@@ -435,7 +436,7 @@ pub fn build_partitioned(server: &Server, ds: &Dataset, k: usize, gens: usize) -
     let mem_mb = std::env::var("PG_MEM_MB")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or((12 * 1024 / (2 * k as u64)).clamp(256, 2048));
+        .unwrap_or((12 * u64::GIB / (2 * k as u64) / u64::MIB).clamp(256, 2048));
     println!("  maintenance_work_mem per session: {mem_mb} MB");
     let file_bounds: Vec<(u64, u64)> = (0..k).map(|p| (ds.n * p as u64 / k as u64, ds.n * (p as u64 + 1) / k as u64)).collect();
     let shard_of = ds.folder_ranges(k);

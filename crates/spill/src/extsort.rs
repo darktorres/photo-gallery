@@ -8,6 +8,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use pg_model::bytes::ByteUnits;
+
 use crate::dir::SpillDir;
 use crate::error::{Error, Result};
 use crate::record::{read_len, record_len};
@@ -16,13 +18,13 @@ use crate::record::{read_len, record_len};
 pub const FAN_IN: usize = 64;
 
 /// The sort buffer of a caller that does not choose one: 16 MiB, sized for speed. It is fixed, not a share of anything.
-pub const DEFAULT_SORT_BUFFER: usize = 16 * 1024 * 1024;
+pub const DEFAULT_SORT_BUFFER: usize = 16 * usize::MIB;
 
 /// The smallest buffer a sort is given, whatever the caller asks.
 const MIN_BUFFER: usize = 4096;
 
 /// The buffer of each run's reader and writer.
-const IO_BUFFER: usize = 64 * 1024;
+const IO_BUFFER: usize = 64 * usize::KIB;
 
 /// A comparison of two records' keys (the records' bytes).
 pub type KeyFn = fn(&[u8], &[u8]) -> Ordering;
@@ -408,7 +410,7 @@ mod tests {
                 .collect()
         };
         let many_runs = sums(4096, "many");
-        let one_run = sums(1 << 24, "one");
+        let one_run = sums(16 * usize::MIB, "one");
         assert_eq!(many_runs.len(), 50);
         assert_eq!(many_runs, one_run);
     }

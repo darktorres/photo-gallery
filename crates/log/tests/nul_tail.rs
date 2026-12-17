@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use pg_log::pipeline::{read, summary};
+use pg_model::bytes::ByteUnits;
 
 const SESSION: &str = r#"{"kind":"session","t":1,"fields":{"pid":4242}}"#;
 const SNAPSHOT: &str = r#"{"kind":"snapshot","t":2,"fields":{"verdict":"progressing","interval_ms":30000}}"#;
@@ -43,7 +44,7 @@ fn assert_records_before_the_tail(path: &Path) {
     let window = read::window_before(path, u64::MAX, 100, u64::MAX).unwrap();
     assert_eq!(window.records.len(), 3, "the backward window keeps the three records: {:?}", window.records);
 
-    let snapshot = read::last_snapshot(path, 1 << 20).unwrap().expect("the snapshot before the tail is found");
+    let snapshot = read::last_snapshot(path, u64::MIB).unwrap().expect("the snapshot before the tail is found");
     assert_eq!(snapshot["t"], 2);
 
     let text = summary::summarize_path(path).unwrap();

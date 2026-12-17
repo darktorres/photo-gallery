@@ -1728,6 +1728,7 @@ name = "pg-container"
 version = "0.1.0-dev"
 dependencies = [
  "crc32fast",
+ "pg-model",
  "pg-testkit",
  "pg-testrng",
  "proptest",
@@ -1755,6 +1756,7 @@ dependencies = [
 name = "pg-dbfile"
 version = "0.1.0-dev"
 dependencies = [
+ "pg-model",
  "pg-platform",
  "pg-span",
  "pg-testkit",
@@ -2179,6 +2181,7 @@ dependencies = [
 name = "pg-spill"
 version = "0.1.0-dev"
 dependencies = [
+ "pg-model",
  "pg-platform",
  "pg-testkit",
  "proptest",

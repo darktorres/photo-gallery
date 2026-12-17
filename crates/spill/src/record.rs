@@ -1,10 +1,12 @@
 //! The record lengths and offsets a spill file stores, checked: the limit a record may have, and the arithmetic on lengths
 //! and offsets that a file's bytes reach.
 
+use pg_model::bytes::ByteUnits;
+
 use crate::error::{Error, Result};
 
 /// The longest record a spill holds, in bytes. The files store a record's length in a `u32`, so this is well inside it.
-pub const MAX_RECORD: usize = 1 << 30;
+pub const MAX_RECORD: usize = usize::GIB;
 
 /// The length of `record` as the files store it, or [`Error::TooLarge`].
 pub(crate) fn record_len(record: &[u8]) -> Result<u32> {

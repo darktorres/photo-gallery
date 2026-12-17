@@ -19,10 +19,10 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from common import CACHE_DIR
+from common import CACHE_DIR, MIB
 
 WEIGHTS_DIR = CACHE_DIR / "weights"
-CHUNK = 1 << 20
+CHUNK = MIB
 
 
 @dataclass(frozen=True)

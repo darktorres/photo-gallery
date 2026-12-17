@@ -18,12 +18,13 @@ use pg_model::analysis::{
     Analysis, DECODE_MIN_LONG, DECODE_MIN_SHORT, FileHash, ImageFacts, ImageHashes, Media, PDQ_SIDE, PixelHashes,
     Taken, VideoFacts,
 };
+use pg_model::bytes::ByteUnits;
 use pg_model::detection::{self, Detection};
 use pg_model::format::Format;
 
 /// The chunk a video's hash reads at a time: a stop waits for one chunk at most (a few milliseconds at a disk's rate),
 /// not for the whole file (section 7: about 6 s per GB on a hard disk).
-pub const HASH_CHUNK: usize = 1 << 20;
+pub const HASH_CHUNK: usize = usize::MIB;
 
 // The steps of a file's analysis and hashing, inside the worker's `pipeline.work` (or `pipeline.streamed`) step: nested.
 /// The import: the container's metadata (`Meta::read`).

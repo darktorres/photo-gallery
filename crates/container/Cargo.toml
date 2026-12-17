@@ -9,8 +9,10 @@ publish.workspace = true
 workspace = true
 
 # The file containers, walked without allocating (JPEG segments, extended XMP chunks, PNG and RIFF chunks, GIF blocks),
-# and written: a PNG chunk and its CRC (crc32fast), a RIFF file, GIF sub-blocks.
+# and written: a PNG chunk and its CRC (crc32fast), a RIFF file, GIF sub-blocks. Its one internal dependency is
+# `pg-model`, for the units of its sizes (`pg_model::bytes`).
 [dependencies]
+pg-model = { path = "../model" }
 crc32fast.workspace = true
 tracing.workspace = true
 

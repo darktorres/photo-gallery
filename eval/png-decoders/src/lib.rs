@@ -13,9 +13,10 @@
 use std::io::Cursor;
 
 use anyhow::{Result, anyhow, bail};
+use pg_model::bytes::ByteUnits;
 
 /// `pg-codec`'s limit (codecs.rs `max_decode_bytes`: the default `Limits`' `max_alloc`, 512 MiB).
-pub const LIMIT: usize = 512 << 20;
+pub const LIMIT: usize = 512 * usize::MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dec {

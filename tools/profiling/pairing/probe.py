@@ -38,7 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pgtools import REPO, WINDOWS, fail, remove_tree
+from pgtools import MIB, REPO, WINDOWS, fail, remove_tree
 
 HERE = Path(__file__).resolve().parent
 SET_OWED = HERE / "set_owed.py"
@@ -48,7 +48,6 @@ MARKER = ".pairing-scratch"
 # The probe's variables: each run sets the ones it needs, and no run inherits another's.
 PROBE_VARS = ("PG_PROBE_KEEP_OWED", "PG_PROBE_SLICE", "PG_PROBE_CACHE_KIB", "PG_PROBE_FEW", "PG_PROBE_WORKERS")
 TIMING_NAMES = ("load", "store", "join", "prepare", "sort", "scan", "starved", "paused", "write", "commit")
-MB = 1024 * 1024
 DEFAULT_PROBE = REPO / "target" / "release" / "examples" / ("pairs_probe.exe" if WINDOWS else "pairs_probe")
 
 
@@ -356,7 +355,7 @@ def peak_mem(args: argparse.Namespace) -> None:
                 process.wait()
             probe = decode(out.read_text(encoding="utf-8"))
             print(
-                f"{owed:>6} owed rep {rep}: peak working set {working / MB:6,.0f} MB, peak commit {commit / MB:6,.0f} MB :: "
+                f"{owed:>6} owed rep {rep}: peak working set {working / MIB:6,.0f} MiB, peak commit {commit / MIB:6,.0f} MiB :: "
                 f"pass {probe.seconds:.3f} s, {probe.pairs} pairs"
             )
     scratch.remove()

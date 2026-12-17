@@ -1,5 +1,7 @@
 //! The thumbnail cache's size limit as a value.
 
+use crate::bytes::ByteUnits;
+
 /// A cache's size limit, in bytes: above zero and under `i64::MAX`, so no cap evicts every thumbnail or saturates. The
 /// front ends read the number (the app's `PG_THUMB_CAP_GIB` and its Library panel) and word their own errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,7 +14,7 @@ impl ThumbCap {
     /// `gib` GiB (2^30 bytes) as a cap, the fraction of a byte dropped; `None` for zero, negative, NaN, infinite and
     /// absurd sizes.
     pub fn from_gib(gib: f64) -> Option<ThumbCap> {
-        let bytes = gib * 1_073_741_824.0;
+        let bytes = gib * f64::GIB;
         (1.0..MAX_CAP_BYTES).contains(&bytes).then(|| ThumbCap(crate::num::f64_to_i64(bytes)))
     }
 
@@ -36,11 +38,12 @@ impl ThumbCap {
 #[cfg(test)]
 mod tests {
     use super::ThumbCap;
+    use crate::bytes::ByteUnits;
 
     #[test]
     fn a_cap_is_refused_when_it_would_be_no_cache() {
-        assert_eq!(ThumbCap::from_gib(2.0).map(ThumbCap::bytes), Some(2 * 1_073_741_824));
-        assert_eq!(ThumbCap::from_gib(0.5).map(ThumbCap::bytes), Some(536_870_912));
+        assert_eq!(ThumbCap::from_gib(2.0).map(ThumbCap::bytes), Some(2 * i64::GIB));
+        assert_eq!(ThumbCap::from_gib(0.5).map(ThumbCap::bytes), Some(512 * i64::MIB));
         for gib in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-12, 1e12] {
             assert_eq!(ThumbCap::from_gib(gib), None, "{gib} is refused");
         }

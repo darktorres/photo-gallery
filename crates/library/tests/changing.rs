@@ -15,6 +15,7 @@ use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::Options;
 use pg_jobs::source::{Access, FileSource, Opened, OsFiles};
+use pg_model::bytes::ByteUnits;
 use pg_model::turns::Turns;
 use pg_platform::native::{NativePath, PATH_RULES};
 use pg_testkit::ONE_PASS;
@@ -99,7 +100,7 @@ fn a_large_copy_read_by_its_header_is_analysed_again_once_whole() -> Result<()> 
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let whole = noise(600)?;
     let (first, rest) = whole.split_at(whole.len() / 2);
-    assert!(first.len() > 256 << 10, "{} bytes are read whole", first.len());
+    assert!(first.len() > 256 * usize::KIB, "{} bytes are read whole", first.len());
     let (mut c, ctl, dir) = scanned("copy-header", |images| Ok(std::fs::write(images.join("a.png"), first)?))?;
     let (copy, rest) = (dir.join("images").join("a.png"), rest.to_vec());
     let finish_copy = move || {

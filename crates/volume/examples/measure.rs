@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::num::{count, size};
 use pg_platform::mft::{ALIGN, AccessChecker, AlignedBuf, LIST_FOLDER, VolumeReader};
 use pg_volume::mft::{self, Mft};
@@ -46,7 +47,7 @@ use pg_volume::sds;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// The size of a sweep's read.
-const CHUNK: usize = 4 << 20;
+const CHUNK: usize = 4 * usize::MIB;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -190,7 +191,7 @@ fn probe(args: &[String]) -> Result<()> {
         Ok(times)
     };
     let across = sample(0, total - align)?;
-    let local = sample(start, 1 << 30)?;
+    let local = sample(start, u64::GIB)?;
     let stats = |t: &[f64]| {
         let mean = t.iter().sum::<f64>() / count(t.len());
         let at = |q: usize| t.get(t.len() * q / 100).copied().unwrap_or(0.0);
@@ -376,7 +377,7 @@ fn positions(args: &[String]) -> Result<()> {
     let rs = u64::from(mft.boot.record_size);
     let end = mft.records();
     let (reads, firsts) = sweep_reads(&mft, 0, end)?;
-    let mut file = BufWriter::with_capacity(1 << 20, File::create(&out)?);
+    let mut file = BufWriter::with_capacity(usize::MIB, File::create(&out)?);
     let (mut files, mut none) = (0u64, 0u64);
     let record_len = usize::try_from(rs)?;
     let time = read_all(&root, &reads, inflight, |i, bytes| {

@@ -157,6 +157,7 @@ mod windows {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
 
+    use pg_model::bytes::ByteUnits;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_NOT_A_REPARSE_POINT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
@@ -172,7 +173,7 @@ mod windows {
     /// A junction's reparse tag (winnt.h).
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
     /// The largest reparse data a read can return (winnt.h).
-    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * usize::KIB;
     /// The prefix of a junction's substitute name: the object-manager form of an absolute path.
     const NT_PREFIX: [u16; 4] = [0x5C, 0x3F, 0x3F, 0x5C];
 

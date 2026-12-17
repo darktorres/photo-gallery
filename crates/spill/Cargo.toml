@@ -10,9 +10,11 @@ workspace = true
 
 # The disk-backed working storage of the passes: the external sort, the spill queue and stack, the paged file, the walk
 # frames' block codec, the reorder buffer of ordered results, and the scratch root with its disk reservations. Working
-# sets are fixed (a sort's buffer, a segment's handle); everything that grows with the library lives in files. Its one
-# internal dependency is `pg-platform` (the positional I/O, the free space, the liveness sidecars); it is a leaf utility.
+# sets are fixed (a sort's buffer, a segment's handle); everything that grows with the library lives in files. Its
+# internal dependencies are `pg-platform` (the positional I/O, the free space, the liveness sidecars) and `pg-model` (the
+# units of its sizes, `pg_model::bytes`); it is a leaf utility.
 [dependencies]
+pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 thiserror.workspace = true
 

@@ -7,6 +7,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Instant;
 
+use pg_model::bytes::ByteUnits;
 use pg_spill::codec::{BlockEncoder, Frame, decode_block};
 
 use crate::bucket::{self, Plan, Res, be};
@@ -29,7 +30,7 @@ struct Segment {
 impl Segment {
     fn create(base: &Path) -> Res<Segment> {
         Ok(Segment {
-            data: BufWriter::with_capacity(1 << 20, File::create(base.with_extension("seg"))?),
+            data: BufWriter::with_capacity(usize::MIB, File::create(base.with_extension("seg"))?),
             index: BufWriter::new(File::create(base.with_extension("idx"))?),
             at: 0,
             enc: BlockEncoder::new(),

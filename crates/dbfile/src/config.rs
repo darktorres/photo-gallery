@@ -15,10 +15,11 @@
 use std::ffi::c_int;
 use std::sync::OnceLock;
 
+use pg_model::bytes::ByteUnits;
 use rusqlite::ffi;
 
 /// The bytes of a statement's journal kept in memory before it spills to its temp file.
-pub const STMT_JOURNAL_MEMORY: c_int = 32 * 1024 * 1024;
+pub const STMT_JOURNAL_MEMORY: c_int = 32 * c_int::MIB;
 
 /// Applies SQLite's process-wide settings (the module's docs), once a process. Whether they took effect: not when a
 /// connection opened first (a test that opens a raw one), which SQLite refuses as a misuse; nothing else changes then.

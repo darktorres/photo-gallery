@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
+use pg_model::bytes::ByteUnits;
+
 use crate::gen::{Dataset, Rec};
 
 pub const CHUNK: u64 = 32_768;
@@ -98,7 +100,7 @@ pub fn peak_private_mib() -> f64 {
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PeakPagefileUsage as f64 / 1_048_576.0
+    c.PeakPagefileUsage as f64 / f64::MIB
 }
 
 /// A job object holding this process and everything it starts (a Postgres server started through pg_ctl, whose own
@@ -153,8 +155,8 @@ impl Job {
             assert!(ok != 0, "QueryInformationJobObject limits");
             JobTotals {
                 cpu_s: (acc.BasicInfo.TotalUserTime + acc.BasicInfo.TotalKernelTime) as f64 / 1e7,
-                peak_mib: ext.PeakJobMemoryUsed as f64 / 1_048_576.0,
-                written_gib: acc.IoInfo.WriteTransferCount as f64 / (1u64 << 30) as f64,
+                peak_mib: ext.PeakJobMemoryUsed as f64 / f64::MIB,
+                written_gib: acc.IoInfo.WriteTransferCount as f64 / f64::GIB,
                 processes: acc.BasicInfo.TotalProcesses,
             }
         }

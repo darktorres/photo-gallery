@@ -992,6 +992,7 @@ fn out_of_space_code(code: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pg_model::bytes::ByteUnits;
     use std::io::{Read, Write};
 
     // A rename onto an existing name is refused and moves nothing; onto a free one it moves the file.
@@ -1111,7 +1112,7 @@ mod tests {
     fn a_read_through_the_opener_keeps_the_last_access_time() {
         let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "keep-times").unwrap()).unwrap();
         let path = dir.join("a.jpg");
-        std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+        std::fs::write(&path, vec![7u8; 64 * usize::KIB]).unwrap();
         set_access_back(&path);
         let before = times_of(&path);
         let mut plain = Vec::new();
@@ -1123,13 +1124,13 @@ mod tests {
         let keep = KeepTimes::new();
         set_access_back(&path);
         let before = times_of(&path);
-        assert_eq!(read_through(&keep, &path, Some(1)).len(), 64 << 10);
+        assert_eq!(read_through(&keep, &path, Some(1)).len(), 64 * usize::KIB);
         assert_eq!(times_of(&path), before, "the last-access and change times are as they were");
         assert_eq!(keep.known(Some(1)), Some(Opening::Kept), "the volume's answer is learnt");
-        assert_eq!(read_through(&keep, &path, None).len(), 64 << 10);
+        assert_eq!(read_through(&keep, &path, None).len(), 64 * usize::KIB);
         assert_eq!(times_of(&path), before, "and without a volume, from the handle");
         keep.learn(Some(2), Opening::Plain);
-        assert_eq!(read_through(&keep, &path, Some(2)).len(), 64 << 10);
+        assert_eq!(read_through(&keep, &path, Some(2)).len(), 64 * usize::KIB);
         assert_ne!(times_of(&path).0, before.0, "a volume known to be plain gets the plain open");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1171,7 +1172,7 @@ mod tests {
     fn a_read_through_the_opener_keeps_the_last_access_time_on_linux() {
         let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "keep-times").unwrap()).unwrap();
         let path = dir.join("a.jpg");
-        std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+        std::fs::write(&path, vec![7u8; 64 * usize::KIB]).unwrap();
         let set_back = || {
             let back = crate::testing::two_days_back();
             File::open(&path).unwrap().set_times(std::fs::FileTimes::new().set_accessed(back)).unwrap();
@@ -1191,7 +1192,7 @@ mod tests {
         crate::native::set_os_str(&mut native, path.as_os_str());
         let mut bytes = Vec::new();
         keep.open(&native, Some(ReadHint::Sequential), Some(6)).unwrap().read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes.len(), 64 << 10);
+        assert_eq!(bytes.len(), 64 * usize::KIB);
         assert_eq!(accessed(), before, "the last-access time is as it was");
         assert_eq!(keep.known(Some(6)), None, "nothing is learnt from an open that kept it");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1250,7 +1251,7 @@ mod tests {
         const FLAGS: i32 = 0x8000;
         let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "player-times").unwrap()).unwrap();
         let path = dir.join("v.mp4");
-        std::fs::write(&path, vec![9u8; 256 << 10]).unwrap();
+        std::fs::write(&path, vec![9u8; 256 * usize::KIB]).unwrap();
         set_access_back(&path);
         let before = times_of(&path);
         std::fs::read(&path).unwrap();
@@ -1264,7 +1265,7 @@ mod tests {
         // SAFETY: the handle is open and owned here; the descriptor takes it over, so only `_close` closes it.
         let fd = unsafe { _open_osfhandle(handle, FLAGS) };
         assert!(fd >= 0, "a descriptor over the handle");
-        let mut buf = vec![0u8; 64 << 10];
+        let mut buf = vec![0u8; 64 * usize::KIB];
         let mut total = 0usize;
         loop {
             // SAFETY: the descriptor is open, and `buf` is writable for its length.
@@ -1277,7 +1278,7 @@ mod tests {
         }
         // SAFETY: the descriptor is open, and closed only here (which closes the handle).
         assert_eq!(unsafe { _close(fd) }, 0);
-        assert_eq!(total, 256 << 10, "the whole file is read through the descriptor");
+        assert_eq!(total, 256 * usize::KIB, "the whole file is read through the descriptor");
         assert_eq!(times_of(&path), before, "the last-access and change times are as they were");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,15 +5,14 @@
 use std::path::Path;
 use std::time::Duration;
 
+use pg_model::bytes::ByteUnits;
+
 /// The largest cap a new cache gets when none is set (`ThumbCache::open`), and the cap where the volume's size can't be
 /// read: 50 GiB.
-pub const MAX_DEFAULT_CAP_BYTES: i64 = 50 * GIB;
+pub const MAX_DEFAULT_CAP_BYTES: i64 = 50 * i64::GIB;
 
 /// The smallest cap a new cache gets by default: 1 GiB.
-const MIN_DEFAULT_CAP_BYTES: i64 = GIB;
-
-/// One gibibyte (2^30 bytes): the unit of a cap the front ends name.
-const GIB: i64 = 1 << 30;
+const MIN_DEFAULT_CAP_BYTES: i64 = i64::GIB;
 
 /// The cap of a new cache in `dir` when none is set: a twentieth (5%) of the volume `dir` is on, between 1 GiB
 /// (`MIN_DEFAULT_CAP_BYTES`) and 50 GiB (`MAX_DEFAULT_CAP_BYTES`). A cache on a small disk can't fill it; one on a large

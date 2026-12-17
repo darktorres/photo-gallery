@@ -124,6 +124,7 @@ dependencies = [
 name = "ceiling"
 version = "0.1.0"
 dependencies = [
+ "pg-model",
  "pg-spill",
  "postgres",
  "rocksdb",
@@ -620,6 +621,7 @@ dependencies = [
 name = "pg-spill"
 version = "0.1.0-dev"
 dependencies = [
+ "pg-model",
  "pg-platform",
  "thiserror",
 ]

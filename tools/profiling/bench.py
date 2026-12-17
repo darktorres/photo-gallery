@@ -24,7 +24,7 @@ from pathlib import Path
 # tools/, for pgtools: Python puts only this script's own folder on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pgtools import fail, pkg_modversion, remove_tree
+from pgtools import MIB, fail, pkg_modversion, remove_tree
 
 REPO = Path(__file__).resolve().parent.parent.parent
 TREE = Path("/head")
@@ -145,7 +145,7 @@ def main() -> None:
         partial.unlink(missing_ok=True)
         fail(f"tar could not list {archive} (exit {count.returncode})")
     partial.replace(archive)
-    size = archive.stat().st_size / (1024 * 1024)
+    size = archive.stat().st_size / MIB
     print(f"profiles: {len(count.stdout.splitlines())} files in {archive.relative_to(REPO)} ({size:.1f} MiB)")
 
 

@@ -28,6 +28,7 @@ from pathlib import Path
 from pgtools import (
     DEFAULT_BUILD_TOOLS,
     DEFAULT_MSYS,
+    MIB,
     MSVC_TOOLSET,
     WINDOWS,
     checked,
@@ -64,7 +65,7 @@ def download(archive: Path) -> None:
     for attempt in range(1, 4):
         try:
             with urllib.request.urlopen(SOURCE_URL, timeout=60) as response, partial.open("wb") as file:
-                shutil.copyfileobj(response, file, 1 << 20)
+                shutil.copyfileobj(response, file, MIB)
             problem = None if partial.stat().st_size == SOURCE_BYTES else f"{partial.stat().st_size} bytes, not {SOURCE_BYTES}"
         except (OSError, http.client.HTTPException) as error:
             problem = str(error)

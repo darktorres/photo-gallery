@@ -27,11 +27,11 @@ from urllib.parse import parse_qs, urlparse
 from PIL import Image
 
 from atomic import atomic_bytes, atomic_text
-from common import CACHE_DIR, DATA_ROOT, NEGATIVES_DIR, WORK_DIR, load_rgb
+from common import CACHE_DIR, DATA_ROOT, MIB, NEGATIVES_DIR, WORK_DIR, load_rgb
 from verify_common import EXPECTED
 
 RUNS_ROOT = WORK_DIR.parent
-MAX_BODY = 8 << 20  # the largest POST body: a bulk save of one group's pairs is far below it
+MAX_BODY = 8 * MIB  # the largest POST body: a bulk save of one group's pairs is far below it
 MAX_SIZES = 500  # the most paths one /api/sizes request asks about: a page of cards is far below it
 
 

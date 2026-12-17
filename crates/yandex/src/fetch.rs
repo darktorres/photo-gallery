@@ -6,6 +6,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
 use ureq::unversioned::transport::DefaultConnector;
 
@@ -16,14 +17,14 @@ use crate::result_url::ResultUrl;
 use crate::types::{Download, YandexError};
 
 /// Largest result image `Fetcher::download` accepts.
-pub const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_DOWNLOAD_BYTES: u64 = 100 * u64::MIB;
 
 /// Redirects one download follows: the requests it makes are this many plus one. Past it, the download fails.
 pub const MAX_REDIRECTS: u32 = 5;
 
 /// The most of a redirect's body that is read, so the connection can go back to the pool. A longer one is dropped with
 /// its connection.
-const DRAIN_LIMIT: u64 = 16 * 1024;
+const DRAIN_LIMIT: u64 = 16 * u64::KIB;
 
 /// Idle connections kept for the result files: one per request a server may have in flight, and a total for several
 /// servers at once.
@@ -123,7 +124,7 @@ impl Fetcher {
         }
         let mut body = resp.into_body().into_reader().take(MAX_DOWNLOAD_BYTES + 1);
         let mut bytes = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
+        let mut chunk = [0u8; 64 * usize::KIB];
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cut_short(Cancelled));

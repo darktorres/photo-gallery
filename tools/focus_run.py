@@ -96,13 +96,15 @@ def main() -> None:
     if args.events is None:
         EVENTS_DEFAULT.parent.mkdir(parents=True, exist_ok=True)
         EVENTS_DEFAULT.write_text(
-            json.dumps([
-                {"type": "wait", "ms": 500},
-                {"type": "observe"},
-                {"type": "key", "key": "Right", "action": "press"},
-                {"type": "key", "key": "Right", "action": "release"},
-                {"type": "observe"},
-            ]),
+            json.dumps(
+                [
+                    {"type": "wait", "ms": 500},
+                    {"type": "observe"},
+                    {"type": "key", "key": "Right", "action": "press"},
+                    {"type": "key", "key": "Right", "action": "release"},
+                    {"type": "observe"},
+                ]
+            ),
             encoding="utf-8",
         )
     else:

@@ -284,7 +284,7 @@ ModalOverlay {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 110
                 visible: panel.detailsOpen && panel.selected >= 0 && panel.selectedPass < 0
-                TextArea {
+                KeyTextArea {
                     objectName: "inboxDetails"
                     text: panel.selectedText
                     textFormat: TextEdit.PlainText

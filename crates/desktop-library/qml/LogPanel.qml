@@ -302,7 +302,7 @@ ModalOverlay {
                 }
                 Repeater {
                     model: 5
-                    CheckBox {
+                    KeyCheckBox {
                         required property int index
                         objectName: "logLevel" + index
                         text: panel.levelWords[index]
@@ -310,7 +310,7 @@ ModalOverlay {
                         onToggled: panel.setLevel(index, checked)
                     }
                 }
-                CheckBox {
+                KeyCheckBox {
                     objectName: "logSnapshots"
                     text: words.text("ui-log-show-snapshots")
                     checked: false
@@ -465,7 +465,7 @@ ModalOverlay {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 160
                 visible: panel.log.selectedOffset >= 0
-                TextArea {
+                KeyTextArea {
                     text: panel.log.selectedText
                     textFormat: TextEdit.PlainText
                     readOnly: true

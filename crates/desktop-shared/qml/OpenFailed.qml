@@ -47,7 +47,7 @@ FocusScope {
             text: words.text("ui-open-failed")
         }
 
-        TextArea {
+        KeyTextArea {
             id: reasonItem
             width: parent.width
             readOnly: true

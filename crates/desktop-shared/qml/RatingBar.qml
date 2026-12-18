@@ -94,7 +94,7 @@ Rectangle {
 
     // Every button of the bar is round: lit while hovered or focused by Tab, ringed while on (the current rating, the
     // border mark, the verdict, the fix mark). Its tooltip shows for the focus as well as the pointer.
-    component BarButton: ToolButton {
+    component BarButton: KeyToolButton {
         id: barButton
         property bool ringed: false
         font.pixelSize: 22

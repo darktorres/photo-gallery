@@ -211,7 +211,7 @@ Rectangle {
             }
 
             // The status in full: wrapped, so nothing is cut off, and selectable, so it can be copied.
-            TextEdit {
+            KeyTextEdit {
                 Layout.fillWidth: true
                 visible: yandex.status !== ""
                 text: yandex.status

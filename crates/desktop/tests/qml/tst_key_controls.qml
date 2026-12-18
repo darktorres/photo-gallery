@@ -56,6 +56,84 @@ TestCase {
             to: 100
             value: 5
         }
+
+        KeyCheckBox {
+            id: check
+            y: 80
+            text: "option"
+            checked: false
+        }
+    }
+
+    // A row of controls with a group between two buttons: the group is one Tab stop, and its items take the keys from it.
+    Column {
+        x: 0
+        y: 220
+        spacing: 4
+
+        KeyButton {
+            id: beforeGroup
+            text: "before"
+        }
+        KeyGroup {
+            id: chips
+
+            KeyButton {
+                id: chipA
+                text: "a"
+                focusPolicy: Qt.NoFocus
+            }
+            KeyButton {
+                id: chipB
+                text: "b"
+                focusPolicy: Qt.NoFocus
+            }
+            KeyButton {
+                id: chipC
+                text: "c"
+                focusPolicy: Qt.NoFocus
+            }
+        }
+        KeyButton {
+            id: afterGroup
+            text: "after"
+        }
+    }
+
+    // Tab into the group gives the keys to the item that had them last (Qt's focus scope keeps it), so each test first moves
+    // to a known item with the arrows: Left stops at the first.
+    function enterGroupAtFirst() {
+        beforeGroup.forceActiveFocus(Qt.TabFocusReason);
+        tryVerify(() => beforeGroup.activeFocus, 2000, "the control before the group has the keys");
+        keyClick(Qt.Key_Tab);
+        tryVerify(() => chips.activeFocus, 2000, "Tab gives the keys to the group");
+        for (let i = 0; i < 3; i++)
+            keyClick(Qt.Key_Left);
+        tryVerify(() => chipA.activeFocus, 2000, "the arrows reach the group's first item");
+    }
+
+    function test_a_group_is_one_tab_stop_and_the_arrows_move_inside_it() {
+        enterGroupAtFirst();
+        keyClick(Qt.Key_Right);
+        verify(chipB.activeFocus, "Right moves to the next item");
+        keyClick(Qt.Key_Right);
+        verify(chipC.activeFocus, "Right moves to the last item");
+        keyClick(Qt.Key_Right);
+        verify(chipC.activeFocus, "Right stops at the group's end");
+        keyClick(Qt.Key_Left);
+        verify(chipB.activeFocus, "Left moves back");
+        keyClick(Qt.Key_Tab);
+        tryVerify(() => afterGroup.activeFocus, 2000, "Tab leaves the group for the next control");
+    }
+
+    function test_shift_tab_returns_to_the_item_the_keys_were_on() {
+        enterGroupAtFirst();
+        keyClick(Qt.Key_Right);
+        verify(chipB.activeFocus, "the keys are on the middle item");
+        keyClick(Qt.Key_Tab);
+        tryVerify(() => afterGroup.activeFocus, 2000, "Tab leaves the group");
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier);
+        tryVerify(() => chipB.activeFocus, 2000, "Shift+Tab gives the keys back to the item they were on");
     }
 
     function init() {
@@ -89,6 +167,23 @@ TestCase {
         compare(box.contentItem.text, "5", "Escape shows the value again");
         compare(box.value, 5, "the value is unchanged");
         compare(escapes, 1, "Escape goes on to the layer");
+    }
+
+    function test_enter_and_space_toggle_the_check_box_once_each() {
+        check.forceActiveFocus();
+        tryVerify(() => check.activeFocus, 2000, "the check box takes the keys by Tab or a call");
+        keyClick(Qt.Key_Return);
+        compare(check.checked, true, "Enter toggles it once");
+        keyClick(Qt.Key_Space);
+        compare(check.checked, false, "Space toggles it once, not again on release");
+    }
+
+    function test_escape_leaves_the_check_box_to_the_layer() {
+        check.forceActiveFocus();
+        tryVerify(() => check.activeFocus, 2000);
+        keyClick(Qt.Key_Escape);
+        compare(escapes, 1, "Escape goes on to the layer");
+        compare(check.checked, false, "Escape does not toggle it");
     }
 
     function test_enter_leaves_the_field_to_the_layer() {

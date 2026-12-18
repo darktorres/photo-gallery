@@ -103,7 +103,7 @@ ModalOverlay {
                     required property int index
                     width: ListView.view.width
                     // A click opens the folder; Choose takes it.
-                    ItemDelegate {
+                    KeyItemDelegate {
                         objectName: "open"
                         Layout.fillWidth: true
                         text: folderRow.modelData

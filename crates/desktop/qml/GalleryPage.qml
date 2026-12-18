@@ -645,33 +645,6 @@ Item {
             onViewsMenuOpenChanged: shell.setPanelShown(PanelKind.ViewsMenu, viewsMenuOpen)
         }
 
-        StatusBar {
-            id: bottomBar
-            selection: page.selectionInfo
-            writeStatus: library.writeStatus
-            writeFailed: library.writeFailed
-            toast: inboxModel.toast
-            toastLevel: inboxModel.toastLevel
-            unread: inboxModel.unread
-            laneModel: laneRows
-            inboxPasses: inboxModel.passes
-            devMode: shell.devMode
-            // The screenshots: an info toast stays up while the window settles (no timer runs).
-            toastHeld: testHooks.screenshot
-            onLogRequested: shell.globalAction(GlobalShortcuts.Log)
-            onToastExpired: inboxModel.dismissToast()
-            onInboxRequested: shell.globalAction(GlobalShortcuts.Inbox)
-            // An open inbox expands the lane's ledger now. Otherwise the pass goes with the open, which the controller may
-            // refuse (a non-switchable modal is open): the pass is applied only once the open is accepted (openPanel).
-            onLaneFailedRequested: pass => {
-                if (page.inboxOpen)
-                    page.inboxExpandPass = pass;
-                else
-                    shell.globalActionExpanding(GlobalShortcuts.Inbox, pass);
-            }
-            onLanePauseRequested: (number, paused) => library.setLanePaused(number, paused)
-        }
-
         FilterBar {
             id: filterBar
             onEdited: shell.queryEdited()
@@ -766,6 +739,35 @@ Item {
                 onSizeStepped: factor => shell.sizeStepped(factor)
                 onGridResized: width => shell.gridResized(width)
             }
+        }
+
+        // Last among the page's parts: Tab goes top bar, filter bar, tree, grid, then the status bar (plan 2.3, F29). Its place
+        // in the stacking does not matter: it sits at the bottom and nothing covers it.
+        StatusBar {
+            id: bottomBar
+            selection: page.selectionInfo
+            writeStatus: library.writeStatus
+            writeFailed: library.writeFailed
+            toast: inboxModel.toast
+            toastLevel: inboxModel.toastLevel
+            unread: inboxModel.unread
+            laneModel: laneRows
+            inboxPasses: inboxModel.passes
+            devMode: shell.devMode
+            // The screenshots: an info toast stays up while the window settles (no timer runs).
+            toastHeld: testHooks.screenshot
+            onLogRequested: shell.globalAction(GlobalShortcuts.Log)
+            onToastExpired: inboxModel.dismissToast()
+            onInboxRequested: shell.globalAction(GlobalShortcuts.Inbox)
+            // An open inbox expands the lane's ledger now. Otherwise the pass goes with the open, which the controller may
+            // refuse (a non-switchable modal is open): the pass is applied only once the open is accepted (openPanel).
+            onLaneFailedRequested: pass => {
+                if (page.inboxOpen)
+                    page.inboxExpandPass = pass;
+                else
+                    shell.globalActionExpanding(GlobalShortcuts.Inbox, pass);
+            }
+            onLanePauseRequested: (number, paused) => library.setLanePaused(number, paused)
         }
 
         Viewer {

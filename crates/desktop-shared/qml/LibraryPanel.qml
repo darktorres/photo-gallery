@@ -158,28 +158,28 @@ ModalOverlay {
                     }
                 }
             }
-            CheckBox {
+            KeyCheckBox {
                 text: words.text("ui-write-files")
                 checked: panel.writeBack
                 onToggled: panel.writeBackToggled(checked)
                 ToolTip.visible: hovered
                 ToolTip.text: words.text("ui-write-files-tooltip")
             }
-            CheckBox {
+            KeyCheckBox {
                 text: words.text("ui-detect-borders")
                 checked: panel.detectBorders
                 onToggled: panel.detectBordersToggled(checked)
                 ToolTip.visible: hovered
                 ToolTip.text: words.text("ui-detect-borders-tooltip")
             }
-            CheckBox {
+            KeyCheckBox {
                 text: words.text("ui-detect-duplicates")
                 checked: panel.detectDuplicates
                 onToggled: panel.detectDuplicatesToggled(checked)
                 ToolTip.visible: hovered
                 ToolTip.text: words.text("ui-detect-duplicates-tooltip")
             }
-            CheckBox {
+            KeyCheckBox {
                 text: words.text("ui-thumb-cache")
                 checked: panel.thumbCache
                 onToggled: panel.thumbCacheToggled(checked)

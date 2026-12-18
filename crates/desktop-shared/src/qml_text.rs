@@ -137,29 +137,33 @@ const RAW_CONTROLS: &[&str] = &[
 ];
 
 /// The set itself: its files wrap Qt's controls, so they use them.
-const CONTROL_SET: &[&str] = &["KeyButton.qml", "KeyDropDown.qml", "KeyField.qml", "KeyNumberBox.qml"];
+const CONTROL_SET: &[&str] = &[
+    "KeyButton.qml",
+    "KeyCheckBox.qml",
+    "KeyDropDown.qml",
+    "KeyField.qml",
+    "KeyGroup.qml",
+    "KeyItemDelegate.qml",
+    "KeyNumberBox.qml",
+    "KeySlider.qml",
+    "KeyTextArea.qml",
+    "KeyTextEdit.qml",
+    "KeyToolButton.qml",
+];
 
 /// The files that still use a raw control (plan 2.5): the list of what still has to move. It only gets shorter, and a file
 /// is taken off it once its last raw control is gone (the test says so).
 const STILL_RAW: &[&str] = &[
-    // 2.1: check boxes, sliders, text areas, menus, ToolButton, Dialog, Popup, ItemDelegate.
+    // Phase 3 (the panels' popups): dialogs, the viewer's popup, and the menus.
     "ConfirmDialog.qml",
-    "FolderPickerDialog.qml",
-    "FolderTree.qml",
     "GalleryPage.qml",
-    "Hud.qml",
-    "InboxPanel.qml",
-    "LibraryPanel.qml",
-    "LogPanel.qml",
-    "OpenFailed.qml",
-    "RatingBar.qml",
     "ResultTile.qml",
     "SaveViewDialog.qml",
-    "TopBar.qml",
-    "VideoTransport.qml",
     "ViewsMenu.qml",
-    "YandexPanel.qml",
     "YandexPreview.qml",
+    // Phase 5 (the tree, the log): the tree's rows (D2) and the log's run list, which is a drop-down's delegate.
+    "FolderTree.qml",
+    "LogPanel.qml",
 ];
 
 #[test]

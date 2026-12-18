@@ -57,7 +57,7 @@ Rectangle {
         anchors.leftMargin: 8
         anchors.rightMargin: 8
         spacing: 8
-        ToolButton {
+        KeyToolButton {
             // ⏸ with VS16 (U+FE0F), the emoji; ▶ a symbol.
             text: transport.playing ? "⏸️" : "▶"
             font.family: transport.playing ? Theme.emojiFamily : Theme.symbolFamily
@@ -74,7 +74,7 @@ Rectangle {
             text: transport.time(transport.position)
             color: Theme.bodyText
         }
-        Slider {
+        KeySlider {
             id: seek
             Layout.fillWidth: true
             from: 0
@@ -94,7 +94,7 @@ Rectangle {
             text: transport.time(transport.duration)
             color: Theme.bodyText
         }
-        ToolButton {
+        KeyToolButton {
             // Muted, or silent at zero volume: the mute flag decides the icon, so a mute at zero volume shows.
             text: transport.muted ? "🔇" : transport.volume === 0 ? "🔈" : "🔊"
             font.family: Theme.emojiFamily
@@ -104,7 +104,7 @@ Rectangle {
             ToolTip.visible: hovered
             ToolTip.text: words.text("ui-mute")
         }
-        Slider {
+        KeySlider {
             from: 0
             to: 1
             value: transport.volume

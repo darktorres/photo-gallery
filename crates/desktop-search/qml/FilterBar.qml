@@ -104,6 +104,9 @@ Pane {
         // The count could not be read (FacetChoices role "failed"): the chip shows a failed mark for it, not a 0.
         required property bool failed
         highlighted: chosen
+        // A chip is taken by its group (KeyGroup): one Tab stop for the row, and the arrows move between the chips. A click takes
+        // no keys.
+        focusPolicy: Qt.NoFocus
         opacity: pending ? 0.5 : 1
         padding: 3
         leftPadding: 8
@@ -218,12 +221,15 @@ Pane {
                     Caption {
                         text: words.text("ui-type")
                     }
-                    Repeater {
-                        model: typeChoices
-                        delegate: Chip {
-                            text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
-                            onClicked: {
-                                filters.toggle(Filters.Types, key);
+                    KeyGroup {
+                        objectName: "typeChips"
+                        Repeater {
+                            model: typeChoices
+                            delegate: Chip {
+                                text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
+                                onClicked: {
+                                    filters.toggle(Filters.Types, key);
+                                }
                             }
                         }
                     }
@@ -234,16 +240,19 @@ Pane {
                     Caption {
                         text: words.text("ui-rating")
                     }
-                    Repeater {
-                        model: ratingChoices
-                        delegate: Chip {
-                            required property int index
-                            // The chip's label is the choice's wording (`pg_wording::choice_label`), the same as the filter line's.
-                            text: label
-                            // ☆ and its words (unrated) in the symbol font; the other ratings are emoji alone.
-                            font.family: index === 0 ? Theme.symbolFamily : Theme.emojiFamily
-                            onClicked: {
-                                filters.toggle(Filters.Ratings, key);
+                    KeyGroup {
+                        objectName: "ratingChips"
+                        Repeater {
+                            model: ratingChoices
+                            delegate: Chip {
+                                required property int index
+                                // The chip's label is the choice's wording (`pg_wording::choice_label`), the same as the filter line's.
+                                text: label
+                                // ☆ and its words (unrated) in the symbol font; the other ratings are emoji alone.
+                                font.family: index === 0 ? Theme.symbolFamily : Theme.emojiFamily
+                                onClicked: {
+                                    filters.toggle(Filters.Ratings, key);
+                                }
                             }
                         }
                     }
@@ -254,13 +263,16 @@ Pane {
                     Caption {
                         text: words.text("ui-verdict")
                     }
-                    Repeater {
-                        model: verdictChoices
-                        delegate: Chip {
-                            // The chip's label is the verdict's wording (`pg_wording::choice_label`): symbol and word.
-                            text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
-                            onClicked: {
-                                filters.toggle(Filters.Verdicts, key);
+                    KeyGroup {
+                        objectName: "verdictChips"
+                        Repeater {
+                            model: verdictChoices
+                            delegate: Chip {
+                                // The chip's label is the verdict's wording (`pg_wording::choice_label`): symbol and word.
+                                text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
+                                onClicked: {
+                                    filters.toggle(Filters.Verdicts, key);
+                                }
                             }
                         }
                     }
@@ -291,13 +303,16 @@ Pane {
                         color: Theme.captionText
                         font.pixelSize: 12
                     }
-                    Repeater {
-                        id: extRepeater
-                        model: extChoices
-                        delegate: Chip {
-                            text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
-                            onClicked: {
-                                filters.toggle(Filters.Exts, key);
+                    KeyGroup {
+                        objectName: "extChips"
+                        Repeater {
+                            id: extRepeater
+                            model: extChoices
+                            delegate: Chip {
+                                text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
+                                onClicked: {
+                                    filters.toggle(Filters.Exts, key);
+                                }
                             }
                         }
                     }
@@ -308,12 +323,15 @@ Pane {
                     Caption {
                         text: words.text("ui-shape")
                     }
-                    Repeater {
-                        model: shapeChoices
-                        delegate: Chip {
-                            text: label
-                            onClicked: {
-                                filters.toggle(Filters.Shapes, key);
+                    KeyGroup {
+                        objectName: "shapeChips"
+                        Repeater {
+                            model: shapeChoices
+                            delegate: Chip {
+                                text: label
+                                onClicked: {
+                                    filters.toggle(Filters.Shapes, key);
+                                }
                             }
                         }
                     }
@@ -413,12 +431,15 @@ Pane {
                     Caption {
                         text: words.text("ui-import")
                     }
-                    Repeater {
-                        model: statusChoices
-                        delegate: Chip {
-                            text: label
-                            onClicked: {
-                                filters.toggle(Filters.Status, key);
+                    KeyGroup {
+                        objectName: "statusChips"
+                        Repeater {
+                            model: statusChoices
+                            delegate: Chip {
+                                text: label
+                                onClicked: {
+                                    filters.toggle(Filters.Status, key);
+                                }
                             }
                         }
                     }
@@ -429,15 +450,18 @@ Pane {
                     Caption {
                         text: words.text("ui-borders")
                     }
-                    Repeater {
-                        model: borderChoices
-                        delegate: Chip {
-                            text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
-                            onClicked: {
-                                if (bar.bordersOn)
-                                    filters.toggle(Filters.Borders, key);
-                                else
-                                    bar.bordersBlocked();
+                    KeyGroup {
+                        objectName: "borderChips"
+                        Repeater {
+                            model: borderChoices
+                            delegate: Chip {
+                                text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
+                                onClicked: {
+                                    if (bar.bordersOn)
+                                        filters.toggle(Filters.Borders, key);
+                                    else
+                                        bar.bordersBlocked();
+                                }
                             }
                         }
                     }

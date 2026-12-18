@@ -109,7 +109,7 @@ ToolBar {
             Layout.preferredWidth: 20
             Layout.preferredHeight: 20
         }
-        CheckBox {
+        KeyCheckBox {
             text: words.text("ui-include-subfolders")
             checked: bar.recursive
             onToggled: bar.recursiveToggled(checked)
@@ -158,7 +158,7 @@ ToolBar {
         Label {
             text: words.text("ui-size")
         }
-        Slider {
+        KeySlider {
             from: bar.minRowHeight
             to: bar.maxRowHeight
             value: bar.rowHeight

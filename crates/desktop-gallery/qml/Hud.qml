@@ -142,7 +142,7 @@ Item {
             }
         }
     }
-    ToolButton {
+    KeyToolButton {
         id: closeButton
         anchors.right: parent.right
         anchors.top: parent.top

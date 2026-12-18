@@ -25,7 +25,7 @@ decisions in §5 are made (2026-12-07); the API every task builds on is §7.
 Every task was written at once and validated together (2026-12-08; F18-F22 came later, in 856bea70 on 2026-12-10, and are not in that validation). On Windows, `just test --no-fail-fast` passes (139
 test binaries, no failure) and so does the whole of `just lint` (rustfmt, every clippy variant, rustdoc, machete, ruff,
 markdownlint, `tools/boundaries.py`, `check_doc_refs.py`). The Linux check has not run: it is every row's remaining Next
-unless the row names more.
+unless the row names more. 2026-12-18: that was too strong. `check-linux` was green at `40f88a10`; two failing steps were fixed and green at `4d05bf28`; other steps passed at `2327c1b3`. There is no full run at HEAD. The owed rerun covers the scan, log and platform tests, not span.
 
 What the validation found and fixed, beyond compile and lint fixes:
 

@@ -104,7 +104,7 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
     - |T| ≥ 2: count as ambiguous and clear.
   - Otherwise defer.
   - The place query seeks `links_mn` like `SAME_NAME` (`:867`; 2026-12-18: `const SAME_NAME` is at `crates/catalog/src/pair.rs:868`).
-  - **Clearing** stamps the change number: `next_seq!()`, then `UPDATE files SET unpaired = 0, changed = seq!() … RETURNING id`, then `UPDATE temp.scan_seen SET unpaired = 0`.
+  - **Clearing** stamps the change number: `next_seq!()`, then `UPDATE files SET unpaired = 0, changed = seq!() … RETURNING id`, then `UPDATE temp.scan_seen SET unpaired = 0`. (2026-12-18: the cleared row's mark is 0, the paired value, not SETTLED (2). `take_identity` writes the taken row into `temp.scan_seen` with mark 0, the paired value (`crates/catalog/src/pair.rs:1113`); a SETTLED mark would make a later displace un-settle it.)
   - Add `Pairing.cleared`.
   - The end-of-walk clear (`:466-475`) also stamps `changed`.
 - **Soundness argument** (from the design review; the property test in step 15 is the gate). For a complete walk the batch decision equals the end decision:

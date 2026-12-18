@@ -16,7 +16,7 @@ From the repository root, through the Justfile:
 | `just perf`                   | the callgrind benches of HEAD, gated against `docs/perf/baseline.json` (±1%); `just perf --update` after a change that should move the counts                                           |
 | `just fuzz-smoke 60`          | each fuzz target for 60 seconds (`fuzz/`); a crash leaves its input in `fuzz/artifacts/`                                                                                                |
 | `just linux-eval SCRIPT ARGS` | an eval script under `eval/` in `pg-eval`, on the working tree: the JPEG comparisons (`eval/jpeg-decoders/linux_build.py`, `linux.py`, `harness_linux.py`, `restart.py`, `encoders.py`) |
-| `just linux-driver OUT`       | a headless Linux `pg-driver` (release, no Qt) of the working tree, copied into the host folder `OUT`: a binary to run elsewhere (WSL only runs binaries)                                |
+| `just linux-driver OUT`       | a headless Linux `pg-driver` (release, no Qt) of the working tree, copied into the host folder `OUT`: a Linux binary to run on any Linux host                                |
 | `just linux-shell`            | a shell in `pg-dev`, on the working tree                                                                                                                                                |
 
 `tools/linux.py` is what those recipes run. It builds the image on every call (Docker's layer cache makes an up-to-date build a quick no-op), passes the versions in, and mounts

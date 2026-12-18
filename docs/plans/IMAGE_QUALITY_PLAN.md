@@ -97,14 +97,14 @@ re-analysis.
 
 ## Design
 
-- **One new analysis fact group**, `quality`, written by the same pixel pass that writes the other pixel facts. Stored
+- **One new analysis fact group**, `quality`, written by the same pixel pass that writes the other pixel facts. (2026-12-18: no such pass exists. The pixel facts come from separate passes: Hashes (`pixel_hash` and PDQ, from a 512×320-minimum upright decode, `crates/analysis/src/analyze.rs:165-279`), Placeholders and Borders (full-size stored decode). `ImageFacts` is the header-only import's, not a pixel fact. Which pass owns `quality` is an owner decision.) Stored
   per image with the analysis version. One row per image; the raw measures are columns or a small typed record
   (follow whatever `pg_model::analysis` already does for `PixelHashes` and `ImageFacts`).
 - **Derived verdicts are computed from the raw measures** at read time (or in a view), with thresholds in one place.
   Changing a threshold must not need re-analysis.
 - **No version bump** before the first release (`crates/model/src/versions.rs`): a new measure is a change at version
   1, and the stored columns are a baseline edit. (Status: since `2d4cdcc0` the catalog baseline is frozen at version 1; each layout change is a migration that raises `CATALOG_SCHEMA_VERSION`, now 7, `crates/model/src/versions.rs:67`.) Existing images of a development catalog are re-analyzed by asking for
-  it (`Catalog::mark_pending` over every file, or a catalog made again), not by a changed version. A version of its own,
+  it (`Catalog::mark_pending` over every file, or a catalog made again), not by a changed version. (2026-12-18: `mark_pending` sets `files.pending` and re-runs only the header-only import (`crates/catalog/src/work.rs:889-892`); a pass with its own due flag, as the Borders pass has (`files.borders_due`), is the other route. The choice is an owner decision.) A version of its own,
   if the measures get one, is registered in `pg_model::versions` at 1.
 - **Failure handling.** A measure that cannot be computed (image too small, unsupported format, degenerate content)
   stores "not measured", not zero. Images under `MIN_SIDE` (64 px, `pg_model::detection`) are skipped, as the border

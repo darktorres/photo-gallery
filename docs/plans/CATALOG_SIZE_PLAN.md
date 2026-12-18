@@ -5,6 +5,21 @@
 
 ## Status (2026-11-26)
 
+Status table, added 2026-12-18 (the prose below is the 2026-11-26 record):
+
+| Item | State | Where |
+|---|---|---|
+| Phases 1 and 2 (indexes, rebuild, `mfolders`, `volumes`) | Built | `d7c09621` |
+| Links split (MFT plan step 1) | Built | `ae11be8c` |
+| `files.content_gen` | Built | `7a607430` |
+| Paged Upgrade and phased rebuild | Built | `8689275a` |
+| D1 name order: equivalence key, then exact bytes, volume, file reference | Not built | `grid.rs:275` still orders by `mf.key, path_name_key(l.name), l.id` |
+| D1 collision rule (same parent and name key, different identity: record, do not merge) | Not built | `UNIQUE(parent_id, name_key)` at `baseline.sql:326`; merge at `rebuild/folders.rs:121` |
+| Verification step 6: benchmarks | Not built | |
+| Verification step 7: Linux pass | Not built | |
+| Verification step 8: docs (`files_changed`, `order_key`) | Not built | `SCAN_OPTIMIZATION_PLAN.md:1019` and `DECODE_ONCE_PLAN.md:860` still name `files_changed` |
+| G3 re-measure on today's layout | Not built | Verification step 4 (`dbstat`) |
+
 **Phases 1 and 2 are built** (uncommitted when this was written; committed the same day in d7c09621). Later commits built more on top, which this Status does not list: the MFT plan's step 1 (the files/links split, ae11be8c, 2026-12-03), `files.content_gen` (7a607430, 2026-12-03), and the bounded-memory plan's paged Upgrade and phased rebuild (8689275a, 2026-12-01), and the gates ran on a scratch copy of the owner's
 catalog (715,152 files; a read-only `VACUUM INTO` copy, carried by this build's rebuild):
 
@@ -464,7 +479,7 @@ phase, then compile once. Never open the live catalog with a development build: 
    `integrity_check`, `foreign_key_check`, counts, exact sequences, the new order against the old (listing only the G4
    differences), SQL order equal to the Rust sort for all names, `REINDEX` firing when the stored `key_version` differs,
    and a connection without the function able to read and refused writes.
-4. Re-run `dbstat` (sqlite3 is installed via winget) on the carried copy; expected about 200 MiB.
+4. Re-run `dbstat` (sqlite3 is installed via winget) on the carried copy; expected about 200 MiB. (2026-12-18: the G3 re-measure on today's layout belongs here, under step 4, not step 6; the links split is in the layout.)
 5. `EXPLAIN QUERY PLAN` of every changed statement on the carried copy; timings: full ordered read about 0.07-0.15 s,
    100,000 pinned name lookups about 0.1 s (measured on the replica), tree counts about 0.05 s.
 6. Benchmarks: regenerate the bench data under the same `BENCH_LAYOUT` (`crates/bench/benches/ir/catalog.rs`,

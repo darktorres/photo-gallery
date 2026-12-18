@@ -25,9 +25,9 @@ How it was found:
 
 From the code (`crates/catalog/src/lib.rs`, `crates/catalog/src/browse/`, `crates/query/src/lib.rs`, `crates/thumbcache/src/lib.rs`):
 
-- **About 79 GB at 70M, at the pre-size-plan ratio.** The live catalog (`D:\PhotoGallery\catalog\catalog.sqlite`, checked
+- **About 79 GB at 70M, at the pre-size-plan ratio.** 2026-12-18: the current figure is §9 bench A's 325 B per record (`eval/catalog-ceiling/src/sqlite.rs:16-17`), about 22.8 GB at 70M (21.2 GiB). The analysis table exists but holds no rows in that bench, so this is a floor (G3's analysis tables were about 73 B per file before the split). The live catalog (`D:\PhotoGallery\catalog\catalog.sqlite`, checked
   2026-11-13) is 261 MB for 230,812 files, ~1,130 B per file (2026-11-01: 154 MB for 189,518 files, ~810 B), about three
-  times PLAN §6's 20–30 GB at that ratio. Since the size plan (d7c09621) and the files/links split (ae11be8c), the carried catalog is ~283 B per file (`CATALOG_SIZE_PLAN.md` G3: 192.7 MiB for 715,152 files), about 19 GB at 70M; the live catalog has not been measured on today's schema. The largest items were `analysis.pdq_dihedral` (128 B per analysed file: four 32-byte dihedral
+  times PLAN §6's 20–30 GB at that ratio. Since the size plan (d7c09621) and the files/links split (ae11be8c), (2026-12-18: superseded by the §9 figure above) the carried catalog was ~283 B per file (`CATALOG_SIZE_PLAN.md` G3: 192.7 MiB for 715,152 files), about 19 GB at 70M; the live catalog has not been measured on today's schema. The largest items were `analysis.pdq_dihedral` (128 B per analysed file: four 32-byte dihedral
   PDQ hashes, `crates/model/src/pdq.rs:120–121`) and `order_key` (117 B on average, `CATALOG_SIZE_PLAN.md`), stored in `files` and again in `files_order` before the size plan (d7c09621) dropped both: ~234 B per file,
   ~16 GB at 70M.
 - **SQL built at run time:** `crates/query/src/lib.rs` (about 900 lines) compiles the conditions and sort keys, which
@@ -196,7 +196,7 @@ trigram search for substrings, and caches in files of their own.
 ## 3. What breaks at 70M, whatever the engine
 
 - **The grid** (`Catalog::list_grid`) materializes the whole scope. Keyset paging on the grid's order (`mf.key, path_name_key(name), id`) and a sparse key table.
-- **Counts.** Folder tree and facets run `count(*) … GROUP BY` over the scope: 0.6–0.9 s at 2M here, ~20–30 s at 70M.
+- **Counts.** Folder tree and facets run `count(*) … GROUP BY` over the scope: 0.6–0.9 s at 2M here, ~20–30 s at 70M. 2026-12-18: the folder tree reads `folders.present` now (`crates/catalog/src/browse/read/tree.rs:10-13`, since `2d3e1a0e`); facets still GROUP BY over links (`facets.rs:56`), so counters kept in the transaction remain open for facet counts.
   The tracewayapp benchmark (2026-07) found SQLite dashboards stop loading within 5 s at 100k–1M rows and DuckDB 100×
   later. Three ways out, in order of preference:
   1. Counters kept in the transaction by triggers, per folder and per facet value (as the thumbnail cache's totals).
@@ -299,10 +299,10 @@ A synthetic catalog with 70M rows, the same schema (~79 GB at the pre-size-plan 
 
 - Import batches with every index in place at 50M+ rows; then sorted batches, a larger cache, and indexes built after. Part of this is measured and built: §9 measured indexes built after a bulk load at 25M and 100M, and the first import builds its deferred set after the walk (`FAST_FIRST_IMPORT_PLAN.md`, rows 4, K, N).
 - `order_key` stored once or shortened (§4): done; `CATALOG_SIZE_PLAN.md` measured the size and the grid (G1, G3).
-- Folder tree and facets: today's GROUP BY, trigger-kept counters, and the in-RAM facet columns.
+- Folder tree and facets: today's GROUP BY, trigger-kept counters, and the in-RAM facet columns. (2026-12-18: the folder tree now reads `folders.present`; facets still GROUP BY.)
 - The grid paged by its keyset order (`mf.key, path_name_key(name), id`): first page, jump to row N, scrolling. `pending_import` (`crates/catalog/src/work.rs:815`, a paged keyset read returning an `Oracle`). Opening and the first frame.
 - The app writing ratings while `pg-driver` imports.
-- After §9, before choosing between RocksDB and sharded SQLite:
+- After §9, before choosing between RocksDB and sharded SQLite (2026-12-18: on hold until the server/client split. FAST_FIRST D1, 2026-12-09, chose the SQLite import path, which is not the engine decision):
   - an incremental rescan of 100M files with 1% changed, 0.1% deleted and some folder renames, on C and on B with 4
     shards: throughput, write stalls, space growth, the compaction backlog;
   - C with every index A builds, for parity (§9 "What each variant builds");

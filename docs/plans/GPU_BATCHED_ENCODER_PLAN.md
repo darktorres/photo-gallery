@@ -96,7 +96,7 @@ exist, so this is an addition, not a rewrite.
 ## Open questions
 
 - Where the code lives: `eval/jpeg-encoder/` as a standalone harness first, then moved into the app once validated.
-- Whether thumbnails use 4:2:0 only (the app's current thumbnail encoder is 4:2:0; the choice is made in `crates/render/src/maker.rs`; `crates/codec/src/encode.rs` only defines the encoder that takes a `Chroma` parameter, and the q95 Yandex transcode uses `Chroma::Full`).
+- Whether thumbnails use 4:2:0 only (the app's current thumbnail encoder is 4:2:0; the choice is made in `crates/render/src/maker.rs`; `crates/codec/src/encode.rs` only defines the encoder that takes a `Chroma` parameter, and the q95 Yandex transcode uses `Chroma::Full`). 2026-12-18: keep GPU thumbnails at 4:2:0 (the app ships q85 `Chroma::Half`). The only `Chroma::Full` encode in the app is the q95 transcode, and `jpeg_cropped` keeps the source's chroma, so write "the only `Chroma::Full` encode", not "the only 4:4:4 encode".
 
 ## Status (2026-11-17, changed through 2026-11-28)
 
@@ -111,6 +111,6 @@ Implemented as a standalone harness in `eval/jpeg-encoder/` (`encode_gpu.h`, `en
 
 Deviation from the plan's padding rule: blocks wholly outside the image grid are coded as libjpeg does for coefficient transcoding (zero AC, DC equal to the previous real block's DC). Without this the entropy stream does not match libjpeg.
 
-Further deviations from the stages above: coefficients are kept in natural order, not zigzag; stuffing positions come from per-word 0xFF counts; sub-batching happens inside the API under a pixel budget; the level shift is in the DCT stage; and the entropy oracle is libjpeg's `jpeg_write_coefficients`, not `cpu_reference.cpp`. The validation set also has a coefficient-agreement test and a DCT diagnostic (test 8).
+2026-12-18: the Pipeline and Interface text above stays as the original design, and this Status is the record of what differs. The code has 7 stages (`eval/jpeg-encoder/encode_gpu.cu:1-14`), not the plan's 9 steps. Further deviations from the stages above: coefficients are kept in natural order, not zigzag; stuffing positions come from per-word 0xFF counts; sub-batching happens inside the API under a pixel budget; the level shift is in the DCT stage; and the entropy oracle is libjpeg's `jpeg_write_coefficients`, not `cpu_reference.cpp`. The validation set also has a coefficient-agreement test and a DCT diagnostic (test 8).
 
-Not done: Phase 2 (optimized tables), a test that reaches the 2^32-bit offset path (the code uses 64-bit offsets, and no test reaches 2^32 bits), and integration into the app. The harness and this plan are committed (83fbd5cd, 2026-11-18; later changes through 7bdfde57, 2026-11-28).
+Not done: Phase 2 (optimized tables), a test that reaches the 2^32-bit offset path (the code uses 64-bit offsets, and no test reaches 2^32 bits), and integration into the app. 2026-12-18: the harness half of the "where the code lives" question is closed (`eval/jpeg-encoder/`; nothing outside `eval/` references `encode_gpu` or `egpu_`). The app location (a crate, or an FFI binding built with nvcc) stays open with integration. The harness and this plan are committed (83fbd5cd, 2026-11-18; later changes through 7bdfde57, 2026-11-28).

@@ -1,6 +1,8 @@
 # Models and accelerators
 
 > Record: content as of commit `3ee33730`, 2026-11-28.
+>
+> 2026-12-18: since 2026-11-28 the timm, open_clip and kornia loaders read weights pinned to Hub commits (`eval/weights.py`). The figures below were measured with whichever commit was served at the time, which is not recorded; not rerun.
 
 Measured results for the models: their speed, their retrieval quality, and the accelerators they run on. Each entry says where and when it was measured. Newest entries first within each section. The test set and the quick-test subset are defined in [TEST_SET.md](TEST_SET.md). The PDQ tier and the shortcut and grouping are in [VERIFIER.md](VERIFIER.md).
 
@@ -23,7 +25,7 @@ Measured results for the models: their speed, their retrieval quality, and the a
 
 `eval/evaluate.py` now also counts **cross-group pairs** (915,279 pairs of images from two different
 `dups2` groups, i.e. different pictures) above each threshold, the false-positive measure that
-replaces `similiar_but_not_dups` (mostly matches now, see VERIFIER.md, "Superseded the same day").
+replaces `similiar_but_not_dups` (renamed to `similar_but_not_dups` in c21619b4; this record keeps the name it ran with; mostly matches now, see VERIFIER.md, "Superseded the same day").
 
 | Model         | R@1 / R@10    | Thr @95%       | Loose dups2 with partner | Cross-group flagged @90% | @95%  |
 |---------------|---------------|----------------|--------------------------|--------------------------|-------|
@@ -295,7 +297,7 @@ position grid is resized to each image's grid. One model serves every N, and the
   distortion of portrait images and better text-in-image retrieval. On the published natural-image numbers it is
   equal or slightly worse. Which matters more for this library can only be measured here: a small set of text
   queries with hand-checked results (incl. text-in-image queries), comparing B/16 fixed 224, B/16 NaFlex 256 and
-  So400m NaFlex 256.
+  So400m NaFlex 256. (2026-12-18: PLAN §9 decision 2 was reopened for runtime precision (`docs/plans/PLAN.md:416-423`); this text-query test has not been run (`OPEN_ITEMS.md:22`); no NaFlex or So400m-precision script is committed under `eval/`, so these sections cannot be reproduced from the tree.)
 
 ## Bug: SSCD breaks in fp16
 

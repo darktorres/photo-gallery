@@ -1024,7 +1024,7 @@ The order follows dependencies. Within a group, features are independent unless 
 
 - **Safety first:** catalog backup (§10.1), catalog health (§10.2), the free-space guard (§10.4), the integrity check (§10.3), and the per-file
   history (§10.9), which the undo stack needs.
-- **Organising and finding:** albums (§3.1), tags (§3.3), folder tags (§3.4), culling flags (§3.5), text search (§4.1), similar photos (§4.3),
+- **Organising and finding:** albums (§3.1), tags (§3.3), folder tags (§3.4), culling flags (§3.5; 2026-12-18: built as verdicts and fix marks by `VERDICT_FIX_PLAN.md`, which supersedes §3.5; rejects are hidden by default via `Query.hide_rejected`), text search (§4.1), similar photos (§4.3),
   colour search (§4.2), On this day (§4.4), statistics (§4.7), camera names (§5.5), captions (§5.4), metadata copy and paste (§5.6), the file
   info panel and actions (§12.8, §12.9), undo (§12.1), and accessibility, which runs from the start.
 - **Stacking-based work,** after stacking (`MERGE_PLAN.md` §8) exists: edits as stacks (§7.1), the before-and-after toggle (§7.3), RAW and JPEG
@@ -1039,7 +1039,7 @@ The order follows dependencies. Within a group, features are independent unless 
 ## 16. Claims not yet verified
 
 - **Full-text search:** whether the rusqlite fork's bundled SQLite has FTS5. The fork is not in `vendor/`, so its features could not be read
-  from this checkout (§4.1).
+  from this checkout (§4.1). 2026-12-18: answered: no. The workspace enables `photo-gallery-defaults` (`Cargo.toml:50`), and the pinned fork (`darktorres/rusqlite` rev `6f5c6dab`, `Cargo.toml:175`) leaves FTS5 out of that build on purpose (`libsqlite3-sys/build.rs:344-353`: a crafted catalog reaches the FTS5 code even with `trusted_schema` off). Turning it back on (`LIBSQLITE3_FLAGS` with `-DSQLITE_ENABLE_FTS5`, or a fork change) is an owner decision.
 - **Sidecars:** whether the scanner accepts `.xmp` and `.json` files. Answered: the scanner records only the extensions in `pg_model::media::EXTENSIONS` (`crates/model/src/media.rs`), and `.xmp` and `.json` are not among them. No sidecar code was found
   (§5.1).
 - **Frame capture:** whether FFmpeg's seek gives the exact frame shown, not the nearest keyframe (checked only by reasoning; to test on the

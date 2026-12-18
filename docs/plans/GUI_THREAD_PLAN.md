@@ -216,6 +216,7 @@ has no such type today.
   the lease's release, whenever the writer is briefly busy. A lease left unreleased makes a restart within 60 s wait on
   its own lease. The grace is 4 s, shorter than the 5 s the runner waits for the job (`JOB_STOP_WAIT`), so a write that
   gives up returns before the runner does, and the job is not reported abandoned for it.
+- 2026-12-18: `root_stop` (`crates/jobs/src/control.rs:155-156`) has no read-only accessor and keeps no raise time, so the write stop named here needs both before a `Stop` can read it.
 - *The job's stop is a new quit flag, not `Control::stop`.* `Control::stop` is the job's preemption flag: every new
   request raises it (per lane, `crates/library/src/coordinator.rs:427`, `:715`, `:742`, `:782`; the root stop is `crates/jobs/src/control.rs:155-156`), a round clears it, and its contract is "it commits
   what it has" (`crates/jobs/src/control.rs:116`). The passes write after it is raised: the final flush
@@ -352,7 +353,7 @@ One thread in `pg_app` that owns the GUI's commands.
   selection, whose line `refresh_derived` renders (`gallery/model.rs:264-272`). Each slot holds one result and its
   revision. They replace the two-entry details memo (`crates/desktop-gallery/src/bridges/gallery_state.rs:122-128`; `gallery/state.rs` was deleted in `9c0e59b3`).
 - **The saved views** are held whole in one place on the Qt thread, beside the core. `Shell` holds only their names
-  today (`shell.rs:48`, `:117-129`; now `pg_app::Views` holds them whole in memory, `crates/app/src/views.rs:1-7`, read once on the point lane at open). The startup worker's slot gives the first value (R9); each view command's ack and
+  today (`shell.rs:48`, `:117-129`; now `pg_app::Views` holds them whole in memory, `crates/app/src/views.rs:1-7`, read once at open on a pooled connection (2026-12-18: `StartReads`, `crates/app/src/app.rs:202`, not the point lane)). The startup worker's slot gives the first value (R9); each view command's ack and
   each refresh replace it.
 - **Pending.** One set on the Qt thread holds every edit made and not yet acked or failed, whatever it names: a file, a
   view, the session, a folder. That includes an add whose command is not yet sent (R7). The grid is given the file
@@ -373,7 +374,7 @@ both are done. This is a cost the goal forces, not a fix for a visible flash: on
 the start fields as today.
 
 **The start state is read on the worker, not queried by the GUI.** `ShellRust::default` returns the listing, the panels
-and the size synchronously (`crates/desktop/src/shell.rs:39-56`; Status: the listing now comes from `StartReads`, read by `App::open` on the point lane, `crates/app/src/app.rs:42-51` and `:199-207`), from `Core::new`, which needs the session's listing,
+and the size synchronously (`crates/desktop/src/shell.rs:39-56`; Status: the listing now comes from `StartReads`, read by `App::open` on a pooled connection (2026-12-18: not the point lane), `crates/app/src/app.rs:42-51` and `:199-207`), from `Core::new`, which needs the session's listing,
 the applied view and the preferences before it builds the controller (`crates/desktop/src/controller.rs:38-66`).
 `Filters`, `FacetChoices` and `FolderModel` reach the same core (`crates/desktop-search/src/filters.rs:32`, `crates/desktop-search/src/facet_choices.rs:54`,
 `folders.rs:236`). There is no "loading" controller, and the plan adds none. The worker reads the saved session's
@@ -1314,7 +1315,7 @@ The event loop has returned by now, and the main thread has given up the GUI rol
   (`crates/library/src/runner.rs`, `stop`; `library.rs:172`): it was inside a long closure, or it began a write just
   then because it found the writer free. Then the writer runs `wal_checkpoint(TRUNCATE)` and closes its connection.
   `TRUNCATE` waits for readers through the busy handler, which gives up after 5 s when no call is current ([The
-  writer](#the-writer)), as the timeout does today.
+  writer](#the-writer)), as the timeout does today. 2026-12-18: the TRUNCATE is not skipped on a normal close. Only the job-running close skips the merge: `Catalogs::close(job_running = true)` drops the connections without it (`crates/app/src/catalogs.rs:89-101`), and the next open merges the log. This paragraph describes the job-running case only.
 - *The last connection.* The read connections belong to their threads and are dropped as those end, before step 6. Then
   the writer's is the last one, and its close removes the WAL file, as the keeper's does today
   (`crates/app/src/catalogs.rs:53-61`; 2026-12-18: `Catalogs::close` is `catalogs.rs:89-109`, and with `job_running` it drops the connections without the merge, so the log is merged at the job's end or the next open). An abandoned job thread still holds its own; then the WAL file stays until the
@@ -1523,7 +1524,7 @@ fresh-connection cost on each request. The point lane keeps its page cache, so t
 - Reads don't wait on a writer: the 200 reads during the 2 s hold had a maximum of 0.16 ms.
 - A GUI write waits for the whole hold. (2026-12-18: the rating no longer runs on the GUI thread, so the Qt thread does not wait; the write still waits on the hold, on the window-writes worker (`crates/desktop-gallery/src/gallery/edits.rs:143-152`, `crates/desktop-core/src/worker.rs:1-3`). The figures below were measured with the rating on the GUI thread.) A 2 s hold made the rating wait 2.09 s. A 7 s hold made it fail at 5.3 s, so the
   edit was lost. That is the 5 s busy timeout.
-- The start-state read (`Core::new`) runs before the first frame. (2026-12-18: the reads are made on the point lane when the app opens, `App::start_reads` (`crates/app/src/app.rs:197-203`); `Core::new` takes their results, plus an in-memory views lookup.) It is a read, so it does not wait on a writer.
+- The start-state read (`Core::new`) runs before the first frame. (2026-12-18: the reads are made on a pooled connection when the app opens (not the point lane), `App::start_reads` (`crates/app/src/app.rs:197-203`); `Core::new` takes their results, plus an in-memory views lookup.) It is a read, so it does not wait on a writer.
 
 ## Open
 

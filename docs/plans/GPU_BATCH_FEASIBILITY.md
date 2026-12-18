@@ -158,6 +158,6 @@ the fallback, and the colour stage is the only extra piece it needs.
 - nvJPEG batched decode into device memory: not yet measured.
 - The fork's MKS2021 arithmetic against upstream (the pin is now `32516f4`, the 6.2.0 port; see the resize bullet).
 - The exact nvJPEG redistribution clause in the EULA.
-- The parajpeg CUDA "never run on hardware" note, which is no longer in the repository, against the timings in `JPEG_DECODERS.md`.
+- The parajpeg CUDA "never run on hardware" note, which was never in this repository (`git log --all -- docs/gpu.md` is empty), against the timings in `JPEG_DECODERS.md`.
 - Settled: the viewer's parajpeg calls are serialized in the app, as `docs/reference/JPEG_DECODERS.md:241-244` records (the serializing shim lives in the fork, commit
   `8e2c53a`, and isn't in this checkout).

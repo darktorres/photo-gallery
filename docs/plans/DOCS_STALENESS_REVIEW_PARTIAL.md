@@ -10,14 +10,9 @@ Source: subagents/workflows/wf_047952dc-15d/journal.jsonl (40 completed agents).
 
 agent ac50cfabf623713c7
 
-**Summary:** The file is mostly current: the paths, the make_subset/viewer behaviour, the label counts (which add up to about 9.3k) and the venv's torch 2.15 + CUDA 13.4 (pyproject cu134) all check out. The stale or conflicting parts are the "full set, not run yet" status, the drive size (22 TB against a 24 TB drive), the image-format and video counts that differ from the 2026-11-17 snapshot in IMPORT_READS_PLAN, and the "(bug)" heading on a fix that has landed.
+**Summary:** The file is mostly current: the paths, the make_subset/viewer behaviour, the label counts (which add up to about 9.3k) and the venv's torch 2.15 + CUDA 13.4 (pyproject cu134) all check out. The stale or conflicting parts are the "full set, not run yet" status, the drive size (22 TB against a 24 TB drive), the image-format and video counts that differ from the 2026-11-17 snapshot in IMPORT_READS_PLAN, and the "(bug)" heading on a fix that has landed. (2026-12-18: the two owner items, lines 39 and 45, were applied; the summary items above were not validated and remain open.)
 
 - evidence: eval/viewer.py:381-391: class Server sets allow_reuse_address = False and SO_EXCLUSIVEADDRUSE in server_bind. eval/viewer.py:396-407: --port defaults to 8765 and the viewer tries the next 20 ports on OSError.
-
-**Owner decisions:**
-
-- {"line":39,"question":"Was the 090 → 679 split also applied on D:? The doc still says \"D: after the k-NN run\", and the full k-NN run has not happened.","context":"VERIFIER.md:203 says dups2/090 was split (090 + 679). VERIFIER.md:36-38 reports \"697 of 698\" duplicates, which the subset runs give, and the subset is built from D:\\PhotoGallery\\datasets\\pinterest (eval/make_subset.py, eval/common.py:55-58). So D: may already hold 679. VERIFIER.md:41 says the full k-NN run is still not run. Reading D: would settle it, and that was out of scope here. If D: is split, the wording should be \"E: and D: done\". If not, the pending note stays and the subset's 698-pair figures need a caveat."}
-- {"line":45,"quote":"Finding it needs a full-set run.","question":"Should the search for the nine missing partners use the full-set embeddings that already exist, or does it still wait for the full k-NN verify, which is on hold?","context":"Full-set SSCD embeddings exist in D:\\PhotoGallery\\eval (OPEN_ITEMS.md:44-45) and in eval_ann (TIER2_ANN_BAKEOFF_PLAN.md:20-22). A nearest-neighbour lookup of the 9 single-file folders against them may be enough without a full verify run. OPEN_ITEMS.md:44-47 asks the owner to confirm whether full-set runs are on hold. OPEN_ITEMS.md:46 also wrongly says this doc no longer has the \"full set, not run yet\" wording: line 5 still has it."}
 
 ## README.md 1-77
 
@@ -25,9 +20,7 @@ agent a478886ca33fd677f
 
 **Summary:** docker/README.md is mostly current, but parts of tools/linux.py have moved on. The checks now run with seccomp unconfined, the HEAD export is a shallow clone rather than a `git archive`, and the image is rebuilt on every command. The doc also misses the Node pins, the test volumes (pg-test-volume and pg-ram-volume), PG_LINUX_CACHE and the linux-driver OUT mount, and it wrongly says the repository's `target` folder is not touched.
 
-**Owner decisions:**
-
-- {"line":19,"question":"Should the linux-driver row keep presenting WSL as where the binary runs, now that the doc (line 77) and REFACTOR_DESIGN.md say WSL is retired?","context":"Line 19 says the headless pg-driver is \"a binary to run elsewhere (WSL only runs binaries)\", and the Justfile (line 277) and the tools/linux.py docstring also name WSL. Line 77 and docs/reference/REFACTOR_DESIGN.md:20 say WSL is retired (62b4540). The two fit if WSL is retired only for builds and checks and still used to run binaries. If WSL is retired outright, the linux-driver wording, and probably the recipe's purpose, needs restating."}
+**Owner decisions:** line 19 applied 2026-12-18 (WSL reason dropped). Still pending, as code changes needing approval: the same phrase at `Justfile:279` and `tools/linux.py:15` and `:480`.
 
 ## MODELS.md 1-318
 
@@ -35,11 +28,7 @@ agent adb08139524f4cee3
 
 **Summary:** The figures are internally consistent: every GPU-hours value matches its img/s, and the referenced code (accel.SSCDExport, CALIB_IMAGES = 512, models.SSCD and GeM, the evaluate.py outputs, compute_dihedral) is still there. A few pieces are stale. There is a dangling "Bugs found" reference, the transformers version is out of date, and the cosine column contradicts its own header. The second-model "Suggested B/16 in the first pass" framing has been superseded by PLAN §9 decisions 2 and 6. There are also small arithmetic and ordering errors.
 
-**Owner decisions:**
-
-- {"line":26,"question":"Should the record keep the old misspelled folder name `similiar_but_not_dups`, or add a note that the folder is now `similar_but_not_dups`?","context":"eval/common.py:144 now has NEGATIVES_DIR = \"similar_but_not_dups\", and docs/eval/TEST_SET.md:33 uses the new spelling. Commit c21619b4 says \"Records (MODELS.md, VERIFIER.md) keep the name they were run with\", so the old spelling here is deliberate. Someone looking for the folder on disk will not find it under that name."}
-- {"line":259,"quote":"","question":"The NaFlex conclusion says the B/16 fixed vs B/16 NaFlex vs So400m NaFlex choice \"can only be measured here\" with a text-query test, but PLAN §9 decision 2 records So400m/16 NaFlex as chosen on 2026-10-30. Should MODELS.md record that choice, and should it say the text-query test has not been run?","context":"docs/plans/PLAN.md:416-423 (decided, then reopened on runtime precision). docs/plans/OPEN_ITEMS.md:22 (\"The small text-query test (../eval/MODELS.md, NaFlex section) has not been run\"). No NaFlex, So400m-precision or ONNX Runtime optimizer script is committed under eval/ (git grep -i naflex -- eval/ finds nothing), so the NaFlex and So400m sections cannot be reproduced from the tree."}
-- {"line":3,"question":"Should the record say that the eval loaders now read pinned weights, which may not be the weight revisions the DINOv2, CLIP and SigLIP figures were measured with?","context":"After the record commit, e8b2db6e and 8054bcc3 changed eval/models.py (`_timm`, `_open_clip`) and eval/bench_semantic.py to load verified pinned copies through eval/weights.py. The e8b2db6e message says: \"the eval has not been rerun, and the newest commits may not be the ones behind the reported figures.\" The doc's content is unchanged since 3ee33730, apart from the header itself."}
+**Owner decisions:** all three applied 2026-12-18 (lines 26, 259 and 3). The summary items above were not validated and remain open.
 
 ## VERIFIER.md 1-497
 
@@ -47,14 +36,7 @@ agent ae998f97dd026c634
 
 **Summary:** Most of the record is still accurate: the code constants, flags and defaults it cites (MIN_WORK_SIDE 512, CANVAS_SIDE 512, REVERSE_COLOR_GAIN 2, MIRROR_SKIP_INLIERS 200, --max-noise 0.06, --strong-inliers 0, --workers 8, --loaders 4, --disk-runtime trt, --rotations, shortcut 22/0.95, the 0.0005 speck floor) match the tree, and the commits it cites exist. The problems are cross-references and locations: two "at the end of this file" pointers, a missing "Pending" section, "synthetic retrieval test below", the option defaults and the LANCZOS resize now living in verify_common.py, the dangling U-028 ID, the untracked profile_verify, an ambiguous "HEAD", the "newest first" ordering claim, a stale rotations status, and one inconsistent SIFT baseline count.
 
-- L494 [contradiction] Within this section the default DISK (TensorRT) gives 7 cross-group false matches (lines 438 and 487), not 5; 5 is the torch-DISK figure. The arithmetic also fails: 9 matches with 3 new ones means 6 are shared with DISK, which is impossible if DISK had only 5.
-  - quote: `cross-group 9 false matches (5 with DISK; 3 new ones are weak, 37–73   inliers)`
-  - evidence: docs/eval/VERIFIER.md:438 "Cross-group false matches | 5 / 4,632 | 7" (torch vs TensorRT DISK); :487 "the cross-group set with 45° retries has the same 7 matches"; :496 compares SIFT's time against DISK's TensorRT 177 s.
-
-**Owner decisions:**
-
-- {"line":494,"question":"Which DISK baseline was the SIFT cross-group run compared against: torch DISK (5) or TensorRT DISK (7)? And how many of SIFT's 9 false matches are new?","context":"The doc says '9 false matches (5 with DISK; 3 new ones)', which does not add up against either baseline. Only the raw run outputs in D:\\PhotoGallery can settle it, and this review could not read them."}
-- {"line":135,"quote_context":"","question":"Should the record keep the old folder spelling `similiar_but_not_dups` (lines 135 and 417), or note the rename to `similar_but_not_dups`?","context":"c21619b4 renamed NEGATIVES_DIR to similar_but_not_dups (eval/common.py:144) and says that records keep the name they were run with. Not flagged as a finding, because the owner chose this on purpose. A one-line note would stop readers from searching for the old name."}
+**Owner decisions:** the L494 finding and both owner items were applied 2026-12-18 (TensorRT DISK baseline of 7 recorded; overlap noted as not recorded; the old folder spelling noted at the top of the file). Nothing left in this section except the summary.
 
 ## 1bb039084.md 1-393
 
@@ -62,11 +44,7 @@ agent a1ee1d9f038c35056
 
 **Summary:** Moderately stale. As a record of the 1bb0390 profile it still holds, but many current-code pointers were already stale at its 3ee33730 header or became stale after it. pending_in and its ATTACH were deleted, the job round moved to lane.rs, ThumbHash and PDQ left Analyzer::analyze, the vendored fast_image_resize path is gone, matches_reference_crate was renamed, the 81-folder comment was fixed, and facets became one statement. Two of the five candidate changes no longer apply.
 
-**Owner decisions:**
-
-- {"line":300,"question":"Should the 'Candidate code changes' table be pruned to the candidates that still apply to current code (the PDQ row pass in pdq.rs's box_1d, the border guard, list_grid prepare_cached), with the removed-code rows (pending_in cache, Analyzer ThumbHash Resizer) dropped or marked moot?","context":"The doc is a 1bb0390 snapshot, but this table presents current file locations. Two rows point at code removed before the record date (3ee33730 deleted pending_in; 5fcff8bb moved ThumbHash out of the Analyzer). box_1d still uses take/skip iterator adapters (pdq.rs:148-164), so the PDQ candidate is still open."}
-- {"line":27,"question":"Is the border-guard measurement (−18.2 M Ir) worth re-running on the current single-statement facets before anyone acts on it?","context":"facets.rs now evaluates each border_class! inside CASE WHEN within one grouped scan (border_counts). baseline.json's facets.all is 47.3 M at 914c44c, against 93.26 M here. The premise that EXISTS runs in a value context may no longer hold."}
-- {"line":185,"question":"Should the per_file::analyze_jpeg section say that the bench of the same name now measures a header-only analysis, so its Ir split (decode, PDQ, resize, ThumbHash) maps to the Hashes and Placeholders passes rather than to this bench?","context":"crates/bench/benches/ir/linux.rs:50-54 still benches Analyzer::analyze, which since 5fcff8bb does no decode or hashing (analyze.rs:1-3, 186-206). A reader comparing bench names would otherwise misread the numbers."}
+**Owner decisions:** applied 2026-12-18 (lines 300, 27 and 185). The border-guard figure is marked for a re-measure at HEAD, which has not been run.
 
 ## BACKGROUND_JOB_AUDIT_FIXES.md 1-201
 
@@ -74,13 +52,7 @@ agent aff40856ea387a888
 
 **Summary:** The open items are still mostly open in the code: crop's index lookups and Class::Other, D8, the driver's discarded sweep outcome, the typed-error test, and the partial-pairing, malformed-row and two-halves tests. But almost every line cite has drifted and several test paths have moved. Some claims are now wrong: the cache-store test does assert RoundFailed is absent, the 15 s drive probe and the single removals job are gone, a placeholders pass test and a merge differential test exist, and the Schema section's claim that leases, roots and scans are unchanged is false.
 
-**Owner decisions:**
-
-- {"line":161,"question":"Goal 6 ('No schema change') is now far from met, since the schema was heavily reworked by the bounded-memory, links and volume work. Should the goal be dropped, reworded as 'no schema change from this plan's fixes', or kept?","context":"The Schema section left this to the owner when only files_log had been added. Since then the leases, roots, scans and folder-failure tables changed too, along with migrations v2-v4 (crates/catalog/src/baseline.sql, schema.rs)."}
-- {"line":125,"question":"Does the differential test against `merge_oracle` (thumbs/src/pending.rs:1166) close the item 'Write that test against the pending list it replaced, or drop the claim'? Or is a check against the old `ThumbCache::pending` list still wanted?","context":"The oracle reimplements the merge inside the test. The replaced list (`ThumbCache::pending`) no longer exists, so a test against it cannot be written as worded."}
-- {"line":73,"question":"Should the open `route_scans` item be written with the coordinator's `Job` harness (coordinator.rs:2669), which now spawns lanes? Or is it covered enough by `a_re_pushed_scan_asks_for_no_probe_and_is_routed_when_its_root_returns`?","context":"The Built note said the test was not added because it needs a spawned lane. The volume-offline step 6 tests (36eab3f4) added such a harness, but none of its tests takes a request after its root's add."}
-- {"line":149,"question":"f8fa1291 left this record's stale lines 'as recorded' and added a pointer under the header. Should line 149's timer list be corrected in place, or kept as recorded with only the pointer?","context":"The pointer names the 15 s place TTL and the writer's recheck. The body at line 149 still lists '15 s drive probes', and the coordinator now has timers the list leaves out (UPGRADE_RECHECK)."}
-- {"line":120,"question":"D8 is unchanged: the code still calls `forget(file_id)`, not `forget_height`, on a value error. Which is intended?","context":"crates/thumbcache/src/lib.rs:290-310; `forget_height` exists at :445. The doc asks the owner to decide, and the code has not answered it."}
+**Owner decisions:** closed 2026-12-18 without a doc edit. Commit `384640ff` rewrote this doc to Open, Limits and Decisions, and the passages these five items cite are gone. The code answers are recorded in the validation: `merge_oracle` at `thumbs/src/pending.rs:1195` and its test at `:1231`; the route_scans harness at `coordinator.rs:3178` and the test at `:3402`; the D8 split in `d15f5da3`; the timer list is superseded by the code's constants. The goal 6 wording is also gone.
 
 ## CODEBASE_REVIEW_VALIDATION.md 1-28
 
@@ -94,7 +66,6 @@ agent ac7d1049153c7b836
 
 **Owner decisions:**
 
-- {"line":25,"question":"Does the bulk epoch stay rejected (\"The bulk epoch is not added: a rebuild already changes `catalog_id`\"), or does the bounded-memory plan's `view_epoch` (7.1.4, not built) now cover it?","context":"docs/plans/BOUNDED_MEMORY_PLAN.md:124, :153, :288-292 and :1040 still plan a `view_epoch` seed and its bump at the end of a rebuild, as part of 7.1 Paged ChangeFeed (`files_log`, `view_epoch`). This page says no bulk epoch is added. One of the two docs needs to change. The code has neither: baseline.sql seeds `log_horizon` and `thumb_epoch` but no `view_epoch`."}
 - {"line":25,"question":"Now that `files_log` is pruned (LOG_KEEP / LOG_PRUNED_TO, `log_horizon`), does the 'never pruned' decision in WEB_CLIENT_TECH_DECISIONS.md:121, and the open device-retention question it raises, get retired?","context":"WEB_CLIENT_TECH_DECISIONS.md:121 still says \"`files_log`, which is never pruned (decided 2026-11-29; the device-retention question it raises is open)\". The code (lifecycle.rs:546-559) and BOUNDED_MEMORY_PLAN 3.7 (Built) prune the log. Whether RV-0529's Needs should record the new rule, or the pruning reverses a decision the owner still holds, is the owner's call."}
 - {"line":23,"question":"Has a CI run since 2026-11-28 answered the restored-target question for RV-0019, and if so, can the probe step and this row be closed?","context":"The row says \"the next CI run shows which\". ci.yml has changed since then (601fbbf4, 1aa9ab10, 1b1c59bf, bc398c77, b49d37ba), so CI has run, but the step comment at ci.yml:168-173 still cites only run 46033174556 (2026-11-27). The end condition is non-zero counts with the Tests step no longer compiling dev-dependencies. That can only be checked in the CI logs, which this read-only review could not read. Since 1aa9ab10 split the desktop app into area crates, the probe's `pg_desktop` rlib name may also no longer match a crate."}
 
@@ -104,12 +75,7 @@ agent a124242b974f3a58f
 
 **Summary:** Lines 1182-1759 are mostly out of date where they describe the code as it is "today". Much of 3.1 (frames, pooled offers, in-listing stops, the relist argument), and parts of 3.2, 3.3, 3.4, 4.3, 4.4, 4.6 and 6.5, are built, but the doc still calls the old behaviour current. Many code references have also drifted: renamed files and functions (desktop/src/library.rs, file_by_path, folders.match_key, child_job), names that never existed (visit_folder, walk_key), out-of-date removal.rs/baseline.sql line numbers, and a 3.8 allowlist regex and D10 wording that the links-missing rule has replaced. The forward-looking 3.9 and Phase 5 design text mostly checks out.
 
-**Owner decisions:**
-
-- {"line":1257,"question":"Should order.rs (folder_key, file_key, SortedSink) be deleted now, as the 2026-12-07 decision says, or kept until 3.9?","context":"The plan says the walk keys and the sorted sink 'go (decided 2026-12-07)'. The code still keeps them, built and unwired under expect(dead_code), and their comments say 'the journal pass uses them' (crates/scan/src/order.rs:1-2, :17-23, :113-114). Status row 3.1.5 also cites SortedSink as built-but-unwired. One of the two has to change."}
-- {"line":1356,"question":"Should drain_pair_outbox keep its built `&AtomicBool` stop, or move to the plan's `&dyn Fn() -> bool`? And should the library wire a real stop instead of the never-set flag it passes now?","context":"pair.rs:597 takes `&AtomicBool`. library/src/passes.rs:146-159 passes `AtomicBool::new(false)`, so the drain is never stoppable. Status row 3.5.2 records the signature deviation but not the unwired stop."}
-- {"line":1334,"question":"Should removal_files_of stay as built (one statement over all the removals' key ranges), or become the plan's 'one count(*) per marker'?","context":"removal.rs:352-377 counts DISTINCT file_id across all the given removals in a single statement (D-7). The plan text (and status row 3.4.7, which says it 'runs one count(*) per marker') describe a different shape. Either accept the built form and close the item, or rewrite it per marker."}
-- {"line":1384,"question":"Where do the durable seen sets for a resumed scan live, and when do the temp tables become regular tables keyed by scan: with 3.9's resume guards or earlier?","context":"D38 and 3.2 assume regular, scan-keyed seen sets and a durable pairing position (decided 2026-12-07). Today the sets, pair_cursor and pair_ambiguous are all TEMP tables of the lane's connection, emptied by begin_scan (roots.rs:278-286, :532-561). 3.2 leaves 'where the position is kept durably' to be specified with 3.9."}
+**Owner decisions:** applied 2026-12-18 to the doc: removal_files_of accepted as built (1334); the durability of the seen sets is cited to §3.9 (1384); the drain stop's gap is recorded in row 3.5.2 (1356). Held for your approval as code changes: deleting `scan/src/order.rs` (1257; the doc already keeps folder_key, file_key and SortedSink open until 1380 is settled), and wiring the quit stop into `drain_pair_outbox`.
 
 ## CLIPPY_LEDGER.md 1-379
 
@@ -117,14 +83,7 @@ agent a2c93a259fb3baa90
 
 **Summary:** The phase tables are still accurate: no Phase 5-14 lint has been enabled, and the decided and not-started statuses match Cargo.toml. The Current configuration and Phase 7 sections are stale. They show the old lint.py steps, the clippy.toml bans without its disallowed-methods list, a vendor/ directory that no longer holds crates, and unsafe-crate counts from before the desktop split and pg-sqlite. Phase 13's model clippy.toml plan now contradicts the tree, and a few internal counts and cross-references are wrong.
 
-- L306 [contradiction] The tree contradicts this plan. pg-model is `no_std` (unless its `specta` feature is on), so it has no `std::fs` or `SystemTime`. tools/test_ci_files.py asserts that crates/wording/clippy.toml is the only crate-level clippy.toml, so adding crates/model/clippy.toml would fail that test. The root clippy.toml already bans `SystemTime::now` workspace-wide through disallowed-methods.
-  - quote: `Adopt at `deny` in `crates/model/clippy.toml`, banning `SystemTime::now` and `std::fs`, since the library docs describe `model` as pure and WASM-safe. That file replaces the root one, so the root's settings are repeated there`
-  - evidence: crates/model/src/lib.rs:22-24 `#![cfg_attr(not(feature = "specta"), no_std)]`; tools/test_ci_files.py:336-341 `self.assertEqual(crate_clippy_names(REPO), ["wording"])` ('The model and the client are `no_std` and need no file'); clippy.toml disallowed-methods
-
-**Owner decisions:**
-
-- {"line":306,"question":"Should the Phase 13 `disallowed_methods` row be marked superseded or done, now that the root clippy.toml bans `SystemTime::now` (and more) workspace-wide and pg-model is `no_std`? Or do you still want a `std::fs` ban for pg-model's `specta` build, which is std and would need the crate-level file the ClippyFiles test now forbids?","context":"The row is 'decided: adopt' in crates/model/clippy.toml. The code went another way: the bans are at the root, wording has the one crate file, and test_ci_files.py asserts no other crate-level clippy.toml exists."}
-- {"line":202,"quote":"","question":"Module-file layout: `self_named_module_files` (Phase 8, warn) and `mod_module_files` (Phase 5, deny) enforce opposite layouts. Which layout is the policy? The tree is mostly self-named files plus a few mod.rs files, e.g. crates/log/src/pipeline/mod.rs and test common/mod.rs.","context":"Whichever is chosen, the other lint moves to Phase 14 (not recommended)."}
+**Owner decisions:** L306 applied 2026-12-18: the Phase 13 row is superseded by the root `clippy.toml`, and the `std::fs` ban is dropped. L202 stays open (the layout is the owner's choice). 2026-12-18 premise correction: the row at `:203` describes `self_named_module_files`; "foo/mod.rs to foo.rs" describes `mod_module_files`, so adopting `foo.rs` means tracking that lint.
 
 ## CATALOG_SIZE_PLAN.md 1-524
 
@@ -132,12 +91,7 @@ agent af2987449671470d4
 
 **Summary:** The doc is heavily stale. Its Status (2026-11-26) and the 2026-11-25 re-base predate the links split (ae11be8c), the frozen baseline with migrations (schema v4), the phased rebuild, the paged Upgrade Keys step, content_gen, and the deletion of `pending_for`. Many names it gives as current (`files_mn`, `files_fm`, `file_by_path`, `core::register`, `copy_tables`, `folders.match_key`, `analysis_borders_due`) have moved or are gone, and the Record header predates the doc's own 2026-12-07 edit.
 
-**Owner decisions:**
-
-- {"line":131,"question":"Is the 2026-12-07 name order (equivalence key, then exact bytes, volume, file reference; not the row id) still to be built, and in which plan's Status is it tracked? Or should the doc return to today's (key, name key, link id) order?","context":"grid.rs:278 orders by `mf.key, path_name_key(l.name), l.id`, and Phase 2 (line 365) states the id tie-break. This plan has no Status table row for the change, so it is unclear whether it is owed or was dropped."}
-- {"line":158,"question":"Where is the 2026-12-07 collision rule (a same-parent, same-name-key folder with a different directory identity is recorded, not merged) to be built and tracked?","context":"Today folders are UNIQUE(parent_id, name_key). The key recompute and the rebuild's copy:merge step merge folders that share a key (lifecycle.rs recompute oracle, rebuild/folders.rs merge_same_keys), and tree.rs:159-160 re-points a row to another directory's identity. No collision record exists in crates/catalog or crates/scan, and neither the MFT nor the bounded-memory plan lists it."}
-- {"line":24,"question":"Should this plan get its own Status table (built, open, superseded), now that Phases 1 and 2 are committed and D7, D8's extension, content_gen and the step 2.5 paging have landed? The prose Status of 2026-11-26 is now mostly history.","context":"Still open per the doc: the Linux pass (step 7), the benchmarks (step 6) and the step 8 docs. The step 8 docs are confirmed still undone: SCAN_OPTIMIZATION_PLAN.md D1 still says 'keep it', WEB_CLIENT_DESIGN.md and DECODE_ONCE_PLAN.md still cite `files_changed`/`order_key`, and UROCISSA_COMPARISON.md still pages on `order_key`. The repo's convention is a Status table inside the plan."}
-- {"line":1,"question":"Is the ~200 MiB target (title, G3's 192.7 MiB) still the goal after the links split added `links_name(folder_id, name)`, `links_file`, per-link size/mtime/created and `files_present_order`? Should G3 be re-measured on today's layout?","context":"Phase 2 removed `files_folder (folder_id, name)` to save 30 MiB, and `links_name` brings that shape back on `links`. Measurements cannot be redone in this review."}
+**Owner decisions:** applied 2026-12-18: a Status table now sits at the top of CATALOG_SIZE_PLAN (name order and collision rule as Not built; step 8 as Not built, with the cited files still naming `files_changed`); G3 re-measure moved to Verification step 4. The ~200 MiB target stays the owner's priority call.
 
 ## BOUNDED_MEMORY_PLAN.md 1-612
 
@@ -145,11 +99,7 @@ agent ae845959beff87827
 
 **Summary:** Lines 1–612 are substantially stale. The record header predates three later edits of the doc, and 42 commits since 4f6db808 moved almost every line citation in the Status table. Several claims are now wrong: the §1.2 schema rule (the baseline is frozen and migrations exist), recompute_keys_all as production code (now test-only), seven write tags (now eight), removal_files_of as unbuilt, 'not run since fe136ad9' for lint, the deleted ADAPTIVE_READERS_PLAN link, recent_errors (the function is recent_write_errors), and the identity set in the §2 scan bounds (removed 2026-12-08).
 
-**Owner decisions:**
-
-- {"line":159,"question":"Is D1 (in-place baseline edits until the first release, and RebuildCarry for any other layout) superseded by 2d4cdcc0's frozen baseline? And does 2.3 stay 'Deferred' now that the migration chain is in use before release?","context":"2d4cdcc0 froze baseline.sql at version 1 and added three Sql migrations (v2–v4). An older catalog is now migrated in place. Row 2.3 still cites only 'RELEASED is empty (classify.rs:12)', which is still true. §1.2 (lines 410–413) and D1 (line 1067) still describe in-place baseline edits. The RebuildTable and Shadow step kinds are still unbuilt."}
-- {"line":36,"question":"Pre-2.8 (MFT 1.13): does the 2026-12-07 approval recorded in VOLUME_OFFLINE_PLAN row 11.11 cover this windowed screenshot run? If so, both this row and MFT row 1.13 should drop 'needs your OK'.","context":"VOLUME_OFFLINE_PLAN.md:110 says 'Approved on 2026-12-07 (\"you can run windowed\"); not yet run'. NTFS_MFT_SCAN_PLAN.md:34 (1.13) and this row still say the windowed run needs approval."}
-- {"line":214,"question":"Should row 3.4.4 still describe a discard as one transaction, now that removal_files_of has moved to key ranges? Or is a paged, resumable discard (root_removals.discard) still the chosen design?","context":"discard_removal (removal.rs:402–443) still reads the folder ids and files into Vecs and deletes in one durable transaction. Only removal_files_of was converted to key ranges (D-7, 00e13c0d), so the row's state stays Not built unless the design changed."}
+**Owner decisions:** applied 2026-12-18 (lines 159 and 36; NTFS_MFT 1.13 updated). Line 214 needed no change: row 3.4.4 already states the paged target and the one-transaction current state.
 
 ## BOUNDED_MEMORY_PLAN.md 1760-2359
 
@@ -157,12 +107,7 @@ agent a55ab0a98e7ffe0fb
 
 **Summary:** Lines 1760-2359 are moderately stale. The Phase 7 text predates the 2026-12-05 desktop crate split, so its desktop paths are wrong. It still lists as future work things that are already built: files_log with its triggers, log_horizon, prune_files_log and the duplicate-status stamps (7.1), and moving the saved views and add_folder off the GUI thread (D33). Several code facts have drifted: Entry is 80 B, `pending` is keyed by LinkId, to_i32 and folders.match_key are gone, FOLDER_COUNTS now reads links, and the walk loop moved to walk.rs/frames.rs. Sections 5-8 are mostly accurate.
 
-**Owner decisions:**
-
-- {"line":2220,"question":"Q-W1 and Q-W2 are already built with the recommended values: WAL_CEILING 512 MiB and PROBE_WAIT 5 s. Should they be closed as decided and moved out of the open questions?","context":"crates/catalog/src/batch.rs:39 `pub(crate) const WAL_CEILING: u64 = 512 * 1024 * 1024;` crates/writeback/src/prober.rs:34 `PROBE_WAIT: Duration = Duration::from_secs(5)`. §7 still lists both as open."}
-- {"line":2222,"question":"Q-S2 (a) says the count is O(that root's unpaired rows). The built form reads every library-wide unpaired row (`files_unpaired ON files(id)`). Should Q-S2 be closed as built, or should the index be narrowed to per-root?","context":"Plan line 1280 already records the gap. crates/catalog/src/baseline.sql:514 `CREATE INDEX files_unpaired ON files(id) WHERE unpaired = 1`; crates/catalog/src/pair.rs:519-526."}
-- {"line":1941,"question":"D33/7.15: `add_folder` now runs on its own 'add folder' thread, not the window-writes FIFO, and the saved views already use the FIFO. Should 7.15 still route `add_folder` through the FIFO with a commit-stamp ack, or accept the dedicated thread and leave only `remove_folder` to move?","context":"crates/desktop-library/src/library.rs:397-410 (add_path spawns a thread named \"add folder\", 5df4f7c4) and :464 (remove_folder_at on the window's thread); crates/desktop/src/shell.rs:547-575 (views on worker::run)."}
-- {"line":1776,"question":"WheelListView.qml is also used by LogPanel.qml, InboxPanel.qml and LibraryPanel.qml. Should those panels move to WindowView too, or should WheelListView stay for non-grid lists, so that it is not deleted as line 1776 says?","context":"crates/desktop-library/qml/LogPanel.qml:327; crates/desktop-shared/qml/InboxPanel.qml:140, :318; crates/desktop-shared/qml/LibraryPanel.qml:71."}
+**Owner decisions:** applied 2026-12-18: Q-W1 and Q-W2 are closed as built (batch.rs:40, prober.rs:33); Q-S2 is closed as built, with the deviation recorded in Q-D; `add_folder` keeps its dedicated thread (only `remove_folder` moves); WheelListView stays, and only GalleryGrid moves to WindowView (plan line 1772 corrected).
 
 ## BOUNDED_MEMORY_PLAN.md 613-1181
 
@@ -170,16 +115,7 @@ agent ae36379db7954a8c2
 
 **Summary:** Lines 613-1181 have drifted a lot. 2d4cdcc0 froze the baseline at version 1 and added a migration chain before any release, which contradicts D1, 2.1's heading and D36. Several 'today' descriptions are out of date: D24's constraint list, files.order_key, files_present/files_order/files_mn, the unpark trigger, the rebuild function names, the Patience loop and Control's methods. D3 and D4 name the wrong crates and roles, the codec's worst case is 43 + 2·units, not 27, one link (ADAPTIVE_READERS_PLAN.md) is broken, the 2.7 desktop file paths moved in the crate split, and several cited baseline.sql line numbers are off. Three claims are false outright: the tree reading folders.present, the import total adding failed_retryable, and the compile-option test pinning TEMP_STORE.
 
-- L641 [status-stale] D21 has not been built, and no Status row tracks it, even though the decision index maps D21 to 1.1 and every 1.1 subrow is Built. Nothing sets SQLite's temp directory. `Owner::Sqlite` is used only in a spill test, and no catalog code opens a ScratchRoot for SQLite. So SQLite's temp files still go to the OS default temp folder.
-  - quote: `` **D21. Temp dir.** `<catalog>.scratch/sqlite` (one ScratchRoot name), created first. On Windows it is aliased with `openable_folder` (in the data folder's `sqlite-aliases`, which `Layout` names); on Unix the path bytes go to `sqlite3_temp_directory`. ``
-  - evidence: `git grep -n 'temp_directory\|SQLITE_TMPDIR\|Owner::Sqlite' crates` finds only crates/spill/src/owner.rs:30,44 and crates/spill/src/scratch.rs:213 (test); the only production ScratchRoot::open is crates/scan/src/frames.rs:508; plan line 478 ('D21 temp dir → 1.1'); Status rows 1.1.1-1.1.4 are all Built.
-
-**Owner decisions:**
-
-- {"line":1064,"question":"With the baseline frozen at version 1 and migrations v2 to v4 already shipping before any release, is 2.3's post-freeze machinery still triggered only by 'the first release makes RELEASED non-empty'? Do the guard test that refuses CREATE INDEX on LARGE_TABLES in migrations, and the large-table Step kinds, become due now?","context":"2d4cdcc0 froze the baseline because an in-place edit made every existing catalog rebuild (18 hours on the real catalog). D1 (line 1067) and §1.2 still say the schema is edited in place until the first release. Since then, three migrations have been added before any release, and RELEASED is still empty (classify.rs:12)."}
-- {"line":904,"question":"Where does the stored name key live: a `name_key` column on `links`, indexed in place of `links_mn`'s `path_name_key(name)` expression, or on `files` as the plan says?","context":"Names are on `links` under the links model, and the expression index is `links_mn` (baseline.sql:487). The plan text still says `files.name_key` replacing `files_mn`. Status row 2.1.25 already asks this. The answer decides 2.5's Key step (line 1121) and `REINDEX links_mn` (upgrade.rs:571)."}
-- {"line":641,"quote":"","question":"Is D21 (SQLite temp under `<catalog>.scratch/sqlite`, through ScratchRoot with the Sqlite owner) still wanted, or does `temp_store = FILE` in the OS temp folder settle 1.1?","context":"No code sets a temp directory. `Owner::Sqlite` is used only in a spill test. All 1.1 Status rows are Built, with no row for D21. Without D21, the scratch ledger's disk reservations do not cover SQLite's temp files."}
-- {"line":1157,"question":"Should the import total add `counts.failed_retryable`, as the plan says, or are retryable failures already counted by `counts.pending`, so the plan text should drop the term?","context":"cursors.rs:956 uses `totals.pending` only. Status 2.6.5 says `failed_retryable` is 0 today because no retries exist."}
+**Owner decisions:** applied 2026-12-18: the D21 finding (new row 1.1.5, not built), D21 still wanted (note at D21), the name_key home (`links`, with the 2.1.25, Key-step and REINDEX text corrected), and the import total (`failed_retryable` not added). Held for your approval: the LARGE_TABLES guard, which is not built; the code-side build is a change, not a doc edit.
 
 ## CONSISTENCY_PROGRAM_PLAN.md 1-56
 
@@ -187,11 +123,7 @@ agent acc468c8ed9d35157
 
 **Summary:** The doc is substantially stale. Most of its code citations have moved since its 9d167729 record header: the desktop crate split, the CLI's removal, the move of eval to uv, and the codebase-review fixes. Several open items have landed or become moot: P-004's pin move, TL-007's push, DOC-072's figures, the Phase 5 comment, the ExifTool timeout and respawn tests, and a later cargo-deny pass. The open items that remain still need most of their line numbers and paths corrected.
 
-**Owner decisions:**
-
-- {"line":22,"question":"Is D-061 still waiting on an owner decision, or did MOUNT_POINTS_PLAN's owner decisions 3, 6 and 9 settle it, leaving only the mapping-versus-refusal choice for volume paths in shell_form?","context":"docs/plans/MOUNT_POINTS_PLAN.md:22-33 records owner decisions on D-061 (6: the verbatim volume path is its own anchor; 9: form_of stays). Its work package 6 (:108) recommends refusing a volume form in shell_form and dropping the GetVolumePathNamesForVolumeNameW mapping, but \"the mapping stays in the plan, as the owner decided, until they say so\". Since 2026-12-03 the plan also says NTFS_MFT_SCAN_PLAN builds part of it differently. shell_form is still not in the code (git grep shell_form crates -> none). Lines 22 and 56 should name exactly which decision is still open."}
-- {"line":39,"question":"Does the 10afeaf19e shot reference, recorded 2026-11-30 after Phase 10, count as the post-Phase-10 QML shots check, or must the working tree still be compared against f4bbb48419?","context":"tools/shots/reference/10afeaf19e was recorded from the committed tree (85282063). compare_shots.py uses the newest reference by default and refuses one whose fixture hashes differ, so f4bbb48419 may no longer be usable."}
-- {"line":50,"question":"Should DOC-072 be closed, now that both cited figures were removed rather than given a source?","context":"94c4dec0 removed the ~3× HDD order figure and the 0.8 s pairs pass figure from crates/catalog/src/work.rs. The entry asks for a source \"for each remaining figure\", and none remains in it."}
+**Owner decisions:** applied 2026-12-18: D-061 is open only for mapping versus refusal (recommended: refuse); the shot reference is checked against HEAD before any re-record; DOC-072 is closed with its scope corrected. The f4bbb48419 mention is in this review file's own entry, not in the plan, so it is dropped here.
 
 ## DATABASE.md 1-474
 
@@ -199,11 +131,7 @@ agent a32376e1a4be39d28
 
 **Summary:** The vendor and benchmark research is intact, but much of the catalog description is stale. It predates the size plan (order_key and files_order dropped, 79 GB estimate obsolete), the CLI's removal (`gallery` is the app), the removal of the in-memory PDQ index, and the first-import work built after the record commit (FAST_FIRST_IMPORT_PLAN is built, not planned). Several counts and one section reference are also wrong.
 
-**Owner decisions:**
-
-- {"line":27,"question":"Which basis should the size-at-70M estimate use now: CATALOG_SIZE_PLAN's G3 copy (192.7 MiB for 715,152 files, before the files/links split), §9's synthetic bench A (~325 B per record, files and links only, no analysis), or a new measurement of the live catalog on today's schema?","context":"The 79 GB figure and its ~1,130 B per file predate the size plan and the files/links split. The live catalog could not be re-measured here (no reads of D:\\PhotoGallery allowed)."}
-- {"line":201,"question":"Should the folder tree read the trigger-kept `folders.present` instead of `count(*) … GROUP BY folder_id` over `links`? That would make option 1 'counters kept in the transaction' done for unfiltered folder counts.","context":"`folders.present` is exact and kept by the `folders_present_*` triggers (baseline.sql:310), but browse/read/tree.rs:11-13 still scans `links_fm`. FIRST_IMPORT_FOLLOWUPS_PLAN W9 proposes batching those same triggers, so both use and cost are open."}
-- {"line":304,"question":"Is 'choosing between RocksDB and sharded SQLite' still open, now that V2 (single-file SQLite with deferred indexes and settled writes) is built? Or should §8's RocksDB/sharded measurements be marked as on hold?","context":"FAST_FIRST_IMPORT_PLAN D1 chose V2 with W on 2026-12-09, and R4/R5 (per-batch trigger work, pipelined writer) are the next steps there. DATABASE.md §8 and the RocksDB study still frame the next decision as RocksDB against sharded SQLite."}
+**Owner decisions:** applied 2026-12-18: the size basis is §9 bench A (a floor, 22.8 GB at 70M); the folder tree reads `folders.present` (the premise was already true; facets still open); the RocksDB-versus-sharded choice is on hold until the server/client split.
 
 ## EXIFTOOL_RUST_REWRITE_DESIGN.md 1-497
 
@@ -213,8 +141,7 @@ agent a4db053f7a5f35911
 
 **Owner decisions:**
 
-- {"line":10,"question":"Should the reference stay at Perl ExifTool 13.64, or move to 13.66? Upstream exiftool-rs now follows 13.66.","context":"The design, the committed dump (eval/exiftool-dump, meta.json exiftool_version 13.64) and the Justfile pin (exiftool_version := \"13.64\") all use 13.64. Upstream exiftool-rs ported 13.64 on 2026-12-06 and released v1.1.0 following 13.66 on 2026-12-07 (75097e3). Its stand-in role (line 406) depends on both sides matching. Either the reference and the dump are bumped to 13.66, or the stand-in is pinned to an exiftool-rs commit that ports 13.64 (for example 23687c9 or nearby). The local ExifTool clone (D:/GitHub/exiftool) has no 13.65 or 13.66 tags fetched."}
-- {"line":463,"question":"Is replacing photo-gallery's Perl ExifTool driver (pg-exiftool, used by pg-writeback for rating, orientation and metadata-copy writes) part of the planned consumer adapter, and if so in which phase?","context":"The Consumers section plans only a read adapter in pg-metadata and keeps pg-codec's rewriters until phase 5. It does not mention that photo-gallery runs Perl ExifTool at run time for writes through crates/exiftool (pg-exiftool) from crates/writeback. Whether the engine's phase-5 writing is meant to retire that driver is a scope choice the doc does not record."}
+**Owner decisions:** applied 2026-12-18: the reference stays 13.64, with exiftool-rs `23687c9` as the stand-in's re-base point; the phase-5 question about retiring pg-exiftool is recorded as open in Consumers. The 13.66 move stays a separate re-dump step.
 
 ## GPU_BATCHED_ENCODER_PLAN.md 1-114
 
@@ -222,11 +149,7 @@ agent a57d18bf876df9aeb
 
 **Summary:** The plan's text and its record header are current with the harness: eval/jpeg-encoder has not changed since 7bdfde57. Several sections are still stale. The status says nothing is committed, the status date is old, and the doc names a cpu_reference.cpp that does not exist. The Interface and Pipeline sections differ from the code as built: there is no stride field, chroma is set per context, coefficients are stored in natural order, and stuffing positions come from per-word counts. The code reference for the thumbnail chroma points at the wrong file.
 
-**Owner decisions:**
-
-- {"line":98,"question":"Is the \"where the code lives\" question closed for the harness stage, and where in the app should the encoder go (crate, FFI binding) once it is integrated?","context":"The first half has happened: the standalone harness is in eval/jpeg-encoder/ (83fbd5cd). Nothing outside eval/ references `egpu_` or `encode_gpu`, so the app location is still undecided. Either the question is reworded to cover only integration, or it stays open."}
-- {"line":99,"quote":"","question":"Do GPU-encoded thumbnails stay 4:2:0 only, or should the GPU path also offer 4:4:4 (as ImageReduce and the q95 Yandex transcode use)?","context":"The harness supports both modes per context. The app's thumbnail encoder (crates/render/src/maker.rs:178) is 4:2:0 at q85. The only 4:4:4 encode in the app is crates/render/src/transcode.rs (q95, not a thumbnail). The code does not settle the question."}
-- {"line":37,"question":"Should the Pipeline and Interface sections be rewritten to describe the code as built (7 stages, natural-order coefficients, per-word stuffing counts, no stride, per-context chroma, internal sub-batching), or kept as the original plan with every deviation listed in Status?","context":"The plan now disagrees with encode_gpu.cu and encode_gpu.h in several places, but the Status section lists only the dummy-block deviation. Either fix works; which one depends on whether this doc is a historical plan or the current design reference."}
+**Owner decisions:** applied 2026-12-18: the harness half of the location question is closed (integration stays open); thumbnails stay 4:2:0 (the "only 4:4:4 encode" wording is corrected to `Chroma::Full`); the Pipeline and Interface text stays as the original design, with the Status as the record of deviations.
 
 ## README.md 1-564
 
@@ -237,14 +160,8 @@ agent acfb9653fc0d39968
 - L6 [missing-path] The list leaves out the workspace crates `sqlite` (pg-sqlite) and `testrng` (pg-testrng), and also the six desktop area crates (see the separate finding on line 125).
   - quote: `` Every directory under `crates/` is one package, named `pg-<directory>`. From the bottom up: ``
   - evidence: `git ls-files crates` shows crates/sqlite and crates/testrng. tools/crate-layers.txt has `sqlite:` (a leaf: "The SQLite calls the safe rusqlite API lacks"), `testrng:` ("The tests' generator") and `catalog: dbfile model platform query span spill sqlite`.
-- L344 [contradiction] The schema is now at version 4 through migrations v2 to v4, so a catalog at version 2, 3 or 4 is this build's or is migrated, not refused. Only a version above this build's (`CATALOG_SCHEMA_VERSION` = 4) is refused, as line 328 says.
-  - quote: `Development catalogs from before this reset (any version above 1) are refused.`
-  - evidence: crates/model/src/versions.rs:62 `CATALOG_SCHEMA_VERSION: i64 = 4`; crates/catalog/src/migrations/v2_placeholder_marks.sql, v3_deferred_ddl.sql, v4_link_triggers_unsorted.sql.
 
-**Owner decisions:**
-
-- {"line":344,"question":"Should the paragraph on development catalogs \"from before this reset\" be dropped, now that the schema has real migrations (v2..v4)? Or should it be reworded to say which pre-reset catalogs are still refused, and how?","context":"CATALOG_SCHEMA_VERSION is 4 and catalogs at 2..4 are valid. The old wording, \"any version above 1 are refused\", contradicts that. Whether pre-reset catalogs, which had higher numbers (the code tests use pre-v18), still need a note is the owner's call."}
-- {"line":6,"question":"Where should the six desktop area crates and pg-sqlite and pg-testrng sit in the bottom-up crate list? Should the list follow tools/crate-layers.txt's order exactly, since render→jobs already breaks the current order?","context":"Line 194 promises that dependencies only point up the list, and tools/crate-layers.txt is the checked source of that order. Mirroring it, or pointing to it instead of keeping a second order, is a doc-structure decision."}
+**Owner decisions:** applied 2026-12-18: the "above 1" refusal wording is replaced by the meta-mark rule, and the schema is noted at version 7 (the validator's "version 4" was stale). The pg-sqlite and pg-testrng bullets are added. Still open: whether pre-reset catalogs (the code tests use pre-v18) need a note; and where the six desktop area crates sit in the bottom-up list, and whether it follows `tools/crate-layers.txt` exactly (render→jobs already breaks the order). The second is a doc-structure decision.
 
 ## FONT_FALLBACK_PLAN.md 1-271
 
@@ -276,10 +193,6 @@ agent a09e6c21868ae51b2
 
 **Summary:** Moderately stale. The verdicts and the measured figures it cites still match JPEG_DECODERS.md, and no GPU decoder is in the app. But several facts are wrong or out of date: the viewer's thread count (6, not t12), the analyze.rs anchor, the fast_image_resize pin (moved 2026-11-23), jpeggpu described as 'our fork', the colour-stage behaviour and the 'until the colour stage is added' line, the encoder's 'we will write one' status, 'decision 3' where the licence is decision 4, the docs/gpu.md history, and an open verification (parajpeg serialization) that the pinned 8e2c53a already settles.
 
-- L159 [wrong-value] Same issue as line 118: the note was never in this repository, so 'no longer in the repository' is inaccurate.
-  - quote: `- The parajpeg CUDA "never run on hardware" note, which is no longer in the repository, against the timings in `JPEG_DECODERS.md`.`
-  - evidence: `git log --all -- docs/gpu.md` is empty.
-
 **Owner decisions:**
 
 - {"line":159,"question":"Should the open verification about the parajpeg CUDA 'never run on hardware' note be dropped?","context":"The note was never in this repository (no history for docs/gpu.md). JPEG_DECODERS.md:63, :563 and :637 record measured CUDA timings and identical pixels for parajpeg's CUDA backend at f45081d, which in practice settles the conflict for the eval. Whether that settles it for this plan is the owner's call."}
@@ -291,13 +204,6 @@ agent a09e6c21868ae51b2
 agent a8cf87593ab7cc0a7
 
 **Summary:** Lines 1-651 are a record whose header no longer matches its content: commit 8da3ca44 edited the doc on 2026-12-02, after the commit the header names. Many of the inline "Superseded" notes that describe today's code are now wrong. They give the wrong round order, still name a `Hashing` type that has been removed, call the gate borders-only, say the 3.1 hash definitions are unchanged, cite migration 15, say "schema version 1 with no migrations" and say DUPS_VERSION is registered. Several Phase 2 parts were never built and have no status note (2.8 counts, 2.10 thread priorities, the viewer N guard removal). Most desktop paths moved to the desktop-* and wording crates.
-
-- L256 [status-stale] Section 2.8 was never built and has no Superseded note, unlike the sections around it. Its premises have also changed: `borders_due` is a column of `files`, not `analysis`; `ledger::Counts` is now `pg_model::inbox::InboxCounts`; app/src/reexport.rs is gone; the borders checkbox shows no count.
-  - quote: ``FeatureCounts` (new, in `pg-catalog` beside `status()`, `lookup.rs:174`).`
-  - evidence: `git grep FeatureCounts\|CountsCell\|feature_counts\|bordersUnchecked` has no matches in crates/. baseline.sql:378 has `borders_due` in `files`, and the index is `files_borders_due` (:509). crates/catalog/src/ledger.rs:100 `use pg_model::inbox::InboxCounts as Counts`. ui.ftl:93 `ui-detect-borders = Detect borders in the background` (no count).
-- L371 [status-stale] The guard was not removed. Viewer N still needs a file with borders, the test still expects None for a plain still, and the N button is still hidden without borders.
-  - quote: `The viewer N guard is removed (`keys.rs:138`, decided 2026-11-13).`
-  - evidence: crates/client/src/keys.rs:261 `Key::Letter('N') if shown.has_borders && mods.plain() => Viewer::MarkBorder`. keys.rs:592 `assert_eq!(viewer(Key::Letter('N'), NONE, STILL), None)`. crates/desktop-shared/qml/RatingBar.qml:127 `visible: bar.hasBorders`.
 
 **Owner decisions:**
 
@@ -313,16 +219,6 @@ agent aa0921440b2bc0f4b
 
 **Summary:** Lines 652-1313 are badly out of date. Much of Phase 4 has since landed in a different form: files_log keyed by link and carried across rebuilds, the log_horizon prune, and the hash_runs mate stamps. The files/links split, the paged Upgrade, the desktop crate split, the CLI's removal, the pg-perf removal and the move to uv invalidate many "today" claims, paths and symbols. Several Phase 6 steps also still depend on the superseded 3.4 version bump.
 
-- L833 [wrong-behavior] `set_mark` now treats a missing key as another value and sets it. It and the version setters (`set_import_version`, `set_borders_version`, `set_thumbs_version`, `set_taken_zone`) are `#[cfg(test)]`. Production recomputes run as the paged Upgrade's steps (`upgrade.rs`). `set_dups_version` does not exist (PAIRING_VERSION is the duplicates mark).
-  - quote: ``set_mark` errors on a missing key (`lifecycle.rs:98-112`), which is why TO_11 seeds it. `set_thumbs_version` (`lifecycle.rs:151`)`
-  - evidence: crates/catalog/src/lifecycle.rs:197-210 (#[cfg(test)] fn set_mark; "A mark that is not there … is set"); :180, :480, :523, :536 all #[cfg(test)]; crates/catalog/src/upgrade.rs:1-8; crates/model/src/versions.rs:34 PAIRING_VERSION
-- L841 [status-stale] Pruning is built, but differently. It is `Catalog::prune_files_log` in lifecycle.rs, and there is no log.rs or CLI. `LOG_KEEP` is the 1,000,000 threshold and `LOG_PRUNED_TO` is 512,000. Pages are `SWEEP_BATCH` (1000). The log is never counted whole (D-9): two seeks from the newest end decide. Each page moves the horizon to the newest seq it deleted.
-  - quote: `**Pruning** runs at the end of each Scans pass and each CLI scan (`crates/catalog/src/log.rs`, new module). The constants: `LOG_PRUNE_ABOVE` = 1,000,000, `LOG_KEEP` = 512,000, `LOG_PRUNE_PAGE` = 10,000`
-  - evidence: crates/catalog/src/lifecycle.rs:546-634 (LOG_KEEP = 1_000_000, LOG_PRUNED_TO = 512_000, prune_log); types.rs:144 SWEEP_BATCH = 1000; crates/library/src/passes.rs:219 calls prune_files_log after a complete walk; commit 8689275a; crates/catalog/src/log.rs absent
-- L902 [wrong-behavior] Grid entries are per link now. `Entry.link` is a `LinkId`, `position_of` takes a `LinkId`, and `files_log` logs link ids. A file with two present links has two entries, so an index and removals keyed by `FileId` cannot identify a row. The Grid cites have moved as well.
-  - quote: `It gains an id index, `HashMap<FileId, usize>`, and it stores the stamp it last applied. `position_of` (`grid.rs:168`) becomes an index lookup.`
-  - evidence: crates/client/src/grid.rs:272 pub fn position_of(&self, link: LinkId); Grid at :187; arrive at :437 (held at :442); selection_after at :659; Plan::shape at :73; crates/catalog/src/browse/read/grid.rs:22 ("a file at each of its present links"); baseline.sql:410 files_log.link_id
-
 **Owner decisions:**
 
 - {"line":902,"question":"Should Phase 4's delta, id index, `removed` list and merge be re-keyed from `FileId` to `LinkId`, and its change query read `max(links.changed, files.changed)`?","context":"Since ae11be8c a grid row is a link (Entry.link, Grid::position_of(LinkId)), `files_log` logs link ids, and the baseline comment says an entry's change number is the greater of its link's and its file's (baseline.sql:389-390). The plan still keys everything by FileId and reads only files.changed."}
@@ -337,13 +233,6 @@ agent a62dc943a769b211d
 
 **Summary:** This doc is substantially stale. Its Record header names 02bbdc55 (actually 2026-12-08), yet it records work from 16 later commits through 856bea70. Most code line citations are right at 02bbdc55 but have moved at HEAD. Several Steps and Status entries contradict R6 as built: rows 4, 5 and R6, step 4, and step 5's 'a preempted walk builds'. It also contains internal contradictions, such as the Later-imports and WAL sections against the step-3 and W results, and it misses the 2026-12-10 E: run.
 
-- L3 [stale-commit-or-date] The header says the content is as of 02bbdc55, dated 2026-12-09. Both parts are wrong. 02bbdc55 is dated 2026-12-08 21:18 -0300. The doc was last changed in 856bea70 (2026-12-10). It records work from 16 later commits (d1dd589e through 856bea70), including rows P, W, 1-5, T-N and R1-R6, and runs measured on 2026-12-10. The code those rows describe did not exist at 02bbdc55.
-  - quote: `> Record: content as of commit `02bbdc55`, 2026-12-09.`
-  - evidence: `git log -1 --date=iso 02bbdc55` gives 2026-12-08 21:18:54. `git log --oneline -- docs/plans/FAST_FIRST_IMPORT_PLAN.md` puts 856bea70 last. `git log 02bbdc55..HEAD` lists eed7b881, d1dd589e, 77b557b0, 34674adb, 1f962907, 5ea618f9, 856bea70 and others. `deferred_ddl.rs` and `first_walk_continues` do not exist at 02bbdc55.
-- L39 [status-stale] Step 6's tracing half is built: the spans `scan.defer` and `scan.index` exist, and `scan.batch_flush` was split so the catalog's flush is `scan.flush_staged`. The docs half has not been done: LOGGING.md names none of these steps, and LIVE_SCAN_VIEW_PLAN step 2 and DATABASE.md §9 do not record settled first imports.
-  - quote: `| 6 | Tracing and docs | Not started | — | — |`
-  - evidence: deferred.rs:46 (`"scan.defer"`), deferred_ddl.rs:159 (`"scan.index"`), tx.rs:23 (`scan.flush_staged`). `git grep 'scan\.(index|defer|flush|batch_)' -- docs/reference/LOGGING.md` returns nothing.
-
 **Owner decisions:**
 
 - {"line":47,"question":"Should row R5 (the pipelined writer) be marked withdrawn, as FIRST_IMPORT_FOLLOWUPS_PLAN proposes, or stay 'Not started, judged after R4'?","context":"FIRST_IMPORT_FOLLOWUPS_PLAN.md (W1 discussion, line ~230) says '`FAST_FIRST_IMPORT_PLAN.md` R5 is withdrawn with it (V1 records it)', because the walk's thread is the writer in that plan's design. That plan is 'Nothing here is started', so the withdrawal is a proposal until the user decides."}
@@ -357,13 +246,6 @@ agent a877efc8f16820f20
 
 **Summary:** The plan's status (Not started) is still accurate. But its pipeline assumptions are stale: the import no longer decodes, so there is no single pixel pass or import decode to reuse. The 'baseline edit' rule for new columns was replaced by migrations in 2d4cdcc0. The JPEG-quality reader it needs already exists in pg_codec::encode but is attributed to exiftool/metadata. The PDQ groups it builds phase 4 on do not exist (only pairs).
 
-- L99 [wrong-behavior] No single pixel pass exists. The pixel facts are written by separate passes: Hashes (pixel_hash and PDQ, from a 512x320-minimum upright decode), Placeholders and Borders (full-size stored decode). ImageFacts is the header-only import's, not a pixel fact.
-  - quote: `written by the same pixel pass that writes the other pixel facts`
-  - evidence: crates/analysis/src/analyze.rs:1-3 and :165-279. crates/model/src/analysis.rs:98-99 ('Its duplicate hashes are the Hashes pass's ... not the import's') and :108-109 ('The Hashes pass makes them (pg_import::hashes); the import does not').
-- L105 [wrong-behavior] Catalog::mark_pending marks files due for the import again (files.pending). The import is header-only, so marking files pending does not by itself re-run a full-size pixel measure. The borders pass, for example, is driven by its own flag (files.borders_due). versions.rs says a development build's analyses are 'deleted and made again by hand'.
-  - quote: `Existing images of a development catalog are re-analyzed by asking for   it (`Catalog::mark_pending` over every file, or a catalog made again), not by a changed version.`
-  - evidence: crates/catalog/src/work.rs:889-892 ('Make these files due for the import again (files.pending) ... after a fix to what the import reads'). crates/borders/src/lib.rs:1-2 (the borders pass runs on 'every file after a new detector (files.borders_due)'). versions.rs:10-11.
-
 **Owner decisions:**
 
 - {"line":99,"question":"Which pass should compute and own the quality measures: the Borders pass (it already has a full-size stored decode), or a new Quality pass with its own due flag, toggle and round position?","context":"The plan assumes one import-time pixel pass, which no longer exists. Today the only full-size stored decode is Analyzer::find_borders in the Borders pass. That pass is skipped while border detection is off (DECODE_ONCE_PLAN 2.9 note: round Crops, Cuts, Scans, Import, Thumbs, Hashes, Pairing, Borders). So putting the measures there ties them to the borders toggle."}
@@ -376,10 +258,6 @@ agent a877efc8f16820f20
 agent a7b42a772121fe067
 
 **Summary:** The plan shipped (dce78ba0, 360f5968, 310eb178). Its 'as built' notes cover the names and `--until-idle` but nothing else, so many design claims are wrong as built: the writer flag is on StartConfig, `run_until_quiescent` and default homes don't exist, and the pass names differ. The Part C link is broken, the '(planned)' test labels are wrong, and the perf/PG_PERF_LOG text was removed from the code after the record header's commit. PROFILING.md still carries a CLI recipe that phase A2 was meant to rewrite.
-
-- L131 [status-stale] What shipped is a one-lane test, `two_roots_on_one_volume_are_scanned_and_imported_together`: two roots on one volume are both scanned and imported. It does not compare two lanes against one lane, so the comparison is still unwritten. The doc does not mention the test that does exist.
-  - quote: `**`two_roots_scan_import_and_thumbs_agree_with_and_without_serial`** (planned) becomes a test that two roots on two lanes give the same catalog as the same roots in one lane.`
-  - evidence: crates/driver/tests/headless.rs:215-233 (dce78ba0) only asserts files == 4, analyzed == 4 and roots == 2 on one volume.
 
 **Owner decisions:**
 
@@ -429,10 +307,6 @@ agent a7a3d4c9fcc664245
 agent a632722d9ab236a6a
 
 **Summary:** The plan has not been implemented: there is no crates/model/src/dimensions.rs, and Entry still has width/height u32. The design and the cross-plan statuses it cites still hold (VALUE_PROVENANCE Phases 1/4/5, QT_SENTINEL_SWEEP not started, BOUNDED_MEMORY 7.9, SECURITY_HARDENING item 8). Its code anchors are badly stale after 262 commits since the recorded 62546504: the desktop crate split (1aa9ab10) moved items.rs, yandex.rs, viewport.rs, the bridges and the QML into desktop-gallery and desktop-search, Entry grew to 80 bytes, nearly every line number has drifted, and a few references were wrong from the start (inbox.rs builds InboxEntry; Analysis is built as a literal in 3 files, not 5).
-
-- L3 [stale-commit-or-date] The header vouches for code anchors that have since moved. There are 262 commits from 62546504 to HEAD, including the desktop crate split and the catalog Entry/link rework. Most file:line references in the plan no longer point at the code they describe.
-  - quote: `> Record: content as of commit `62546504`, 2026-11-29.`
-  - evidence: git log --oneline 62546504..HEAD | wc -l -> 262; 1aa9ab10 (2026-12-05) 'Split the desktop app into area crates'; crates/model/src/grid.rs:76 now asserts size 80
 
 **Owner decisions:**
 
@@ -484,13 +358,6 @@ agent aa995f3ab7f42d1e0
 
 **Summary:** Lines 533-1059 are moderately stale. The 2026-12-05 desktop split moved clipboard.cpp and keymap.rs. Since the record commit, migrations (v2 to v4), verdicts (which replace §3.5) and a rebuild that no longer uses pg-dbfile's replace have landed. Three §16 open questions (FTS5, sidecar extensions, HEIC) can now be answered from code, and a few cross-references are wrong (the MOUNT_POINTS_PLAN sync-folder claim, the §8.1 CSV reference, the removed-folder reason in §10.8).
 
-- L1047 [status-stale] The question can now be answered, and the answer is no. The workspace builds rusqlite with the `photo-gallery-defaults` feature, and the pinned fork's build script leaves FTS5 out when that feature is on.
-  - quote: `**Full-text search:** whether the rusqlite fork's bundled SQLite has FTS5. The fork is not in `vendor/`, so its features could not be read   from this checkout (§4.1).`
-  - evidence: Cargo.toml:50 enables `bundled` and `photo-gallery-defaults`; Cargo.toml:175 pins darktorres/rusqlite rev 6f5c6dab. In the fork at that rev, libsqlite3-sys/build.rs:344-353 says: "FTS5 is not compiled into this feature's build: nothing in the photo gallery uses it yet, and a crafted catalog file reaches the FTS5 code even with `trusted_schema` off. A build that needs it (the names index) adds `-DSQLITE_ENABLE_FTS5` through `LIBSQLITE3_FLAGS`." Only the non-photo-gallery branch adds -DSQLITE_ENABLE_FTS5. vendor/README.md:93-106 describes the fork.
-- L1033 [status-stale] Culling flags are built. The verdict (none, reject, maybe, pick) and fix-mark work replaced §3.5 on 2026-12-05, with rejects hidden by default. The order of work still lists them as work to do.
-  - quote: `culling flags (§3.5)`
-  - evidence: crates/catalog/src/baseline.sql:101-110 (`verdicts`, `fixes` tables); f1474f86 "Verdict plan step 2: keep verdicts and fix marks in the catalog"; 26450fa8 "Verdicts in the rating bar"; `Query.hide_rejected` in crates/catalog/src/browse/read/grid.rs:212. docs/plans/VERDICT_FIX_PLAN.md:30 says it "Supersedes the none/pick/reject proposal in docs/plans/LIBRARY_FEATURES_PLAN.md §3.5".
-
 **Owner decisions:**
 
 - {"line":1047,"question":"Should §4.1 text search turn FTS5 back on (through `LIBSQLITE3_FLAGS` or a change to the fork), or use another index, given that the fork leaves FTS5 out on purpose for a security reason?","context":"The pinned fork's `photo-gallery-defaults` build omits FTS5 because \"a crafted catalog file reaches the FTS5 code even with `trusted_schema` off\" (fork libsqlite3-sys/build.rs:344-346, rev 6f5c6dab). That is a deliberate security choice. §16 and §4.1 treat FTS5 as an open fact to check, but it is now a design choice the owner has to make."}
@@ -503,16 +370,11 @@ agent afdc8dc2307a8fb5e
 
 **Summary:** The Status table's paths and test names are mostly current: every named test exists, and the Built states hold. The exceptions are C1's moved thread-hooks file, C14's wrong evidence files, and the Linux-check and validation notes, which predate 07cdf443 and 856bea70. The §7 contract is stale where F19-F21 and the Linux sampler changed it (Unit::Listing, unit_paused/paused_ms, link_units writing a pair, no Linux attach), and Q4 contradicts the built folder unit. The record header understates how much of the doc postdates a0b17b53.
 
-- L26 [status-stale] Part of the Linux check did run after this was written. Commit 07cdf443 reports that its cargo-deny and module-cycle steps were run and their faults fixed. Only the Linux tests (e.g. `a_linux_sample_climbs_a_whole_chain_of_calls`) are still owed, as far as git history shows.
-  - quote: `The Linux check has not run: it is every row's remaining Next`
-  - evidence: 07cdf443 'Log: services run in resident spans; the Linux check's deny and cycles pass' (body: 'cargo-deny (the Linux check): ...', 'Module cycles ...'). No later commit reports the Linux tests.
-
 **Owner decisions:**
 
 - {"line":66,"question":"Is F13 (correlation id) still 'Built', given that a file cannot yet be followed from its listing to its thumbnail as Q4 intended? Or should it be reopened, or point to FIRST_IMPORT_FOLLOWUPS_PLAN O6/O12/O15?","context":"The scan tags its per-file records (`scan.file`, walk.rs:1685) with the folder's unit, not an Identity unit. Identity appears only in the link pair written by flush_staged (writers.rs:243-248, 313-318), so `--unit file:N` finds only the link pair. F13's evidence is a reader test on synthetic records. FIRST_IMPORT_FOLLOWUPS_PLAN O12 says so and proposes the fix (O6, O15)."}
 - {"line":231,"question":"Should §2-§4 (written in the present tense: 'never logged', 'untimed', 'Lost today') get a note that every gap and defect they list was closed by a Built row, or stay as an unmarked record pinned to a0b17b53?","context":"Every F, C and D row is Built, and the code now has most of the proposed names (scan.relist, scan.teardown, cursor.build, catalog.tx.gate/busy, mark_missing.read/write, drive.probe, coord.route, ui.lag_ms, scan.config). The file:line references are correct at a0b17b53 but have drifted at HEAD (e.g. walk.rs relist 1139→1913, INLINE_ENTRIES 82→118; `AHEAD` is now `AHEAD_ENTRIES`, pool.rs:66)."}
 - {"line":51,"question":"Should this plan's Status point to FIRST_IMPORT_FOLLOWUPS_PLAN's observability rows (O1, O2, O5, O6, O12, O15, O25, G1) as the open follow-ups that amend F2, F4, F7, F10, F12, F13, F17, F19, Q1, Q4 and §7.1?","context":"afd26f42 (2026-12-10) added FIRST_IMPORT_FOLLOWUPS_PLAN.md, whose O-rows say they change this plan's items and contract ('IMPORT_TRACING_PLAN.md F12, §7.1 and LOGGING.md first'; O6 says '§7.1's Unit list and link_units are stale'). This plan does not mention them, and every row's Next here is '—' or the Linux check."}
-- {"line":26,"question":"Does the partial Linux check of 07cdf443 (deny and module cycles) count, and which rows still owe the Linux test run?","context":"F10 and F15 name the Linux check explicitly. Line 26 says it is every row's remaining Next. The commit history shows deny and cycles fixed and passing, but no Linux test run."}
 
 ## IMPORT_FAILURES_PLAN.md 1-635
 
@@ -562,16 +424,6 @@ agent a7b660a9d3ea07e37
 
 **Summary:** The doc is badly out of date. It describes the tree at 898b709 (2026-11-12): since then the seam moved to pg-wording (crates/wording, 8e96dbd4), the CLI and cli.ftl were removed (dce78ba0), and the desktop was split into area crates (1aa9ab10). Most paths, line numbers and counts in sections 3 to 5, the Inventory and the Sources are wrong, and several open items have since landed: the Words buttons, the caption, the log letters, the typed Yandex reasons, WTFPL's removal, the link fixes and words.count. The design decisions about the CLI and where the formatter lives need the owner's rethink.
 
-- L276 [missing-path] The CLI and crates/cli/src/args.rs no longer exist, so the CLI half of step 1 has nothing to apply to. The desktop parser is at crates/desktop-shared/src/command_line.rs:285-286.
-  - quote: `` An explicit `--locale=<tag>` on the desktop and the CLI. ... The CLI has no locale option and no `set_pseudo` call today (its flags are in `crates/cli/src/args.rs`). It resolves its folders through `cli.layout()` (`args.rs:25-26`) but never reads `gallery.json`, so the CLI needs its own `--locale` ``
-  - evidence: dce78ba0 removed crates/cli; crates/gallery/src/main.rs:1-2.
-- L311 [status-stale] There is now a single count formatter: `pg_wording::group_digits` (crates/wording/src/lib.rs:390-400), which the QML reaches through `words.count` ('the one formatter every count on screen goes through'), and no `Qt.locale()` call remains. It is in pg-wording, not pg-client, and it is English-only (fixed comma). The CLI `{:.2}` no longer exists. The info line's formats are at lib.rs:296-298.
-  - quote: `There is no single formatter. QML uses the OS locale through `Qt.locale()` (seven calls on six lines), Rust uses fixed separators (3.3), and Fluent's `NUMBER()` does not localise in 0.16. The proposal is one formatter in `pg-client`, `Numbers`... Both sides then use the formatter: `group_digits` (`text.rs:264-279`), the info line (`text.rs:218-223`), the CLI's `{:.2}` (`cli/lib.rs:95-96`), and the QML sites`
-  - evidence: crates/desktop-shared/src/bridges/words_bridge.rs count doc; crates/desktop-shared/src/words.rs:33-35; crates/wording/src/lib.rs:390-400; no Qt.locale in the QML.
-- L335 [status-stale] The notice lines have moved (CacheStartedOver at :796-803 with its 'for the log' doc comment at :797-802, CacheDisabled at :805-808). The CLI stderr surface no longer exists. The scanner's busy state is now typed (`ScanError::Busy { root, holder }`, crates/scan/src/error.rs:77-81, from `pg_catalog::Error::ScanBusy`), although its Display at :157-158 is still English. The `Damage` Display is at judge.rs:45-53. The Yandex details are already typed (see line 108).
-  - quote: ``CacheStartedOver.detail` (`notice.rs:444-448`) and `CacheDisabled.error` (`notice.rs:450-452`, from `app.rs:74`), which carry `pg_dbfile`'s `Damage` display (`judge.rs:46-53`) ... The CLI prints `CacheStartedOver.detail` on its stderr (`crates/cli/src/report.rs:36-41`), and the user runs the CLI, so that stderr is a user surface (decided 2026-11-14). The doc comment at `crates/model/src/notice.rs:443-447` ... the scanner's `Display` becomes a typed `ScanBusy { root, holder }` (RS-13).`
-  - evidence: crates/model/src/notice.rs:796-808; crates/scan/src/error.rs:77, 157; crates/dbfile/src/judge.rs:45; crates/cli removed.
-
 **Owner decisions:**
 
 - {"line":276,"question":"The user-facing CLI was removed (dce78ba0) and replaced by the unshipped developer tool pg-driver. Should the design drop every CLI element, or move any of them to pg-driver? The CLI elements are: the CLI `--locale` and its step-2 prefs read, `cli.ftl` and `Line`, the 'CLI stays English, help included' decision, the CLI's stderr as a user surface for `CacheStartedOver.detail`, and phase 3's CLI pseudo test.","context":"crates/gallery/src/main.rs:1-2 says the library's command line is gone; crates/driver/src/lib.rs:3 says pg-driver 'is not shipped'. The doc's 2026-11-14 decisions (3.5, 5.2, 5.5, phases 3 and 5) assume a shipped CLI."}
@@ -587,5 +439,4 @@ agent a465f85d67ce08186
 
 **Owner decisions:**
 
-- {"line":106,"question":"When settle_batch clears a row, should its temp.scan_seen mark become 0 (as the plan says, `UPDATE temp.scan_seen SET unpaired = 0`) or SETTLED (2), as the settled first-import writes use? And how should settle_batch interact with a settling walk's `unsettle` on a displace?","context":"Since 77b557b0, a mark of 2 (`seen_count::SETTLED`) means \"a new row this walk wrote settled\". `writers::unsettle` (writers.rs:298-309) makes exactly those rows unpaired again when a displace happens. A mark of 0 means a known file. If settle_batch writes 0, a later displace will not un-settle the rows it cleared. If it writes 2, they will be un-settled and handed back to the end pairing. The plan was written before this mark existed, so it doesn't choose."}
 - {"line":90,"question":"Should step 2 (settle_batch) build on the `seen_count::Settling` mechanism that landed, or stay a separate per-batch pass? Should it apply to first imports at all?","context":"First imports, and the new folders of a continued first import, are already settled at write time inside FLUSH_FILES (writers.rs:166-172, `Settling::All` / `Settling::NewFolders`), with equivalence tests `a_settled_first_walk_ends_as_the_one_the_pairing_decides` and `a_continued_first_import_ends_as_the_one_the_pairing_decides` (pair.rs:2639, :2777). FAST_FIRST_IMPORT_PLAN.md:625 and :722 say steps 2 and 3 have nothing to hide on a first import (\"rescans as planned\"). The plan's step 2 text and its Verification (lines 299-300) don't take this into account. The owner must decide whether settle_batch is a further Settling rule, whether it skips settling walks, and whether its property test reuses the landed first-walk equivalence tests."}

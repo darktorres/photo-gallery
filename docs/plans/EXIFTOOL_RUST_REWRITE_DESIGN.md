@@ -10,6 +10,8 @@
 > The reference is Perl ExifTool 13.64. Figures are **measured** (callgrind in photo-gallery's container, against the
 > exiftool-rs fork at commit 9d78ca4), **dumped** (by the first dump), **counted** (regular expressions over
 > ExifTool 13.64's `lib/Image`, so approximate), or **estimate**.
+>
+> 2026-12-18: the reference stays 13.64. The stand-in re-base point is exiftool-rs `23687c9`, the last first-parent port of 13.64 before the 13.66 ports (from `66c7c95`); name it at line 406. The callgrind figures above are from `9d78ca4`, which ports 13.60, so re-measure them after the re-base. Moving to 13.66 is a separate re-dump step, and that tag needs a fetch first.
 
 ## Goal
 
@@ -457,6 +459,8 @@ benches within budget.
 6. **The long tail**: the remaining formats in the order the corpus shows them, geotagging, `-validate`.
 
 ## Consumers
+
+2026-12-18: the bullet below already names pg-exiftool. Open, not decided here: whether phase 5 retires the Perl ExifTool driver that pg-exiftool runs for writes (used by pg-writeback, per `tools/crate-layers.txt`).
 
 Planned only once the licence is settled.
 

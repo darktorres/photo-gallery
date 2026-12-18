@@ -31,7 +31,7 @@ Ledger: one row per task, grouped by build step (the Build order table, under St
 | 1.12b | Offline files stay present in the catalog, so they are in the grid | Built | the detached-VHD test (row 1.10) | — |
 | 1.12c | The visual, as decided 2026-12-05: no dimming (an offline file's cached thumbnail stays browsable); a cloud-with-slash badge in the bottom-right corner of the grid cell and of the viewer | Built | the picked badge's shape (a 22 px circle, 6 px in, `ResultTile.qml` 141–159) on `Theme.scrimBacking`, with ☁ in `Theme.symbolFamily` and a diagonal bar across it (a rectangle, so no emoji font is needed); the bottom-right corner of the grid cell is free (the top-left has the borders marker, the top-right the animated label, the bottom-left the badges row) | — |
 | 1.12d | The open items of `docs/plans/VOLUME_OFFLINE_PLAN.md` step 11 | Not built | rows 11.10 to 11.12 of that step | — |
-| 1.13 | Screenshot check | Not built | `VOLUME_OFFLINE_PLAN.md` step 11: the offscreen screenshots and the windowed run | The windowed run needs your OK |
+| 1.13 | Screenshot check | Not built | `VOLUME_OFFLINE_PLAN.md` step 11: the offscreen screenshots and the windowed run | Approved 2026-12-07 for the windowed run (`VOLUME_OFFLINE_PLAN.md` row 11.11); not yet run |
 | 1.14 | Identity order: the representative link is computed at read; the total order is the merged folder key, the name key, the exact name bytes, the volume, then `file_ref` | Not built | the order is defined in `CATALOG_SIZE_PLAN.md` (Order); `file_link!` has 14 call sites; inline copies at `baseline.sql:532`, `pair.rs:1000–1001`, `pair.rs:1386`, `writers.rs:424`, `grid.rs:278` (line numbers not re-checked); `writers.rs:315` orders by `missing` only; `lookup.rs:178` gives the lowest id on ties | Build (build step 1) |
 | 1.15 | Journal schema: `folder_journal` without `counted` and `wkey`; `usn_roots` with one row per root and volume and no census; the frontier table and the scan-keyed seen tables | Not built | no journal table in `crates/catalog/src/baseline.sql` | Build (build step 1) |
 | 1.16 | Promotion needs `scans` columns `journal_id`, `start_usn`, one entry per volume (pairing rule C) | Not built | `baseline.sql:12–17` has neither | Build in build step 1 |
@@ -714,7 +714,7 @@ window overrun).
     flag a writer sets is the link's, so the missing-writer rule (`crates/catalog/src/missing_writes.rs`) and the verification
     build's write guard (`crates/dbfile/src/write_tag.rs`) are on `links.missing`; both refuse a statement's write of
     `files.missing`, which only the triggers make.
-- **Order by link.** The grid shows one entry per present link, ordered by `(mfolders.key, path_name_key(name), id)` of the link
+- **Order by link.** (2026-12-18: Not built. The grid still orders by `mf.key, path_name_key(l.name), l.id` at `crates/catalog/src/browse/read/grid.rs:275`; the target order is in `CATALOG_SIZE_PLAN.md` D1.) The grid shows one entry per present link, ordered by `(mfolders.key, path_name_key(name), id)` of the link
   (today the file's, `crates/catalog/src/browse/read/grid.rs`). The Duplicates filter is per file: two links of one file are not
   duplicates of each other.
 - **Grid entries are keyed by link (user decision, 2026-12-03).** Every grid consumer keys entries by `FileId` today

@@ -1,6 +1,8 @@
 # Verifier
 
 > Record: content as of commit `3ee33730`, 2026-11-28.
+>
+> 2026-12-18: `similiar_but_not_dups` is `similar_but_not_dups` since c21619b4 (lines 135 and 417 use the old spelling); records keep the name they ran with.
 
 Measured results moved here from the former `FINDINGS.md` log. Each entry says where and when it was measured. Newest entries first within each section, except "Earlier verifier runs", which is in the order the runs happened. The test set and the quick-test subset are defined in [TEST_SET.md](TEST_SET.md); the PDQ tier and the shortcut and grouping are in the "Pipeline" section below.
 
@@ -491,7 +493,7 @@ the picture, and 30°, 45°, 135° and random 0–360° on an enlarged black can
 - **SSCD finds rotated copies:** R@10 1.000 for every angle (cosine p10 0.50–0.55, above the k-NN floor 0.4), so they
   reach the verifier as candidates. Rotation is covered end to end with DISK + retries.
 - **SIFT** (kornia, RootSIFT, oriented; LightGlue's SIFT weights) as the only features: synthetic 5,400 / 5,400 (all
-  18 edits, incl. crop 25%), labeled 697 / 698, cross-group 9 false matches (5 with DISK; 3 new ones are weak, 37–73
+  18 edits, incl. crop 25%), labeled 697 / 698, cross-group 9 false matches (DISK on TensorRT: 7; the overlap with those 7 is not recorded; 2026-12-18: the earlier "5 with DISK" is torch's figure, see line 438; new ones are weak, 37–73
   inliers). It misses `dups2/533` (14 inliers; DISK 326) and is slower on real images (labeled 402 s vs DISK's
   177 s, no TensorRT). **DISK stays the default**; SIFT is a possible fallback, but the 45°-step retry is cleaner (no
   new false matches).

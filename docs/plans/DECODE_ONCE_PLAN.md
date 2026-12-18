@@ -254,6 +254,8 @@ The view is not applied as a whole. A saved view is a unit the user chose, so pa
 
 ### 2.8 Counts
 
+2026-12-18: not built, and not dropped; whether it is still planned is an owner decision. The premises are corrected here: `borders_due` is a column of `files` (`baseline.sql:378`, index `files_borders_due` at `:509`), so the query reads `files`; `ledger::Counts` is `pg_model::inbox::InboxCounts` (`crates/catalog/src/ledger.rs:100`); `app/src/reexport.rs` is gone; and the borders checkbox shows no count (`ui.ftl:93`).
+
 `FeatureCounts` (new, in `pg-catalog` beside `status()`, `lookup.rs:174`). It is not named `Counts`, which is `ledger::Counts` (`catalog/src/ledger/state.rs:64`, re-exported as `InboxCounts` at `app/src/reexport.rs:11`):
 
 ```rust
@@ -264,8 +266,8 @@ impl Catalog {
     pub fn feature_counts(&self) -> Result<FeatureCounts> {
         let snapshot = self.conn.unchecked_transaction()?;
         let borders_unchecked: i64 = snapshot.query_row(
-            "SELECT count(*) FROM analysis a CROSS JOIN files f
-             WHERE a.borders_due = 1 AND f.id = a.file_id AND f.missing = 0 AND f.pending = 0",
+            "SELECT count(*) FROM files f
+             WHERE f.borders_due = 1 AND f.missing = 0 AND f.pending = 0",
             [], |r| r.get(0))?;
         Ok(FeatureCounts { borders_unchecked })
     }
@@ -369,6 +371,7 @@ Phase 3 adds `ui-duplicates-disabled`, `ui-dupl-not-checked`, `ui-feature-duplic
 - `feature_counts` excludes missing and pending files, and is 0 when `borders_due` is 0.
 - The prefs golden: the golden text at `prefs.rs:165-173` gains `"detect_borders": true` and `"pregenerate_thumbnails": true` after `"dev_mode": false` (the field order of the file). The changed-value test (`:195-207`) expects both keys. The old-file test `a_float_row_height_from_an_old_file_reads_rounded_and_clamped` (`:185-193`) and the old-folder test (`:257-261`) still pass.
 - `FeatureCell::set` before start and after start both wake the job, and the next round reads the new value. The listener test sits beside the heights test (`runner.rs:596-607`).
+- 2026-12-18: not removed. The guard is still at `keys.rs:261` (`shown.has_borders`), the test at `keys.rs:592` expects `None` for a still, and `RatingBar.qml:127` hides the N button without borders. The text below is the 2026-11-13 decision, still unbuilt:
 - The viewer N guard is removed (`keys.rs:138`, decided 2026-11-13). The `keys.rs` test at `:303-305` changes to expect `MarkBorder` for a still.
 
 ## Phase 3: duplicate hashes on the full decode, and the duplicate toggle (a migration)
@@ -735,7 +738,7 @@ INSERT INTO meta (key, value) VALUES
 
 A file's duplicate status changes when a mate or a partner changes. The triggers stamp the files whose status flips, whoever writes.
 
-- **Writes.** Every write to `analysis` is an upsert or an UPDATE, never `INSERT OR REPLACE`: `store_analysis` and `store_failure` are upserts, and the other writers (`store_hashes`, `store_pairs_done`, `store_skipped`) are UPDATEs. A REPLACE deletes the old row without firing a delete trigger, and the insert trigger sees only new values, so the replaced row's old hash would never be stamped. A test (or a `tools/` check) fails on any `INSERT OR REPLACE` into `analysis` or `pdq_pairs`. On a conflict the upsert fires the `UPDATE` triggers and not the `INSERT` ones; the bundled SQLite does so, and a test pins it (4.12). The `DELETE FROM pdq_pairs` that precedes a re-analysis fires `pdq_pairs_removed` for each pair.
+- **Writes.** 2026-12-18: not yet true. `writers.rs:1033` still uses `INSERT OR REPLACE`, which the BEFORE INSERT triggers account for today (`hash_runs_analysis_replace_file`, `_pixel`, and `counts_analysis_replaced` in `baseline.sql`). The rule can hold for the built design only with UPDATE counterparts to the AFTER INSERT triggers, a test that covers them, and every column a REPLACE resets nulled. Every write to `analysis` is an upsert or an UPDATE, never `INSERT OR REPLACE`: `store_analysis` and `store_failure` are upserts, and the other writers (`store_hashes`, `store_pairs_done`, `store_skipped`) are UPDATEs. A REPLACE deletes the old row without firing a delete trigger, and the insert trigger sees only new values, so the replaced row's old hash would never be stamped. A test (or a `tools/` check) fails on any `INSERT OR REPLACE` into `analysis` or `pdq_pairs`. On a conflict the upsert fires the `UPDATE` triggers and not the `INSERT` ones; the bundled SQLite does so, and a test pins it (4.12). The `DELETE FROM pdq_pairs` that precedes a re-analysis fires `pdq_pairs_removed` for each pair.
 - **Hash mates.** A mate is another analysis row with the same hash, `error IS NULL`, on a present file (`df.missing = 0`), the same rule as `hash_run!` and `duplicates!` (`query/src/lib.rs:421` and `:436`). A file's status flips only when its number of other present mates goes between 0 and 1, so each probe asks "exactly one other present mate?" with `LIMIT 2`, and that one mate is stamped:
 
 ```sql
@@ -833,6 +836,7 @@ END;
 
 ### 4.5 `view_epoch`, `log_horizon`, rebuilds and pruning
 
+- 2026-12-18: the setters named here are `#[cfg(test)]` (`lifecycle.rs:180-537`); `set_dups_version` does not exist (PAIRING_VERSION is the duplicates mark, `crates/model/src/versions.rs:34`). Production recomputes run as the paged Upgrade's steps (`upgrade.rs`), and `set_mark` now sets a missing key (`lifecycle.rs:197-210`). Where `view_epoch` is bumped is an owner decision.
 - `view_epoch` is bumped **in the rewrite's own transaction** by `set_taken_zone`, `set_import_version`, `set_borders_version` and `set_dups_version` (the last one gains the call in this phase), through `bump_view_epoch(tx)` (`UPDATE meta SET value = value + 1 WHERE key = 'view_epoch'`). `set_mark` errors on a missing key (`lifecycle.rs:98-112`), which is why TO_11 seeds it. `set_thumbs_version` (`lifecycle.rs:151`) rewrites no analysis rows, so it does not bump.
 - `log_horizon` is the lowest change number the log still covers. Built differently: a rebuild does not set it, since it carries `files_log` and keeps the change numbers (the rebuild writes no `log_horizon`; `prune_log` moves it, `crates/catalog/src/lifecycle.rs:710`). The design had a rebuild set it to the current `meta.seq`, so every client cursor is below it and gets `Reload`. `copy_tables` (no longer in the build; its test oracle is `copy_tables_oracle`, `rebuild.rs:2438`) copied meta's keys from the old file, so the two keys are set **after** the copy, in the same transaction, before the commit:
 
@@ -841,7 +845,7 @@ UPDATE main.meta SET value = value + 1 WHERE key = 'view_epoch';
 UPDATE main.meta SET value = (SELECT value FROM main.meta WHERE key = 'seq') WHERE key = 'log_horizon';
 ```
 
-- **Pruning** runs at the end of each Scans pass and each CLI scan (`crates/catalog/src/log.rs`, new module). The constants: `LOG_PRUNE_ABOVE` = 1,000,000, `LOG_KEEP` = 512,000, `LOG_PRUNE_PAGE` = 10,000 (the hysteresis avoids pruning on every scan). The horizon moves first, so no delta reads a row being deleted:
+- **Pruning** 2026-12-18: built differently. It is `Catalog::prune_files_log` (`lifecycle.rs:546-634`, called at `passes.rs:219` after a complete walk), with no `log.rs` and no CLI. `LOG_KEEP` is 1,000,000 and `LOG_PRUNED_TO` is 512,000; pages are `SWEEP_BATCH` (1000); the log is never counted whole (D-9). The text below is the original plan: runs at the end of each Scans pass and each CLI scan (`crates/catalog/src/log.rs`, new module). The constants: `LOG_PRUNE_ABOVE` = 1,000,000, `LOG_KEEP` = 512,000, `LOG_PRUNE_PAGE` = 10,000 (the hysteresis avoids pruning on every scan). The horizon moves first, so no delta reads a row being deleted:
 
 ```sql
 SELECT count(*) FROM files_log;                                                   -- n; stop unless n > LOG_PRUNE_ABOVE
@@ -901,6 +905,8 @@ pub fn compare_placed(a: &Placed, b: &Placed, descending: bool) -> Ordering
 - Delivery: a `Delta` or `Reload`, through the closure pattern of `model.rs:135-149` (cite re-checked in Phase 4).
 
 ### 4.9 The client merge
+
+2026-12-18: the grid is per link now: `Entry.link` is a `LinkId`, `Grid::position_of` takes a `LinkId` (`grid.rs:272`), and `files_log` logs link ids, so an index keyed by `FileId` cannot identify a row. The change query needs indexes on `links(changed)` and `files(changed)`; neither is in `baseline.sql`. Re-keying the phase is an owner decision.
 
 `Grid` (`crates/client/src/grid.rs:108-129`) keeps `entries: Vec<Entry>` (its `entries()` accessor is unchanged) and a parallel `positions: Vec<Position>` with `Position { key: SortValue, order: i64 }`. It gains an id index, `HashMap<FileId, usize>`, and it stores the stamp it last applied. `position_of` (`grid.rs:168`) becomes an index lookup. A `Placed` from the catalog is split into its entry and its position on arrival.
 

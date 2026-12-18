@@ -39,7 +39,7 @@ rotating order, median and range; a difference counts only when the medians lie 
 catalogs only (`--home D:\PhotoGallery\scratch\import_reads\...`; `--catalog-dir` belonged to the removed CLI, and `pg-driver run` takes `--home`, with `--create` for a new one), a fresh copy of one scanned catalog per run.
 The removed perf log's printed verdict (60% thresholds, `perf/src/lib.rs:613-620`) is gone. The pass verdict is now `busiest_stage` (`crates/jobs/src/pipeline.rs:705`: the largest share wins, with no threshold); the fields are the decision rule.
 
-M1. NVMe, the whole library, HEAD, defaults: `pg-driver run --passes import` (the `gallery import --no-dups` subcommand and `PG_PERF_LOG` are gone; the pipeline report fields, such as `writer_busy_pct`, go to the run log). `writer_busy_pct >= 90`
+M1. NVMe, the whole library, HEAD, defaults: `pg-driver run --passes import` (2026-12-18: this command already exists; the reader sweep for M1 is `--pin-readers` (`crates/driver/src/main.rs:86`), one run per reader count) (the `gallery import --no-dups` subcommand and `PG_PERF_LOG` are gone; the pipeline report fields, such as `writer_busy_pct`, go to the run log). `writer_busy_pct >= 90`
 means writer-bound (then deeper queues are dead on NVMe); also `workers_wait_reads_pct`, the `import.store` tally,
 readers' CPU time. Then `pg-driver run --passes thumbs --height <PX>` on the same catalog (`gallery thumbs` is gone; without a height the pass does nothing, `crates/library/src/passes.rs:527-529`): the end-to-end time (scan + import + thumbs) is the
 baseline every later change is judged by.
@@ -89,7 +89,7 @@ The round-2 value review recommends cutting both: they save under a second on NV
   as relative checks (probe-only == full), since Linux CI's apt FFmpeg differs.
 - **WebP and BMP gathers (C)**; TIFF deferred (decided). Corrected design:
   - API: a gather needs a third outcome, "read whole now" (a budgeted, unserialized whole read), so a many-frame WebP
-    doesn't go through the serialized `read_the_rest` (it is gone, removed in `71d9b1f2`; the unserialized `read_rest`, `crates/jobs/src/pipeline.rs:2655`, is what the gather's fallbacks call, at `:2693`, `:2725` and `:2769`); `Read::Gather`'s fn returns `Gathered | Whole | Fallback`.
+    doesn't go through the serialized `read_the_rest` (it is gone, removed in `71d9b1f2`; the unserialized `read_rest`, `crates/jobs/src/pipeline.rs:2655`, is what the gather's fallbacks call, at `:2693`, `:2725` and `:2769`); `Read::Gather`'s fn returns `Gathered | Whole | Fallback`. 2026-12-18: the unserialized whole read that a gather falls back to is at `crates/jobs/src/pipeline.rs:2760-2769`. Whether `Whole` is still needed is an owner decision.
   - WebP (fork `image-webp` 1e9023c `decoder.rs`, `extended.rs`; `container/src/lib.rs:726-867` (`webp_chunks` at `:726`, `WebpAnimation` at `:840-867`)): `None` unless the top
     walk ends exactly at RIFF size + 8 == file length; `None` for a VP8X < 10 bytes, a simple VP8 < 10, a VP8L < 5;
     every VP8X's data kept (`WebpAnimation::see` ORs each one's flag); ANIM, EXIF, XMP whole; image payloads cut (VP8 to

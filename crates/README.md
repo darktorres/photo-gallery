@@ -5,6 +5,8 @@ See `docs/plans/PLAN.md` §4–7 and §8 (M1, M2); measurements are in `docs/pla
 
 Every directory under `crates/` is one package, named `pg-<directory>`. From the bottom up:
 
+- `sqlite` (`pg-sqlite`): the SQLite calls the safe rusqlite API lacks. 2026-12-18: added; the list had no entry for it.
+- `testrng` (`pg-testrng`): the tests' generator. 2026-12-18: added; the list had no entry for it.
 - `model` (`pg-model`): the domain data: the analysis record, border detection, EXIF orientation, PDQ, formats, media
   kinds, dates, path rules, and the types the catalog's reads and the front ends exchange (grid, tree, query, ratings, verdicts,
   fix marks, turns, writes, image keys and views, saved views and the session's listing), which formats can hold a rating
@@ -342,7 +344,7 @@ scan's lease is matched by its id, so a reused id would let an old walk's lease 
 catalog is created with incremental auto-vacuum, so a removal gives its free pages back; a file made without it is
 compacted by one `VACUUM` at its next start (`meta.vacuum_owed`).
 
-Development catalogs from before this reset (any version above 1) are refused. Delete them by hand (`catalog.sqlite`
+Development catalogs whose meta marks (`import_version`, `borders_version`, `pairing_version`, `thumbs_version`) are above this build's value (1 today) are refused. 2026-12-18: the schema is at version 7 (`crates/model/src/versions.rs:67`), with migrations v2–v7; "above 1" is stale. Delete them by hand (`catalog.sqlite`
 and its sidecars, `.pre-v*.bak`, `.replaced*`) and let the next start make a new one, then scan again.
 
 Run `.\target\release\gallery.exe` and add folders with **Library…**. The app scans them, imports them and

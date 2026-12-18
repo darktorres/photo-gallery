@@ -1,6 +1,6 @@
 # Plan: a faster first import of a very large volume
 
-> Record: content as of commit `02bbdc55`, 2026-12-09.
+> Record: content as of commit `02bbdc55`, 2026-12-08 (the commit's own date; 2026-12-18: the record header said 2026-12-09, and later rows are recorded below).
 
 Line citations were checked against `02bbdc55`; they have moved at HEAD, so read them as cites of that commit (rows R1–R3 and R6 cite code added in `856bea70`). The exception: `docs/plans/DATABASE.md` §9 and `eval/catalog-ceiling/`,
 which were checked in the working tree of that day. "User decision" marks the user's own decisions, past or owed;
@@ -36,7 +36,7 @@ in the row.
 | K | The lane's page cache during a walk: a fixed size | Built 2026-12-09, 64 MiB, no sweep; measured with T–N | `Catalog::cache_at_least`, held by `pg_scan::run::walk_paced` for the walk and its builds (`pg_scan::WALK_CACHE`), restored and given back when it ends | A sweep, if the remaining reads matter |
 | L | The walk looks a new file up by identity once, not in both `prior_states` and `record_file` | Built 2026-12-09; measured with T–N | A walk that began on a catalog with no files reads no rows by identity before its batch (`ScanLease::prior_states`, `began_empty` set by `set_aside_indexes`): `None` is the prior that never overwrites a row, and `record_file`'s lookup in the transaction stays the authority | — |
 | N | The deferred set narrowed to `files_to_import` and `files_present_order` | Built 2026-12-09; measured with T–L | `deferred_ddl::DEFERRABLE`; the gates unchanged (they name what each read needs); the builds' sorts on 4 helper threads (`PRAGMA threads`, `BUILD_THREADS`), set back after | — |
-| 6 | Tracing and docs | Not started | — | — |
+| 6 | Tracing and docs | Tracing built; docs not started (2026-12-18: `scan.defer`, `scan.index`, `scan.flush_staged` exist at `deferred.rs:46`, `deferred_ddl.rs:159`, `tx.rs:23`; `docs/reference/LOGGING.md` names none of them) | — | — |
 | 7 | Verification | Not started | — | — |
 | M6 | Real E: run with the chosen variant | Measured 2026-12-09 (partial: paused, then stopped by closing the app at 12,654,803 of E:'s ~97.6M files) | Run log `D:\PhotoGallery\logs\20261210-004640-694-92672.log` (not in the repo); Results: M6 | A complete run, the user's to start |
 | R1 | A stopped first import continues on its fast path (user decision D7) | Built 2026-12-10; measured | `deferred_ddl::first_walk_continues`: the root has no finished walk, no folder outside it holds a link, and every file is on its volume. Then its next walk takes the stopped walk's owed indexes over (`adopt_orphaned`) and keeps them set aside, and writes settled the new files of the folders it makes (`seen_count::Settling::NewFolders`, chosen by `roots::settling`; `FLUSH_FILES` decides each row's `unpaired`), so its end pairing reads only the rest. L and R2 stay off on a continued walk: a row the stopped walk wrote needs its prior. Tests `pair::a_continued_first_import_ends_as_the_one_the_pairing_decides`, `writers::a_continued_first_import_settles_only_the_new_files_of_the_folders_it_makes`, the `deferred.rs` and `run.rs` tests; Results: the E: proposals | — |

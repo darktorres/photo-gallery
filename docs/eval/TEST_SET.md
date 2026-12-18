@@ -36,13 +36,13 @@ a copy of the Pinterest folder, copied to `D:\PhotoGallery\datasets\pinterest`.
 held two unrelated duplicate pairs. The second pair was moved to a new folder:
 075→672, 076→673, 127→674, 174→675, 175→676, 266→677, 281→678.
 
-**2026-10-29:** 090 → 679 (two pairs of different frames of one shoot; E: done, D: after the k-NN
-run; `files.txt` paths patched in place so embeddings stay row-aligned). Now 679 groups and
+**2026-10-29:** 090 → 679 (two pairs of different frames of one shoot; E: done; D: not confirmed. 2026-12-18: listing `dups2/679` on D: would settle it; the split
+has no dependency on the k-NN run. `files.txt` paths patched in place so embeddings stay row-aligned). Now 679 groups and
 698 labeled pairs.
 
 **Still open:** 9 single-file folders (230, 348, 416, 417, 423, 530, 538, 540, 628). Their
 partner is not among the loose `dups2` files (best match ≤ 0.40), so it may be in `Photos/`
-or deleted. Finding it needs a full-set run.
+or deleted. Finding it needs a nearest-neighbour lookup of these nine folders over the existing full-set SSCD embeddings (`emb_sscd_fp16.npy`, 187,806 rows), with no verifier run. (2026-12-18: the earlier "on hold" premise has no source; no doc records a hold.)
 
 ## Eval viewer: port collision (fixed)
 

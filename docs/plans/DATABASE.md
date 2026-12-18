@@ -1,6 +1,6 @@
 # Database
 
-> Record: content as of commit `eed7b881`, 2026-12-09.
+> Record: content as of commit `eed7b881`, 2026-12-09. The items below were re-checked against `52a5d9b0`, 2026-12-18.
 
 Whether the catalog should move off SQLite before the 70M library, and what should hold text search, vectors and
 the duplicate graph (2026-11-01; code and live-catalog figures refreshed 2026-11-13).
@@ -24,19 +24,19 @@ How it was found:
 
 From the code (`crates/catalog/src/lib.rs`, `crates/catalog/src/browse/`, `crates/query/src/lib.rs`, `crates/thumbcache/src/lib.rs`):
 
-- **About 79 GB at 70M, at today's ratio.** The live catalog (`D:\PhotoGallery\catalog\catalog.sqlite`, checked
+- **About 79 GB at 70M, at the pre-size-plan ratio.** The live catalog (`D:\PhotoGallery\catalog\catalog.sqlite`, checked
   2026-11-13) is 261 MB for 230,812 files, ~1,130 B per file (2026-11-01: 154 MB for 189,518 files, ~810 B), about three
-  times PLAN §6's 20–30 GB. The largest items are `analysis.pdq_dihedral` (128 B per analysed file: four 32-byte dihedral
-  PDQ hashes, `pdq.rs:118`) and `order_key` (117 B on average, `CATALOG_SIZE_PLAN.md`), stored in `files` and again in `files_order`: ~234 B per file,
+  times PLAN §6's 20–30 GB at that ratio. Since the size plan (d7c09621) and the files/links split (ae11be8c), the carried catalog is ~283 B per file (`CATALOG_SIZE_PLAN.md` G3: 192.7 MiB for 715,152 files), about 19 GB at 70M; the live catalog has not been measured on today's schema. The largest items were `analysis.pdq_dihedral` (128 B per analysed file: four 32-byte dihedral
+  PDQ hashes, `crates/model/src/pdq.rs:120–121`) and `order_key` (117 B on average, `CATALOG_SIZE_PLAN.md`), stored in `files` and again in `files_order` before the size plan (d7c09621) dropped both: ~234 B per file,
   ~16 GB at 70M.
-- **SQL built at run time:** `crates/query/src/lib.rs` (670 lines) compiles the conditions and sort keys, which
-  `crates/catalog/src/browse/read/` runs: facet counts, folder counts, name order, joins of `files` and `analysis`. The
+- **SQL built at run time:** `crates/query/src/lib.rs` (about 900 lines) compiles the conditions and sort keys, which
+  `crates/catalog/src/browse/read/` runs: facet counts, folder counts, name order, joins of `mfolders`, `links`, `files`, `folders`, `analysis`, `ratings`, `file_writes`, `border_marks`, `verdicts` and `fixes`. The
   grid has no paging yet (§3).
 - **Row triggers and a view:** `files_pending_changed`, `analysis_*` keep `pending`, `seq` and the totals (a new row's columns are the writer's);
   `present_pdq_pairs` is a view. Partial indexes. `auto_vacuum = INCREMENTAL` in the catalog (a removal's pages go
   back to the disk) and in the thumbnail cache. The ids of `files`, `folders` and `roots` are `AUTOINCREMENT`, never reused
   (the rule is in `crates/catalog/src/baseline.sql`): the thumbnail cache finds a removed file's entries by id, and that relies on it.
-- **Two processes write the same file** at once: the app and `gallery` (import, thumbs).
+- **Two processes write the same file** at once: the app and a second instance, or `pg-driver` (the developer's headless runner) (import, thumbs).
 - **Windows, from Rust, in-process.** Batched writes plus point updates (ratings, rotations), reads while writing.
 
 Later: semantic search (SigLIP 2 So400m/16 NaFlex, 1152-d, ~161 GB in fp16 at 70M, PLAN §9 decision 2; docs/eval/MODELS.md "A second model"), text search over
@@ -49,10 +49,10 @@ names, folders, tags and maybe captions or OCR, the duplicate groups.
   triggers and views, but two writing processes are still "not production ready" and it was 2× slower than SQLite here.
   SQLite's limits (281 TB, 2⁶⁴ rows) are far away; what breaks at 70M is ours, in any engine (§3).
 - **Facet and folder counts must stop scanning.** SQLite took 0.6–0.9 s for a GROUP BY over 2M rows here, so ~20–30 s
-  over 70M. Keep the counts up to date in the transaction (the thumbnail cache already does this with triggers), or
+  over 70M. Keep the counts up to date in the transaction (the thumbnail cache already does this with triggers; the catalog does too, for `folders.present` and the `counts` row, and the folder tree reads `folders.present`), or
   hold the facet columns in RAM (~11 B per file, ~0.8 GB), or let DuckDB read the catalog for them (§3).
-- **The grid must page.** `browse::list_grid` (`crates/catalog/src/browse/read/grid.rs`) reads the whole scope into a `Vec`: 2.2 s for 189k rows (2026-11-01), minutes and
-  tens of GB at 70M. Keyset paging on `order_key`, plus a sparse in-RAM table of every ~1000th key for the scrollbar
+- **The grid must page.** `Catalog::list_grid` (`crates/catalog/src/browse/read/grid.rs`) reads the whole scope into a `Vec`: 2.2 s for 189k rows (2026-11-01), minutes and
+  about 5.6 GB of entries at 70M (80 B each, more during the keyed sort). Keyset paging on the grid's order (`mf.key`, `path_name_key(name)`, `id`, served by `links_mn`), plus a sparse in-RAM table of every ~1000th key for the scrollbar
   (PLAN §7 has the lazy paging; the sparse table is ours).
 - **Text search: FTS5 with the trigram tokenizer**, contentless, in its own attached file (§5).
 - **Vectors stay beside the catalog**, as PLAN §6 has them. Benchmark **Lance** (IVF_RQ/IVF_PQ), **zvec** (IVF-RaBitQ,
@@ -96,7 +96,7 @@ Key-value stores (no SQL: the query layer, indexes, triggers and migrations woul
 Published key-value numbers (canopydb's BENCHMARKS.md, older versions, 5M keys larger than a 4 GB memory limit, Linux):
 fjall did 7.37M writes and 3.95M reads in 3 minutes, sled 5.40M and 0.67M. Random inserts with fsync per commit:
 canopy 186k, redb 170k, fjall 133k, heed 75k in a minute; write amplification fjall ~10×, redb ~48×. The LSM wins on
-random-key inserts, which is the one place the catalog could gain (BLAKE3 hashes; `order_key` follows path order, so it is less random).
+random-key inserts, which is the one place the catalog could gain (BLAKE3 hashes; the path-ordered `links_mn` key follows path order, so it is less random).
 
 ### Hands-on, 2M rows (random 32-byte keys, unique index, 100k-row transactions, default settings)
 
@@ -121,7 +121,7 @@ Cozo/RocksDB 24 s, 1.8 s; seekdb 25 s, 0.05 s; Grafeo 36 s, 0.30 s; Postgres 16 
   2026-10). Our writers are two, batched; the importer's transactions should stay short so the app's writes (ratings)
   don't wait behind them.
 - Random keys hurt once an index outgrows the cache: one report has 1M-row batches slowing from 0.7 s to 12.6 s at
-  100M rows with random keys (setup unknown). That is our BLAKE3 index (and `order_key`, to a lesser degree). Fixes: sort each batch by
+  100M rows with random keys (setup unknown). That is our BLAKE3 index (and the path-ordered `links_mn` index, to a lesser degree). Fixes: sort each batch by
   key, a larger cache plus `mmap_size`, or build those indexes after a bulk import.
 
 ### Turso
@@ -157,7 +157,7 @@ the side path for counts in §3.
 The only alternative that meets every catalog need: theseus-rs ships Windows MSVC binaries, `postgresql_embedded`
 bundles them, and triggers, partial indexes, keyset paging and two writers all worked. pgvector builds on Windows
 (`nmake /F Makefile.win`); VectorChord builds with MSVC per its maintainer but ships no Windows package. The cost: a
-server process to start, find and stop from both the app and `gallery`, a port of `query.rs`'s SQL, and slower writes
+server process to start, find and stop from both the app and `pg-driver`, a port of the SQL builder in `crates/query/src/lib.rs`, and slower writes
 (PL/pgSQL row triggers took the 1M insert from 16 s to 110 s). Immich runs Postgres + VectorChord, but as a server app.
 "Embedded" means the crate unpacks the binaries and runs `postgres.exe` as a child process, not a library in ours.
 Measured with 18.6.1 here: about 60 MB to ship for the server (126 MB unpacked, 36 MB of it ICU) against SQLite's ~1.5 MB
@@ -194,14 +194,14 @@ trigram search for substrings, and caches in files of their own.
 
 ## 3. What breaks at 70M, whatever the engine
 
-- **The grid** (`browse::list_grid`) materializes the whole scope. Keyset paging on `order_key` and a sparse key table.
+- **The grid** (`Catalog::list_grid`) materializes the whole scope. Keyset paging on the grid's order (`mf.key, path_name_key(name), id`) and a sparse key table.
 - **Counts.** Folder tree and facets run `count(*) … GROUP BY` over the scope: 0.6–0.9 s at 2M here, ~20–30 s at 70M.
   The tracewayapp benchmark (2026-07) found SQLite dashboards stop loading within 5 s at 100k–1M rows and DuckDB 100×
   later. Three ways out, in order of preference:
   1. Counters kept in the transaction by triggers, per folder and per facet value (as the thumbnail cache's totals).
      Exact for the unfiltered views; filtered views still need a scan.
-  2. The facet columns (the counted facets: type, extension, border class; plus the rating, date and size filters) in RAM, ~11 B per file (estimate), ~0.8 GB, scanned
-     by all cores: tens of milliseconds for any filter. Rebuilt from the catalog at startup, like the PDQ index.
+  2. The facet columns (the counted facets: type, extension, border class and verdicts; plus the rating, date and size filters) in RAM, ~11 B per file (estimate), ~0.8 GB, scanned
+     by all cores: tens of milliseconds for any filter. Rebuilt from the catalog at startup.
   3. DuckDB attached to the catalog read-only, for ad-hoc analytics.
 - **Random-key index inserts** (above).
 - **The import's batches against the app's writes:** already `BEGIN IMMEDIATE` (`transaction.rs`), with a busy timeout (5 s in the catalog's settings, 100 ms in the app's writer). Keep the import's transactions short so the app's ratings don't wait behind them.
@@ -209,7 +209,7 @@ trigram search for substrings, and caches in files of their own.
 ## 4. Size of `order_key`
 
 ~17 GB of the ~79 GB. Storing it only in the index (a covering index, or `WITHOUT ROWID` keyed by it) or shortening it
-(folder id + name key instead of the full folder key per file) would save most of that. To be measured in §8.
+(folder id + name key instead of the full folder key per file) would save most of that. It was measured in `CATALOG_SIZE_PLAN.md` (G1, G3) instead, and the size plan dropped `order_key`: the name key is the expression index `path_name_key(name)` in `links_mn`.
 
 ## 5. Text search
 
@@ -238,9 +238,9 @@ Sizes at 70M:
 | 1-bit                           | 4.5 GB       | 10 GB                       |
 
 The machine has 64 GB of RAM, a 6 GB RTX 2060, and D: is an NVMe SSD (Kingston NV2), so exact re-ranking from the fp16
-file is cheap. The approximate-index comparison (TIER2_ANN_BAKEOFF_PLAN.md "Nearest-neighbour search, first attempt") ran on synthetic data
+file is cheap. The approximate-index comparison (TIER2_ANN_BAKEOFF_PLAN.md "First attempt: invalid") ran on synthetic data
 that had no cluster structure, so it says nothing about how well HNSW or IVF would find duplicates in real embeddings; that
-comparison is being redone (PLAN §9 decision 5).
+comparison is planned to be redone (PLAN §9 decision 5; it has not run yet).
 
 ### Hands-on, 1M random normalized 768-d vectors
 
@@ -294,18 +294,18 @@ needed. Graph databases (Grafeo, HelixDB, TriviumDB) keep their main store in RA
 
 ## 8. What to measure
 
-A synthetic catalog with 70M rows, the same schema (~79 GB at today's ratio; `D:\PhotoGallery\scratch_scale\` does not exist yet), with our real PRAGMAs:
+A synthetic catalog with 70M rows, the same schema (~79 GB at the pre-size-plan ratio, ~19 GB at today's ~283 B per file; `D:\PhotoGallery\scratch_scale\` does not exist yet), with our real PRAGMAs:
 
-- Import batches with every index in place at 50M+ rows; then sorted batches, a larger cache, and indexes built after.
-- `order_key` stored once or shortened (§4): size and grid speed.
+- Import batches with every index in place at 50M+ rows; then sorted batches, a larger cache, and indexes built after. Part of this is measured and built: §9 measured indexes built after a bulk load at 25M and 100M, and the first import builds its deferred set after the walk (`FAST_FIRST_IMPORT_PLAN.md`, rows 4, K, N).
+- `order_key` stored once or shortened (§4): done; `CATALOG_SIZE_PLAN.md` measured the size and the grid (G1, G3).
 - Folder tree and facets: today's GROUP BY, trigger-kept counters, and the in-RAM facet columns.
-- The grid paged by `order_key`: first page, jump to row N, scrolling. `pending()`. Opening and the first frame.
-- The app writing ratings while `gallery` imports.
+- The grid paged by its keyset order (`mf.key, path_name_key(name), id`): first page, jump to row N, scrolling. `pending_import` (`crates/catalog/src/work.rs:815`, a paged keyset read returning an `Oracle`). Opening and the first frame.
+- The app writing ratings while `pg-driver` imports.
 - After §9, before choosing between RocksDB and sharded SQLite:
   - an incremental rescan of 100M files with 1% changed, 0.1% deleted and some folder renames, on C and on B with 4
     shards: throughput, write stalls, space growth, the compaction backlog;
   - C with every index A builds, for parity (§9 "What each variant builds");
-  - a grid page with all its joins (7 tables), cold and warm, while a scan writes;
+  - a grid page with all its joins (10 tables), cold and warm, while a scan writes;
   - facet and tree counts over 1M and 10M scopes;
   - RocksDB's memory at 100M with index and filter blocks in the block cache (the bounded-memory rule);
   - crash and power-cut recovery on NTFS; RocksDB's cold build time and binary size in CI.
@@ -425,8 +425,8 @@ E with 12 writers was stopped: 4 writers had already shown that live writers don
     builds re-reads it from disk (inferred, not traced).
 - **Splitting by folder costs r1.** Shards and partitions are by folder, so a lookup by file reference asks each in
   turn: B's r1 is 2–3× A's, and P's plan scans every `links` partition.
-- **What A would take in the app** (bulk mode on an empty catalog, or only some indexes deferred) is planned in
-  `FAST_FIRST_IMPORT_PLAN.md`, with the measurements that come first.
+- **What A would take in the app** (bulk mode on an empty catalog, or only some indexes deferred) is built, as V2 with W (decided 2026-12-09), in
+  `FAST_FIRST_IMPORT_PLAN.md`, with its measurements.
 - **C's numbers are a ceiling, not a like-for-like.** It builds 6 of A's 10 indexes with no triggers. The 2× over
   sharded SQLite may shrink with the other four, and incremental work (deletes, renames, compaction during a live scan)
   wasn't measured.
@@ -439,7 +439,7 @@ A read-only study of the code and plans; effort figures are estimates.
   - RocksDB allows one read-write process per database. Today a second process can open the catalog
     (`crates/catalog/tests/other_process.rs`), two `pg-driver` imports can share a home
     (`crates/driver/tests/two_instances.rs`), and scan leases in the catalog coordinate them. This lifts only once the
-    server is the catalog's single writer: decided in `WEB_CLIENT.md`, not built (`GUI_THREAD_PLAN.md`: "a plan, not
+    server is the catalog's single writer: decided in `docs/webclient/WEB_CLIENT.md`, not built (`GUI_THREAD_PLAN.md`: "a plan, not
     started").
   - "The INSERT triggers stay" (`NTFS_MFT_SCAN_PLAN.md`, 2026-12-02). RocksDB has no triggers, so that decision would
     be reversed.
@@ -447,8 +447,8 @@ A read-only study of the code and plans; effort figures are estimates.
   - `baseline.sql` has 79 `CREATE TRIGGER`, 77 live: file state from its links, folder present counts, the counts
     row, duplicate runs, the `meta.seq` change feed that sync relies on, the import queues. A write path that skips
     the Rust hook silently breaks counts, duplicates or sync.
-  - About 1,600 lines of SQL and 599 functions in `pg-catalog`, plus `pg-query`'s run-time SQL builder, with no planner.
-  - The 31 secondary indexes (13 partial, 5 on expressions), unique and foreign-key rules, and cascades, kept by hand.
+  - About 1,300 lines of baseline SQL, 1,068 lines of migrations (v2–v7) and 636 functions in `pg-catalog`, plus `pg-query`'s run-time SQL builder, with no planner.
+  - The 31 secondary indexes (14 partial, 5 on expressions), unique and foreign-key rules, and cascades, kept by hand.
   - Migrations without DDL; a dump tool and a consistency checker in place of `sqlite3` and `integrity_check`.
 - **Other costs:**
   - **Memory:** with the defaults, bloom filters and index blocks grow with the library (about 1 GB at 100M). Caching
@@ -471,4 +471,4 @@ fetch); index sizes of trigram FTS5 on file names.
 
 From §9: the cause of P's slowdown at 100M (the file cache is inferred, not traced); RocksDB under incremental
 rescans, deletes and a live scan; C with all of A's indexes; the effort estimates of the RocksDB study; any engine
-on the real E: rather than the synthetic volume.
+on the real E: rather than the synthetic volume (the app's own SQLite path has run on E: since 2026-12-09/10, only partly: stopped at 12,654,803 of ~97.6M files, `FAST_FIRST_IMPORT_PLAN.md` M6).

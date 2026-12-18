@@ -1,46 +1,46 @@
 # Decode each new file once, feature toggles, incremental grid fill: phased plan
 
-> Record: content as of commit `7bdfde57`, 2026-11-28.
+> Record: content as of commit `7bdfde57`, 2026-11-28, and edited after it (most recently `8da3ca44`, 2026-12-02).
 > **Record, superseded by the pairing pass (`pg_import::pairs`, `pg_dedup::join`) from section 3.6 onward.** Recorded
-> 2026-11-28 against commit `0b01afaf`. Section 3.6 and everything after it name the `Pairer` and `PdqIndex`, which are
-> gone from the tree; they are kept as written, not renamed.
+> 2026-11-28 against commit `0b01afaf`. Section 3.6 and everything after it describe a design that is not built: `Pairer`, `dups_state`, `DecodeBudget` and `FilePass::Duplicates` are absent from the tree, and `PdqIndex` appears only here.
+> They are kept as written, not renamed.
 
 ## Context
 
-A new file is read and decoded three times by three passes (`Inner::round` in `crates/library/src/runner.rs`: Crops, Scans, **Import**, **Borders**, **Thumbs**): import decodes DCT-scaled to >= 512x320 (`Analyzer::analyze_image`), borders decode full-size in stored orientation (`Analyzer::find_borders`), thumbs decode scaled to >= 4x grid height (`Maker::make_image`). `D:\wallhaven\downloads` (counted read-only on 2026-11-12, recursive): 85,073 files / 328.5 GB decimal (305.9 GiB), 67% JPEG (avg 3.1 MB; wallpapers: 1080p decodes at 1/2, 4K at 1/4 for the import), 33% PNG (avg 5.4 MB). Kingston NVMe, 12 logical cores, 64 GB RAM, so the work is **CPU-bound**. The user paused at borders, so the thumbs pass never ran and tiles were made on demand while scrolling (`crates/desktop/cpp/providers.cpp`: 8 threads, no explicit priority). Open item R-86 (`docs/plans/REVIEW.md:41`).
+A new file was read and decoded three times by three passes, as written (`Inner::round` in `crates/library/src/runner.rs`: Crops, Scans, **Import**, **Borders**, **Thumbs**; the round is now `Inner::round_with` in `crates/library/src/lane.rs:295`, and the import reads only the metadata and dimensions, `analyze.rs:186-206`): import decodes DCT-scaled to >= 512x320 (`Analyzer::analyze_image`), borders decode full-size in stored orientation (`Analyzer::find_borders`), thumbs decode scaled to >= 4x grid height (`Maker::make_image`). `D:\wallhaven\downloads` (counted read-only on 2026-11-12, recursive): 85,073 files / 328.5 GB decimal (305.9 GiB), 67% JPEG (avg 3.1 MB; wallpapers: 1080p decodes at 1/2, 4K at 1/4 for the import), 33% PNG (avg 5.4 MB). Kingston NVMe, 12 logical cores, 64 GB RAM, so the work is **CPU-bound**. The user paused at borders, so the thumbs pass never ran and tiles were made on demand while scrolling (`crates/desktop-search/cpp/providers.cpp`: 8 threads, no explicit priority). Open item R-86 (`docs/plans/REVIEW.md:35`).
 
 The plan makes one full decode per new file (Phase 3 moves the import to the full stored decode; Phase 5 merges the stages into one pass).
 
 ## Ground rules for every phase
 
-- Cite and navigate by **symbol**; line numbers drift. Homes after Modularity (re-checked 2026-11-10 at `d2cbc13`): `Catalog::prepare` in `catalog/src/core.rs`; `pending_borders`/`pdq_hashes` in `catalog/src/work.rs`; `status` in `catalog/src/lookup.rs`; `set_borders_version`/`set_import_version`/`set_mark` in `lifecycle.rs`; `store_analysis`/`store_failure`/`store_borders` and `store_pdq_pair` in `writers.rs`; `Versions` in `types.rs`; `has_borders!`/`stale!`/`work_columns!`/`pending_files!`/`not_being_written!` in `sql.rs`; `MIGRATIONS`/`SEEDS`/`expected` in `schema.rs` (`carry_rows` in `rebuild.rs`); thumbcache `pending_sql` in `reader.rs`, `CACHE_VERSION` in `config.rs`.
-- **Crate layers (M-16):** `tools/crate-layers.txt` lists every crate's exact internal dependencies, and `tools/boundaries.py` (in `just lint`) checks it. A dependency must point to a line *earlier* in the file (`tools/boundaries.py:107`). Any new internal edge edits that file in the same commit. Also enforced: a `pub use` names only a child module of its module; no platform `cfg` outside `pg-platform`; `unreachable_pub` is on (new items are `pub(crate)` unless another crate names them).
+- Cite and navigate by **symbol**; line numbers drift. Homes after Modularity (re-checked 2026-11-10 at `d2cbc13`, corrected 2026-12-18): `Catalog::prepare` in `catalog/src/open.rs`; `pending_borders` in `catalog/src/work.rs`; `status` in `catalog/src/lookup.rs`; `set_borders_version`/`set_import_version`/`set_mark` in `lifecycle.rs`; `store_analysis`/`store_failure`/`store_borders` in `writers.rs`; `Versions` in `types.rs`; `has_borders!`/`stale!`/`work_columns!`/`pending_files!`/`not_being_written!` in `sql.rs`; `MIGRATIONS`/`SEEDS`/`expected_for`/`current_expected` in `schema.rs` (`carry_rows_oracle` in `rebuild.rs`); `CACHE_VERSION` in `crates/model/src/versions.rs`.
+- **Crate layers (M-16):** `tools/crate-layers.txt` lists every crate's exact internal dependencies, and `tools/boundaries.py` (in `just lint`) checks it. A dependency must point to a line *earlier* in the file (`tools/boundaries.py:251`). Any new internal edge edits that file in the same commit. Also enforced: a `pub use` names only a child module of its module; no platform `cfg` outside `pg-platform` (except the files in `PLATFORM_GLUE`, `tools/boundaries.py:73`); `unreachable_pub` is on (new items are `pub(crate)` unless another crate names them).
 - Docs and strings are updated inside the phase that changes behaviour. The callgrind baseline is refreshed in Phase 6 (see step 2 there).
 - Tests are written with each phase and run in Phase 6. Golden values are captured in Phase 6, never between phases (3.11).
-- A phase that changes a manifest or adds a crate edge commits `Cargo.lock` with it: `justfile:70` runs `cargo test --workspace --locked`, and `Cargo.lock` is tracked. Phase 5 does (the new `import` and `bench` edges). Phase 3 changes no manifest: the Dups pass is a module of `pg-import` (3.7).
+- A phase that changes a manifest or adds a crate edge commits `Cargo.lock` with it: `justfile:88` runs `cargo test --workspace --locked --features pg-driver/fault`, and `Cargo.lock` is tracked. Phase 5 does (the new `import` and `bench` edges). Phase 3 changes no manifest: the Dups pass is a module of `pg-import` (3.7).
 - **Stored values have one definition.** Every value written to `analysis` is computed by one function from one decode of the file, independent of the toggles, the grid height and the path that ran first: the duplicate hashes and ThumbHash come from the full stored decode F (`analysis::hashes`, 3.1), and the borders from the stored pixels. The duplicate hashes are computed in every mode (the toggle gates the pairing, 3.6). Borders are the one stored value a toggle can leave out: their columns are NULL while border detection is off. A test checks that every stored analysis value is identical in all eight toggle combinations, comparing the border columns only where both catalogs ran borders (5.12, 6.6). Thumbnails are display artifacts, never inputs to a stored value, and every thumbnail is downscaled from the same full decode F (5.1), so the path that made it does not change its pixels. Superseded 2026-11-16 (commit aeb7d2c): with duplicates detection off the import stores no hashes, and the Hashes pass completes them with the same functions (`analyze::image_hashes`); `the_hashes_pass_makes_what_an_import_with_them_would_have` pins identical values.
   - Superseded 2026-11-17 (commit 5fcff8bb): the import decodes nothing and makes no hashes. Its ThumbHash moved to a Placeholders pass right after Thumbs, made from the cached thumbnail or a DCT-scaled decode of the original (`crates/README.md`, "Placeholders"). The DCT-scaled decoding is unchanged; the duplicate hashes are made by the Hashes pass from their own decode.
-- Process: **wait for the Modularity work to land** (the user will say when; git already has review 4's steps 1 to 9 at `04ff156`, `37b8e9b` and `e6cdf16`, though `MODULARITY_REVIEW_4.md:3` still says "all open"). Then implement **one phase at a time: implement, commit on `main`, next phase. No cargo, tests, benches or other validation between phases; validation happens once, at the end (Phase 6).** Fixes found in validation go in a closing commit. No new branches; commit only the phase's files, never the user's other work.
-- **Transactions are short.** The sink commits at most 100 files or 250 ms of work per transaction (Phase 5), because the app's writers wait only 100 ms for the write lock (`crates/app/src/inbox.rs:73`).
+- Process: **wait for the Modularity work to land** (the user will say when; git already has review 4's steps 1 to 9 at `04ff156`, `37b8e9b` and `e6cdf16`, though `MODULARITY_REVIEW_4.md` (deleted in `56bd08c3`) said "all open"). Then implement **one phase at a time: implement, commit on `main`, next phase. No cargo, tests, benches or other validation between phases; validation happens once, at the end (Phase 6).** Fixes found in validation go in a closing commit. No new branches; commit only the phase's files, never the user's other work.
+- **Transactions are short.** The sink commits at most 100 files or 250 ms of work per transaction (Phase 5), because the app's writers wait only 100 ms for the write lock (`crates/app/src/inbox.rs:130`).
 
 ## Phase 1: remove the "no version bumps before release" rule (docs and comments only)
 
-> Superseded 2026-11-26: the rule stays, and covers everything versioned (every constant in `crates/model/src/versions.rs`, the catalog's schema, the bench layouts' names, any format number): nothing is bumped before the first release. It is stated once, in that module's doc. Do not do this phase; 3.4's bump is superseded with it.
+> Superseded 2026-11-26: the rule stays, and covers everything versioned except the catalog's schema (every constant in `crates/model/src/versions.rs`, the bench layouts' names, any format number): nothing is bumped before the first release. It is stated once, in that module's doc. Do not do this phase; 3.4's bump is superseded with it.
 
-No CLAUDE.md; nothing enforces it (no lint, CI, test or golden pins `IMPORT_VERSION == 1` or `CACHE_VERSION == 1`); `.claude/worktrees/` is git-excluded stale copies (exclude from greps). In each place below, replace the rule with a pointer to the module doc of `crates/model/src/versions.rs` (lines 1-9), which states the bump rule once; do not restate it:
+No CLAUDE.md; nothing enforces it (no lint, CI, test or golden pins `IMPORT_VERSION == 1` or `CACHE_VERSION == 1`); `.claude/worktrees/` is git-excluded stale copies (exclude from greps). In each place below, replace the rule with a pointer to the module doc of `crates/model/src/versions.rs` (lines 1-19), which states the bump rule once; do not restate it:
 
-- the `IMPORT_VERSION` doc in `crates/analysis/src/analyze.rs` (the constant is at `:27`);
+- the `IMPORT_VERSION` doc in `crates/analysis/src/analyze.rs` (the constant moved to `crates/model/src/versions.rs:25`);
 - the `CACHE_VERSION` doc (`crates/thumbcache/src/config.rs`);
 - `crates/README.md` cache layout paragraph (line 316);
 - `docs/plans/PLAN.md` "Schema (user decision, 2026-10-30 ...)" paragraph (line 334; "no migrations yet", line 341);
 - `d28e2f72^:docs/temp/REFACTOR_PLAN.md:390` ("no schema bumps before release");
 - `docs/plans/BOUNDED_MEMORY_PLAN.md`: done there on 2026-11-25. Its D35 and 4.4 now say a cache layout change bumps `CACHE_VERSION` and starts the cache over, and the "freezes with BASELINE" and "CACHE_VERSION stays 1" lines are gone.
 
-Not in the list: `docs/temp/S17_REMAINDERS_PLAN.md` (since deleted; it had no rule); `docs/plans/REVIEW.md` R-123 (line 85; the catalog split, not the version rule). History gets "Superseded" notes dated the day of the commit. No existing note exists to copy (the S-17.7 plan had an unrelated bullet there; that plan is removed), so the first one written sets the style: a one-line blockquote under the old rule, `> Superseded YYYY-MM-DD (commit <sha>): <new rule>.`
+Not in the list: `docs/temp/S17_REMAINDERS_PLAN.md` (since deleted; it had no rule). History gets "Superseded" notes dated the day of the commit. No existing note exists to copy (the S-17.7 plan had an unrelated bullet there; that plan is removed), so the first one written sets the style: a one-line blockquote under the old rule, `> Superseded YYYY-MM-DD (commit <sha>): <new rule>.`
 
-Other old notes: `docs/plans/NTFS_MFT_SCAN_PLAN.md` (Catalog, the `content_gen` bullet on the thumbnail cache's `Source`); `docs/reference/REFACTOR_MEASUREMENTS.md` (the S-13.5 section, line 111; its home `FINDINGS.md:1574` is blank, so the note goes under the section heading instead). Close ledger items L-24 and L-59 in `docs/plans/REVIEW_LEDGER.md` (both Open; L-24 cites `crates/README.md:249`, which is catalog text; the cache paragraph is at line 316).
+Other old notes: `docs/plans/NTFS_MFT_SCAN_PLAN.md` (section 6, Content generation, the `content_gen` bullet on the thumbnail cache's `Source`); `docs/reference/REFACTOR_MEASUREMENTS.md` (the S-13.5 section, line 112; its home `FINDINGS.md:1574` is blank, so the note goes under the section heading instead). Ledger items L-24 and L-59 in `docs/plans/REVIEW_LEDGER.md` need no closing (L-59 was removed as obsolete, and L-24 is no longer in the ledger; it cited `crates/README.md:249`, which is catalog text; the cache paragraph is at line 316).
 
-**Leave** `crates/catalog/src/schema.rs` and `crates/README.md` "baseline is frozen" (line 253; a migration policy, not a version rule).
+**Leave** `crates/catalog/src/schema.rs` and `crates/README.md` "baseline is frozen" (line 330; a migration policy, not a version rule).
 
 Grep afterwards, and every hit must be a Superseded note or a line that stays true: `"first release"`, `"pre-release"`, `"no schema bumps"`, `"stays 1"`, `"still 1"`, `"edited in place"`, `"rebuilt before release"`, `"no migrations"`, `"no bump"`, `"before release"`, `"freeze"`.
 
@@ -48,7 +48,7 @@ Grep afterwards, and every hit must be a Superseded note or a line that stays tr
 
 ### 2.1 The features values
 
-> Superseded 2026-11-16 (commit aeb7d2c): `Features { borders, duplicates }` only (no `thumbnails`, no `Need`); the import takes `Hashing` (`Compute` or `Skip`) from it.
+> Superseded 2026-11-16 (commit aeb7d2c): `Features { borders, duplicates }` only (no `thumbnails`, no `Need`); the import took `Hashing` (`Compute` or `Skip`) from it until 5fcff8bb (2026-11-17) removed that; the import takes nothing from `Features`.
 
 `pg_model::features` (new `crates/model/src/features.rs`, `pub mod features;` in `crates/model/src/lib.rs`) holds `Features` and `Need`. The model is the bottom layer (`tools/crate-layers.txt:9`), and the library, app and client all name these types, so the types live there. One value, one source of truth: the prefs (`crates/app/src/prefs.rs`), read at start-up and written by the Settings setters.
 
@@ -79,9 +79,9 @@ No `Default` derive: a derived default would be all off, and the prefs default i
 
 ### 2.2 Storage and the job
 
-> Superseded 2026-11-16 (commit aeb7d2c): `FeatureCell` holds the value and wakes the job; there is no `Cx` snapshot. Each pass takes a `still_wanted` closure (`import_while`, `run_while`, `find_while`, `hashes::hash`) that reads the cell after each batch.
+> Superseded 2026-11-16 (commit aeb7d2c): `FeatureCell` holds the value and wakes the job; there is no `Cx` snapshot. Each pass takes a `still_wanted` closure, which it checks after each batch: the import's is constant (`&|| true`, `crates/library/src/passes.rs:386`), the Hashes and Borders passes read the `FeatureCell` (`passes.rs:420`, `:506`), and the Thumbs pass watches its height and the thumbnail cache's suspension (`passes.rs:556`). The Pairing pass checks the duplicates feature once, when it starts (`passes.rs:445`).
 
-`FeatureCell` lives in `pg_library` (`crates/library/src/runner.rs`), beside `HeightCell` (`:48-80`). The job's `Inner` and `Cx` need it, and `app` depends on `library` (the `app:` line of `tools/crate-layers.txt`), so it cannot live in `app`.
+`FeatureCell` lives in `pg_library` (`crates/library/src/shared.rs:41`), beside `HeightCell` (`shared.rs:35`). The job's `Inner` and `Cx` need it, and `app` depends on `library` (the `app:` line of `tools/crate-layers.txt`), so it cannot live in `app`.
 
 ```rust
 #[derive(Clone)]
@@ -102,7 +102,7 @@ A change **wakes but does not stop** a round: a feature switched off ends its pa
 
 ### 2.3 Prefs, the settings bridge, and the Library panel
 
-> Superseded 2026-11-16 (commit aeb7d2c): the prefs are `detect_borders` and `detect_duplicates`, and the panel has those two checkboxes.
+> Superseded 2026-11-16 (commit aeb7d2c): the prefs are `detect_borders` and `detect_duplicates` (the `thumb_cache` pref came later, `crates/app/src/prefs.rs:56`, with its own checkbox `ui-thumb-cache` on the panel).
 
 Prefs (`crates/app/src/prefs.rs`; struct `:21-40`, `Default` impl `:98-108`). The struct-level `#[serde(default)]` (`:21`) reads an old file as on:
 
@@ -134,7 +134,7 @@ pub(crate) fn set_detect_borders_saved(self: Pin<&mut Self>, value: bool) {
 
 The pregenerate setter has the same shape. Today the setters only write prefs (the `set_write_back_saved` pattern, `settings.rs:29-34`), so this is one new call and no new invokable.
 
-LibraryPanel (`crates/desktop/qml/LibraryPanel.qml`): the fixed pane grows from 440 to 560 px high, and the folder list absorbs the extra height. A ScrollView over the whole pane would hide the Close button, so it is not used. Two CheckBoxes go after the write-back CheckBox (`:67-73`), bound to new required properties `detectBorders: bool`, `pregenerateThumbnails: bool`, `bordersUnchecked: int`, and to signals `detectBordersToggled(bool on)` and `pregenerateThumbnailsToggled(bool on)`:
+LibraryPanel (`crates/desktop-shared/qml/LibraryPanel.qml`): the fixed pane grows from 440 to 540 px high, and the folder list absorbs the extra height. A ScrollView over the whole pane would hide the Close button, so it is not used. Two CheckBoxes go after the write-back CheckBox (`:67-73`), bound to new required properties `detectBorders: bool`, `pregenerateThumbnails: bool`, `bordersUnchecked: int`, and to signals `detectBordersToggled(bool on)` and `pregenerateThumbnailsToggled(bool on)`:
 
 ```qml
 CheckBox { text: words.phrase("ui-detect-borders-count", 0, Qt.locale().toString(panel.bordersUnchecked), ""); checked: panel.detectBorders; onToggled: panel.detectBordersToggled(checked) }
@@ -145,7 +145,7 @@ CheckBox { text: words.text("ui-pregenerate-thumbnails"); checked: panel.pregene
 
 ### 2.4 One gate for feature-dependent actions
 
-> Superseded 2026-11-16 (commit aeb7d2c): for §2.4 to 2.7 the gate is borders-only. The pure rules are in `pg_client::features` (`uses_borders`, `uses_borders_in`, `without_borders`, `grid_refusal`); the start is in `desktop/src/controller.rs` (`start_state`, `start_refused`); one popup is in `Main.qml`; the strings are `ui-borders-disabled`, `ui-options-borders-disabled` and `ui-nothing-to-crop`.
+> Superseded 2026-11-16 (commit aeb7d2c): for §2.4 to 2.7 the gate is borders-only, and the duplicates combo is also refused while duplicate detection is off (`duplicatesBlocked`, `FilterBar.qml:421`, with the popup `ui-duplicates-disabled`). The pure rules are in `pg_client::features` (`uses_borders`, `uses_borders_in`, `without_borders`, `grid_refusal`); the start is in `desktop-shared/src/controller.rs` (`start_state`, `start_refused`); one popup is in `GalleryPage.qml`; the strings are `ui-borders-disabled`, `ui-options-borders-disabled`, `ui-nothing-to-crop` and `ui-duplicates-disabled`.
 
 `pg_model::features::Need` names the features (2.1). The pure functions live in `crates/client/src/features.rs` (new):
 
@@ -218,7 +218,7 @@ When the feature is off, each control below pops up and performs no action. When
 | Viewer **B**                     | key            | Borders                                        | `Main.qml` `onBordersToggled` (`:596`) and `onBordersRequested` (`:418`)            | the QML checks before `shell.toggleBorders()`                                                                                                                                                                                                                                         |
 | Viewer **N**                     | key            | Borders                                        | `client/src/keys.rs:138` (guard removed); `Main.qml` `onBorderMarkToggled` (`:597`) | the QML decides: disabled popup, no-border popup, or the mark                                                                                                                                                                                                                         |
 | Viewer N button                  | visible        | Borders                                        | `RatingBar.qml:18` and `:50`                                                        | `visible: bar.hasBorders` is removed, so the button is always visible                                                                                                                                                                                                                 |
-| Inbox **Retry** (thumbnails row) | click          | Thumbnails                                     | `InboxPanel.qml:125-128` (`retrySelected`), button `:469-474`, R key `:236-237`     | no retry and no row removal. Only the Thumbs ledger has a Retry action (`notice.rs:1163`)                                                                                                                                                                                             |
+| Inbox **Retry** (thumbnails row) | click          | Thumbnails                                     | `InboxPanel.qml:125-128` (`retrySelected`), button `:469-474`, R key `:236-237`     | no retry and no row removal. The Thumbs and Import ledgers have a Retry action (`notice.rs:1917-1920`)                                                                                                                                                                                             |
 | Saved views                      | apply          | the whole view, if it needs a disabled feature | 2.7                                                                                 | not applied; one popup                                                                                                                                                                                                                                                                |
 | `--borders` start option         | apply at start | Borders                                        | `controller.rs:113`                                                                 | gated, like Grid B: no action, one popup                                                                                                                                                                                                                                              |
 
@@ -281,7 +281,7 @@ Desktop: `crates/desktop/src/library.rs` `Changes` (`:41-50`) gains `counts: boo
 
 ### 2.9 Round order, height changes, and Thumbs errors
 
-> Superseded 2026-11-16 (commit aeb7d2c): the round is `Crops, Cuts, Scans, Import, Thumbs, Hashes, Pairing, Borders`. The three changes below are implemented as written, and the duplicate passes are now the Hashes pass and the Pairing pass, with borders last.
+> Superseded 2026-11-16 (commit aeb7d2c): the round is `Scans, Import, Thumbs, Hashes, Pairing, Borders` (the crops and cuts run on the crop thread, `crates/library/src/coordinator.rs:11`), and since 5fcff8bb (2026-11-17) a Placeholders pass follows Thumbs (`crates/library/src/lane.rs:340-367`). The three changes below are implemented as written, and the duplicate passes are now the Hashes pass and the Pairing pass, with borders last.
 
 Round order: `Crops, Scans, Import, Thumbs, Borders` (Phase 3 adds `Dups` last). Three changes make this order safe:
 
@@ -305,7 +305,7 @@ When a feature is switched off, its pass returns `Done` before `ctl.begin`. The 
 
 > **Note (STORAGE_AND_CLEANUPS_PLAN phase B3).** `Priority::Idle` is removed: every pass runs at `BelowNormal`, the one background class, and `Normal` stays for work the user waits for. The `Idle` arm below and the thumbnails' `Idle` in the priorities table further down are historical.
 
-- `Priority::AboveNormal` is added to `pg_platform::priority::Priority` (`crates/platform/src/priority.rs:6-10`; then `Normal`, `BelowNormal`, `Idle`). Windows: `THREAD_PRIORITY_ABOVE_NORMAL` (value 1 in windows-sys 0.61, which the workspace pins in `[workspace.dependencies]`); the match at `:18-22` gains the arm. Linux: `AboveNormal` is a no-op, like `Normal`. Setting nice 0 would reset a thread that an earlier call had lowered, and a negative nice needs privilege. Other platforms: no-op (`:53-54`).
+- (2026-12-18: not built. `Priority` has only `Normal` and `BelowNormal` (`crates/platform/src/priority.rs:8-13`), and `git log -S AboveNormal -- crates` finds no commit that added it. Section 2.10 has no status note. `gpu_device.cpp` is now `crates/desktop-media/cpp/gpu_device.cpp`.) `Priority::AboveNormal` is added to `pg_platform::priority::Priority` (`crates/platform/src/priority.rs:6-10`; then `Normal`, `BelowNormal`, `Idle`). Windows: `THREAD_PRIORITY_ABOVE_NORMAL` (value 1 in windows-sys 0.61, which the workspace pins in `[workspace.dependencies]`); the match at `:18-22` gains the arm. Linux: `AboveNormal` is a no-op, like `Normal`. Setting nice 0 would reset a thread that an earlier call had lowered, and a negative nice needs privilege. Other platforms: no-op (`:53-54`).
 
 ```rust
 let nice = match priority {
@@ -338,7 +338,7 @@ void raise_render_threads(QQmlApplicationEngine& engine) {
 
 ### 2.11 Strings
 
-New keys in `crates/client/locales/en/ui.ftl`:
+New keys in `crates/wording/locales/en/ui.ftl` (moved there from `crates/client` in 8e96dbd4). Only `ui-borders-disabled` and `ui-nothing-to-crop` exist, with different wording (`ui.ftl:99` and `:103`); the others below are not built:
 
 ```text
 ui-borders-disabled = Border detection is off, so this does nothing. Turn it on in the Library panel.
@@ -353,11 +353,11 @@ ui-detect-borders-count = Detect borders ({ $text } not yet checked)
 ui-pregenerate-thumbnails = Pre-generate thumbnails
 ```
 
-Phase 3 adds `ui-duplicates-disabled`, `ui-dupl-not-checked`, `ui-feature-duplicates`, `ui-detect-duplicates-count` and `ui-detect-duplicates`. The parameterized strings are read with `words.phrase(id, 0, text, "")`, as the crop button does (`FilterBar.qml:253`). The id test in `client/src/text/words.rs` covers each id. The English wording is approved, and the joined feature list uses a locale-aware separator. No Notice variant is added: the disabled-feature messages are popups.
+Phase 3 adds `ui-duplicates-disabled`, `ui-dupl-not-checked`, `ui-feature-duplicates`, `ui-detect-duplicates-count` and `ui-detect-duplicates`. The parameterized strings are read with `words.phrase(id, 0, text, "")`, as the crop button does (`FilterBar.qml:488`). The id test in `wording/src/words.rs` covers each id. The English wording is approved, and the joined feature list uses a locale-aware separator. No Notice variant is added: the disabled-feature messages are popups.
 
 ### 2.12 Tests
 
-- Popup intercepts: each row of the table in 2.6 pops up and performs no action. The QML tests live in `crates/desktop/tests/qml/`. The stubs need the members the tests use: `stubs/pg/gallery/Shell.qml` (`:8`, which has `viewerStep`) gets `function featureOn(need) { return true }` and `signal featureRefused(int needs)`, and `stubs/pg/gallery/Settings.qml` (`:4-5`, which has `realSize`) gets `writeBack`, `detectBorders` and `pregenerateThumbnails`, all default true. Each stub value can be set by a test.
+- Popup intercepts: each row of the table in 2.6 pops up and performs no action. The QML tests live in `crates/desktop/tests/qml/`. The stubs need the members the tests use: `stubs/pg/gallery/app/Shell.qml` (`:44`, which has `viewerStep`) gets `function featureOn(need) { return true }` and `signal featureRefused(int needs)`, and `stubs/pg/gallery/Settings.qml` (`:5`, which has `realSize`) gets `writeBack`, `detectBorders` and `pregenerateThumbnails`, all default true. Each stub value can be set by a test.
 - The Rust intercepts: `grid_refusal` for `Grid::Borders` and `Grid::MarkBorder`, with the feature off and on, in `client/src/features.rs` tests.
 - The combo revert: a rejected pick leaves the combo on its bound value (QML test).
 - `view_refusal` returns the disabled needs. A view that needs one is not applied; a view with none is applied as saved. Switching a feature off clears its facets and sort from the current listing.
@@ -372,9 +372,9 @@ Phase 3 adds `ui-duplicates-disabled`, `ui-dupl-not-checked`, `ui-feature-duplic
 
 ## Phase 3: duplicate hashes on the full decode, and the duplicate toggle (a migration)
 
-> Superseded in part 2026-11-17 (commit 5fcff8bb): the duplicate hashes are made by the Hashes pass, not stored at import, and the ThumbHash moved to the Placeholders pass. The definitions in 3.1 are unchanged; the import-time parts of 3.4 to 3.7 are not what the code does now.
+> Superseded in part 2026-11-17 (commit 5fcff8bb): the duplicate hashes are made by the Hashes pass, not stored at import, and the ThumbHash moved to the Placeholders pass. The definitions in 3.1 are the design as written, but its one full stored decode F is not built: the code decodes DCT-scaled to `Sides(512, 320)` (`crates/analysis/src/analyze.rs:217`), the Hashes pass hashes the pixels at that scale (`analyze.rs:326-330`), and ThumbHash comes from a decode of at least 200 px (`crates/render/src/maker.rs:117`). The import-time parts of 3.4 to 3.7 are not what the code does now.
 >
-> Superseded 2026-11-16 (commit aeb7d2c): the duplicate catch-up is the Hashes pass over `hashes_owed` (migration 15, `TO_15_HASHES_OWED`) and the pairing pass over `pairs_owed`; there is no Dups pass.
+> Superseded 2026-11-16 (commit aeb7d2c): the duplicate catch-up is the Hashes pass over `hashes_owed` (a table of the baseline, `crates/catalog/src/baseline.sql:225`) and the pairing pass over `pairs_owed`; there is no Dups pass.
 
 ### 3.1 The hash definition (decided by the user)
 
@@ -396,7 +396,7 @@ pub fn thumbhash(upright: &Rgb) -> Vec<u8>;  // fitted to THUMBHASH_SIDE
 
 ### 3.2 The 512 MiB JPEG cap lands here
 
-The cap is in `codecs/limits.rs:8` (`max_decode_bytes()`, 512 MiB, confirmed by the user) and is enforced today only by the PNG and TIFF decoders (`png.rs:20`, `tiff.rs:221`). `decode_jpeg` (`codec/src/decode.rs:141-150`) has no check, so an over-cap JPEG decodes in full today. The check is **new code** in `decode_jpeg`:
+The cap is in `codecs/limits.rs:10` (`max_decode_bytes()`, 512 MiB, confirmed by the user) and was enforced only by the PNG and TIFF decoders before 94c4dec0 (2026-11-26) (`png.rs:20`, `tiff.rs:221`). `decode_jpeg` (`codec/src/decode.rs:141-150`) had no check, so an over-cap JPEG decoded in full. The check was **new code** in `decode_jpeg`, and it has landed: every decoder that sizes its own buffer now calls `decoded_size` (`codecs/limits.rs:16`), and `decode_jpeg` checks before both `resize` calls (`decode.rs:214`):
 
 - It reads the stored size from the header alone: `Decoder::dimensions(bytes, format) -> Result<(u32, u32)>` (the JPEG header is read at `decode.rs:148`).
 - It compares the full allocation with the cap before allocating (every decode is full size, so there is no scaled allocation). The figure is the one the codec reserves: `w * h * 3` for JPEG (the colour-type figure in `codecs/limits.rs:14-17` is for PNG and TIFF).
@@ -406,7 +406,7 @@ PNG and TIFF keep their decoder caps as errors, as today. The over-cap rule appl
 
 ### 3.3 Migration TO_10
 
-`TO_10` was the next free number when this section was written (against schema 9: `TO_2` to `TO_9` existed, and migration N takes the version from N-1 to N, so TO_10 takes 9 to 10). The current build's schema is version 1 with no migrations (`MIGRATIONS` is empty; see `crates/catalog/src/schema.rs`), so the next migration is `TO_2` (1 to 2) and the number here must be renumbered when it is written. The steps below are unchanged. It is one `MIGRATIONS` entry after `&[Step::Sql(TO_9_CHEAPER_WRITES)],` (the line numbers were `schema.rs:44`, `:365` when written):
+`TO_10` was the next free number when this section was written (against schema 9: `TO_2` to `TO_9` existed, and migration N takes the version from N-1 to N, so TO_10 takes 9 to 10). The current build's schema is version 7 (`CATALOG_SCHEMA_VERSION`, `crates/model/src/versions.rs:67`), with six migrations after the baseline (v2 to v7 in `MIGRATIONS`, `crates/catalog/src/schema.rs`), so the next migration is `TO_8` (7 to 8) and the number here must be renumbered when it is written. The steps below are unchanged. It is one `MIGRATIONS` entry after `&[Step::Sql(TO_9_CHEAPER_WRITES)],` (the line numbers were `schema.rs:44`, `:365` when written):
 
 ```sql
 ALTER TABLE analysis ADD COLUMN dups_state TEXT NOT NULL DEFAULT 'done'
@@ -438,13 +438,13 @@ END;
 - Existing rows are `'done'` (the default), so the migration re-hashes nothing by itself. The version bump (3.4) does.
 - `dups_version` is seeded as `1` (the old definition's version), so `set_dups_version` (3.4) sees a key that exists, as `borders_version` does. The `meta` table takes `value ANY`, so the seed is an integer.
 - The partial index is used by a query that repeats `a.dups_state = 'due'` literally, as `live_failures!` does.
-- `expected()` (the baseline plus the migrations) must match a fresh schema. `expected_schemas_follow_the_version` (`schema.rs:851-865`) checks that for every migration, so TO_10 needs no new test code.
+- `expected_for` and `current_expected` (the baseline plus the migrations, `schema.rs:370` and `:379`) must match a fresh schema. `expected_schemas_follow_the_version` (`schema.rs:675`) checks that for every migration, so TO_10 needs no new test code.
 - `Versions` gains a `dups` field (`types.rs:224-228`). The struct-literal sites are counted at the start of Phase 3 (grep `Versions {`: 19 matches in 12 files, some of them declarations).
 - README note: an older build opening a migrated catalog moves it aside as `catalog.sqlite.replaced` and rebuilds, losing the pairing state.
 
 ### 3.4 The version bump: `DUPS_VERSION` = 2
 
-> Superseded 2026-11-26: no version is bumped before the first release (`crates/model/src/versions.rs`), so `DUPS_VERSION` is registered there at 1 and `set_dups_version` re-arms nothing on a catalog of today's definition. A development catalog made before the change is made again by hand.
+> Superseded 2026-11-26: no version is bumped before the first release (`crates/model/src/versions.rs`), so the duplicate pairs are versioned by `PAIRING_VERSION`, registered there at 1 (`set_pairing_version`, `crates/catalog/src/lifecycle.rs:581`), and nothing is re-armed on a catalog of today's definition. A development catalog made before the change is made again by hand.
 
 `pub const DUPS_VERSION: i64 = 2;` goes beside `IMPORT_VERSION` (`analyze.rs:27`). The catalog already depends on `pg-analysis` (its `pg-analysis` dev-dependency in `crates/catalog/Cargo.toml`). `set_dups_version(conn, current)` goes in `lifecycle.rs` beside `set_borders_version` (`:137`). It runs from `Catalog::prepare` after `set_borders_version` (`core.rs:117`) through `set_mark`, in one transaction:
 
@@ -452,7 +452,7 @@ END;
 UPDATE analysis
    SET pixel_hash = NULL, pdq = NULL, pdq_quality = NULL, pdq_dihedral = NULL, thumbhash = NULL,
        dups_state = 'due'
- WHERE kind = 'image' AND format = 'jpeg' AND error IS NULL AND dups_state <> 'skipped';
+ WHERE kind = 0 AND format = 0 AND error IS NULL AND dups_state <> 'skipped';
 DELETE FROM pdq_pairs
  WHERE a IN (SELECT file_id FROM analysis WHERE dups_state = 'due')
     OR b IN (SELECT file_id FROM analysis WHERE dups_state = 'due');
@@ -463,8 +463,8 @@ DELETE FROM pdq_pairs
 - It deletes the pairs of every reset row, **including pairs to non-JPEG partners**, since a partner's pair with a JPEG is derived from the JPEG's hash. The Dups pass pairs the re-hashed JPEGs against the non-JPEG rows again. Non-JPEG rows keep their hashes.
 - It does not touch `file_hash`, so exact-duplicate detection is unaffected.
 - `view_epoch` is not touched in Phase 3. Phase 4 adds `bump_view_epoch` to this function (4.5), so an open grid reloads once instead of stamping every JPEG row.
-- `format = 'jpeg'` is verified: `Format::Jpeg` serialises as `jpeg` (strum snake_case, `model/src/format.rs:4-9, 33-40`), and `analysis.format` is written from `Analysis::format()` (`analysis.rs:114-119`) through `store_analysis` (`writers.rs:320`).
-- Consequence: the first open of an upgraded catalog re-decodes every JPEG once, in the Dups pass, whatever the duplicate toggle says. The hash work always runs; only the pairing waits for the toggle (accepted 2026-11-13). Phase 6 times it. The bump's own writes fire the Phase 4 triggers, and the bump's duration is measured in Phase 6 against `busy_timeout` (5000 ms, `schema.rs:377-378`).
+- `format = 'jpeg'` does not match: `analysis.kind` and `analysis.format` hold integer codes (`media::Kind::code`, `format::Format::code`; `crates/catalog/src/baseline.sql:26` and `:32`), so the `WHERE` above compares `kind = 0 AND format = 0` (Image and Jpeg). The `analysis` table keeps `pdq_quality` and `pdq_dihedral` (`baseline.sql:41-42`); `borders_due` is a column of `files`, not of `analysis`.
+- Consequence: the first open of an upgraded catalog re-decodes every JPEG once, in the Dups pass, whatever the duplicate toggle says. The hash work always runs; only the pairing waits for the toggle (accepted 2026-11-13). Phase 6 times it. The bump's own writes fire the Phase 4 triggers, and the bump's duration is measured in Phase 6 against the busy timeout (`pg_dbfile::BUSY_TIMEOUT`, 5000 ms, applied at `schema.rs:188`).
 - The bump also resets `thumbhash`. Without that, a row keeps its old ThumbHash after the bump, and the single-definition rule (3.1) fails. The Dups pass recomputes the hashes and ThumbHash from the same F decode.
 
 ### 3.5 Writers
@@ -528,7 +528,7 @@ It returns `Ok(rows == 1)`. `owed` is `true` when duplicate detection is off.
 - `store_pairs_done(item) -> Result<bool>` (new): sets `dups_state = 'done'` on a row that is `'due'` and has a hash, after its pairs are inserted (the same guard). It is used by the pairs-only phase (3.7) and by the hash phase when detection is on.
 - `store_skipped(item) -> Result<bool>` (new): `UPDATE analysis SET dups_state = 'skipped' WHERE file_id = ?1 AND dups_state = 'due' AND NOT EXISTS (SELECT 1 FROM file_writes WHERE file_id = ?1 AND temp IS NOT NULL)` (the same guard).
 - `store_pdq_pair` is unchanged (`writers.rs:361-365`). Its `ON CONFLICT ... WHERE excluded.distance < distance` upsert keeps each pair once, and the Phase 4 triggers handle an UPDATE of a pair's distance (4.4).
-- `store_borders` returns `Result<bool>` instead of `Result<()>` (`writers.rs:419-422`). It returns `false` for a file that changed under it, where it returns silently today; the sink needs to know, and `borders/src/lib.rs:100` counts the change as stored.
+- `store_borders` returns `Result<bool>` instead of `Result<()>` (done: `writers.rs:1487`). It returns `false` for a file that changed under it, where it returns silently today; the sink needs to know, and `borders/src/lib.rs:100` counts the change as stored.
 
 ### 3.6 The pairing lifecycle
 
@@ -541,8 +541,8 @@ It returns `Ok(rows == 1)`. `owed` is `true` when duplicate detection is off.
 ### 3.7 The Dups pass and the decode budget
 
 - **Location: a module of `pg-import`**, `crates/import/src/duplicates.rs`, exposed as `pg_import::duplicates`. The Dups pass shares the import's analyzer, pipeline, sink and budget, and `pg-import` already has every edge it needs (`analysis`, `catalog`, `dedup`, `jobs`, `model`, `platform`). So no new crate, no new layer line and no manifest change. The name `pg-duplicates` is dropped.
-- **Names.** The pass is `Duplicates` in code, as IMPORT_FAILURES_PLAN.md (D-C) decides: `Phase::Duplicates` in `model/src/progress.rs`, the words `pass-duplicates` in `text.ftl`, read through `pg_client::text::pass_name`, and `Message::PassDuplicates` in `client/src/text/message.rs`. Its ledger code is `FilePass::Duplicates` (`model/src/notice.rs:281-288`). The prose "Dups pass" elsewhere in this plan means this pass. `file_failures.pass` has no `CHECK` (`schema.rs:114` is only a comment, and it is stale: it lists 'thumbs' and 'borders' alone), so the duplicates pass needs only its Rust code. The old migration's comment is left as it is.
-- **Round order:** `Crops, Scans, Import, Thumbs, Borders, Dups`. Dups runs last and is reached on every round, because Thumbs no longer stops a round (2.9). Priority `BelowNormal` (5.10). Superseded 2026-11-16 (commit aeb7d2c): the order is `Crops, Cuts, Scans, Import, Thumbs, Hashes, Pairing, Borders`; Hashes and Pairing are skipped while duplicates detection is off, and Borders while border detection is off.
+- **Names.** The pass was to be `Duplicates` in code, as IMPORT_FAILURES_PLAN.md (D-C) decides (not adopted: the code has `PassPhase::Hashes` and `PassPhase::Pairing`, `crates/wording/src/lib.rs:311-312`, and the words `msg-pass-hashes` and `msg-pass-pairing`): `Phase::Duplicates` in `model/src/progress.rs`, the words `pass-duplicates` in `text.ftl`, read through `pg_client::text::pass_name`, and `Message::PassDuplicates` in `client/src/text/message.rs`. Its ledger code was to be `FilePass::Duplicates`; `FilePass` has `Thumbs`, `Borders` and `Import` (`crates/model/src/notice.rs:508-516`). The prose "Dups pass" elsewhere in this plan means this pass. `file_failures.pass` has no `CHECK` (its comment is now `-- FilePass::key` in `crates/catalog/src/baseline.sql:146`), so the duplicates pass needs only its Rust code. The old migration's comment is left as it is.
+- **Round order:** `Crops, Scans, Import, Thumbs, Borders, Dups`. Dups runs last and is reached on every round, because Thumbs no longer stops a round (2.9). Priority `BelowNormal` (5.10). Superseded 2026-11-16 (commit aeb7d2c): the order is `Scans, Import, Thumbs, Hashes, Pairing, Borders` (the crops and cuts run on the crop thread, `crates/library/src/coordinator.rs:11`), and since 5fcff8bb (2026-11-17) a Placeholders pass follows Thumbs (`crates/library/src/lane.rs:340-367`); Hashes and Pairing are skipped while duplicates detection is off, and Borders while border detection is off.
 
 **Worklists** (`crates/catalog/src/work.rs`, beside `pending_borders`, `:84-99`). Both are over `analysis a JOIN files f` with `a.dups_state = 'due' AND f.missing = 0 AND f.pending = 0`, in the order of the other passes (`ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF`):
 
@@ -560,7 +560,7 @@ The literal `a.dups_state = 'due'` lets SQLite use the partial index `analysis_d
 | Hashed                               | `store_hashes(item, &hashes, &thumbhash, owed)`, `owed = !detection_on`. If detection is on: `pair_and_insert`, `store_pdq_pair` for each neighbour, then `store_pairs_done`.                                                                                                                                                              |
 | Over the cap                         | `store_skipped`.                                                                                                                                                                                                                                                                                                                           |
 | Decode error or panic                | `store_skipped`, and a ledger row (`FilePass::Duplicates`, `retry = false`, the error text). **Not** `store_failure`: that would erase the analysis of a file that imported fine.                                                                                                                                                          |
-| io read error                        | The common rule (5.6): the attempt is counted, and the file stays `'due'` for the next round until the third attempt, which writes an error row (`--retry-errors` or a change of the file clears it). Today the Borders catch-up retries without end (`borders/src/lib.rs:79-83`); this changes that. The count is in `io_attempts` (3.3). |
+| io read error                        | The common rule (5.6): the attempt is counted, and the file stays `'due'` for the next round until the third attempt, which writes an error row (the inbox's Retry, or a change of the file, clears it). Today the Borders catch-up retries without end (`borders/src/lib.rs:79-83`); this changes that. The count is in `io_attempts` (3.3). |
 | Not run (stopped in the budget wait) | nothing                                                                                                                                                                                                                                                                                                                                    |
 
 `stats.complete = stats.files == items.len()`, as the other passes.
@@ -628,11 +628,11 @@ The duplicates facet has four values, because a file that is not checked yet is 
 - `Features` gains `duplicates` (the pref's `Prefs::features()`, 2.3). `ImportOptions` (`import/src/lib.rs:32`, which takes an options struct today) carries the features and the thumbnail height (5.11). `Features` stays bool-only: a toggle is a bool and the height is a size, so each keeps its own type. About 23 call sites change (the runner, the CLI, the `thumbs` test, `library/tests/*`, and `writeback.rs` with 9); the count is taken at the start of the phase.
 - With detection off, the import stores the hashes and `'due'`, and builds no Pairer (3.6). Turning detection on makes the next Dups pass pair the owed rows (pairs only: no file is read, and the pairs come from the stored PDQ hashes).
 
-**Ledger codes.** The inbox's pass code is the position in `LedgerKind::ALL` (the list at `crates/model/src/notice.rs:476`, read by `kind_code` at `crates/desktop/src/ledgers.rs:9`): Thumbs 0, Borders 1, Import 2, ScanFolders 3. The Retry action is on the Thumbs ledger only (`notice.rs:1163`). Phase 3 adds `FilePass::Duplicates`, and `InboxPanel.qml:461` compares `selectedPass === 3` for the scan folders, so a new ledger ahead of ScanFolders would silently break that check. The Duplicates ledger is therefore added after ScanFolders (code 4), so no existing code moves, and the QML takes the scan-folders code from Rust (a bound property), not a literal 3.
+**Ledger codes.** The inbox's pass code is the position in `LedgerKind::ALL` (the list at `crates/model/src/notice.rs:553`, read by `kind_code` at `crates/desktop-core/src/ledgers.rs:11`): Thumbs 0, Borders 1, Import 2, ScanFolders 3. The Retry action is on the Thumbs and Import ledgers (`notice.rs:1917-1920`). Phase 3 adds `FilePass::Duplicates`, and `InboxPanel.qml` compared `selectedPass === 3` for the scan folders, so a new ledger ahead of ScanFolders would silently break that check. The Duplicates ledger is therefore added after ScanFolders (code 4), so no existing code moves, and the QML now takes the scan-folders code from `scanFoldersCode` (`crates/desktop-shared/qml/InboxPanel.qml:57`), not a literal 3.
 
 ### 3.10 Wake on another process's bump
 
-A `DUPS_VERSION` bump run by another process's `prepare` (`catalog/tests/other_process.rs`) sets `'due'` and wakes no job. The job waits with `waker.wait(None)` (`runner.rs:359-361`), and only the busy retry (`BUSY_RETRY`, 5 s, while a lease is held) times the wait. The fix is an idle re-check on a timer: every 60 s while idle, the job runs the `feature_counts` query (2.8, extended with the duplicates count), and a non-zero count starts a round. The interval is a parameter, so a test can set it low.
+A `DUPS_VERSION` bump run by another process's `prepare` (`catalog/tests/other_process.rs`) sets `'due'` and wakes no job. The job waits with `waker.wait(None)` (`crates/jobs/src/service.rs:298`, `:317`, `:369`, and `crates/library/src/coordinator.rs:2419`), and only the busy retry (`lane::BUSY_RETRY`, `crates/library/src/lane.rs:28`, 5 s, while a lease is held) times the wait. The fix is an idle re-check on a timer: every 60 s while idle, the job runs the `feature_counts` query (2.8, extended with the duplicates count), and a non-zero count starts a round. The interval is a parameter, so a test can set it low.
 
 ### 3.11 Tests
 
@@ -645,7 +645,7 @@ A `DUPS_VERSION` bump run by another process's `prepare` (`catalog/tests/other_p
 - The over-cap JPEG (a synthetic header above the cap, no pixel allocation) is `'skipped'`, listed as Not checked, and makes zero decode calls. The test asserts that the header read needs no scan data, so the synthetic header (no scan data) is enough.
 - A Dups decode error leaves the analysis row intact (no `store_failure`) and sets `'skipped'` with a ledger row.
 - `pdq_hashes()` skips `'due'` rows.
-- The migration test (`expected()` against a fresh schema, `schema.rs:851-865`), and the budget tests (3.7).
+- The migration test (`expected()` against a fresh schema, `expected_schemas_follow_the_version`, `schema.rs:675`), and the budget tests (3.7).
 
 ## Phase 4: incremental grid updates
 
@@ -653,23 +653,24 @@ A `DUPS_VERSION` bump run by another process's `prepare` (`catalog/tests/other_p
 
 The rows below are what the existing stamps cannot say. Each has a remedy in 4.2 to 4.6.
 
-- **Deletes.** A removed file's row is gone, so no stamp on it can be read. The scan's removals delete `files` rows (`catalog/src/pair.rs:601` in `rebind`, `:686` in `replace`); `remove_root` sets `files.missing = 1` instead (`catalog/src/roots.rs:58-70`), which *is* stamped (`files_source_changed`).
+- **Deletes.** A removed file's row is gone, so no stamp on it can be read. The scan's removals delete `links` rows as well as `files` rows (`catalog/src/pair.rs:982` in `rebind`, which deletes `files` at `:1022`; `replace` at `:1124`); `remove_root` takes the folder's files out of the catalog for good through the removal run (`catalog/src/roots.rs:216-234`, `removal.rs:133`), so it sets no `files.missing`.
 - **Duplicate status.** A file's status depends on other files: a file that becomes a hash mate or a pair partner flips the status of its mates, which stamps nothing of theirs.
 - **Bulk rewrites.** `set_taken_zone`'s recompute, `set_import_version` and the version bumps rewrite many rows at once and stamp only what they touch, so they bump `view_epoch` instead (4.5).
 
-What the existing triggers already cover, verified: `files.changed` is stamped by `TO_2_CHANGE_STAMPS` (`schema.rs:55-66`) for size, mtime, rotation, kind and missing, and by its `analysis_cut_stamp` for the cut columns, so border results are already stamped. `files.seq` is not touched by border writes; it is the thumbnail-source stamp, and a border result does not change the thumbnail.
+What the existing triggers already cover, verified: `files.changed` is stamped by triggers in `baseline.sql` (`files_source_changed`, `:838`, for mtime, turns, missing, size and content_gen; `files_listing_changed`, `:744`, for created and kind), and by `analysis_cut_stamp` (`:726`) for the cut columns, so border results are already stamped. `files.seq` is not touched by border writes; it is the thumbnail-source stamp, and a border result does not change the thumbnail.
 
 ### 4.2 Stamps and the change number
 
-- `meta.seq` is the global change number. `next_seq!()` is `UPDATE meta SET value = value + 1 WHERE key = 'seq'` and `seq!()` is `(SELECT value FROM meta WHERE key = 'seq')` (`crates/catalog/src/sql.rs:17-21, 63-67`). `files.changed` is `meta.seq` at a row's last user-visible change (`schema.rs:523-524`), indexed by `files_changed` (`schema.rs:543`). The triggers set `files.changed`, not `files.seq`.
+- `meta.seq` is the global change number. `next_seq!()` is `UPDATE meta SET value = value + 1 WHERE key = 'seq'` and `seq!()` is `(SELECT value FROM meta WHERE key = 'seq')` (`crates/catalog/src/sql.rs:18` and `:24`). `files.changed` is `meta.seq` at a row's last user-visible change (`schema.rs:523-524`); the `files_changed` index was dropped (CATALOG_SIZE_PLAN D2). The triggers set `files.changed`, not `files.seq`.
 - A stamp is `Stamp { seq: i64, epoch: i64 }` (`Copy`): the change number and `view_epoch`, read in the same transaction as the data.
 
 ### 4.3 Migration TO_11 (Phase 4's schema)
 
-`TO_11` is one const after `TO_10`, with one `MIGRATIONS` entry. Its statements, in order:
+Migrations are SQL files now (`crates/catalog/src/migrations/vN_*.sql`; v2 to v7 exist), so this is the next free version, v8, named here as `TO_11` (the numbering of this section), with one `MIGRATIONS` entry. Its statements, in order:
 
 ```sql
 -- one row per removal: what a stamp cannot say. TRANSIENT (4.5): a rebuild does not carry it.
+-- Built differently: `files_log` exists in baseline.sql (`:410`) with `link_id` and `kind` (removed or renamed); this is the old shape.
 CREATE TABLE files_log (seq INTEGER PRIMARY KEY, id INTEGER NOT NULL);
 CREATE TRIGGER files_removed AFTER DELETE ON files BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
@@ -677,6 +678,7 @@ CREATE TRIGGER files_removed AFTER DELETE ON files BEGIN
 END;
 
 -- renames and moves: the row stays, so a stamp is enough (the client finds the old place by id)
+-- Status: the built schema has no `folder_id`, `name`, `ext` or `order_key` on `files` (they are on `links`, and `order_key` is gone), so this sketch is the old layout; the built triggers are on `links` (`links_listing_changed`, `baseline.sql:753`).
 CREATE TRIGGER files_renamed AFTER UPDATE OF folder_id, name, ext, created, order_key ON files
 WHEN old.folder_id IS NOT new.folder_id OR old.name IS NOT new.name OR old.ext IS NOT new.ext
   OR old.created IS NOT new.created OR old.order_key IS NOT new.order_key
@@ -725,7 +727,7 @@ INSERT INTO meta (key, value) VALUES
 ```
 
 - The two meta keys are added to the expected schema through the migration: `SEEDS` (`schema.rs:373`) compares the keys that `expected()` produces by running the migrations (`schema.rs:439-449`), so no `SEEDS` edit is needed.
-- `files_log` is a catalog table, so `carried_is_every_table_of_the_current_schema` (in `catalog/src/schema.rs`) requires it in `CARRIED` or `TRANSIENT` (`rebuild.rs:134, :158`), and in only one. It goes in `TRANSIENT`: a rebuild sets `log_horizon` to the current change number, so no carried log row could ever be read (4.5). (Rebuilds keep file ids, `rebuild.rs:160-161`, so renumbering is not the reason.)
+- `files_log` is a catalog table, so `carried_is_every_table_of_the_current_schema` (in `catalog/src/schema.rs`) requires it in `CARRIED` or `TRANSIENT` (`rebuild.rs:134, :158`), and in only one. It goes in `TRANSIENT`: a rebuild sets `log_horizon` to the current change number, so no carried log row could ever be read (4.5). Built differently: `files_log` is in `CARRIED` (`crates/catalog/src/rebuild.rs:1111`), since the rebuild keeps the link ids and change numbers, so a carried log means the same thing. (Rebuilds keep file ids, `rebuild.rs:160-161`, so renumbering is not the reason.)
 - The `analysis_rewritten` trigger's WHEN compares 27 columns on every analysis UPDATE. Its cost is measured in Phase 6.
 
 ### 4.4 Duplicate-status triggers
@@ -733,7 +735,7 @@ INSERT INTO meta (key, value) VALUES
 A file's duplicate status changes when a mate or a partner changes. The triggers stamp the files whose status flips, whoever writes.
 
 - **Writes.** Every write to `analysis` is an upsert or an UPDATE, never `INSERT OR REPLACE`: `store_analysis` and `store_failure` are upserts, and the other writers (`store_hashes`, `store_pairs_done`, `store_skipped`) are UPDATEs. A REPLACE deletes the old row without firing a delete trigger, and the insert trigger sees only new values, so the replaced row's old hash would never be stamped. A test (or a `tools/` check) fails on any `INSERT OR REPLACE` into `analysis` or `pdq_pairs`. On a conflict the upsert fires the `UPDATE` triggers and not the `INSERT` ones; the bundled SQLite does so, and a test pins it (4.12). The `DELETE FROM pdq_pairs` that precedes a re-analysis fires `pdq_pairs_removed` for each pair.
-- **Hash mates.** A mate is another analysis row with the same hash, `error IS NULL`, on a present file (`df.missing = 0`), the same rule as `present_analysis!` (`query/src/lib.rs:65-69`). A file's status flips only when its number of other present mates goes between 0 and 1, so each probe asks "exactly one other present mate?" with `LIMIT 2`, and that one mate is stamped:
+- **Hash mates.** A mate is another analysis row with the same hash, `error IS NULL`, on a present file (`df.missing = 0`), the same rule as `hash_run!` and `duplicates!` (`query/src/lib.rs:421` and `:436`). A file's status flips only when its number of other present mates goes between 0 and 1, so each probe asks "exactly one other present mate?" with `LIMIT 2`, and that one mate is stamped:
 
 ```sql
 CREATE TRIGGER analysis_file_hash_added AFTER INSERT ON analysis
@@ -781,7 +783,7 @@ END;
 
 The three `pixel_hash` triggers (`analysis_pixel_hash_added`, `_removed`, `_moved`) are the same text with `pixel_hash` in place of `file_hash` in each probe and each WHEN. Those mates are the pixel group. `HAVING` without `GROUP BY` needs SQLite 3.39 or later; the bundled build is 3.54.1.
 
-- **Files going missing.** `files_source_changed` stamps the file itself (`schema.rs:728`). Its mates and partners also flip, so:
+- **Files going missing.** `files_source_changed` stamps the file itself (`baseline.sql:838`). Its mates and partners also flip, so:
 
 ```sql
 CREATE TRIGGER files_missing_dups AFTER UPDATE OF missing ON files
@@ -804,7 +806,7 @@ BEGIN
 END;
 ```
 
-- **Pairs.** `GROUP_DISTANCE` is 22 (`model/src/pdq.rs:12-16`), the same as `pair!` (`query/src/lib.rs:72-84`). `store_pdq_pair`'s upsert can take an existing pair from distance 23 to 31 (`MATCH_DISTANCE`) to 22 or less by an UPDATE, so the UPDATE needs its own trigger. The three pair triggers stamp both files of a pair within the group:
+- **Pairs.** `GROUP_DISTANCE` is 22 (`model/src/pdq.rs:21-28`), the same as `pair!` (`query/src/lib.rs:81`). `store_pdq_pair`'s upsert can take an existing pair from distance 23 to 31 (`MATCH_DISTANCE`) to 22 or less by an UPDATE, so the UPDATE needs its own trigger. The three pair triggers stamp both files of a pair within the group:
 
 ```sql
 CREATE TRIGGER pdq_pairs_added AFTER INSERT ON pdq_pairs WHEN new.distance <= 22
@@ -825,13 +827,13 @@ BEGIN
 END;
 ```
 
-- **Cascades.** Whether SQLite fires the child's DELETE triggers for `ON DELETE CASCADE` rows (the analysis row and the pairs under a removed `files` row) is **not settled** by the source (the foreign-key action trigger, `sqlite3.c:139058`, was not enough). The design does not rely on it. The test in 4.12 settles it: it deletes a `files` row that has an analysis row and pairs, and checks the stamps. The cascade does fire the triggers (4.12), so the removal path needs no explicit stamp. The explicit stamp, before the delete, is the fallback if a SQLite version stops firing them; the test would catch that.
-- At a billion files, `BOUNDED_MEMORY_PLAN.md` D27's `hash_runs` with `present_xor` replaces the probes, with the same rule: stamp on a 1 to 2 transition.
+- **Cascades.** Whether SQLite fires the child's DELETE triggers for `ON DELETE CASCADE` rows (the analysis row and the pairs under a removed `files` row) is settled by the test in 4.12 (2026-11-13), and the built triggers rely on it: `links_removed_log` logs the cascade (`baseline.sql:765`). The source alone did not settle it (the foreign-key action trigger, `sqlite3.c:139058`, was not enough). The test in 4.12 settles it: it deletes a `files` row that has an analysis row and pairs, and checks the stamps. The cascade does fire the triggers (4.12), so the removal path needs no explicit stamp. The explicit stamp, before the delete, is the fallback if a SQLite version stops firing them; the test would catch that.
+- At a billion files, `BOUNDED_MEMORY_PLAN.md` D27's `hash_runs` with `present_xor` replaces the probes, with the same rule: stamp on a 1 to 2 transition. Built: `hash_runs` and its status triggers (`baseline.sql:421` and `:892-949`) already do this for the hash columns, so the probes of 4.4 are not needed; the pair stamps wait on `pdq_near` (5.0), as `baseline.sql:1211` says.
 
 ### 4.5 `view_epoch`, `log_horizon`, rebuilds and pruning
 
 - `view_epoch` is bumped **in the rewrite's own transaction** by `set_taken_zone`, `set_import_version`, `set_borders_version` and `set_dups_version` (the last one gains the call in this phase), through `bump_view_epoch(tx)` (`UPDATE meta SET value = value + 1 WHERE key = 'view_epoch'`). `set_mark` errors on a missing key (`lifecycle.rs:98-112`), which is why TO_11 seeds it. `set_thumbs_version` (`lifecycle.rs:151`) rewrites no analysis rows, so it does not bump.
-- `log_horizon` is the lowest change number the log still covers. A rebuild sets it to the current `meta.seq`, so every client cursor is below it and gets `Reload`. `copy_tables` (`rebuild.rs:181-221`) copies meta's keys from the old file (`rebuild.rs:204-211`), so the two keys are set **after** the copy, in the same transaction, before the commit:
+- `log_horizon` is the lowest change number the log still covers. Built differently: a rebuild does not set it, since it carries `files_log` and keeps the change numbers (the rebuild writes no `log_horizon`; `prune_log` moves it, `crates/catalog/src/lifecycle.rs:710`). The design had a rebuild set it to the current `meta.seq`, so every client cursor is below it and gets `Reload`. `copy_tables` (no longer in the build; its test oracle is `copy_tables_oracle`, `rebuild.rs:2438`) copied meta's keys from the old file, so the two keys are set **after** the copy, in the same transaction, before the commit:
 
 ```sql
 UPDATE main.meta SET value = value + 1 WHERE key = 'view_epoch';
@@ -857,16 +859,16 @@ DELETE FROM files_log WHERE seq IN (                                            
   1. If `since.epoch != view_epoch`, or `since.seq < log_horizon`: `Reload`. Read both from `meta`.
   2. The changed ids, through the index `files_changed`: `SELECT id FROM files WHERE changed > :since ORDER BY changed LIMIT :bound + 1`. More than `bound` rows: `Reload`. The index is not in the baseline today: `CATALOG_SIZE_PLAN.md` D2 drops it (2026-11-19) and says the plan that needs it recreates it. This phase adds `CREATE INDEX files_changed ON files(changed)` to `baseline.sql` with its change, without the index the query is a table scan (about 310 ms on the real catalog, against 0.07-0.12 ms).
   3. The removed ids: `SELECT id FROM files_log WHERE seq > :since LIMIT :bound + 1`. More than `bound` rows: `Reload`.
-  4. The listing for the changed ids. Their ids go into the temp table `temp.delta_ids` (`temp_store = MEMORY` is already set, `schema.rs:377-378`), and `grid_sql`'s WHERE gains `AND f.id IN (SELECT id FROM temp.delta_ids)`. The rows it returns are the **upserts**. A changed id that the listing no longer returns (a file moved out of the folder, or out of the filters) joins the removed ids. The temp table is emptied at the end of the transaction.
+  4. The listing for the changed ids. Their ids go into the temp table `temp.delta_ids` (`temp_store = FILE` is set on every connection, `schema.rs:179`, so this table lives on disk), and `grid_sql`'s WHERE gains `AND f.id IN (SELECT id FROM temp.delta_ids)`. The rows it returns are the **upserts**. A changed id that the listing no longer returns (a file moved out of the folder, or out of the filters) joins the removed ids. The temp table is emptied at the end of the transaction.
   5. `Delta::Changes { stamp: Stamp { seq: <meta.seq read at the start>, epoch }, upserts, removed }`.
 
   This is one transaction, not paged. The bound is the reason: a delta bigger than the bound is a `Reload`, so no page cursor, no convergence argument and no snapshot across pages is needed. A change of listing (a filter, a sort, a folder) is a new list, so it asks for a full list, not a delta.
 - **Temp table, not `rarray`.** A `rarray` needs rusqlite's `array` feature, which the workspace's rusqlite entry did not enable when this was written (it does now, in `[workspace.dependencies]`). The temp table needs no feature and no dependency.
-- **Planner.** The planned outcomes are: the changed-ids query `SEARCH files USING COVERING INDEX files_changed`, and the listing query on `delta_ids` by rowid. They are written for the bundled build, which is SQLite 3.54.1 (`libsqlite3-sys` 0.40.0, rusqlite 0.43.0 at the fork rev `ac441bb`: the `Cargo.lock` entries for those two packages, and the `[patch.crates-io]` rusqlite entry). They are not run here; the test in 4.12 runs `EXPLAIN QUERY PLAN` on that build once the queries are written; the outcomes are checked then, not now.
+- **Planner.** The planned outcomes are: the changed-ids query `SEARCH files USING COVERING INDEX files_changed`, and the listing query on `delta_ids` by rowid. They are written for the bundled build, which is SQLite 3.54.1 (`libsqlite3-sys` 0.41.0, rusqlite 0.44.0 at the fork rev `5fc63db`: the `Cargo.lock` entries for those two packages, and the `[patch.crates-io]` rusqlite entry). They are not run here; the test in 4.12 runs `EXPLAIN QUERY PLAN` on that build once the queries are written; the outcomes are checked then, not now.
 
 ### 4.7 Shared ordering
 
-The grid's order is the SQL's order today, plus one rule the client must reproduce. `compare_keys` (`catalog/src/browse/read/grid.rs:85-96`) takes `rusqlite::types::Value`, and `pg-model` has no rusqlite, so the comparison moves to `pg-model` with its own value type. The key values are what `key_sql` (`crates/query/src/lib.rs:355-390`) computes: Text for Extension (`NULLIF(f.ext, '')`), and integers for the rest (Size, Modified, Taken, Created, Rating, Megapixels, Width, Height, the AspectRatio and Borders values in millionths, Duration, Frames). No key is a real number. The keys are raw, not coalesced, so a missing value is NULL.
+The grid's order is the SQL's order today, plus one rule the client must reproduce. `compare_keys` (`catalog/src/browse/read/grid.rs:138`) takes `rusqlite::types::Value`, and `pg-model` has no rusqlite, so the comparison moves to `pg-model` with its own value type. The key values are what `key_sql` (`crates/query/src/lib.rs:474`) computes: Text for Extension (`pg_ext(l.ext)`, the name of the stored code), and integers for the rest (Size, Modified, Taken, Created, Rating, Megapixels, Width, Height, the AspectRatio and Borders values in millionths, Duration, Frames), and the Verdict key is `v.verdict` (`crates/query/src/lib.rs:499`). No key is a real number. The keys are raw, not coalesced, so a missing value is NULL.
 
 **The types** (in `pg-model`, `crates/model/src/rules.rs`, beside `order_key`, `:257`):
 
@@ -885,9 +887,9 @@ pub fn compare_placed(a: &Placed, b: &Placed, descending: bool) -> Ordering
 
 `compare_placed` is the existing `compare_keys` logic (Null last, `Integer`/`Text` by value, reversed when descending), followed by the two ascending tie-breaks. The Grid compares an upsert with a row in the list by calling the same function on the row's key, `order` and id.
 
-- **The tie rule (one rule).** Today keyed sorts tie in `order_key`, id ascending in both directions (`grid.rs:160, :166` ascend the ties of keyed sorts), but Name descending reverses `order_key` and `id` (`dir` at `grid.rs:160`, `ORDER BY f.order_key {dir}, f.id {dir}` at `:166`). The merge cannot reproduce that special case without a special case of its own. The fix is in `grid_sql`: the id is always ascending, so `ORDER BY f.order_key {dir}, f.id ASC` for Name, and `ORDER BY f.order_key ASC, f.id ASC` for keyed sorts (the keyed rows are then sorted in Rust by `compare_placed`, stably). The visible change is the order of files with the same `order_key` in Name descending, which is rare.
+- **The tie rule (one rule).** Today `order_key` is gone (no longer in `grid.rs` or `rules.rs`): `grid_sql` orders by the merged folder's key, the name key and the link id, with `{dir}` on all three (`crates/catalog/src/browse/read/grid.rs:275`), so Name descending reverses the id too. The merge cannot reproduce that special case without a special case of its own. The fix is in `grid_sql`: the id is always ascending, so the id `ASC` for Name, and `ASC` on every key for keyed sorts (the first key is now the merged folder's key, `mf.key`) (the keyed rows are then sorted in Rust by `compare_placed`, stably). The visible change is the order of files with the same `order_key` in Name descending, which is rare.
 - **Carrying the key.** `list_grid` selects the key (`key_sql`, the column after the entry columns, `SORT_COLUMN` at `grid.rs:35`) and `f.order_key`, and builds a `Placed` per row. For Name the key is `Int(order_key)`. Keyed lists are sorted in Rust with `compare_placed`, as now (`grid.rs:143`).
-- **Option B: the sort position is carried beside each entry; `Entry` stays 56 bytes.** `Entry` is the row type the Qt model and every other reader use, and the sort position is needed only by the sorted list the merge maintains, so it is a separate field of the list row. Option A would put the keys into `Entry`, making it 80 bytes (96 with an `Option<i64>` for the order), and every reader would carry them. The bytes per list row are about the same either way: `Placed` is 88 bytes (`Entry` 56, `SortValue` 24, `order` 8). Estimated: 6 MB at 190,000 rows and 32 MB at a million, from the field sizes, unmeasured (Phase 6 records it).
+- **Option B: the sort position is carried beside each entry; `Entry` stays 56 bytes.** `Entry` is 80 bytes now (`crates/model/src/grid.rs:76`), so the figures below use the design's 56. `Entry` is the row type the Qt model and every other reader use, and the sort position is needed only by the sorted list the merge maintains, so it is a separate field of the list row. Option A would put the keys into `Entry`, making it 80 bytes (96 with an `Option<i64>` for the order), and every reader would carry them. The bytes per list row are about the same either way: `Placed` is 88 bytes (`Entry` 56, `SortValue` 24, `order` 8). Estimated: 6 MB at 190,000 rows and 32 MB at a million, from the field sizes, unmeasured (Phase 6 records it).
 - **Entry's own fields** (`duration_ms` clamped to `NO_DURATION`, `width` and `height` coalesced to 0, `frames` as `animated`) are display values and are not sort keys. The key is always the SQL value, never the `Entry` field (`grid.rs:26-27, :63-65`).
 - The coverage of the sort values is the authorizer test (4.12): each `key_sql` column is read by the statement, and each is stamped.
 
@@ -923,7 +925,7 @@ The layout test in 4.12 checks that the incremental result equals `justify_into`
 
 **Why one range is enough.** The justified layout is greedy from the first row. A change at position p can change every row from p's row onward, and no row before it. So the changed rows are always a suffix of the row list, plus tail inserts and removals. `RowChange::between` (`layout.rs:174-184`, the `RowChange` at `:155`) already expresses one contiguous changed range, and it is sufficient.
 
-**The Qt side.** The model must receive the merge's removals and insertions at their positions (`beginRemoveRows` and `beginInsertRows` for middle edits, not only at the tail), and a `dataChanged` for the rows whose frames changed. The gallery model's `show()` (`crates/desktop/src/gallery/model.rs`, about lines 215–258) already places a middle insert or remove at its position, with `begin_insert_rows` or `begin_remove_rows`, and sends `data_changed` for in-place updates. `Plan::shape()` (`crates/client/src/grid.rs:66`) returns one contiguous run per plan, so a delta with several runs is sent as several plans, or as a reset.
+**The Qt side.** The model must receive the merge's removals and insertions at their positions (`beginRemoveRows` and `beginInsertRows` for middle edits, not only at the tail), and a `dataChanged` for the rows whose frames changed. The gallery model's `show()` (`crates/desktop-gallery/src/gallery/model.rs`, line 316) already places a middle insert or remove at its position, with `begin_insert_rows` or `begin_remove_rows`, and sends `data_changed` for in-place updates. `Plan::shape()` (`crates/client/src/grid.rs:66`) returns one contiguous run per plan, so a delta with several runs is sent as several plans, or as a reset.
 
 ### 4.10 The viewer hold and the queue
 
@@ -933,15 +935,15 @@ The layout test in 4.12 checks that the incremental result equals `justify_into`
 
 ### 4.11 Events, coalescing and throttling
 
-- `Change` (`jobs/src/events.rs:128`) stays payload-free and `Copy`. `Imported` and `Scanned` are sent as today, and the desktop pump coalesces them per pass (`desktop/src/library.rs:41`, `pump.rs:33-62`).
-- Today `Main.qml` calls `reloadAll()` on `onScanned` (`:127`) and `refreshGrid()` on `onImported` (`:128`); `reloadAll` (`:255`) calls `refreshGrid` (`:257`). Phase 4 makes both ask for a delta, not a reload. The folder-tree refresh moves to `Change::Round`, since a refresh per round is bounded and a refresh per scan is not. `reloadAll` is split so the tree refresh is its own call. Facet counts and the tree refresh at the end of a round and at a slower interval, not per merge.
+- `Change` (`crates/model/src/job.rs:10`) stays payload-free and `Copy`. `Imported` and `Scanned` are sent as today, and the desktop pump coalesces them per pass (`crates/desktop-library/src/library.rs:73`, `crates/desktop-core/src/pump.rs`).
+- Today the handlers call Rust invokables: `GalleryPage.qml` has `onScanned: shell.reloadAll()` (`:215`) and `onImported: shell.reloadList()` (`:216`). Phase 4 makes both ask for a delta, not a reload. The folder-tree refresh moves to `Change::Round`, since a refresh per round is bounded and a refresh per scan is not. `reloadAll` is split so the tree refresh is its own call. Facet counts and the tree refresh at the end of a round and at a slower interval, not per merge.
 - **One delta in flight.** The controller keeps at most one delta request outstanding. A signal that arrives while one is in flight sets `delta_due`; the delta's result sends the next request if `delta_due` is set.
 - **Throttle.** Applied deltas are at least 1 s apart. The client's existing timers take it: a new `Timer::Delta` variant (`client/src/controller/deadlines.rs:10-19`, with `delay_ms` 1000) is armed when a delta is applied. A signal while it is armed sets `delta_due`; when the pause fires with `delta_due` set, the request goes out. The host's one timer and `Event::Timeout` (`crates/client/src/controller.rs:137`, `:328`) already run the pauses, so there is no `Command::ArmDeltaTimer`, no `Event::DeltaDue` and no QML `Timer`. One method is added: `Deadlines::is_armed(timer)`. The throttle is trailing: the last change is always applied.
-- Phase 5 adds the per-flush tick from the import. Until then, the only `Imported` is the one after `pg_import::import` returns (the Import pass, `runner.rs:520-525`), so tiles fill at pass end, not progressively.
+- Phase 5 adds the per-flush tick from the import. Until then, the only `Imported` is the one after `pg_import::import` returns (the Import pass, `crates/library/src/passes.rs:386-389`), so tiles fill at pass end, not progressively.
 
 ### 4.12 Tests
 
-- **Merge equals reload**, for every sort key (`SortKey` has 14 variants, `model/src/query.rs:124`), in both directions, with random inserts, updates, removals and filter changes that files enter and leave; ties; NULL keys. A property test over random operation sequences.
+- **Merge equals reload**, for every sort key (`SortKey` has 15 variants, `model/src/query.rs:185`), in both directions, with random inserts, updates, removals and filter changes that files enter and leave; ties; NULL keys. A property test over random operation sequences.
 - **Composition equals sequential application**: composing two deltas and applying them equals applying each in turn.
 - A file moved, renamed (Name, Extension, Created and folder changes) and removed (a root removed by `remove_root`; a scan's removal), each seen by the delta with no full reload.
 - A delta racing a scan: after the writes stop, the next delta leaves the grid equal to a full list.
@@ -967,7 +969,7 @@ For files whose analysis is due, one decode feeds every enabled stage. The catch
 
 **Decided by the user (2026-11-13).** Every analysis-due file gets **one full stored decode F**, whatever the toggles. The hashes, ThumbHash, borders and dimensions come from F, so they are the same in every mode. A decode choice that depended on the toggles would make ThumbHash depend on them, which the single-definition rule forbids.
 
-- **The DCT-scaled decode is removed everywhere** (decided 2026-11-13, no further check). The codec decodes only at full size, so the scaled variants of `MinSize` (`Sides`, `Upright`, `Fit`), the viewer's `min_size` and its `DECODE_MARGIN` go, and `Shown::covers` and `resized` work from the full image. Measured: a JPEG decode takes 135.1 ms full against 120.5 ms scaled (122 sampled JPEGs, 9.2 MP mean, release build, one thread), and the viewer's time with a scaled decode was the same as with a full decode, and it scaled in 5% of JPEGs at 1280×720 and 0% at larger windows (PNG scaled in 0% at every window), so nothing is lost. A PNG decode is 62 to 65 ms either way. The viewer holds one full image, as it does in practice already.
+- **The DCT-scaled decode is removed everywhere** (decided 2026-11-13, no further check). The codec is to decode only at full size (not built: it still has the scaled variants, `crates/codec/src/decode.rs:75-79`, and the maker uses `Upright` with `DECODE_MARGIN`, `crates/render/src/maker.rs:311`), so the scaled variants of `MinSize` (`Sides`, `Upright`, `Fit`), the viewer's `min_size` and its `DECODE_MARGIN` go, and `Shown::covers` and `resized` work from the full image. Measured: a JPEG decode takes 135.1 ms full against 120.5 ms scaled (122 sampled JPEGs, 9.2 MP mean, release build, one thread), and the viewer's time with a scaled decode was the same as with a full decode, and it scaled in 5% of JPEGs at 1280×720 and 0% at larger windows (PNG scaled in 0% at every window), so nothing is lost. A PNG decode is 62 to 65 ms either way. The viewer holds one full image, as it does in practice already.
 - **Every thumbnail comes from F**, whether made at ingest, by the Thumbs catch-up, or on demand. F is the full upright image, downscaled with `to_height`. T4 (`MinSize::Upright(0, 4*height)`, `maker.rs:127`) is no longer a thumbnail source. There is **one thumbnail definition**, so the same file gives the same thumbnail whichever path made it (the test in 5.7). Thumbnails are cached, so each file and height is decoded in full once.
 - **Cost.** Today's import decodes DCT-scaled to 512x320 (`Analyzer::analyze_image`). The merged import decodes F, which is larger, for every new JPEG and PNG. With both toggles off, the import still decodes F, because ThumbHash needs it (ThumbHash is always stored). The Thumbs catch-up now decodes F for every older file it covers, which costs more CPU than the T4 decode it replaces. It runs in the background at below-normal priority, and on-demand misses are rare with pre-generation on. Phase 6 reports the import and catch-up regressions and their size.
 
@@ -979,8 +981,8 @@ For files whose analysis is due, one decode feeds every enabled stage. The catch
 - `analysis` is stored with `file_hash` (the bytes are hashed, from the read buffer), the dimensions and the metadata. `pixel_hash`, the PDQ hashes and ThumbHash are NULL. `dups_state = 'skipped'` (3.3).
 - Borders: a `file_failures` row with `pass = 'borders'`, `retry = 0` and the error text `too large to look at`, and `store_borders(None)`, so the borders state is terminal and the file is not retried.
 - Thumbnails: none stored. Every thumbnail comes from F (5.1), and an over-cap file has no F, so no thumbnail is cached for it. Its grid tile shows an **app-drawn warning glyph**, not a bitmap from the OS. The image provider (`providers.rs:115`, which already draws the ThumbHash placeholder through `images().placeholder`) returns the glyph when a file has neither a thumbnail nor a ThumbHash. The glyph is drawn at display time, never cached, so it is not a thumbnail source and 5.1's single definition holds. It uses the theme tokens, so it works in light and dark, and it scales cleanly. A tooltip on the tile gives the reason, the same text as the Borders error ("too large to look at"). The glyph and the tooltip wording were approved (2026-11-13).
-- Read: the file is read whole, as the pipeline reads every file today (`pipeline.rs:282-297`). No streaming hash is needed: the pool admits a file larger than its budget only when no other buffer is held (`take()`, `crates/jobs/src/pipeline.rs:391-398`), so the file is read alone, and `FileHash::of_reader` already exists for videos (`crates/model/src/analysis.rs:21`). The read buffer is held under the pool's lease (5.3).
-- `ImageFacts.pixels` (`crates/model/src/analysis.rs:93`) and `Analysis.thumbhash` (`:41`) become optional, because an over-cap row has no pixels and no ThumbHash. The production reader of `ImageFacts.pixels` is `crates/import/src/lib.rs:61` (`pixels.pdq.quality`). The production writer of `Analysis.thumbhash` is `crates/catalog/src/writers.rs:325`, which only stores it. The `maker.rs:201-203` uses are in a test. Both fields need `Option` handling here.
+- Read: the file is read whole, as the pipeline reads every file today (`pipeline.rs:282-297`). No streaming hash is needed: the pool admits a file larger than its budget only when no other buffer is held (`take()`, `crates/jobs/src/pipeline.rs:391-398`), so the file is read alone, and `file_hash_of` already streams a video's hash (`crates/analysis/src/analyze.rs:55`). The read buffer is held under the pool's lease (5.3).
+- Status: `ImageFacts.pixels` and `Analysis.thumbhash` are gone; the pixel hashes are `ImageHashes.pixels` (`crates/model/src/analysis.rs:115`), and the ThumbHash is `placeholders.hash`. The cites below predate that. `ImageFacts.pixels` (`crates/model/src/analysis.rs:93`) and `Analysis.thumbhash` (`:41`) become optional, because an over-cap row has no pixels and no ThumbHash. The production reader of `ImageFacts.pixels` is `crates/import/src/lib.rs:61` (`pixels.pdq.quality`). The production writer of `Analysis.thumbhash` is `crates/catalog/src/writers.rs:325`, which only stores it. The `maker.rs:201-203` uses are in a test. Both fields need `Option` handling here.
 
 This is a decision, not a fallback: an over-cap file has no stored analysis that depends on pixels, so no second definition exists.
 
@@ -990,7 +992,7 @@ The budget is built in Phase 3 (3.7) and used here by the merged pass: a worker 
 
 - Default **1.5 GiB** in use at once. A single file larger than the budget runs alone (nothing else is reserved), so the budget cannot deadlock. The 512 MiB cap (5.2) bounds that single file.
 - Without a budget, twelve workers on large files exceed the 4 GiB target by arithmetic (`convert.rs:26`: a 100 MP RGBA PNG holds about 400 MB in `out.pixels`). The fix is a budget, not a worker count.
-- **Retained buffers** are the other part of memory. The `image` buffer is kept between files up to `KEEP_BYTES` (96 MB, `analyze.rs:64`), so at most 12 x 96 MB = 1.15 GB is retained at steady state. `spare` is released after each file (it is only needed on rotation), and `pdq_in` (512 px) and `small` (100 px) are bounded by their sizes.
+- **Retained buffers** are the other part of memory. The `image` buffer is kept between files up to `ANALYZER_KEEP_BYTES` (96 MB, `crates/analysis/src/analyze.rs:107`), so at most 12 x 96 MB = 1.15 GB is retained at steady state. `spare` is released after each file (it is only needed on rotation), and `pdq_in` (512 px) and `small` (100 px) are bounded by their sizes.
 - The peak working set is the in-use budget, plus the retained buffers, plus the grid and the sink: about 3.2 GB at the worst (an estimate). That meets the 4 GiB target by construction, and Phase 6 measures it.
 - **Read buffers** are not in the budget. They are bounded by the pool's lease (`pipeline.rs:282-297`). The lease admits a file larger than its size alone, as the budget does: the pool admits it once no other buffer is held (`take()`, `crates/jobs/src/pipeline.rs:391-398`), and `Options::buffer_bytes` documents it as read alone.
 
@@ -1021,7 +1023,7 @@ The outcome for the sink: `Outcome { index, analysis: Result<Analyzed>, borders:
 
 ### 5.5 The sink (a scoped thread that borrows the catalog)
 
-Today the sink (the catalog transactions and the cache writes) runs on the job thread, which has no priority (`crates/jobs/src/service.rs:91-94`). Only the readers and workers call `set_current_thread` (`pipeline.rs:131, 166`), so the sink runs at Normal. Import already runs at BelowNormal (`runner.rs:522`); the sink does not follow it. `pipeline::run` (`pipeline.rs:123`) uses `std::thread::scope`; the sink loop runs on the calling thread, after the readers and workers are spawned (`sink(...)?` at `:211`, the return at `:212`), and the final flush is at `:266-268`, after `run`.
+Status: for the batched passes the flush now runs on a scoped `pipeline-write` writer thread inside `pipeline::batched` (`crates/jobs/src/pipeline.rs:2267`, `:2391`), which sets no priority; the text below describes the layout before that. Today the sink (the catalog transactions and the cache writes) runs on the job thread, which has no priority (`crates/jobs/src/service.rs:91-94`). Only the readers and workers call `set_current_thread` (`pipeline.rs:131, 166`), so the sink runs at Normal. Import already runs at BelowNormal (`runner.rs:522`); the sink does not follow it. `pipeline::run` (`pipeline.rs:123`) uses `std::thread::scope`; the sink loop runs on the calling thread, after the readers and workers are spawned (`sink(...)?` at `:211`, the return at `:212`), and the final flush is at `:266-268`, after `run`.
 
 Design:
 
@@ -1065,8 +1067,8 @@ let sink_thread = s.spawn(move || -> Result<Ended> {
 
 - **Stop.** `StopOnDrop` (`pipeline.rs:126, 301-309`) stops the readers, so the channels close. The sink drains the batch it holds (`end`) and returns. An early return from the sink (`false`, or an error) drops `res_rx`; the workers exit on their failed sends; the join returns; and `_stop` wakes the readers. No deadlock, and `end` runs before the producers are joined, since they never touch the catalog.
 - **Held batches.** `tick_every` closes the gap that `pipeline.rs:260` leaves: today `every` is checked only when a result arrives, so an idle pass never flushes a held batch on time.
-- **Send.** The sink thread needs `Sink: Send`, and therefore `Catalog: Send`. `Catalog` (`crates/catalog/src/core.rs:32-41`) holds a `rusqlite::Connection` (`unsafe impl Send` at rusqlite `lib.rs:371`), `PathRules` (a closed enum), `Option<Rebuilt>` (`PathBuf`, `String`, `Carried`) and `Option<pg_dbfile::Live>` (a `File`). None is `!Send`, so the sink needs no second connection. The build in Phase 6 (step 1) is the compile check; if it fails, the sink needs a second connection, and this section changes.
-- **Batches.** The import and the Dups pass use `Batch { size: 100, every: Some(Duration::from_millis(250)) }`. The import's batch is 500 today (`import/src/lib.rs:18`). The reason is the app's writers' 100 ms busy wait (`crates/app/src/inbox.rs:73`): a sink transaction must be short. Borders and Thumbs keep theirs.
+- **Send.** The sink thread needs `Sink: Send`, and therefore `Catalog: Send`. `Catalog` (`crates/catalog/src/core.rs:27-48`) holds a `rusqlite::Connection` (`unsafe impl Send` at rusqlite `lib.rs:371`), `PathRules` (a closed enum), `Option<Rebuilt>` (`PathBuf`, `String`, `Carried`) and `Option<pg_dbfile::Live>` (a `File`). Also held, not checked here: `_cache: CacheTally`, `role: Role`, `passive: AtomicU64`, `seen: SeenCount` and `indexes_built: Cell<u64>`. None of the listed fields is `!Send`, so the sink needs no second connection. The build in Phase 6 (step 1) is the compile check; if it fails, the sink needs a second connection, and this section changes.
+- **Batches.** The import and the Dups pass use `Batch { size: 100, every: Some(Duration::from_millis(250)) }`. The import's batch is 500 today (`PASS_BATCH`, `crates/catalog/src/lib.rs:24`). The reason is the app's writers' 100 ms busy wait (`crates/app/src/inbox.rs:130`): a sink transaction must be short. Borders and Thumbs keep theirs.
 - **WAL.** The catalog is in WAL mode (`schema.rs:128`), so a BelowNormal writer does not block Normal readers. Writers are still serialised, so a BelowNormal sink holding the write lock can delay a Normal writer (a rating, a scan). The batch size and the busy timeout bound this. Phase 6 records the sink's lock-hold time (6.4).
 
 Tests: the sink drains after the readers stop; a full channel slows the workers, not the reverse; a stop during a batch writes the kept rows and nothing more; a held batch is written within about 250 ms with no further result.
@@ -1084,7 +1086,7 @@ Then the transaction commits. Then the thumbnails of the accepted files go to `c
 
 A failed transaction drops the batch's thumbnails. The Thumbs catch-up makes them, because the analysis rows were not stored. A crash between the commit and `put_batch` loses only thumbnails. A `put_batch` error follows 5.8.
 
-**The io read error (decided 2026-11-13).** Every pass counts an io read error as an attempt, in `io_attempts` (3.3, TO_10). Below the third attempt nothing else is written: the import leaves the file pending, so the next round lists it again (`pending_import_sql`, `work.rs:17-31`: the file has no analysis row, so `files.pending` stays 1), and Borders and Dups leave it due. At the third attempt the row is cleared with the terminal result. The import writes its analysis error row (`import/src/lib.rs:72-78`), which creates the failure row through `analysis_import`, so step 4 applies and the file is not retried until it changes or `--retry-errors` is given. Borders and Dups write a failure row with `retry = false`, as their other failures do. Any stored result for the file and pass also clears the row, and so does a change to the file (`io_attempts_stale`), so a user Retry starts from zero. The read error is recognised by `downcast_ref::<std::io::Error>()`, as Borders does (`borders/src/lib.rs:79`): `read_error` (`jobs/src/pipeline.rs:273-278`) keeps the io error under its "read" context. Tests: the three resets, and the counter at 1, 2 and 3 attempts for each pass.
+**The io read error (decided 2026-11-13).** Every pass counts an io read error as an attempt, in `io_attempts` (3.3, TO_10). Below the third attempt nothing else is written: the import leaves the file pending, so the next round lists it again (`pending_import_sql`, `work.rs:17-31`: the file has no analysis row, so `files.pending` stays 1), and Borders and Dups leave it due. At the third attempt the row is cleared with the terminal result. The import writes its analysis error row (`import/src/lib.rs:72-78`), which creates the failure row through `analysis_import`, so step 4 applies and the file is not retried until it changes or the inbox's Retry is used. Borders and Dups write a failure row with `retry = false`, as their other failures do. Any stored result for the file and pass also clears the row, and so does a change to the file (`io_attempts_stale`), so a user Retry starts from zero. A read error is a `Failed` of `Class::Read`: `read_error` (`crates/jobs/src/pipeline.rs:2586`) keeps the io error under its "read" context. Tests: the three resets, and the counter at 1, 2 and 3 attempts for each pass.
 
 ### 5.7 Encoder split
 
@@ -1093,7 +1095,7 @@ A failed transaction drops the batch's thumbnails. The Thumbs catch-up makes the
 - an **encoder** half: `resizer`, `small`, `encoder`. `encode_image` takes the `&Rgb` image (today it takes `height` and `out`, `maker.rs:155`); and
 - a **decode** half: `decoder`, `image`, `spare`, `file`.
 
-The ingest worker holds one `Analyzer` (decoder, `image`, `spare`, hasher, detector, thumbhasher, meta) and one encoder half. The on-demand path (`make_image`, `encode_frame_into`, and `app/src/images.rs` through `Makers` in `makers.rs`) keeps its `Maker`. The two `KEEP_BYTES` stay one per half: the analyzer's trims `image` at 96 MB (`analyze.rs:64`). The maker's limit was 18.9 MB (`maker.rs:23, :161-167`), sized for a scaled thumbnail decode. Every decode is now full size (5.1), so a 9 MP JPEG's 27 MB image would be released after every file. The maker's limit becomes 96 MB too, so both halves keep one full image between files. Merging the two constants changes what is kept between files, so it stays a separate decision (Not planned).
+The ingest worker holds one `Analyzer` (decoder, `image`, `spare`, hasher, detector, thumbhasher, meta) and one encoder half. The on-demand path (`make_image`, `encode_frame_into`, and `app/src/images.rs` through `Makers` in `makers.rs`) keeps its `Maker`. The two keep budgets (`ANALYZER_KEEP_BYTES`, `MAKER_KEEP_BYTES`) stay one per half: the analyzer's trims `image` at 96 MB (`ANALYZER_KEEP_BYTES`, `crates/analysis/src/analyze.rs:107`). The maker's limit was 18.9 MB (`MAKER_KEEP_BYTES`, `crates/render/src/maker.rs:126`), sized for a scaled thumbnail decode. Every decode is now full size (5.1), so a 9 MP JPEG's 27 MB image would be released after every file. The maker's limit becomes 96 MB too, so both halves keep one full image between files. Merging the two constants changes what is kept between files, so it stays a separate decision (Not planned).
 
 The test `kept_buffers_give_what_new_ones_do` (`maker.rs:209`) keeps its meaning. Ingest and on-demand thumbnails both come from F (5.1), so a new test asserts that the same file gives byte-equal thumbnails on the ingest path and the on-demand path, and that the stored analysis values are equal.
 
@@ -1129,7 +1131,7 @@ The poster frame is decoded once for analysis into `image` (`analyze.rs:197-198`
 | Dups                  | BelowNormal (Phase 3)                                                                                | readers and workers, and the sink                                 |
 | UI and render threads | AboveNormal on Windows (Phase 2)                                                                     | GUI, render                                                       |
 
-Import is already BelowNormal, and Scans is Normal. Moving Scans is not part of this plan.
+Import is already BelowNormal, and so is Scans now (`crates/scan/src/walk.rs:660`; every pass's options are built BelowNormal in one place, `crates/library/src/shared.rs:353`), so moving Scans is moot.
 
 ### 5.11 The CLI and the import options
 
@@ -1152,7 +1154,7 @@ thumbs_height: Option<ThumbHeight>,
 
 The arm in `cli/src/lib.rs`: `let features = Features { borders: !no_borders, duplicates: !no_dups };` (`Features` has no thumbnails field, 2.1), and the options carry the height: `ImportOptions { features, thumb_height: thumbs_height, .. }`. `Features` stays bool-only (2.1), and the height is a separate value of the import options. The import takes `import(catalog, &opts, retry_errors, ctl)`, with the features and the height inside the options. `ThumbHeight` is already imported (`args.rs:7`).
 
-- The doc comment of `fn thumb_height` (`args.rs:137`, its body at `:138-141`) names `--cap-gb`; that text belongs to `fn cap_gb` (`:143-146`). It is fixed in the same commit.
+- Moot: the CLI crate was removed (`dce78ba0`, 2026-11-25), so this bullet does not apply. The doc comment of `fn thumb_height` (`args.rs:137`, its body at `:138-141`) names `--cap-gb`; that text belongs to `fn cap_gb` (`:143-146`). It is fixed in the same commit.
 - The `import` crate's `Cargo.toml` header comment (`crates/import/Cargo.toml`, "not on the thumbnails or the writes") is updated. The crate gains `pg-render`, `pg-thumbcache` and `pg-trace`, which are on earlier lines of `crate-layers.txt` (5.13), so the edges are allowed.
 - The `cli.ftl` help lines for the three flags (Phase 5).
 
@@ -1173,26 +1175,26 @@ The arm in `cli/src/lib.rs`: `let features = Features { borders: !no_borders, du
 
 ### 5.13 Benches (written here, run in Phase 6)
 
-Inputs: a PNG, a WebP and a 12 MP JPEG. The phase creates them (`make_bench_jpeg.py` gains `--format {jpeg,webp}` and `--size WxH`, seed 20261105); they are not assumed to exist. The `ir` harness folder holds `ir.rs` (the root: `include!("ir/linux.rs")` on Linux), `ir/linux.rs` (the per-file and viewer groups; `main!` at `:107`), `ir/catalog.rs` (`BENCH_LAYOUT` at `:41`; the groups at `:225` and `:265`) and `ir/sample.jpg`.
+Inputs: a PNG, a WebP and a 12 MP JPEG. The phase creates them (`make_bench_jpeg.py` gains `--format {jpeg,webp}` and `--size WxH`, seed 20261105); they are not assumed to exist. The `ir` harness folder holds `ir.rs` (the root: `include!("ir/linux.rs")` on Linux, and `main!` at `:21`, with the groups per_file, viewer, catalog, scan, removal and pairing), `ir/linux.rs` (the per-file and viewer groups), `ir/catalog.rs` (`BENCH_LAYOUT` at `:48`; the groups at `:243`, `:293` and `:343`) and `ir/sample.jpg`.
 
 The benches go in `pg-bench`, which runs only through `cargo bench -p pg-bench --bench ir` (`tools/profiling/bench.py:95`). A bench in `import` would never run under `just perf`. They are added to the `ir` harness through `include!`, as `catalog.rs` is (`linux.rs:105`):
 
 - `per_file` gains `borders_jpeg` (the group at `linux.rs:102` becomes `benchmarks = [analyze_jpeg, thumb_jpeg, borders_jpeg]`). It calls `Analyzer::borders` (`analysis/src/analyze.rs:135`) on `ir/sample.jpg`.
-- `ir/decode.rs` (new): group `decode`, with `decode_png` (the input made in setup by `pg_testkit::png_rgb`), `decode_webp` (`ir/sample.webp`, generated by `make_bench_jpeg.py --format webp`, not committed) and `decode_jpeg_12mp` (read in setup from the bench data; not committed).
+- `ir/decode.rs` (new): group `decode`, with `decode_png` (the input made in setup by `pg_codec::fixtures::png_rgb` (`crates/codec/src/fixtures.rs:170`)), `decode_webp` (`ir/sample.webp`, generated by `make_bench_jpeg.py --format webp`, not committed) and `decode_jpeg_12mp` (read in setup from the bench data; not committed).
 - `ir/import.rs` (new): group `import`, with `import_merged` (id `small`): runs `pg_import::import` on a 50-file folder from the bench data into a fresh catalog copy made in setup. The budget key is `import-merged` (folder `import_merged.small`, `perf-compare.py:30-35`); it is added only with the bench (Phase 6).
 - `ir/grid.rs` (new, Phase 4): group `grid`, with `grid_merge_1m_top` and `grid_merge_1m_bottom`: a synthetic 1M-row list and a change at the top or the bottom, calling `Grid::merge`.
 - Registration: `main!(library_benchmark_groups = per_file, viewer, catalog, scan, decode, import, grid);` (`linux.rs:107`; `grid` from Phase 4).
 
 **Crate layers.** `pg-bench` gains `pg-import` as a dependency (`crates/bench/Cargo.toml`, `[dependencies]`, after `pg-codec`). A dependency must point to an earlier line of `tools/crate-layers.txt` (`boundaries.py:106-108`), so `bench` moves below `import`, and the lines change in the same commit (5.13 below):
 
-Stale: `tools/crate-layers.txt` is the current map (its `import` line adds `container` and `perf`).
+Stale: `tools/crate-layers.txt` is the current map (its `import` line adds `container` and `span`; the layer listings below predate that and are not refreshed here).
 
 ```text
 import: analysis catalog dedup jobs model platform render thumbcache trace
 bench: analysis catalog codec import jobs model render scan thumbcache
 ```
 
-**Crate layers, all of the Phase 5 edits** (`tools/crate-layers.txt`; `trace` stays at L28 and must sit above every line that gains it):
+**Crate layers, all of the Phase 5 edits** (`tools/crate-layers.txt`; `trace` is at L47 and must sit above every line that gains it):
 
 ```text
 scan: catalog jobs model platform
@@ -1216,31 +1218,31 @@ Committed inputs: `ir/sample.jpg` only (1280×1017, 1.3 MP, from `make_bench_jpe
 
 2. **Benches and the callgrind baseline.**
    - Superseded 2026-11-26: the layout's name stays `v1-windows-rules` before the first release (`crates/model/src/versions.rs`); the data is made again under it with `bench_data.py --replace`.
-   - The bench data's name is `BENCH_LAYOUT` (`crates/bench/benches/ir/catalog.rs:41`, `v1-windows-rules`), and the note above says when it changes. The schema is at version 1 today (`schema.rs`: the baseline, with no migrations yet); the phases below add migrations (TO_10 in Phase 3, TO_11 in Phase 4).
-   - Build a source catalog with the new build: a gallery `scan`, `import` and `thumbs` on a synthetic library (`make_strata.py`, 6.1). `bench_data.py` copies an existing catalog (`VACUUM INTO`, `bench_data.py:155`) and seeds `file_failures` rows (the ledger option, `bench_data.py:139-142`, default 0 except for a `-large` layout). It writes no image files, so the new layout needs a source catalog made from real images first.
+   - The bench data's name is `BENCH_LAYOUT` (`crates/bench/benches/ir/catalog.rs:48`, `v1-windows-rules`), and the note above says when it changes. The schema is at version 7 today (`crates/model/src/versions.rs`, with six migrations after the baseline); the phases below add migrations (written here as TO_10 in Phase 3 and TO_11 in Phase 4; the next free version is v8).
+   - Build a source catalog with the new build: `pg-driver run` with the passes `scans,import,hashes,pairing` and then `thumbs,placeholders` on a synthetic library (`make_strata.py`, 6.1). `bench_data.py` copies an existing catalog (`VACUUM INTO`, `bench_data.py:184`) and seeds `file_failures` rows (the ledger option, `bench_data.py:61-67`, default 0 except for a `-large` layout). It writes no image files, so the new layout needs a source catalog made from real images first.
    - Record the planned import-path increase in `docs/perf/budgets.json` (`--budgets`). `--update` refuses to combine with `--budgets` (`tools/perf-compare.py:92-93`; `perf_check.py` only documents it, `:12-13`). Run `just perf --update` only after the closing commit, since `bench.py` benches HEAD.
    - Check the new benches: the per-file borders bench, the merged-import bench, the decode bench, and the grid merge at 1M rows (`crates/bench/benches/ir/grid.rs`).
    - Time the mate probes and the pair-deletes of the version bump against `busy_timeout`, and `EXPLAIN QUERY PLAN` on the delta's queries (4.6).
 
-3. **Pairing parity and goldens.** Before any new build opens the `dups2` set (5,937 files, `IMPORT.md` "M1 import"), copy it. From a **worktree at the commit before Phase 3** (the pre-change build), capture the old build's hashes, ThumbHash and pairs from the copy, and the four golden fixtures of 3.11. The new build's first open runs the version bump (3.4), so the old side must be captured first. Use `tools/profiling/pairs_dump.py` (6.5) on both sides. Pass criterion: every difference is a JPEG with denom > 1 (the expected change); any other difference fails the step. The golden literals of 3.11 are written into the Phase 3 tests in the closing commit: PNG, WebP and denom-1 JPEG equal the old build; the denom-2 JPEG takes its new value from the new build. The same copy step applies to the manual "open an existing catalog" check (step 5).
+3. **Pairing parity and goldens.** Before any new build opens the `dups2` set (5,937 files, its `IMPORT.md` "M1 import" notes were deleted in 56bd08c3 and survive at `git show 56bd08c3^:docs/temp/IMPORT.md`), copy it. From a **worktree at the commit before Phase 3** (the pre-change build), capture the old build's hashes, ThumbHash and pairs from the copy, and the four golden fixtures of 3.11. 3.4 is superseded (no version bump runs before the first release), so the old side is captured first only as a comparison baseline. Use `tools/profiling/pairs_dump.py` (6.5) on both sides. Pass criterion: every difference is a JPEG with denom > 1 (the expected change); any other difference fails the step. The golden literals of 3.11 are written into the Phase 3 tests in the closing commit: PNG, WebP and denom-1 JPEG equal the old build; the denom-2 JPEG takes its new value from the new build. The same copy step applies to the manual "open an existing catalog" check (step 5).
 
 4. **Synthetic strata and the measurements.**
    - **Strata** (6.1): PNG; WebP; 1080p and 4K JPEG; a 24 MP camera JPEG with EXIF orientation 6; a progressive JPEG; small images (100x100 and 16x16); an animated GIF; a corrupt JPEG (the inbox fixture); a JPEG above the 512 MiB cap; 12 adjacent 100+ MP PNGs (the peak-RSS stratum); and a 5,000-file-or-more sample of `D:\wallhaven\downloads` on a copy, with a separate `PG_CATALOG_DIR` (never the real catalog). The 12 PNGs are several GB. The over-cap unit test needs neither the file nor its pixels: it uses the synthetic header of 3.11, and the stratum file is for the end-to-end run only.
-   - **Measurements** (6.4): process CPU and working set at 12 workers (`gallery import / borders / thumbs --workers 12`, `crates/analysis/examples/stage_times.rs`), per stratum and per toggle combination, compared with today's passes. The regression of 5.1 (both toggles off) is measured here.
-   - The first open of an upgraded catalog: the time of the JPEG re-decode (3.4), reported.
+   - **Measurements** (6.4): process CPU and working set at 12 workers (the `pg-driver run` equivalent of `gallery import / borders / thumbs --workers 12` (the gallery CLI was removed in dce78ba0), `crates/analysis/examples/stage_times.rs`), per stratum and per toggle combination, compared with today's passes. The regression of 5.1 (both toggles off) is measured here.
+   - The first open of an upgraded catalog: the time of the JPEG re-decode (3.4, superseded: no bump before the first release, so this applies only to a later bump), reported.
    - Targets are reported, not gates (step 7).
 
-5. **Manual** (on `D:\wallhaven\downloads` in a fresh catalog). Tiles fill progressively without whole-list reloads (no scroll jump, selection kept); thumbnails exist afterwards; scrolling stays light with the UI thread raised. Toggle each checkbox off and on: counts appear and clear, and persist across restart. With a feature off, every control in the table of 2.6 stays enabled and pops up on click without acting, and the popup appears above the viewer too. Open an existing catalog: the library stays visible, the JPEG re-hash runs once, and the duplicates results are complete afterwards. The Inbox Retry check needs a corrupt JPEG in the test library, imported with thumbnails on: only an undecodable file writes that row (`thumbs/src/lib.rs:117-123, 152`).
+5. **Manual** (on `D:\wallhaven\downloads` in a fresh catalog). Tiles fill progressively without whole-list reloads (no scroll jump, selection kept); thumbnails exist afterwards; scrolling stays light with the UI thread raised. Toggle each checkbox off and on: counts appear and clear, and persist across restart. With a feature off, every control in the table of 2.6 stays enabled and pops up on click without acting, and the popup appears above the viewer too. Open an existing catalog: the library stays visible, and the duplicates results are complete afterwards (no JPEG re-hash is expected from a version bump, since 3.4 is superseded). The Inbox Retry check needs a corrupt JPEG in the test library, imported with thumbnails on: only an undecodable file writes that row (`thumbs/src/lib.rs:117-123, 152`).
 
 6. **Tools.** Each of the following is new and committed in the phase that needs it, with a short header comment; none is throw-away. Exit codes: 0 ok; 1 failed (measured or compared); 2 usage or missing argument; 3 input unreadable or wrong shape.
 
-   6.1 **`tools/profiling/make_strata.py`.** Python, with Pillow and numpy pinned in `eval/requirements.txt` (`numpy==2.5.4`, `pillow==13.0.0`; CI installs the Pillow pin through `tools/ci/pillow_pin.py`). Deterministic: a fixed seed, and content of smooth gradients plus seeded noise, so PDQ has something to hash. `python tools/profiling/make_strata.py OUT [--strata NAME,...] [--seed 20261105]`. Writes one directory per stratum and a `manifest.json` per directory with each file's SHA-256, dimensions, format, EXIF orientation, progressive flag and frame count. Strata: `png`, `webp`, `jpeg_1080p`, `jpeg_4k`, `jpeg_24mp_orient6`, `jpeg_progressive`, `small_100`, `small_16`, `gif_animated`, `jpeg_corrupt` (the scan data truncated), `jpeg_over_cap` (an SOI marker then zeros to 512 MiB + 1 byte), `png_100mp_adjacent`. It replaces `make_bench_jpeg.py` for the strata, which writes one non-progressive JPEG with no options (`make_bench_jpeg.py:57`). The >= 5,000-file copy of `D:\wallhaven\downloads` is a copy step, not synthetic.
+   6.1 **`tools/profiling/make_strata.py`.** Python, run with `uv run python`, with Pillow and numpy pinned in the `images` group of `pyproject.toml` (`numpy==2.5.5`, `pillow==13.0.0`; `eval/requirements.txt` was retired in 8561ca80). Deterministic: a fixed seed, and content of smooth gradients plus seeded noise, so PDQ has something to hash. `python tools/profiling/make_strata.py OUT [--strata NAME,...] [--seed 20261105]`. Writes one directory per stratum and a `manifest.json` per directory with each file's SHA-256, dimensions, format, EXIF orientation, progressive flag and frame count. Strata: `png`, `webp`, `jpeg_1080p`, `jpeg_4k`, `jpeg_24mp_orient6`, `jpeg_progressive`, `small_100`, `small_16`, `gif_animated`, `jpeg_corrupt` (the scan data truncated), `jpeg_over_cap` (an SOI marker then zeros to 512 MiB + 1 byte), `png_100mp_adjacent`. It replaces `make_bench_jpeg.py` for the strata, which writes one non-progressive JPEG with no options (`make_bench_jpeg.py:57`). The >= 5,000-file copy of `D:\wallhaven\downloads` is a copy step, not synthetic.
 
    6.2 **`tools/profiling/measure_pass.ps1`.** PowerShell, using only `Get-Process`. `pwsh tools/profiling/measure_pass.ps1 -Csv <path> [-IntervalSec 1] -- <exe> <args...>`. It starts the command with `Start-Process -PassThru -NoNewWindow`, then samples `Get-Process -Id <pid>` every interval until the process exits (a sample that fails because the process ended is dropped). CSV columns: `t_s,cpu_s,cpu_pct,working_set_mib,peak_working_set_mib`, where `cpu_s` is `TotalProcessorTime.TotalSeconds`, `cpu_pct` is the delta of `cpu_s` over the delta of `t_s`, divided by `[Environment]::ProcessorCount`, times 100, and `peak_working_set_mib` is `PeakWorkingSet64`. Exit code: the child's, or 2 for a missing `-Csv` or no command.
 
    6.3 **`tools/profiling/poll_catalog.py`.** Python standard library. `python tools/profiling/poll_catalog.py CATALOG_DIR --csv <path> [--target 1000] [--interval 1.0] [--timeout 3600]`. It opens `file:<dir>/catalog.sqlite?mode=ro` (a URI; WAL allows it). Every interval it runs `SELECT (SELECT count(*) FROM analysis), (SELECT count(*) FROM files)`. CSV columns: `t_s,analysis_rows,files_rows`. It stops at `--target` analysis rows or at `--timeout`, and prints `reached <target> analysis rows at <t> s`. The count is `analysis`, not the grid; the grid time is `grid_1000` (6.4). Exit: 0 target reached; 3 timeout first, or the catalog unreadable.
 
-   6.4 **Superseded 2026-11-17: `PG_PERF_LOG=<path>` in `crates/perf` (`pg-perf`) replaces `PG_METRICS` and the `pg-trace` module below; nothing was built under the old name.** The perf log is per-pass and per-sub-step, and it has no grid or per-file records. **Env-gated metrics** (`PG_METRICS=<path>`), as first planned: A new module `crates/trace/src/metrics.rs` (trace depends only on platform, and it already holds the env-gated diagnostics). The app (`desktop/src/lib.rs`, next to the `PG_TRACE` install at `trace.rs:25`) and the CLI call `pg_trace::metrics::open(path)` once. If the file cannot be opened, there is a stderr warning, metrics stay off, and there is no error. Unset: each emit is one branch (`OUT.get()` is `None`). Import and thumbcache get `trace` in 5.13. The grid metrics are emitted from desktop, because `client` is below `trace` in the layers file (`client` at L12, `trace` at L28), so `client` cannot depend on it.
+   6.4 **Superseded 2026-11-17: `PG_PERF_LOG=<path>` in `crates/perf` (`pg-perf`) replaced `PG_METRICS` and the `pg-trace` module below; nothing was built under the old name.** Status: `crates/perf` is gone, the logging pipeline (`crates/log`, `crates/span`) replaced it, and `crates/trace` holds only the startup stages, with no `PG_TRACE`. The perf log is per-pass and per-sub-step, and it has no grid or per-file records. **Env-gated metrics** (`PG_METRICS=<path>`), as first planned: A new module `crates/trace/src/metrics.rs` (trace depends only on platform, and it already holds the env-gated diagnostics). The app (`desktop/src/lib.rs`, next to the `PG_TRACE` install at `trace.rs:25`) and the CLI call `pg_trace::metrics::open(path)` once. If the file cannot be opened, there is a stderr warning, metrics stay off, and there is no error. Unset: each emit is one branch (`OUT.get()` is `None`). Import and thumbcache get `trace` in 5.13. The grid metrics are emitted from desktop, because `client` is below `trace` in the layers file (`client` at L29, `trace` at L47), so `client` cannot depend on it.
 
    ```rust
    static OUT: OnceLock<Mutex<File>> = OnceLock::new();
@@ -1270,14 +1272,14 @@ Committed inputs: `ir/sample.jpg` only (1280×1017, 1.3 MP, from `make_bench_jpe
 
    Example lines: `{"t_ms":1234.567,"ev":"sink_flush","files":64,"dur_ms":12.345,"lock_ms":3.210,"result":"ok"}` and `{"t_ms":1240.001,"ev":"grid_1000","rows":1000}`. `result` is on `sink_flush` and `put_batch` so an error shows in the measurements. `grid_1000` is once per process, since the plan's metric is the time to the first 1,000 rows.
 
-      6.5 **`tools/profiling/pairs_dump.py`.** Python standard library. `python tools/profiling/pairs_dump.py CATALOG_DIR [-o OUT]` (stdout by default), opened read-only (`mode=ro`). The file key is `path_hex + "/" + name_hex`, both from the BLOBs (`folders.path`, `files.name`), hex in Python and not SQL `||` on BLOBs, which would mangle non-UTF-8 bytes. Hex is exact and needs no `PathRules`, so a readable form is not planned. It is keyed by path, not `files.id`, so two catalogs of the same library compare. Lines, sorted, tab-separated, for `diff`:
+      6.5 **`tools/profiling/pairs_dump.py`.** Python standard library. `python tools/profiling/pairs_dump.py CATALOG_DIR [-o OUT]` (stdout by default), opened read-only (`mode=ro`). The file key is `path_hex + "/" + name_hex`, both from the BLOBs (`folders.path`, `links.name`), hex in Python and not SQL `||` on BLOBs, which would mangle non-UTF-8 bytes. Hex is exact and needs no `PathRules`, so a readable form is not planned. It is keyed by path, not `files.id`, so two catalogs of the same library compare. Lines, sorted, tab-separated, for `diff`:
 
    - `A <key> <pixel_hash|-> <pdq|-> <pdq_dihedral|-> <thumbhash|->` from `analysis` (hex of the BLOBs, `-` for NULL). Rows with `error IS NOT NULL` are included, with their `error` as the last field.
    - `P <key_a> <key_b> <distance> <variant>` from `pdq_pairs` (`a < b` by id, re-sorted by key so the order is stable).
 
    Exit: 0 ok; 3 the catalog is unreadable or has no `analysis` table. It also prints `PRAGMA user_version` to stderr.
 
-   6.6 **`tools/profiling/check_stored.py`.** Python standard library. `python tools/profiling/check_stored.py CATALOG_A CATALOG_B [--max-report 20]`. It compares the stored values of two catalogs built with different toggle combinations (the single-definition test of 5.12, run on the real library as well as the fixtures). Keys as in 6.5; a file present on one side only is a difference. Compared: the analysis columns except `file_id`, `analyzed` (the analysis time, which differs per run) and `dups_state` (a toggle state, not a stored value); the hash columns and ThumbHash in every case; the border columns (`cut_*`, `borders_due`) only where both catalogs ran borders; `pdq_pairs` by (key_a, key_b) only where both catalogs ran duplicates; `border_sides` by (key, pass, edge) with its other columns. Not compared: thumbnails (the cache file), and `files` state columns (`pending`, `seq`, `changed`), which are not stored values of a decode. The REAL columns (`border_sides.straight`, `dev` and `drift`, `schema.rs:598-600`) compare by `to_bits()`, not `==`: SQLite stores REAL as 8-byte IEEE values, so a round trip is bit-exact and any change shows. Output: `DIFF <table> <key> <column> <a> <b>` for the first `--max-report` differences, then `<n> files compared, <m> values differ`. Exit: 0 all equal; 1 any difference; 3 unreadable catalog.
+   6.6 **`tools/profiling/check_stored.py`.** Python standard library. `python tools/profiling/check_stored.py CATALOG_A CATALOG_B [--max-report 20]`. It compares the stored values of two catalogs built with different toggle combinations (the single-definition test of 5.12, run on the real library as well as the fixtures). Keys as in 6.5; a file present on one side only is a difference. Compared: the analysis columns except `file_id`, `analyzed` (the analysis time, which differs per run) and `dups_state` (a toggle state, not a stored value); the hash columns and ThumbHash in every case; the border columns (`cut_*`, `borders_due`) only where both catalogs ran borders; `pdq_pairs` by (key_a, key_b) only where both catalogs ran duplicates; `border_sides` by (key, pass, edge) with its other columns. Not compared: thumbnails (the cache file), and `files` state columns (`pending`, `seq`, `changed`), which are not stored values of a decode. The REAL columns (`border_sides.straight`, `dev` and `drift`, `crates/catalog/src/baseline.sql:71-73`) compare by `to_bits()`, not `==`: SQLite stores REAL as 8-byte IEEE values, so a round trip is bit-exact and any change shows. Output: `DIFF <table> <key> <column> <a> <b>` for the first `--max-report` differences, then `<n> files compared, <m> values differ`. Exit: 0 all equal; 1 any difference; 3 unreadable catalog.
 
 7. **Targets** (reported, not gates; the report records each target's result and the measured value). Every estimate in this plan (the CPU ratios, the sink's share, the lock-hold time, the 1M-row merge, the memory of `Placed`, the hash cost) is unmeasured until this step runs:
    - Merged CPU <= 0.85x the sum of today's passes on PNG and 4K JPEG.
@@ -1285,15 +1287,15 @@ Committed inputs: `ir/sample.jpg` only (1280×1017, 1.3 MP, from `make_bench_jpe
    - Peak working set <= 4 GiB on the adversarial stratum.
    - Sink time share < 10%.
    - The sink's transaction lock-hold p95 < 100 ms (the app's busy timeout, 5.5).
-   - Regressing modes are listed with their size: the import with both toggles off (5.1), the Thumbs catch-up (5.1), and the first open of an upgraded catalog (3.4).
+   - Regressing modes are listed with their size: the import with both toggles off (5.1), the Thumbs catch-up (5.1), and the first open of an upgraded catalog (3.4, superseded: it applies only to a later bump).
    - The 1M-row grid merge, worst case (a change at the top) and best case (at the bottom): reported against 100 ms, not a gate.
 
 ## Not planned
 
-- Thumbnail tiers (undecided, and the user's decision). Lowering the tile pool's priority (declined). Mid-decode cancellation, in the merged pass and in tile jobs (declined). A unified catch-up worklist (rejected). A decode lease in the pipeline (a contingency, if Phase 6 shows the budget of 5.3 is not enough). Merging the two `KEEP_BYTES` (5.7).
-- Qt's display mipmap filter (no storage; `THUMBNAIL_RESAMPLING.md` §3.6, §7) is a separate display choice, undecided and out of scope. This plan does not depend on it.
+- Thumbnail tiers (undecided, and the user's decision). Lowering the tile pool's priority (declined). Mid-decode cancellation, in the merged pass and in tile jobs (declined). A unified catch-up worklist (rejected). A decode lease in the pipeline (a contingency, if Phase 6 shows the budget of 5.3 is not enough). Merging `ANALYZER_KEEP_BYTES` and `MAKER_KEEP_BYTES` (5.7).
+- Qt's display mipmap filter (no storage; its §3.6 and §7 are in the archived study, `git show a70d174:docs/temp/THUMBNAIL_RESAMPLING.md`, since the live file is now a ledger) is a separate display choice, undecided and out of scope. This plan does not depend on it.
 - Over-cap PNG and TIFF keep their decoder cap errors (5.2 applies to JPEG only).
-- **Separate issue, not in this plan:** `crates/app/src/images.rs:213-219` calls `read_file` and `make_from_file` in two separate `Makers::with_maker` calls, so the pool may hand the second call a different `Maker`, whose `file` buffer does not hold the file just read. The viewer path (`images.rs:311-313`) does both in one closure. This is unconfirmed; a test would show it. It is tracked separately, not fixed by this plan.
+- **Separate issue, fixed: `crates/app/src/images.rs:268-269` reads and makes the thumbnail in one `with_maker` closure**, so the second step gets the `Maker` whose `file` buffer holds the file just read. It is not part of this plan.
 
 ## Migrations
 
@@ -1302,12 +1304,12 @@ Committed inputs: `ir/sample.jpg` only (1280×1017, 1.3 MP, from `make_bench_jpe
 | `TO_10` | 3     | `analysis.dups_state` (three values, 3.3), `analysis_dups_due`, `meta.dups_version = 1`, `io_attempts` and its reset trigger (3.3, 5.6)                                                                                                                 |
 | `TO_11` | 4     | `files_log` (TRANSIENT, 4.3), `files_removed`, `files_renamed`, `analysis_import_changed` (replacing `analysis_import_rewritten`, which is dropped), `analysis_rewritten`, the hash-mate and pair triggers (4.4), `meta.log_horizon`, `meta.view_epoch` |
 
-Each migration's test compares `expected()` with a fresh schema (`schema.rs:851-865`). The two migrations land in the two phases, so an old build reads a catalog one version ahead as a rebuild (the README note, 3.3).
+Each migration's test compares `expected()` (now `expected_for`, `schema.rs:370`) with a fresh schema (`expected_schemas_follow_the_version`, `schema.rs:675`). The two migrations land in the two phases, so an old build reads a catalog one version ahead as a rebuild (the README note, 3.3).
 
 ## Strings added, in one place
 
 - `ui.ftl` (Phase 2): `ui-borders-disabled`, `ui-thumbnails-disabled`, `ui-nothing-to-crop`, `ui-no-border-here`, `ui-borders-not-checked`, `ui-start-option-disabled`, `ui-feature-borders`, `ui-feature-thumbnails`, `ui-detect-borders-count`, `ui-pregenerate-thumbnails`.
 - `ui.ftl` (Phase 3): `ui-duplicates-disabled`, `ui-dupl-not-checked`, `ui-feature-duplicates`, `ui-detect-duplicates-count`, `ui-detect-duplicates`.
-- `text.ftl` (Phase 3): `pass-dups`.
+- `text.ftl` (Phase 3): `pass-dups`. Status: neither this name nor the `ui.ftl` lists above shipped; the pass strings are `msg-pass-hashes` and `msg-pass-pairing` (`crates/wording/locales/en/text.ftl:69-70`).
 - `cli.ftl` (Phase 5): the `--no-borders`, `--no-dups` and `--thumbs-height` help lines.
 - No `Notice` variant is added. `CacheFull` and `CacheNotStored` exist (5.8).

@@ -2,12 +2,12 @@
 
 > Record: content as of commit `3ee33730`, 2026-11-28.
 
-Measured results moved here from the former `FINDINGS.md` log. Each entry says where and when it was measured. Newest entries first within each section. The test set and the quick-test subset are defined in [TEST_SET.md](TEST_SET.md); the PDQ tier and the shortcut and grouping are in the "Pipeline" section below.
+Measured results moved here from the former `FINDINGS.md` log. Each entry says where and when it was measured. Newest entries first within each section, except "Earlier verifier runs", which is in the order the runs happened. The test set and the quick-test subset are defined in [TEST_SET.md](TEST_SET.md); the PDQ tier and the shortcut and grouping are in the "Pipeline" section below.
 
 ## Verifier after the resampling fix (262004b, re-pick, 2026-11-08, subset)
 
 The verifier fix (PIL LANCZOS resampling, and the blur scaled by `ref_scale` / `other_scale`) is in commit 262004b. Old
-and new figures from the same work dir: the pre-fix tree is 22ae0ff (`262004b^`), the post-fix tree is HEAD. The runs
+and new figures from the same work dir: the pre-fix tree is 22ae0ff (`262004b^`), the post-fix tree is the work dir at the 2026-11-08 re-pick (HEAD at that time, not the current HEAD). The runs
 are in `D:\PhotoGallery\eval\archive-prefix-22ae0ff\` and `archive-postfix-262004b-HEAD\`. The pre-fix labeled run
 reproduces the recorded labeled baseline exactly. Sets: labeled (1043 pairs); cross-groups (4637 pairs, floor 0.3);
 k-NN (8,450 pairs on a 9,307-image subset, built by selecting rows of the full-set embeddings by path).
@@ -34,7 +34,7 @@ Sweep of `--max-noise` on the post-fix data (`eval/verify.py --rescore`, all thr
 | 0.08      | 0                             | 21                      | 11                          | 283 / 62                          | 3024 / 4199                      |
 | 0.085     | 0                             | 26                      | 13                          | 297 / 48                          | 3043 / 4180                      |
 
-Decision: `--max-noise` stays at 0.06 (the default in `eval/verify.py`). It is inside the post-fix window, keeps every
+Decision: `--max-noise` stays at 0.06 (the default in `eval/verify_common.py`). It is inside the post-fix window, keeps every
 duplicate, and gives 8 cross-group matches. The midpoint of the window (about 0.051) would be 0.05, which loses one
 duplicate (697 of 698) for one fewer cross-group match.
 
@@ -96,7 +96,7 @@ that don't overlap say nothing about each other). 7,300 of 8,344 pairs carry evi
     Frames vs. local warps is exactly what the hand marks have to decide.
   - The AI-portrait group (12) matches at noise 0.03–0.05 with low motion and interior change: same pose,
     framing and background, different face. Median noise can't see a different face; a face-region or
-    learned decision could (see "duplicate vs variant" in Pending).
+    learned decision could (see the deferred item "duplicate vs variant" in docs/plans/OPEN_ITEMS.md).
 - Cost: grouping 8.3k pairs takes about a second (pure Python).
 
 ## Earlier verifier runs
@@ -106,7 +106,7 @@ that don't overlap say nothing about each other). 7,300 of 8,344 pairs carry evi
 `eval/verify.py` had two defects, both now fixed in the code:
 
 - **C-44:** the working images were resized with `resample=4`, commented as Lanczos. In Pillow 4 is `BOX`
-  (Lanczos is 1), so every working image was box-filtered. It now uses `Image.Resampling.LANCZOS`.
+  (Lanczos is 1), so every working image was box-filtered. It now uses `Image.Resampling.LANCZOS` (in `work_image`, which moved to `eval/verify_common.py` in ab93321a).
 - **C-45:** the effective-resolution blur divided by the scales (`ref_scale`, `other_scale`) where it should multiply:
   they are working px per original px, so canvas px per original px is `c * ref_scale`. It now multiplies.
 
@@ -129,7 +129,7 @@ are therefore not the basis of the current `--max-noise`; the re-pick this secti
 3. Warp onto a 512 px canvas.
 4. Robust quadratic color fit.
 5. Analyze the residual: a median residual > 0.03 means variant. The changed-region size rule (a region of 0.003 of
-   the overlap) was removed 2026-11-21 (U-028): no verdict uses region size (`eval/verify.py` counts `interior_regions`
+   the overlap) was removed 2026-11-21: no verdict uses region size (`eval/verify.py` counts `interior_regions`
    only above a 0.0005 speck floor), and the variant measures are the moved and interior values below.
 
 Ran on all 702 labeled duplicate pairs (698 after the 2026-10-29 split) + the 345 `similiar_but_not_dups` pairs with SSCD ≥ 0.4,
@@ -162,7 +162,7 @@ at 1.3 pairs/s:
 ### Verifier: match vs unrelated, with a negative set (subset, 2026-10-28)
 
 > **Predates the verifier fix (commit 262004b, 2026-11-07).** These figures are from the verifier before its PIL
-> resampling and its scale-corrected blur. The post-fix re-run is in "Verifier after the resampling fix" at the end
+> resampling and its scale-corrected blur. The post-fix re-run is in "Verifier after the resampling fix" at the top
 > of this file.
 
 **Negative set:** pairs from two different `dups2/<NNN>` groups. Only 250 of ~915k such pairs
@@ -304,7 +304,7 @@ the strong clause: unlabeled 2,985 / 4,134.)
 > **Predates the verifier fix (commit 262004b, 2026-11-07).** Measured with the BOX-resampling verifier. `verify_synth.py`
 > was not rerun after the fix, so these figures are unverified against it.
 
-The same 300 images and edits as the synthetic retrieval test below; each original verified against each edited
+The same 300 images and edits as the synthetic retrieval test in MODELS.md ("Synthetic edits, all models"); each original verified against each edited
 copy (all should match). 3,900 pairs, 39 min.
 
 | Edit                                                       | Matched        | Why the rest failed                                                                                                                                          |
@@ -324,7 +324,7 @@ copy (all should match). 3,900 pairs, 39 min.
   - **Scale normalization for very different sizes:** match a tiny copy against the original at a comparable
     size, not 1024 px vs ~215 px. Also explains the real miss 6041 (236 px copy of a 1340 px original).
   - **Rotations:** better left to PDQ's 8-orientation query (exact rotated copies, 0.997 within d ≤ 31) than to
-    4× the local-feature work; revisit if the full set shows rotated *edited* copies.
+    4× the local-feature work; revisit if the full set shows rotated *edited* copies. Since then, `--rotations 90|45` retries recover every rotated synthetic copy (300/300, 2026-10-30, below).
 - **The candidate motion rule rarely hurts real copies:** 19 of ~3,500 matched edited copies would flip (6
   downscale and 6 rotation by motion, 4 grayscale and 2 text overlays by interior change, 1 crop).
 
@@ -332,7 +332,7 @@ copy (all should match). 3,900 pairs, 39 min.
 
 > **Predates the verifier fix (commit 262004b, 2026-11-07).** The verifier counts here (the match and unrelated numbers
 > in the lines below) are from before the fix. The post-fix k-NN figures, on a 9,307-image subset, are in "Verifier
-> after the resampling fix" at the end of this file.
+> after the resampling fix" at the top of this file.
 
 8,344 k-NN pairs over 9,307 images = **0.9 pairs per image**; 0.28 of images have none (p90 4, max 48).
 
@@ -352,7 +352,7 @@ copy (all should match). 3,900 pairs, 39 min.
 - **The low band is the cost sink:** SSCD 0.40–0.50 is half the pairs but 0.012 of them match; it can't be dropped
   (heavy crops live there). Rejecting on inlier count before the dense stage doesn't help: < 40 inliers removes
   0.28 of pairs but loses verifier matches and edited copies, and pairs under 20 already skip it.
-- **Cost (`profile_verify`, 200 pairs, RTX 2060):**
+- **Cost (200 pairs, RTX 2060; the `profile_verify` script that measured it is not in the repo):**
 
   | Stage                                                     | Cost                     |
   |-----------------------------------------------------------|--------------------------|

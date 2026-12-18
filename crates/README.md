@@ -25,8 +25,8 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   (`cfg(windows)`, `cfg(unix)`, `target_os`, `std::os::{windows,unix}`, `windows_sys`, `libloading::os`): the folder
   dialog is `picker::pick` on every system (`Unsupported` where the app's own picker over `dir::folders_in` is used),
   and the video player is handed an open file (`file::player_handle`), the same call on every platform.
-  `tools/boundaries.py` checks it. A stored path reaches the disk through `names::disk_path` alone (the verbatim form on Windows, which keeps a
-  folder ending in a dot or a space); `names::path_buf` is private to the crate.
+  `tools/boundaries.py` checks it. A stored path reaches the disk through `names::disk_path` (the verbatim form on Windows, which keeps a
+  folder ending in a dot or a space); `names::path_buf` is private to the crate. Canonical bytes reach the disk through `names::disk_path_of` (crop, import and thumbs call it).
 - `trace` (`pg-trace`): the startup stages, as plain C-named functions, for measuring them; the stage times are written to the run file as one `startup` record (`docs/reference/PROFILING.md`).
 - `span` (`pg-span`): the emitting side of the logging pipeline: the `pg_span!` macro (a span with the standard counters `items`, `bytes`, `failed`, `paused_ms` and `total`), each thread's pulse (the movement counters the watchdog reads), tallies, gauges and `adopt`. Emitters use `tracing`'s macros directly for everything else. On `platform` alone.
 - `spill` (`pg-spill`): the disk-backed working storage of the passes: the external sort (`extsort`, fan-in 64, a fixed buffer), the spill queue and stack (`spill`), the paged file (`paged`), the walk frames' block codec (`codec`), the reorder buffer of ordered results (`reorder`), and the scratch root `<catalog>.scratch/` with its disk reservations and owners (`scratch`). On `model` and `platform` alone.
@@ -49,7 +49,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
 - `video` (`pg-video`): videos through FFmpeg: the probe, the poster frame, the file hash. Its build script finds the
   FFmpeg build and copies its DLLs.
 - `exiftool` (`pg-exiftool`): ExifTool kept running (`-stay_open`), for writing ratings and orientation and copying
-  metadata, and which program it is (`program`: `PG_EXIFTOOL`, else `exiftool` on `PATH`).
+  metadata, and which program it is (`Program::from_env`, through `pg_env::exiftool_program`: `PG_EXIFTOOL`, else `exiftool` on `PATH`).
 - `edit` (`pg-edit`): the lossless edits of a file in its own bytes: the turns and the crops (`rotate.rs`, `crop.rs`).
   The pixel rewrites they make are `pg-codec`'s (`rewrite`).
 - `analysis` (`pg-analysis`): the import's analysis of a file, from its header and container alone (format, dimensions,
@@ -57,9 +57,9 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   XXH3, PDQ) when the Hashes pass asks, and holds the border detector (`pg_model::versions::BORDERS_VERSION`).
 - `dedup` (`pg-dedup`): the tier-1 duplicates: the all-pairs join (`join`, which the pairing pass runs), and the
   union-find that groups pairs.
-- `render` (`pg-render`): the display images made from the files, upright (the one reader of the EXIF orientation for
+- `render` (`pg-render`): (2026-12-18: out of order. `render` depends on `jobs` (`crates/render/Cargo.toml:16`, `pg-jobs`), and `tools/crate-layers.txt:51` lists `render: codec jobs metadata model platform video span`, so `jobs` is a layer below `render`, not above it.) the display images made from the files, upright (the one reader of the EXIF orientation for
   a decode): the grid's thumbnails (`maker`, whose `MakeError` says
-  whether a file couldn't be read or doesn't decode, and `THUMBS_VERSION`), the viewer's images (`display`: the decode a
+  whether a file couldn't be read or doesn't decode, and `pg_model::versions::THUMBS_VERSION`), the viewer's images (`display`: the decode a
   view asks for, a kept decode reused while it covers the view, the fit and the zoomed region, a video's poster, the
   ThumbHash placeholder, in the format the window uploads), and a TIFF re-encoded as a JPEG for the Yandex search
   (`transcode`). Both encoders are the codec's `JpegEncoder`.
@@ -69,12 +69,12 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   schema, the file-write queue (`queue`), the reads (`browse`), the filters and sort (their SQL is `query`'s), the
   duplicate reports, the inbox (`inbox`) and the files the passes failed on (`ledger`; `crates/catalog/src/ledger.rs`). Its API
   is `Catalog`'s methods, each concern's in an `impl Catalog` of its own module (`roots`, `lookup`, `work`, `borders`,
-  `browse`, `queue`, `dups`, `pair`, `inbox`, `ledger`); `core` is the lifecycle.
+  `browse`, `queue`, `dups`, `pair`, `inbox`, `ledger`); `core` is the Catalog type: its connection, settings, WAL and readers. The lifecycle (locks, path rules, version marks) is `lifecycle.rs`; `impl Catalog` blocks are also in lifecycle, open, removal, cursors, deferred, upgrade and tx.
 - `jobs` (`pg-jobs`): the parallel read/process/write pipeline the passes run on, the control a pass shares (progress,
   pause, stop), the job thread and schedule, the panics it catches and the event bus. A `Notifier` (`service`) wakes a body from another thread, as a probe that answers
   wakes the writer.
 - `thumbcache` (`pg-thumbcache`): the thumbnail cache, a SQLite file of its own (`thumbs.sqlite`, at the path the
-  layout names), capped in bytes (`Cap`, which the front ends read from their own input).
+  layout names), capped in bytes (`pg_model::cache::ThumbCap`, which the front ends read from their own input).
 - `yandex` (`pg-yandex`): Yandex Images reverse search: the upload, the two result lists and the downloads (the only
   HTTP client). Its error holds the client's cases only; what the app can decode is the app's to say.
 - `scan` (`pg-scan`): the folder walk: the directory listing (`pg-platform`), the skipped folders, and the catalog rows
@@ -89,7 +89,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
 - `crop` (`pg-crop`): the cropped copies: cuts the borders the catalog has off into copies (`pg-edit`), with the
   original's metadata (`pg-exiftool`), never writing the originals.
 - `library` (`pg-library`): the job (`runner`) that runs the passes over the originals in order, one lane per physical
-  drive (`lanes` decides the lanes from the roots' drives and `run_each` runs a command over them, `coordinator` routes
+  drive (`lanes` decides the lanes from the roots' drives (`plan`) and assigns each root to one (`assign`), `coordinator` routes
   requests and turned files to them, `lane` is one drive's thread, and `passes` is the sequence each lane runs), the data folder's
   layout (`layout::Layout`, which names every file the app keeps: the catalog, the cache, the preferences, the log and
   SQLite's aliases), how a catalog folder is opened for the passes (`open_catalog`, `thumbs_of`, `open_thumbs`, `versions`), and
@@ -120,23 +120,23 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
 - `driver` (`pg-driver`, a library and the binary `pg-driver`; not shipped): the developer's driver of the library job without a
   window. `Headless` starts the app's service over a home folder, adds folders, runs its passes until it is quiet, and reads the
   catalog back; it holds no pass logic. The binary prints JSON for scripts and measurements, `pg-driver log` reads a run file
-  (`open`, `summary`, `tail`), and `pg-driver borders` runs the border detector on images piped in (the eval's `embed.py --trim`). The
+  (`open`, `summary`, `tail`, `steps`, `units`, `windows` and `trace`; the binary also has a `sample` subcommand), and `pg-driver borders` runs the border detector on images piped in (the eval's `embed.py --trim`). The
   command line of the program is gone: its developer uses are this.
-- `desktop` (`pg-desktop`, a library): the desktop app, Qt 6 Quick over CXX-Qt: the window, the QML (`qml/`, one
-  flat folder), the image providers and the GPU device. The only crate that links Qt. Each cxx-qt bridge is a file in
+- `desktop` (`pg-desktop`, a library): the desktop app's entry crate, `Main` and `TestHooks` (`pg.gallery.app`) and its shell, over Qt 6 Quick and CXX-Qt. The rest is in the six area crates (`desktop-core`, `desktop-shared`, `desktop-gallery`, `desktop-search`, `desktop-library` and `desktop-media`), each with its own `qml/` (one
+  flat folder); the image providers are in `desktop-search`, the GPU device in `desktop-media`. Seven crates link Qt. Each cxx-qt bridge is a file in
   `src/bridges/` (cxx-qt needs one directory for a QML module's Rust sources), declared by `src/bridges.rs`, so the two
-  allows its generated code needs (`unsafe_code`, `unreachable_pub`) cover that one module and nothing written by hand.
+  `#[expect]`s its generated code needs (`unsafe_code`, `unreachable_pub`) cover that one module and nothing written by hand.
 - `gallery` (`pg-gallery`, binary `gallery`): the program. It opens the desktop app (`pg-desktop`), a GUI program with no
   console window from Explorer. With the `dhat-heap` feature it is the heap profiler's build.
 - `testkit` (`pg-testkit`): helpers for the crates' tests: the scratch folders (`run_folder`, under `PG_TEST_DIR`, else
   the temp folder, each owned by a lock from the moment it has its name; the protocol is in `pg-platform`'s `testing`
   module), and the raw RGB pictures the image files are written from. A test names `odd_name`, `held`, `skip` and
-  `require_tool` in `pg_platform::testing` (its dev-dependency has the feature), and the generator in `pg-testrng`. Its one
-  internal dependency is `pg-platform`, with the `testing` feature, so the test folders' platform code stays in
-  `pg-platform`; the image files themselves are `pg-codec`'s `fixtures`.
+  `require_tool` in `pg_platform::testing` (its dev-dependency has the feature), and the generator in `pg-testrng`. Its
+  internal dependencies are `pg-env`, `pg-log`, `pg-span` and `pg-platform` (with the `testing` feature, so the test folders' platform code stays in
+  `pg-platform`); the image files themselves are `pg-codec`'s `fixtures`. It also holds the tracing capture (`capture`, `capture_records`, `assert_coverage`), `holder` and `inputs`.
 - `jobs-testkit` (`pg-jobs-testkit`): the job layer's test helper, `Quiet` (a bus that fails its test when anything
   published on it was not taken). A dev-dependency only.
-- `bench` (`pg-bench`): the callgrind benches (`benches/ir.rs`), built on Linux only.
+- `bench` (`pg-bench`): the callgrind benches (`benches/ir.rs`) are built on Linux only; the examples (`first_import_probe`, `jpeg_read_bench`, `png_read_bench`) build on every OS.
 
 ## Rules for the crates
 
@@ -145,19 +145,19 @@ These are the rules the crate layout is kept to. `tools/boundaries.py` and `just
 ### Ground rules
 
 1. **Symbols, not line numbers.** Name the function or type when you write about code; line numbers drift.
-2. **One public path per item.** A module is public API (`pub mod`, with a `//!` doc) or private. An item is reached by exactly one public path: a crate root's `pub use` names a private module (`mod x;` with `pub use x::Item;`), never a `pub mod`, because the `pub mod` is public under its own path and the root would give the item a second one. `tools/boundaries.py` checks it. A `pub use` at an old path is removed in the same change as its callers, and a documented layer boundary (`pg_app::reexport`, which the desktop uses because it does not depend on `catalog`, `library`, `jobs`, `thumbcache`, `yandex` or `codec`) keeps its re-exports.
+2. **One public path per item.** A module is public API (`pub mod`, with a `//!` doc) or private. An item is reached by exactly one public path: a crate root's `pub use` names a private module (`mod x;` with `pub use x::Item;`), never a `pub mod`, because the `pub mod` is public under its own path and the root would give the item a second one. `tools/boundaries.py` checks it. A `pub use` at an old path is removed in the same change as its callers, and the shared types live in `pg-model` (`pg_app::reexport`, which the desktop once used, was removed in 8e96dbd4).
 2a. **Field visibility.** A field is as visible as the type that holds it: a plain data record's fields are `pub` on a public type and `pub(crate)` on a crate-private one (the lint `unreachable_pub` says a `pub` field of a private type is unreachable). A type that holds an invariant keeps its fields private, or `pub(crate)` for the crate's own code, and exposes accessors for anything else.
-3. **Test support.** A test-support feature in a production crate is acceptable only when a dev-dependency crate would be a cycle or need private access. Today: `pg-codec` `fixture`, `pg-catalog` `fixture`, `pg-writeback` `fault`. Everything else (for example `Quiet` in `pg-jobs`) goes in a dev-only crate.
+3. **Test support.** A test-support feature in a production crate is acceptable only when a dev-dependency crate would be a cycle or need private access. Today: `pg-codec` `fixture`, `pg-catalog` `fixture`, `pg-writeback` `fault`, `pg-borders`, `pg-thumbcache`, `pg-app` and `pg-driver` `fault`, `pg-platform` `testing`, `pg-desktop` `qt-thread-test`, and `pg-catalog` and `pg-dbfile` `instrumented` (the verification build). Everything else (for example `Quiet` in `pg-jobs`) goes in a dev-only crate.
 4. **Large files.** Split when a file holds more than one layer of a dependency graph, not by line count.
 5. **Layer claims are by reading or by script, and neither is proof.** The committed split check is `tools/modgraph/split_check.py`, with its skip set in its docstring. The check that counts is the compiler: the `modgraph` run (`just modgraph`).
-6. **Platform rule.** No `cfg(windows)`, `cfg(unix)` or `std::os::{windows,unix}` in production code outside `pg-platform`, except cxx-qt and FFI glue that must declare per-platform signatures. Each such exception is stated where it is declared. No `extern "system"` or `extern "C"` block outside `pg-platform`, `trace`, `video` and `desktop` (the crates that bind a native library; `FOREIGN_CRATES` in `tools/boundaries.py`).
+6. **Platform rule.** No `cfg(windows)`, `cfg(unix)` or `std::os::{windows,unix}` in production code outside `pg-platform`, except cxx-qt and FFI glue that must declare per-platform signatures. Each such exception is stated where it is declared. No `extern "system"` or `extern "C"` block outside `pg-platform`, `trace`, `video`, `desktop` and `desktop-shared` (the crates that bind a native library; `FOREIGN_CRATES` in `tools/boundaries.py`).
 7. **Ordering.** A split is done in one sitting on the current HEAD, its measurement re-run first, and committed before anyone else's change to that file lands. The gate runs on a clean tree. No branches.
 8. **Invariants.** A condition the code relies on is guarded in one of three forms, and only these: an `assert!` with a message that names the invariant (in production too, when a wrong value would corrupt data); `unreachable!` in a match arm the types leave impossible, with the reason in its message; and `expect` only under `#[expect(clippy::expect_used, reason = "…")]` on the function. A bare `assert!` or `expect` with no message or reason is not used.
 
 ### Gates
 
-- **Linux:** `docker run --rm --security-opt systempaths=unconfined -v "D:/GitHub/photo-gallery:/work" -v pg-cargo-target:/cargo-target -v pg-cargo-registry:/root/.cargo/registry pg-dev`. It runs `docker/check.py` in CI's order. It covers every crate except the desktop app.
-- **Windows:** `just lint` and `just test`. The desktop app builds only here, with `just build`.
+- **Linux:** `docker run --rm --security-opt systempaths=unconfined -v "D:/GitHub/photo-gallery:/work" -v pg-cargo-target:/cargo-target -v pg-cargo-registry:/root/.cargo/registry pg-dev`. It runs `docker/check.py` in CI's order. The image has the Qt kit, so it covers the desktop crates too; `just check-linux` is the usual entry point (`tools/linux.py check`).
+- **Windows:** `just lint` and `just test`. The desktop app builds here with `just build`, and in the Linux image too (the Qt kit is there).
 - **Desktop moves:** also `just shots`. A pure move must show no pixel change against `tools/shots/reference`.
 - **Cargo doc:** `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked` (`tools/lint.py`, which `just lint` runs). Run it on each change that moves or re-exports items.
 - **Perf:** `just perf` runs callgrind in `pg-dev` and gates against `docs/perf/baseline.json`.
@@ -166,13 +166,13 @@ These are the rules the crate layout is kept to. `tools/boundaries.py` and `just
 ### Decisions
 
 - **`pg-model` stays one crate.** Its modules are consumed by one to fifteen crates each; its fan-in is expected.
-- **`cargo-modules` is a tool, not a dependency.** It is pinned in `docker/Dockerfile` and the Justfile (`cargo_modules_version`, which `just modgraph` checks and installs at the pin). The Linux graph runs in `pg-dev`; the Windows graph runs on the host through `just modgraph`.
+- **`cargo-modules` is a tool, not a dependency.** The pin is written once, in the Justfile (`cargo_modules_version`, which `just modgraph` checks and installs at the pin); `docker/Dockerfile` takes it as a build argument (`ARG CARGO_MODULES_VERSION`, which `tools/linux.py` passes in). The Linux graph runs in `pg-dev`; the Windows graph runs on the host through `just modgraph`.
 - **The driver steers the app's service.** `pg-driver` depends on `pg-app` and holds no pass logic: it starts the service, adds folders, waits until it is quiet, and reads the catalog back.
 - **Errors are typed.** A library crate returns its own `thiserror` enum. `anyhow` belongs to `pg-driver` only: `tools/anyhow-allow.txt` lists the library crates still on it (the file is empty), and `AnyhowAllowlist` in `tools/test_ci_files.py` fails when another crate depends on it. A crate's main error is named `Error`; a second enum in the same crate takes a `<What>Error` name (`ReadError`, `MakeError`). A pipeline's failure converts into `pg_jobs::failure::Failed` once, at the crate's boundary, and keeps its class.
 
 ### Naming
 
-- **Keys, names and codes.** `key()` and `from_key()` give a value's stored spelling: a catalog column, a queue key, a JSON tag. `name()` gives display text. `code()` gives a number only (`Level::code`, `Purpose::code`). A type with a stored spelling has `key()` and never `code()`, even when a front end also shows the text. `Resolver::token()` gives the composite text a resolver's notice carries, since it is neither a stored key nor a display name. The `Notice` macro's `code()` is the one exception: `Notice::key()` already returns the `Key` type, so the macro keeps the old name.
+- **Keys, names and codes.** `key()` and `from_key()` give a value's stored spelling: a catalog column, a queue key, a JSON tag. `name()` gives display text. `code()` gives a number only (`Level::code`, `Ext::code`, `Format::code`, `Verdict::code`, `TraceOp::code`). A type with a stored spelling has `key()` and never `code()`, even when a front end also shows the text. `Resolver::token()` gives the composite text a resolver's notice carries, since it is neither a stored key nor a display name. The `Notice` macro's `code()` is the one exception: `Notice::key()` already returns the `Key` type, so the macro keeps the old name.
 - **Turns and rotation.** `turns` names a count of quarter turns and the `Turns` type. `rotation` is the write queue's key (`write_rotation!`, the `rotation` columns, the `.rotation.pg-write` temp name) and only that: a Rust field that holds quarter turns is named `turns`.
 - **Test names are sentences** that say what holds (`a_write_reads_back_from_its_columns_and_a_value_out_of_range_does_not`). A bare noun names a helper, not a test. A platform-specific test keeps its `_windows` or `_posix` suffix.
 
@@ -180,14 +180,14 @@ These are the rules the crate layout is kept to. `tools/boundaries.py` and `just
 
 - **Variables are read through `pg_env`.** `read`, `value`, `flag` and `process` are the readers: `process` is the process's own lookup, which a crate takes as a parameter (`Layout::resolve`), and the others take a variable from [`Var`](pg_env::Var). A `PG_*` variable the app reads has a `Var` and a row in `VARS` there, which says what it holds and who reads it; `.env.example` documents the ones an operator sets. An empty value is unset.
 - **Flags have one set of spellings.** `pg_env::parse` says which texts are on and which are off. `flag` gives `Parsed::Invalid` for any other text, and the caller says so once (`PG_DEV` is a bad option, and `PG_REQUIRE_TOOLS` says it at start). The C++ desktop reads its flags with the same set (a test holds the two to one set).
-- **The exceptions are named.** A build script (`crates/<crate>/build.rs`) reads the variables of the build, and is exempt by its path (`tools/boundaries.py`, `is_build_script`; the `PG_*` names it uses are checked against the registry). The one write of the environment, which sets `QT_AUDIO_BACKEND` before the app's threads start, is `pg-platform`'s `set_process`, called through `audio::prefer_pulseaudio_if_pipewire_fails`; the registry's two functions are the only other reads, listed in `ENV_READERS` with their headers.
+- **The exceptions are named.** A build script (`crates/<crate>/build.rs`) reads the variables of the build, and is exempt by its path (`tools/boundaries.py`, `is_build_script`; the `PG_*` names it uses are checked against the registry). The one write of the environment, which sets `QT_AUDIO_BACKEND` before the app's threads start, is `pg-platform`'s `set_env`, called through `audio::prefer_pulseaudio_if_pipewire_fails`; the registry's `pg_env::process` is the only other read, and `ENV_READERS` lists both, with their headers.
 
 ### Review rules
 
 These two rules came out of the fourth modularity review (its full text is in git at `e428ab2`, as `e428ab2:docs/temp/MODULARITY_REVIEW_4.md`).
 
-- **R-1: an outcome a front end words is pg-model data.** `pg-client` depends on `pg-model` alone and cannot name a lower crate's type. So every outcome that is put into words is a plain data type in `pg-model`, built by the crate that has the outcome. `pg_client::text` words it, and both front ends render it.
-- **R-2: a stored path reaches the file system only through `disk_path`.** A catalog path (`RulePath`) becomes a plain `PathBuf` only through `pg_platform::names::disk_path(&PathRules, &RulePath)`, the verbatim form (on Windows, a plain path drops a trailing dot or space from a folder's name). `names::path_buf` is private to `pg-platform`. A shown path is `PathRules::display`, or `names::shown` for a path the system gave.
+- **R-1: an outcome a front end words is pg-model data.** `pg-client` depends on `pg-model` alone and cannot name a lower crate's type. So every outcome that is put into words is a plain data type in `pg-model`, built by the crate that has the outcome. `pg-wording` words it (`Message`, `render`, the Fluent files), and both front ends render it.
+- **R-2: a stored path reaches the file system only through `disk_path`.** A catalog path (`RulePath`) becomes a plain `PathBuf` only through `pg_platform::names::disk_path(PathRules, &RulePath)` (or `names::disk_path_of` for canonical bytes), the verbatim form (on Windows, a plain path drops a trailing dot or space from a folder's name). `names::path_buf` is private to `pg-platform`. A shown path is `PathRules::display`, or `names::shown` for a path the system gave.
 
 ## Dependencies
 
@@ -201,19 +201,19 @@ pipeline started only by an entry point; `stderr()` and `stdout()` only in their
 module graph and a text scan, `tools/modgraph`), with an empty allowlist; CI runs it on both targets.
 
 - `model` depends on no crate here. `container`, `volume` and `client` depend on `model` alone, `span` on `platform`
-  alone, `spill` on `model` and `platform`, and `dbfile` on `model`, `platform` and `span`. `wording` depends on `client`
+  alone, `spill` on `model` and `platform`, and `dbfile` on `model`, `platform` and `span`. `platform` depends on `env` and `model`, `yandex` on `model` and `platform`, `log` on `env`, `model`, `platform` and `span`, and `wording` depends on `client`
   and `model`.
 - A size in bytes is written in the units of `pg_model::bytes` (`4 * u64::MIB`): no shift, no `* 1024`, no unit defined
   anywhere else. SQLite's page cache is sized in bytes too, through `pg_dbfile::set_cache_size` alone.
   `tools/boundaries.py` checks both, with the numbers that are not sizes listed in `tools/size-allow.txt`.
-- `desktop` is the only crate that links Qt. It depends on `app`, the application layer the window uses, and on
-  `client`, `log`, `model`, `platform`, `render`, `span`, `trace` and `wording`; it does not depend on `catalog`, `library`, `jobs`,
+- The seven desktop crates link Qt; `desktop` depends on `app`, the application layer the window uses, and on
+  `client`, `env`, `log`, `model`, `platform`, `trace` and `wording`, and on the six desktop area crates (`desktop-core`, `desktop-gallery`, `desktop-library`, `desktop-media`, `desktop-search`, `desktop-shared`); it does not depend on `catalog`, `library`, `jobs`,
   `thumbcache`, `yandex` or `codec`. It reaches what it needs of them through `app`'s typed methods, and through
-  `pg-model` for the plain data they hand out (the moved types live there), and `app` does not depend on it. `dev` is the developer's driver beside it, and `gallery` depends on
-  `desktop` and `platform` only.
+  `pg-model` for the plain data they hand out (the moved types live there), and `app` does not depend on it. `driver` is the developer's driver beside it, and `gallery` depends on
+  `desktop` and `env` only.
 - External crates have a fixed set of users (`deny.toml`, `[bans]` wrappers, checked by `cargo deny`): SQLite in
-  `catalog`, `query`, `dbfile` and `thumbcache`; `ureq` in `yandex`; FFmpeg in `video`; the image codecs in
-  `codec` (the test fixtures included, and the few crates named there); `cxx-qt` in `desktop`; `quick-xml` in `metadata`.
+  `catalog`, `query`, `dbfile`, `thumbcache` and `sqlite`; `ureq` in `yandex`; FFmpeg in `video`; the image codecs in
+  `codec` (the test fixtures included, and the few crates named there); `cxx-qt` in the seven desktop crates; `quick-xml` in `metadata`.
 
 ## Where the old paths went
 
@@ -241,14 +241,14 @@ refactor. The dated logs in `docs/` keep the old paths; the table is for reading
 | `core/src/yandex.rs`                                                                             | `app/src/yandex.rs` (the search); the HTTP client is `yandex`                                                                                                                                     |
 | `core/examples/stage_times.rs`                                                                   | `analysis/examples/stage_times.rs`                                                                                                                                                                |
 | `ingest/src/{import,scan,writeback,thumbs}.rs`                                                   | `import/`, `scan/`, `writeback/` and `thumbs/` (the crates of those names)                                                                                                                        |
-| `ingest/src/{runner,borders,crop,dups}.rs`                                                       | `library/src/runner.rs`; the passes `borders/src/lib.rs` and `crop/src/lib.rs` (crates of their own); `dups` with its report in `cli/src/dups.rs`, and the borders report in `cli/src/borders.rs` |
+| `ingest/src/{runner,borders,crop,dups}.rs`                                                       | `library/src/runner.rs`; the passes `borders/src/lib.rs` and `crop/src/lib.rs` (crates of their own); `dups` (its report had no successor: the CLI was removed in dce78ba0), and the borders report (`pg-driver borders` is the border detector over a pipe) |
 | `ingest/src/pipeline.rs`, `control.rs`                                                           | `jobs/src/` (the same names)                                                                                                                                                                      |
-| `ingest/src/cli.rs`                                                                              | `cli/src/lib.rs`                                                                                                                                                                                  |
+| `ingest/src/cli.rs`                                                                              | none (the crate was removed in dce78ba0)                                                                                                                                                                                  |
 | `ingest/tests/*`                                                                                 | `library/tests/*`                                                                                                                                                                                 |
 | `desktop/src/loader.rs`                                                                          | `app/src/reader.rs` (the catalog reads off the UI thread)                                                                                                                                         |
 | `desktop/src/state.rs`                                                                           | `app/src/images.rs` (the image work behind the providers)                                                                                                                                         |
-| `desktop/src/yandex.rs`, `library.rs`, `animation.rs`                                            | `desktop/src/bridges/` (the Qt bridges), with the logic in `app/src/yandex.rs`, `app/src/library.rs` and `render/src/player.rs`                                                                   |
-| `desktop/src/*` (the rest), `gallery/src/main.rs`, `testkit`, `bench`                            | the same paths                                                                                                                                                                                    |
+| `desktop-search/src/yandex.rs`, `desktop-library/src/library.rs`, `desktop-media/src/animation.rs`                                            | their `bridges/` folders (the Qt bridges), with the logic in `app/src/yandex.rs`, `app/src/library.rs` and `render/src/player.rs`                                                                   |
+| `desktop/src/*` (the rest), `gallery/src/main.rs`, `testkit`, `bench`                            | the same paths (`desktop/src` keeps the shell, `Main` and `TestHooks`; the rest moved to the area crates)                                                                                                                                                                                    |
 
 ## Build
 
@@ -261,7 +261,7 @@ libclang's. Qt, at the Justfile's `qt_version`, for MSVC
 shows remote previews through Qt's decoders, and without its `qwebp` plugin WebP results stay blank. Writing ratings into files needs
 [ExifTool](https://exiftool.org) on `PATH` (or `PG_EXIFTOOL`); without it they stay queued and the bottom bar
 says why. Its test (`crates/library/tests/writeback.rs`) works on generated files in
-the temp folder's `scratch_rate` (`PG_TEST_DIR` moves it), and skips itself without ExifTool.
+the temp folder's `scratch_library` (`PG_TEST_DIR` moves it), and skips itself without ExifTool.
 
 Videos go through FFmpeg 9, our own copy rather than the one Qt bundles: BtbN's prebuilt `gpl-shared` package
 (on Windows `just setup` fetches the pinned build into `.deps/ffmpeg`, and `crates/video/build.rs` reads its headers there; on
@@ -269,13 +269,13 @@ Linux the headers come from the FFmpeg development packages, through pkg-config.
 either. The pin and its SHA-256 are in the `Justfile`). It has dav1d for AV1, which Qt's copy lacks, and the x264, libvpx, libaom and libwebp encoders the
 video test needs. The app is linked against this GPL build, so a distributed build would be under the GPL; the app
 is not distributed. The bindings to its types are generated from its headers with libclang (LLVM; `LIBCLANG_PATH` in `.env` names its `bin` folder when libclang isn't in the usual place).
-Nothing links FFmpeg: `pg-video` loads its DLLs at run time by full path (`crates/video/src/ffi/load.rs`), from the folder
-of the executable, then from the `bin` the build script found, so PATH plays no part. Its build script copies the DLLs
+Nothing links FFmpeg except the static build (`PG_FFMPEG_STATIC`, Windows only), where FFmpeg is linked in and no DLL is loaded or copied: `pg-video` loads its DLLs at run time by full path (`crates/video/src/ffi/load.rs`), from the folder
+of the executable, then from the `bin` the build script found, so PATH plays no part. In the default build its build script copies the DLLs
 into the profile folder, so `gallery.exe` finds them beside it. Qt Multimedia plays videos with
 the same DLLs: the pinned Qt is built against FFmpeg 9, the same major version. So `just deploy` runs `windeployqt
 --no-ffmpeg`. The video test (`crates/library/tests/video.rs`) makes its clips and animations with the same `ffmpeg` command line,
 found at `PG_FFMPEG` if that is set, else in the pinned build's `bin` (`.deps/ffmpeg/bin`), else on `PATH`. The clips go in
-the temp folder's `scratch_video` (`PG_TEST_DIR` moves it), and the test skips itself without an ffmpeg.
+the temp folder's `scratch_library` (`PG_TEST_DIR` moves it), and the test skips itself without an ffmpeg.
 
 On a new machine, copy `.env.example` to `.env` and set `PG_QT_DIR` and any path that differs from the defaults. Then `just doctor`
 says what is still missing, and `just setup` fetches the pinned FFmpeg into `.deps/ffmpeg`. `just` reads `.env` for every
@@ -292,18 +292,18 @@ just lint    # rustfmt, clippy, cargo-machete, ruff, markdownlint, then the QML'
 ```
 
 `just deploy debug`, then `just dev`, give the debug build (it links the release Qt too). It reads the QML from
-`crates\desktop\qml` instead of the copy compiled into it and reloads the window whenever a file there changes, where
+each desktop crate's `qml` folder (`crates\desktop\qml` among them) instead of the copy compiled into it and reloads the window whenever a file there changes, where
 it was: QML edits show without a rebuild. QML errors go to the debugger output unless
 `QT_FORCE_STDERR_LOGGING=1` is set.
 
 `just lint` also checks that `pg-model` and `pg-client` build for WebAssembly (`wasm32-unknown-unknown`) and that the
-rustdoc has no warnings. `just check-linux` runs the Linux job's checks, clippy included, in the container (the Linux-only code). `just lint` needs `cargo binstall cargo-machete` once, and `just deny` needs `cargo binstall cargo-deny` once. `cargo deny check` covers advisories, licenses
-(the allowed list is in `deny.toml`), duplicate versions, and each dependency staying in its crates (Qt in `pg-desktop` alone, the image codecs in
-`pg-codec`, SQLite in `pg-catalog`, `pg-query`, `pg-dbfile` and `pg-thumbcache`);
+rustdoc has no warnings. `just check-linux` runs the Linux job's checks, clippy included, in the container (the Linux-only code). The lint tools are pinned: `_lint-tools` fails unless cargo-deny, cargo-machete, cargo-modules, just and uv are at the Justfile's versions (install at the pin with `cargo install --locked <tool> --version <pin>`), and ruff and markdownlint come from `just lint-tools-setup`. `cargo deny check` covers advisories, licenses
+(the allowed list is in `deny.toml`), duplicate versions, and each dependency staying in its crates (Qt in the seven desktop crates, the image codecs in
+`pg-codec`, SQLite in `pg-catalog`, `pg-query`, `pg-dbfile`, `pg-thumbcache` and `pg-sqlite`);
 `cargo machete` finds unused dependencies. `just lint-qml` fails on any qmllint warning, and on any binding or
 function the QML compiler (qmlcachegen, as the build runs it) leaves to the interpreter instead of compiling to C++.
 It reads the Rust types from the last build, so build first (`tools/lint_qml.py` says why it lints a copy of the
-module in `target/qmllint`).
+module in a fresh `target/qmllint-<random>` folder, one per module).
 
 The QML compiles to C++ only where it is typed throughout. So the Rust objects' properties are `FINAL`. A Rust
 object's methods are called only in the file that makes it, by its id: through a property, a method can't be
@@ -332,11 +332,7 @@ earlier version is migrated in place, not rebuilt. It is copied aside first (`ca
 migration rewrites the user's rows (`Migration::keeps_copy`); none so far does, so there is no way back to an older build
 but a backup of your own. A catalog at a version after this build's is refused, as made by another build. Each start
 checks the catalog's schema against this build's for its version (`pg-dbfile`), and a difference (a changed column,
-index or trigger, an extra object, another application id) is rebuilt before the release: a new catalog is made beside
-it, the rows are copied into it with their ids, and the old file is kept beside the name (`catalog.sqlite.replaced`,
-with its sidecars; a hard link, or a flushed copy where the volume has no links). The new file then takes the name in
-one rename, so the path holds a catalog at every step: a failure or a crash before the rename leaves the old catalog
-there. Nothing is deleted. A rebuild under way that a later build would not start (a
+index or trigger, an extra object, another application id) is rebuilt before the release: the old file is first moved aside to the first free `catalog.sqlite.replaced[.n]` name, with its sidecars, and a new catalog is built beside the name as `catalog.sqlite.building`, the rows copied into it with their ids. The new file then takes the name in one rename (`rename_no_replace`), so the name is empty from the move until that rename; a crash in between is resumed from the `catalog.sqlite.rebuild` manifest. Nothing is deleted. A rebuild under way that a later build would not start (a
 migration of that build makes the change it was started for) is given up by that build: the old file takes its name
 back and is migrated. A catalog made under the other platform's path rules is refused, not moved: open it on the platform
 that made it.
@@ -351,7 +347,7 @@ and its sidecars, `.pre-v*.bak`, `.replaced*`) and let the next start make a new
 
 Run `.\target\release\gallery.exe` and add folders with **Library…**. The app scans them, imports them and
 makes thumbnails in the background, with progress and a Pause button in the bottom bar. Background work runs
-below normal priority (thumbnails at idle), so the window and the thumbnails on screen come first. Quitting at
+below normal priority (thumbnails included, the one background class), so the window and the thumbnails on screen come first. Quitting at
 any point is safe: the next start finishes what's pending. An internal error (a Rust panic) shows a message and
 writes its details and backtrace to the run file under `logs` in the data folder (see Run above).
 
@@ -361,7 +357,7 @@ folder of its own (a separate catalog, so it never touches the app's library):
 ```powershell
 $d = '.\target\release\pg-driver.exe'
 $devHome = 'D:\PhotoGallery\dev-home'
-& $d run --home $devHome --add 'D:\PhotoGallery\datasets\pinterest' | Out-Host   # add a folder, run the passes until quiet
+& $d run --home $devHome --create --add 'D:\PhotoGallery\datasets\pinterest' | Out-Host   # add a folder, run the passes until quiet
 & $d run --home $devHome --height 256 --passes thumbs,placeholders | Out-Host     # thumbnails at one grid height
 & $d run --home $devHome --passes borders | Out-Host                              # the borders of what was imported
 & $d status --home $devHome | Out-Host                                            # folders, counts, pending and failing writes
@@ -408,8 +404,8 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
     down in slices of 256 MiB, one transaction each, so the other process never waits long for the file.
   - Its layout version is 1. Before the first release a layout change edits the schema in place (no version is bumped
     then: `crates/model/src/versions.rs`), and the cache is
-    never migrated: it holds derived data only. A file of another version, layout or catalog is started over (its
-    cap kept): it is moved aside to `thumbs.sqlite.stale`, and deleted once the new one is open.
+    never migrated: it holds derived data only. A file of an older version, or whose schema differs from this build's, is started over (its
+    cap kept); a newer one is left alone. It is moved aside to `thumbs.sqlite.stale`, and deleted once the new one is open.
     One that is not a database, or that SQLite finds damaged (at the open, or at the day's check of the totals), is moved
     aside to `thumbs.sqlite.bad` (`pg_dbfile::move_aside`) and made anew; a database that is not a cache is refused and
     left alone. A cache that can't be opened only means thumbnails aren't kept. The app opens the file on a thread of its
@@ -418,12 +414,11 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
     totals reads only the entries): the read path finds it. The desktop decodes a cache hit as it is (`providers.rs`,
     `thumbnail`). When that fails, the hit is dropped (`ThumbCache::forget_height`, which also forgets that height's
     checked watermark), so the next pass at that height makes the thumbnail anew from the original; until that pass,
-    the cell is blank and a line goes to the panic log. A hit that decodes is kept: it is remade only when the file
+    the cell is blank and a warning is logged to the run file. A hit that decodes is kept: it is remade only when the file
     changes (a new mtime or rotation makes the entry stale), the cache is started over, or the entry is evicted. A
     shown entry is touched hourly, so it stays. Damage SQLite finds in the entries' pages is found only by the day's
     check, which runs at an open (up to a day late), and then the file is moved aside.
-- **Borders** (`crates/analysis/src/borders.rs`, a port of a Python prototype that is not in this repo; BORDERS.md
-  "Border cleaning"): solid borders (black, white or any colour, JPEG noise included) and blurred padding bars, on
+- **Borders** (`crates/analysis/src/borders.rs`, a port of a Python prototype that is not in this repo): solid borders (black, white or any colour, JPEG noise included) and blurred padding bars, on
   the stored pixels at full size.
   A pass of its own after the import (`pg-driver run --passes borders`, or the background job after the thumbnails, the hashes and the
   pairs; with border detection off in the Library panel the pass does not run and the files stay due) reads and
@@ -431,7 +426,8 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
   is calibrated on every pixel. The import marks the file due (`files.borders_due`); a re-analysis drops its
   old borders. Every side found is kept (`border_sides`), the rejected candidates too with why; the cut is in
   `analysis.cut_*`. The detector has its own version (`pg_model::versions::BORDERS_VERSION`): a new one makes every file due again,
-  without importing the files again.- **Library**: the folders added (`roots` table). None is inside another: adding a parent replaces
+  without importing the files again.
+- **Library**: the folders added (`roots` table). None is inside another: adding a parent replaces
   its children, and adding a subfolder only rescans it. Removing one deletes it for good: its files, their analysis,
   ratings, verdicts, fix marks and thumbnails, and its folders (`Catalog::begin_removal`, then `removals::finish` in `pg-library`). The files
   on disk are not touched. A removal can't be added back while it is pending. A change still waiting to be written into
@@ -557,7 +553,7 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
 - Test hooks (for checking the UI without a screen; see `TestHooks.qml`): `--size=<px> --select=<n> --view=<n>
   --viewer-keys=LBNHK+1<>r<n>v<n>e --zoom=<x> --menu=views --apply-view=<name> --query=<json> --sort=<json> --filters=1
   --borders=1 --library=1 --save-view=1 --find-similar=<path> --yandex-preview=<n> --add-folder=<path> --save-crops=<folder>
-  --opening=<preparing|failed> --screenshot=<png> --wait=<s>`. `--query`, `--sort` and `--apply-view` shape the first list; the
+  --opening=<preparing|failed> --screenshot=<png> --wait=<s>`. The window also reads `--grid-keys`, `--mascot`, `--log`, `--log-view`, `--lane-rows`, `--inbox`, `--inbox-expand`, `--locale`, `--dev` and `--yandex-fixture` (their values are in `crates/desktop-shared/src/command_line.rs`). `--query`, `--sort` and `--apply-view` shape the first list; the
   others act on it once it is shown. `--opening` holds a screen the window shows before its page, and opens nothing. `--wait` (10 s by default) counts from the call (the screenshot is scheduled as the window is
   shown, before the first list); a window that hasn't settled or isn't ready by then is saved as it is, and a run
   with no window exits with status 1. `--borders=1` shows the borders (B) for the run. `--find-similar` uploads the

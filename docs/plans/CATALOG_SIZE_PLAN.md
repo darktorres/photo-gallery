@@ -1,17 +1,17 @@
 # Plan: shrink the catalog (495 MiB -> about 200 MiB on this library)
 
-> Record: content as of commit `3ee33730`, 2026-11-28.
+> Record: content as of commit `3ee33730`, 2026-11-28. Later edits: ae81cd80 (2026-12-07). `pending_for` was deleted in 3ee33730 itself, so where a line below describes it as present, that line is out of date; check each line against the tree.
 
 ## Status (2026-11-26)
 
-**Phases 1 and 2 are built** (uncommitted when this was written), and the gates ran on a scratch copy of the owner's
+**Phases 1 and 2 are built** (uncommitted when this was written; committed the same day in d7c09621). Later commits built more on top, which this Status does not list: the MFT plan's step 1 (the files/links split, ae11be8c, 2026-12-03), `files.content_gen` (7a607430, 2026-12-03), and the bounded-memory plan's paged Upgrade and phased rebuild (8689275a, 2026-12-01), and the gates ran on a scratch copy of the owner's
 catalog (715,152 files; a read-only `VACUUM INTO` copy, carried by this build's rebuild):
 
 - **G1 passes.** `crates/catalog/examples/name_index_probe.rs`, release build, each side's better of two alternated runs
   (warm cache): the expression index against `(mid, missing, name)` takes 0.99x the time for 100,000 inserts and 1.23x
   for 200,000 pinned lookups (1.48 s against 1.21 s); its build was not slower. The bar was 2x.
 - **G2 changed the table** (Gates, G2's result): NTFS's upcase is Unicode 5.1's, round-trip mappings only.
-- **G3:** the carried file is 192.7 MiB after its owed `VACUUM` (D6), from 426.3 MiB: `files` 72.7, `files_mn` 39.3,
+- **G3** (measured before the links split, ae11be8c, which changed this layout): the carried file was 192.7 MiB after its owed `VACUUM` (D6), from 426.3 MiB: `files` 72.7, `files_mn` 39.3,
   `analysis` 36.4, the identity index 12.3, `files_fm` 10.0, `files_seq` 8.2 (the files side 142.5, against about 149
   expected), `analysis_borders_due` 8.1, `hashes_owed` 5.5. The grid's, the count's and the pairing probe's plans are
   the pinned ones (the plan tests in `browse/read/tests.rs` and `pair.rs`); no sorter.
@@ -25,7 +25,7 @@ Still open: the Linux pass (Verification, step 7), the benchmarks (step 6: the b
 `v1-windows-rules`), and the docs of Verification step 8 other than this one. What was built differs from the text
 below in these points, each decided while building:
 
-- **No version is bumped** (the rule, which covers every versioned thing before the first release, is in
+- **No version is bumped** (the rule, which covers every versioned thing before the first release except the catalog's schema, which is raised with each migration, is in
   `crates/model/src/versions.rs`). `KEY_ALGO_VERSION` is 1 (it was 2 before this plan) and the bench layouts stay `v1`.
   A catalog of the earlier keys still recomputes them: its `key_version` mark carried the toolchain's Unicode version,
   this build's carries the upcase table's hash. The bench data is made again under the same name
@@ -36,12 +36,12 @@ below in these points, each decided while building:
   for nothing a fixed list doesn't give; the SQL that shows a name uses the registered `pg_ext(code)`.
 - **`analysis.codec`.** A video's codec was stored in `analysis.format`, which `format_at` then misread as an unknown image
   format (an existing bug). `format` is now an image's `Format::code` (NULL for a video), and `codec` a video's text.
-- **`files_fm` is `(folder_id, mid, missing)`**, not `(folder_id, missing)`: its leading pair is the composite foreign
+- **The folder index is `links_fm (folder_id, mid, missing)`** on `links` (it was `files_fm` before the links split, ae11be8c), not `(folder_id, missing)`: its leading pair is the composite foreign
   key's child index, which SQLite needs to check a folder's update or delete without a scan.
 - **The composite foreign key is `ON UPDATE CASCADE`**: a folder moved to another merged folder (`recompute_keys`)
-  carries its files' `mid` in the same statement.
+  carries its links' `mid` in the same statement.
 - **`path_name_key` is registered by `bring_to` too**, so every connection that makes the schema or migrates it has it;
-  `core::register` takes the rules, and `core::read_only` registers it on the readers. The Python tools register it
+  `schema::register` (`crates/catalog/src/schema.rs:396`, which `core.rs` imports) takes the rules, and `core::read_only` registers it on the readers. The Python tools register it
   through `tools/pgtools.py` (`register_catalog_functions`), `bench_data.py` before its `VACUUM INTO` (which remakes the
   indexes) as well as `grow_catalog.py`.
 - **`thumb_sources` joins `volumes`** (its `volume` is the serial), so the thumbnail pass's volume filter seeks the serial
@@ -49,7 +49,7 @@ below in these points, each decided while building:
 - **The carry's conversions are expressions** (`rebuild::converted`), one per retyped or new column, each reading both
   the old shape and this one, so one copy path serves the earlier layout and a drift of this one. `volumes` is made from
   the old serials when the old file has no such table; `mfolders` is one placeholder row the copied folders hold until
-  `recompute_keys` moves each to its key's row. An old extension name this build doesn't hold is stored as -1 and its
+  the phased rebuild's `copy:keys` step sets each folder's key, before any link is copied (`crates/catalog/src/rebuild/folders.rs`; `recompute_keys` is test-only). An old extension name this build doesn't hold is stored as -1 and its
   file is missing.
 - **`crates/model/tests/reference_keys.tsv` is kept as the record of the old keys**, not re-pinned: `rules_reference.rs`
   checks that the fold changed exactly for the characters the upcase table explains, and counts the order changes.
@@ -64,21 +64,21 @@ re-based it on the code of that day:
   `crates/catalog/src/classify.rs`). There is no back-compat (`docs/plans/HEADLESS_SESSION_PLAN.md`, decisions). So
   "v21", "v22", `TO_21_...`, the `autoincrement.rs` rebuild pattern (the file is gone), `FOREIGN_KEYS_OFF_FROM` and the
   `pre-vN.bak` backup are all replaced by baseline edits. A catalog of the earlier layout takes `classify`'s
-  `RebuildCarry`, whose carry converts its rows (D5).
-- **The folder keys moved since.** `folders` is now `(path, path_key UNIQUE, match_key)` (`KEY_ALGO_VERSION = 2`,
+  `RebuildCarry`, whose carry converts its rows (D5). Superseded: `crates/catalog/src/baseline.sql` is frozen at version 1 (its header), and each later layout change is a migration (`crates/catalog/src/schema.rs`); `CATALOG_SCHEMA_VERSION` is 7 (`crates/model/src/versions.rs:67`).
+- **The folder keys moved since.** `folders` is now `(path, path_key UNIQUE)`, with no `match_key` (`KEY_ALGO_VERSION = 1`,
   `crates/model/src/versions.rs`): `path_key` is the folder's identity, one row per spelling in any case under the
-  Windows rules, and `match_key` is the drive-free key its files' `order_key` follows (`folders_match_key` indexes it).
-  The `key_version` mark and its recompute exist (`lifecycle::set_key_version`, `recompute_keys`); the mark is
-  `KEY_ALGO_VERSION` plus the toolchain's Unicode version. This plan's `mfolders.key` is today's `match_key`, and its
+  Windows rules, and the drive-free key that `order_key` followed is now `mfolders.key`.
+  The `key_version` mark and its recompute exist (`lifecycle::set_key_version`, `recompute_keys`, now test oracles; the mark is
+  `KEY_ALGO_VERSION` plus the hash of the case-mapping table (`pg_model::upcase::TABLE_HASH`, `crates/catalog/src/types.rs:374-378`). This plan's `mfolders.key` is today's `match_key`, and its
   name key replaces the toolchain's case folding in all three keys (D1).
 - **`files.rotation` is `files.turns`** now; the analysis keeps `rotation` (the turns it was decoded with).
 - **The thumbnail cache no longer attaches the catalog** on its production path (`crates/thumbs/src/pending.rs` merges two
-  streams). Only the legacy `pending_for` (`crates/thumbcache/src/reader.rs`) still does, and
-  `docs/plans/BOUNDED_MEMORY_PLAN.md` step 4.6 deletes it.
+  streams). The legacy `pending_for` (`crates/thumbcache/src/reader.rs`) was the last to; 3ee33730 (2026-11-28) deleted it, so none does now, and
+  `docs/plans/BOUNDED_MEMORY_PLAN.md` step 4.6 named the deletion; it is done.
 - **Later decisions that change the target** (2026-11-25, `docs/plans/NTFS_MFT_SCAN_PLAN.md` Catalog, adopted by the
   user): **a row per link** (a `links` table takes each file's folder, name, ext and order key) and **volume-relative
-  paths** (a `volumes` table; drive letters are never stored). The order is fixed: this plan's Phase 2 lands first, then
-  the MFT plan's step 1, then the bounded-memory plan's Phase 2 (its Q-N3). So Phase 2 below targets today's `files`, and
+  paths** (a `volumes` table; drive letters are never stored). The order was fixed (it has run: Phase 2 and the MFT plan's step 1, ae11be8c, are built, and so are the bounded-memory plan's Phase 2 pieces): this plan's Phase 2 lands first, then
+  the MFT plan's step 1, then the bounded-memory plan's Phase 2 (its Q-N3). So Phase 2 below targets the `files` layout from before the links split, and
   the MFT plan's step 1 then moves `mid`, `name`, `ext` and `files_mn` to `links` (D7).
 - **One `volumes` table for both plans** (D8): the interning of Phase 2, which the MFT plan's step 1 extends.
 - **Two other plans touch this one's decisions:** the bounded-memory plan's ChangeFeed (step 7.1) reads `files.changed`
@@ -125,10 +125,10 @@ byte is kept as bytes, and two names are equal exactly when their bytes are.
 
 ### D1. The name key: identity, equivalence and order are three things
 
-- **Identity** is exact bytes, always (pairing, `replaced_by`, `unchanged`, `file_by_path`'s final check).
+- **Identity** is exact bytes, always (pairing, `replaced_by`, `unchanged`, `file_by_location`'s final check; it was `file_by_path` until 85ae532f).
 - **Equivalence** (when two names are the same name) is the OS's, so it is `PathRules`'s: Windows = the NTFS upcase
   comparison; Posix = exact bytes (`IMG.jpg` and `img.jpg` are two files); macOS and ext4 casefold become new rules later.
-- **Order** is the catalog's canonical name order: the byte order of the equivalence key, then the exact name bytes, the volume and the file reference, not the row id (decided 2026-12-07). Locale-aware,
+- **Order** is the catalog's canonical name order: the byte order of the equivalence key, then the exact name bytes, the volume and the file reference, not the row id (decided 2026-12-07; not built yet: `grid.rs:278` still orders by `mf.key, path_name_key(l.name), l.id`). Locale-aware,
   natural-number order (ICU4X) is a presentation feature for the view layer, not part of storage and not in this plan.
   **Update (2026-12-11):** the folder tree shows siblings in the user's Windows collation (a display order, the upcase key
   still breaks ties). The grid stays in storage order; a locale-keyed grid index is deferred. See
@@ -136,8 +136,8 @@ byte is kept as bytes, and two names are equal exactly when their bytes are.
 
 **Mechanism: an expression index on a registered deterministic function.** `files.name` stays `BLOB` (exact bytes). A
 function `path_name_key(name BLOB) -> BLOB`, built per `PathRules`, is registered on every catalog connection beside
-`pg_query::register_functions` and the `rarray` module (`register`, `crates/catalog/src/core.rs`, with the connection's
-rules passed in), with the deterministic flag. The index is `files_mn(mid, missing, path_name_key(name))`. The key exists
+`pg_query::register_functions` and the `rarray` module (`schema::register`, `crates/catalog/src/schema.rs:396`, with the connection's
+rules passed in), with the deterministic flag. The index is `files_mn(mid, missing, path_name_key(name))`. As built, the name is `links.name` and the index is `links_mn ON links(mid, missing, path_name_key(name))`; `path_name_key` is registered inside `pg_query::register_functions` (`crates/query/src/lib.rs:526-528`). The key exists
 only in the index; the table keeps the name once.
 
 - **Windows key:** each UTF-16 unit mapped through an **embedded, versioned upcase table** generated from the Unicode
@@ -153,29 +153,28 @@ only in the index; the table keeps the name once.
   letters, lowercase order puts them before.
 - **Posix key:** the identity function (exact bytes). The index then holds the name bytes once, and the 65 MiB that a
   stored key would add on Posix rules never appears.
-- **Folder keys use the same mapping.** `folders.path_key` and `folders.match_key` (and so `mfolders.key`, which is the
-  `match_key`) map each part through the rules' name key instead of today's lowercase, so a folder and a file are one
+- **Folder keys use the same mapping.** `folders.path_key` and `mfolders.key` (which replaced `folders.match_key`) map each part through the rules' name key instead of today's lowercase, so a folder and a file are one
   name under the same rule NTFS applies. (This text first said `ς`/`σ` are one name on NTFS; gate G2 showed they are
   not: NTFS keeps only uppercase mappings that round-trip, and `Σ` lowercases to `σ`.) The keys stay stored byte keys
   (334 rows), so `prefix_upper_bound` subtree ranges work unchanged.
 - **Collisions (decided 2026-12-07).** A collision at a place (the same parent and name key on the same volume, with a different directory identity) is recorded and not merged. Equal keys on different volumes are not a collision: they are different places, merged under the merged folder key (`mfolders`). A link needs no rule, since it is one name of one file.
-- **Version stamp:** the `key_version` mark exists (`KEY_ALGO_VERSION`, with `set_key_version` and `recompute_keys` in
+- **Version stamp:** the `key_version` mark exists (`KEY_ALGO_VERSION`; `set_key_version` and `recompute_keys` are `#[cfg(test)]` oracles in
   `crates/catalog/src/lifecycle.rs`). Its value becomes the embedded table's hash plus a key-format number, in place of
-  the toolchain's Unicode version. When it differs on open, `recompute_keys` rewrites the folder keys, then
-  `REINDEX files_mn` runs, before any other use. SQLite treats an index built under a different function or collation as
+  the toolchain's Unicode version. When it differs on open, the Upgrade's Keys step (`crates/catalog/src/upgrade.rs`, in paged batches) rewrites the folder keys, then
+  `REINDEX links_mn` runs (`crates/catalog/src/upgrade.rs:612`), before any other use. SQLite treats an index built under a different function or collation as
   corrupt (ICU README, section 3.3). `recompute_keys` today holds every folder in RAM and runs in one transaction; the
   bounded-memory plan's step 2.5 pages it.
 - **Connections without the function:** measured on SQLite 3.54.1: they read everything, also through `ATTACH` and the
   views, and a lookup that uses only the `(mid, missing)` prefix works; they cannot write the table, run
   `integrity_check` or `REINDEX` (`unknown function: path_name_key()`); `quick_check` passes. So: register it on every
   catalog connection (`Catalog` and `Reader`), on any thumbnail-cache connection that still attaches the catalog (only
-  the legacy `pending_for`, until the bounded-memory plan deletes it), and in the Python tools that write `files`
+  the legacy `pending_for`, which 3ee33730 deleted), and in the Python tools that write `files`
   (`tools/profiling/bench_data.py`, `tools/profiling/pairing/grow_catalog.py`). Add a test that opens the catalog without
   the function and checks that every statement a reader without it runs plans without a write to the index.
 - **Equality in SQL:** the column is BINARY, so `name = ?` is exact bytes. The pairing name lookup (today
   `folder_id = ? AND name = ? AND id <> ?`, `crates/catalog/src/pair.rs`) becomes
   `INDEXED BY files_mn ... WHERE mid = ? AND missing = ? AND path_name_key(name) = ? AND name = ? AND id <> ?`: the index
-  finds the equivalence class (case variants on Windows), the residual `name = ?` makes it exact. `file_by_path`
+  finds the equivalence class (case variants on Windows), the residual `name = ?` makes it exact. As built (on `links`, `pair.rs:868-892`) the lookup is `links l INDEXED BY links_mn`, `WHERE l.mid = ? AND l.missing IN (0, 1) AND path_name_key(l.name) = path_name_key(?) AND l.folder_id = ? AND l.name = ?`. `file_by_location`
   (`crates/catalog/src/lookup.rs`, documented case-insensitive on Windows, case-exact for the name today) becomes a probe
   on the key plus the rules' folder check.
 
@@ -195,7 +194,7 @@ only in the index; the table keeps the name once.
 ### D2. Drop the `files_changed` index (9.3 MiB; column and triggers stay)
 
 No production SQL reads through it today: the one range read is a test helper (`test_support.rs`,
-`WHERE changed > ?1 ORDER BY id`), which becomes a scan. **DECIDED by the owner (2026-11-19): drop it now and recreate it
+`WHERE changed > ?1 ORDER BY id`; as built, `WHERE max(l.changed, f.changed) > ?1 ORDER BY l.id` over `links` joined to `files`, `test_support.rs:234-238`), which becomes a scan. **DECIDED by the owner (2026-11-19): drop it now and recreate it
 later in the plan that needs it.** This reverses `docs/plans/SCAN_OPTIMIZATION_PLAN.md` D1 ("keep it", decided
 2026-11-15), whose reason was a planned resync reader.
 
@@ -227,7 +226,7 @@ catalog rebuild on its own evidence, and moving only `analysis` would leave two 
 
 **`content_gen` (2026-11-25).** The MFT plan adds `files.content_gen`, bumped by an external data-change reason from the
 journal, so a rewrite that restores size and mtime is caught. It is added to the triple, not put in its place: the
-stores compare (size, mtime, rotation or turns, kind, content_gen). A catalog carried by a rebuild keeps `content_gen`
+stores compare (size, mtime, rotation or turns, kind, content_gen). As built (7a607430, 2026-12-03), `files.content_gen` goes up on each change of size or mtime (the `links_file_*` triggers) and on each write the app makes to the file, with no journal reason; `analysis` compares it, and so does the thumbnail cache's `Source` (mtime, rotation, content_gen; no size or kind); `placeholders` and `file_failures` have no column. A catalog carried by a rebuild keeps `content_gen`
 verbatim, so the cache still survives the rebuild on its evidence. A catalog made again starts every file at 1: an old
 cache entry then matches only when size, mtime and the generation all agree, which is the by-value rule's own case.
 `docs/plans/NTFS_MFT_SCAN_PLAN.md` (content generation) says the same.
@@ -240,17 +239,17 @@ cache entry then matches only when size, mtime and the generation all agree, whi
 - **A catalog of the earlier layout** takes `classify`'s `RebuildCarry`: a fresh catalog in the new layout, and the old
   rows carried into it. For Phase 1 the plain carry is enough (the tables keep their columns). For Phase 2 the carry must
   convert (Phase 2, Rebuild path): the same "converted tables" notion the MFT plan's step 1 needs for its split (its
-  Catalog, item 8). It is built once, here.
-- **What the other plans keep using:** the bounded-memory plan ranges over the folder key in steps 3.6, 4.1 and 7.4, which
+  §5.7, "The carry", of the MFT plan, which was rewritten in ae81cd80 and has no item 8). It is built once, here.
+- **What the other plans keep using:** the bounded-memory plan ranges over the folder key in steps 3.6 (now moot: the command line is gone), 4.1 and 7.4, which
   become `mfolders.key` ranges and `(mid, path_name_key(name))` probes. Its 2026-11-07 anchors, `unpaired_anchor` and
   removal masks are gone (its D9 and D34), so nothing else maps.
 
 ### D6. Compaction
 
 A rebuild writes a fresh file, but not a compact one: the carry fills the indexes row by row (in id order, not key
-order), and the key recompute moves every file's index entries. Measured on the owner's catalog (2026-11-26): 213.9 MiB
+order), and the key recompute moves every file's index entries. As built (8689275a), the indexes are set aside during the copy and made from their saved text afterwards, and the folder keys are made before any link is copied, so no index entries move. Measured on the owner's catalog (2026-11-26): 213.9 MiB
 carried, 22.7 MiB of it unused inside pages; a `VACUUM` (3.6 s; it copies each index in key order) makes it 192.7 MiB
-with 1.6 MiB unused. So a rebuild that carried rows sets `meta.vacuum_owed`, and the start's `lifecycle::vacuum_if_owed`
+with 1.6 MiB unused. So a rebuild that carried rows sets `meta.vacuum_owed` (not as built: the copy keeps the new file's own mark, 0 with incremental auto-vacuum, and `bring_to` sets it only for a file made without incremental auto-vacuum), and the start's `lifecycle::vacuum_if_owed`
 runs it (under the rebuild's exclusive hold, with `VACUUM_ROOM`; a failure keeps the mark for the next start, where a
 failure inside the rebuild would carry nothing). `MIGRATION_ROOM` stays for what else sets it. After
 the borders and hashes passes free their queues (10.6 + 7 MiB) and `analysis` grows (about 15 MiB unused), another
@@ -263,9 +262,9 @@ After this plan, the MFT plan's step 1 splits `files` into `files` (identity and
 ext, order). Under that split:
 
 - `mid`, `name` and `ext` move to `links`, with the composite foreign key `(folder_id, mid) → folders(id, mid)`;
-- `files_mn` becomes `links_mn(mid, path_name_key(name))` on `links`. A link row exists only while it is listed (an
-  unseen link is deleted, and a file with no link is missing), so the index needs no `missing` term;
-- the pairing name lookup and `file_by_path` probe `links_mn`;
+- `files_mn` becomes `links_mn(mid, path_name_key(name))` on `links` (as built, `links_mn(mid, missing, path_name_key(name))`: a link not seen is deleted only when its file has another present link, and the file's last link is kept as missing; `links_name(folder_id, name)` and `links_file(file_id, missing)` were added). A link row exists only while it is listed (an
+  unseen link is deleted, and a file with no link is missing), so the plan's index needs no `missing` term (the built one keeps it);
+- the pairing name lookup and `file_by_location` probe `links_mn`;
 - `files_fm` (`folder_id, missing`) becomes the links' folder index;
 - `files_identity`, `files_seq` and the partial work-list indexes stay on `files`.
 
@@ -275,7 +274,7 @@ Gate G3's figures then split between the two tables; the sum is about the same, 
 
 Phase 2 interns the volume: `volumes(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL UNIQUE)`, and `files.volume`
 becomes its id. The MFT plan's step 1 extends this same table (`guid_path`, `label`, for the volume-relative paths and
-offline volumes) instead of making its own keyed by serial. The 64-bit serial stays the volume's identity
+offline volumes) instead of making its own keyed by serial. As built, `volumes` has `label` and `guid_path`, and `folders.volume` and `directories.volume` reference it too (`crates/catalog/src/baseline.sql:291-296, 318, 338`). The 64-bit serial stays the volume's identity
 (`FileIdentity::volume: u64`, `crates/model/src/ids.rs`), and the catalog maps serial ↔ id at its edge: the work lists'
 `VolumeSet` and the lanes (`crates/library/src/lanes.rs`) keep speaking serials. Clones still copy the serial, so the
 duplicate-serial refusal stays.
@@ -360,6 +359,8 @@ CREATE INDEX files_fm ON files(folder_id, missing);                 -- replaces 
 CREATE INDEX files_seq ON files(seq);                               -- files_to_import (partial) is kept as is
 ```
 
+As built, the indexes differ from this block: `links_name(folder_id, name)` is the (folder, name) index that `files_fm` was meant to replace (ae11be8c); `files_present_order ON files(volume, file_ref & ...) WHERE missing = 0` serves present files (`crates/catalog/src/work.rs:455`); and `files_to_import` has other columns (`baseline.sql:503`).
+
 - **Why each piece:** `mfolders` holds each match key once (folder rows with equal keys, `D:\x` and `E:\X`, share a
   `mid`, so files interleave by name across drives as today; on this catalog 334 keys, 1:1). It replaces
   `folders.match_key` and its index. The composite foreign key makes the database enforce `files.mid = folders.mid`, the
@@ -393,9 +394,9 @@ CREATE INDEX files_seq ON files(seq);                               -- files_to_
   fixtures order the same way. `INDEXED BY files_mn` on the pairing name lookup (both `missing` states as two probes, or
   `missing IN (0,1)` pinned): **unpinned, the planner chose `files_fm` and took 215 s for 100,000 lookups; pinned it takes
   0.108 s.** `files_fm` for the readers by folder in `roots.rs` (`mark_missing`, the folder rows) and `removal.rs` (the
-  hide and delete pages); `INDEXED BY files_present` in `work.rs` becomes `files_fm`; the comments naming
+  hide and delete pages); `INDEXED BY files_present` in `work.rs` becomes `files_fm` (as built, `work.rs:455` pins `files_present_order` instead); the comments naming
   `files_order` and `files_present`; the plan pins in `browse/read/tests.rs`.
-- **Rebuild path (the carry, D5):** `copy_tables` (`crates/catalog/src/rebuild.rs`) copies shared columns by name, then
+- **Rebuild path (the carry, D5):** as built, `copy_tables` is gone (removed in 8689275a; `copy_tables_oracle` is the test oracle). A phased state machine copies in batches, the folders first, then the deferred tables, and the conversions are `rebuild::converted` and the migrations' Rust steps. Before that build, `copy_tables` (`crates/catalog/src/rebuild.rs`) copied shared columns by name, then
   runs the conversions. The retyped columns (`kind`, `ext`, `volume`) exist in both layouts with different types, `mid` is
   `NOT NULL` with no default, and `order_key` and `folders.match_key` exist only in the old one. So `files`, `folders` and
   `analysis` must not be copied generically when the old shape differs: add a "converted tables" notion to `copy_tables`
@@ -406,7 +407,7 @@ CREATE INDEX files_seq ON files(seq);                               -- files_to_
 - **Writers and copies** (find by symbol; the 2026-11-19 line list is stale): `ScanWriter` (`folder()` inserts or gets the
   `mfolders` row in the same transaction; the known-row reads by position), `FolderRows::unchanged` (compare the key and
   `mid`; public, used by the walk in `pg-scan`), the folder-row reads in `roots.rs`, pairing's row reads and
-  `take_identity` (copies `mid`), `file_by_path` (a `mid` lookup and the rules' key), the removal's folder cleanup (deletes
+  `take_identity` (copies `mid`), `file_by_location` (a `mid` lookup and the rules' key), the removal's folder cleanup (deletes
   empty `mfolders`), and every raw insert and fixture (`fixture.rs`, `fixture/raw.rs`, `fixture/state.rs`'s public
   `add_folder`, which also creates the `mfolders` row, and the tests' raw inserts in `lifecycle.rs`, `removal.rs`,
   `ledger.rs`, `roots.rs`, `pair.rs`, `schema.rs`, `writers.rs`). `recompute_keys` rewrites `mfolders.key` and the folder
@@ -428,7 +429,7 @@ CREATE INDEX files_seq ON files(seq);                               -- files_to_
   94.1 MiB (98.7 MB) of WAL as updates against 3.4 MB as deletes).
 - **`WITHOUT ROWID` clustered by `(mid, key)`**: every secondary index and every `files(id)` reference carries the key; larger.
 - **`files_seq`**: the thumbnail pass reads `f.seq > ?` (`Catalog::thumb_candidates`); it cannot merge into `changed`
-  (`seq <= changed` does not hold). **`analysis_borders_due`** empties as the borders pass runs (the bounded-memory plan's
+  (`seq <= changed` does not hold). **`analysis_borders_due`** (done: the table is gone, and the flag is `files.borders_due` with the partial index `files_borders_due`) empties as the borders pass runs (the bounded-memory plan's
   step 2.1 moves the flag to `files`). **`hashes_owed`/`pairs_owed`**: a rowid table is the smallest form, and flags on the
   wide row were rejected when the queues were made. Page size 1.7% at best. `AUTOINCREMENT` costs nothing.
 - **Future-growth lever needing a recall evaluation:** `pdq_dihedral` stores 4 orientations x 32 B; computing them at load time
@@ -457,7 +458,7 @@ phase, then compile once. Never open the live catalog with a development build: 
 2. `cargo test` for `pg-model`, `pg-catalog`, `pg-scan`, `pg-query`, `pg-library`, `pg-thumbcache`, `just lint`, `just test`,
    including the tests listed in Phase 2 and plan pins for tier 1, tier 2 (`rarray`), the duplicate counts, the Duplicates
    filter and the hash-trigger probes, the grid/count/facet shapes, the pinned name lookup and `files_fm` readers; Posix:
-   `IMG.jpg` and `img.jpg` order by exact bytes; Windows: `file_by_path` case-insensitive.
+   `IMG.jpg` and `img.jpg` order by exact bytes; Windows: `file_by_location` case-insensitive.
 3. The `#[ignore]` rehearsal (`crates/catalog/tests/rehearsal.rs`) on a copy of the real catalog, carried by the rebuild:
    `integrity_check`, `foreign_key_check`, counts, exact sequences, the new order against the old (listing only the G4
    differences), SQL order equal to the Rust sort for all names, `REINDEX` firing when the stored `key_version` differs,
@@ -477,7 +478,7 @@ phase, then compile once. Never open the live catalog with a development build: 
    `BOUNDED_MEMORY_PLAN.md` (step 7.1 owes it too; steps 3.6, 4.1 and 7.4 in this plan's terms), `NTFS_MFT_SCAN_PLAN.md` (Catalog: D7 and D8 here), `UROCISSA_COMPARISON.md` (keyset paging on `order_key`
    becomes `(mid, key, id)`), `docs/reference/REFACTOR_MEASUREMENTS.md`, `docs/webclient/INCREMENTAL_SYNC.md`,
    `docs/webclient/WEB_CLIENT_*`, `docs/reference/PROFILING.md`, `START_PROFILE.md`, `NOTIFICATIONS_DESIGN.md`,
-   `docs/perf/callgrind/1bb039084.md`, the header comment of `crates/thumbcache/Cargo.toml` (stale `thumb_folders`), and
+   `docs/perf/callgrind/1bb039084.md`, the header comment of `crates/thumbcache/Cargo.toml` (stale `thumb_folders`; done: the header no longer mentions it), and
    the `schema.rs` and `baseline.sql` header comments. Recount each cite at the time.
 
 ## Evidence
@@ -503,7 +504,7 @@ never changed; scratch databases deleted; 2026-11-19, schema v20):**
 - Planner (no `sqlite_stat1` in this catalog): grid, count and pairing-probe plans on the expression index as stated in Phase 2;
   unpinned pairing lookup 215 s vs pinned 0.108 s per 100,000.
 - Tier-2 pairing without `files_ref` (synthetic, 715k rows, 3 volumes): 20,000 lookups 32 ms today; 311 ms for 2,000 unrewritten;
-  33 ms with `volume IN (unseen list)`. `rarray` (`rusqlite-0.41.1/src/vtab/array.rs`): cost 1, 100 rows; as an `IN` right side
+  33 ms with `volume IN (unseen list)`. `rarray` (`rusqlite-0.41.1/src/vtab/array.rs`; out of date: the workspace uses rusqlite 0.44.0, a fork at rev `5fc63db` since ed8d8ac1, 2026-12-12; `Cargo.lock:2568-2570`): cost 1, 100 rows; as an `IN` right side
   it plans like a subquery (proxy test on `json_each`).
 - Pitfall: in SQL `||` on two blobs yields TEXT (never equal to a blob); build keys in Rust or `CAST(... AS BLOB)`.
 

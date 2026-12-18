@@ -13,7 +13,7 @@ carries the patch until Qt takes it.
 - **Phase 1** makes the exhaustive part of the fallback list lazy: built only when the cheap curated part can't map a
   character. The font chosen for every character stays what it is today; only the cost moves.
 - **Phase 2** asks DirectWrite's own fallback (`IDWriteFontFallback`) for a character's font, the way native Windows
-  text does ([QTBUG-110935](https://bugreports-test.qt.io/browse/QTBUG-110935)). It changes which fonts are chosen,
+  text does ([QTBUG-110935](https://bugreports.qt.io/browse/QTBUG-110935)). It changes which fonts are chosen,
   so it is reviewed on its own.
 - Until upstream Qt has them, the app builds its own Qt: the static release build and a shared build for development
   and CI, from a `darktorres/qtbase` fork.
@@ -37,7 +37,7 @@ main thread):
 - 0.24%: `pg_*`, the bridges and the catalog reads.
 
 - `qt.text.font.cmap` logged the trigger: `Mapping characters in "Views ▾"`, `Unmapped character "25be"`, then
-  `Populate family` for each family from 0.437 s to 0.804 s.
+  `Populate family` for each family from 0.437 s to 0.804 s (that line is logged under `qt.qpa.fonts`, a second category, so both must be on to see the whole trigger).
 - A one-line repro in `qml.exe` (no app): `Text { text: "Views ▾" }` populated 191 families; `"Views ▼"` (U+25BC,
   in Segoe UI) populated 1; `"▾"` with `font.family: "Segoe UI Symbol"` populated 2. `Text { text: "⭐" }` populated 191
   with the default font and 2 with `font.family: "Segoe UI Emoji"`.
@@ -51,7 +51,7 @@ after the first frame. The final commit has no windowed timing yet (Verification
 
 ## Where the cost is in Qt
 
-All of it is in qtbase, `src/gui/text`, at 6.12.0:
+All of it is in qtbase, `src/gui/text`, at 6.12.0. Its line numbers are 6.12.0's: in the 6.12.1 source that is installed, `ensureFallbackFamiliesQueried` is at :2013, `QPlatformFontDatabase::fallbacksForFamily` at :636, the static `fallbacksForFamily` at :708, and `QWindowsDirectWriteFontDatabase::fallbacksForFamily` at :391, so the other numbers have moved too:
 
 - `QFontEngineMulti` (`qfontengine.cpp`) keeps engine 0 (the font asked for) and one engine per fallback family, made
   lazily. On the first glyph engine 0 lacks, `glyphIndex` and `stringToCMap` call `ensureFallbackFamiliesQueried`
@@ -69,8 +69,8 @@ All of it is in qtbase, `src/gui/text`, at 6.12.0:
   list (`request.fallBackFamilies`, `:841-853`), and `findFont`'s fallbacks pass (`:2767-2850`) builds it when the
   family asked for isn't installed, or when an emoji needs a colour font and the family isn't one (`:2719-2722`).
 
-Qt has known this cost for years: [QTBUG-71737](https://bugreports-test.qt.io/browse/QTBUG-71737) (the first paint
-waits for the fallback cache, Qt 5, closed), [QTBUG-74729](https://bugreports-test.qt.io/browse/QTBUG-74729) (window
+Qt has known this cost for years: [QTBUG-71737](https://bugreports.qt.io/browse/QTBUG-71737) (the first paint
+waits for the fallback cache, Qt 5, closed), [QTBUG-74729](https://bugreports.qt.io/browse/QTBUG-74729) (window
 creation blocks 200–500 ms on fallback families, closed as a duplicate) and
 [QTBUG-85919](https://bugreports.qt.io/browse/QTBUG-85919) (the first line takes over half a second, open). No fix of
 the eager population was found up to 6.12.
@@ -97,14 +97,14 @@ Before any build or upstream work, check that Phase 1 removes the cost.
 
 1. Check out qtbase at `v6.12.0` in a short path (`D:\src\qtbase`), and write Phase 1 there.
 2. Build qtbase alone, shared, release with debug info, configured as the prebuilt kit was (its `mkspecs/qconfig.pri`
-   and `lib/cmake/Qt6/QtBuildInternalsExtra.cmake` list the features).
-3. Copy the prebuilt kit (`C:/Qt/6.12.0/msvc2022_64`) to a scratch folder, replace its `Qt6Gui.dll` (the font code is
+   and `lib/cmake/Qt6BuildInternals/QtBuildInternalsExtra.cmake` list the features).
+3. Copy the prebuilt kit (`C:/Qt/6.12.0/msvc2022_64`, which on this machine no longer has a `Qt6Gui.dll`) to a scratch folder, replace its `Qt6Gui.dll` (the font code is
    in QtGui) with the built one, and point `PG_QT_DIR` at the copy. A drop-in is valid only for a build of the same
    version and features; it is for measuring, not for shipping.
 4. Measure against a scratch catalog (`PG_HOME`, `PG_CATALOG_DIR`, `PG_PREFS`), windowed: offscreen uses Qt's FreeType
    font database, not DirectWrite, and can't show this cost.
    - The `qml.exe` repros above (▾ and ⭐ with the default font): the families populated, and the time.
-   - The app at `48754c84`'s parent (`02eb7133`), which still misses "Views ▾" before its first frame: `PG_TRACE=1`
+   - The app at `48754c84`'s parent (`ae71082a`; `02eb7133` is the last commit before it that changes code, and the commits between them change only docs/plans and a Justfile comment), which still misses "Views ▾" before its first frame: `PG_TRACE=1`
      stages, five runs each, with and without the patched `Qt6Gui.dll`.
    - A string in a script no curated font has, so the tail is still built when it must be: the same families as today.
 
@@ -212,7 +212,7 @@ The corpus of Phase 1, now against `MapCharacters`' answers, and a font installe
 
 Until Qt has the change in a release we use, the app runs on our build of Qt.
 
-- **The fork.** `github.com/darktorres/qtbase`, a branch at the `v6.12.0` tag with the phases' commits, marked
+- **The fork.** `github.com/darktorres/qtbase`, a branch at the `v6.12.0` tag (the pinned Qt is 6.12.1 now: see step 1) with the phases' commits, marked
   `photo-gallery` as `vendor/README.md` does for the crates. `vendor/README.md` gets a Qt section: the changes, the
   upstream changes they track, and when to drop them.
 - **The release build.** `tools/build_static_qt.py` unpacks Qt's single-archive zip and replaces `qtbase` with the
@@ -261,11 +261,11 @@ Until Qt has the change in a release we use, the app runs on our build of Qt.
 
 ## Sources
 
-- Qt 6.12.0 source, `C:/Qt/6.12.0/Src/qtbase`: `src/gui/text/qfontengine.cpp`, `qfontdatabase.cpp`,
+- Qt 6.12.0 source (no longer on disk; the installed source is 6.12.1's, at `C:/Qt/6.12.1/Src/qtbase`): `src/gui/text/qfontengine.cpp`, `qfontdatabase.cpp`,
   `qplatformfontdatabase.h`, `windows/qwindowsdirectwritefontdatabase.cpp`, `windows/qwindowsfontdatabasebase.cpp`,
   `src/plugins/platforms/windows/qwindowsintegration.cpp`, `src/plugins/platforms/offscreen/qoffscreenintegration.cpp`.
-- [QTBUG-110935](https://bugreports-test.qt.io/browse/QTBUG-110935): use `IDWriteFontFallback` on Windows (open).
+- [QTBUG-110935](https://bugreports.qt.io/browse/QTBUG-110935): use `IDWriteFontFallback` on Windows (open).
 - [QTBUG-85919](https://bugreports.qt.io/browse/QTBUG-85919): the first rendered line takes over half a second (open).
-- [QTBUG-74729](https://bugreports-test.qt.io/browse/QTBUG-74729): window creation blocked by fallback families.
-- [QTBUG-71737](https://bugreports-test.qt.io/browse/QTBUG-71737): the first paint waits for the fallback cache.
+- [QTBUG-74729](https://bugreports.qt.io/browse/QTBUG-74729): window creation blocked by fallback families.
+- [QTBUG-71737](https://bugreports.qt.io/browse/QTBUG-71737): the first paint waits for the fallback cache.
 - [QTBUG-129849](https://bugreports.qt.io/browse/QTBUG-129849): a DirectWrite font database regression in 6.8.0.

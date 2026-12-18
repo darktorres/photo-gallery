@@ -1,6 +1,6 @@
 # GPU batch decode: feasibility of the four decoder options
 
-> Record: content as of commit `94c4dec0`, 2026-11-26.
+> Record: content as of commit `94c4dec0`, 2026-11-26. Where the code it cites has changed since, the text says so.
 
 Status: evaluation, 2026-11-17. None of the four decoder options is implemented. The encoder is a separate harness, in
 `eval/jpeg-encoder/` (see `GPU_BATCHED_ENCODER_PLAN.md`). Reads with the batched encoder plan
@@ -11,8 +11,8 @@ Status: evaluation, 2026-11-17. None of the four decoder options is implemented.
 - The `pixel_hash` change is accepted, with a full re-hash of the library. Decoded pixels may differ from
   libjpeg-turbo's, so nothing needs to be bit-exact against it.
 - The GPU is used for import only. The viewer decodes one image at a time with parajpeg's CPU threaded decode
-  (`parajpeg-t12`).
-- DCT scaling stays in the decode path. The hashing decode is scaled to at least 512x320 (`crates/analysis/src/analyze.rs:142`), so a GPU decoder's lack of scaling is a cost for that decode; this evaluation does not price it yet.
+  (`parajpeg-t6` in the app, which runs 6 threads; `parajpeg-t12` is the eval harness's 12-thread name).
+- DCT scaling stays in the decode path. The hashing decode is scaled to at least 512 on the long side and 320 on the short (`MinSize::Sides(DECODE_MIN_LONG, DECODE_MIN_SHORT)`, `crates/analysis/src/analyze.rs:217`, the constants in `pg-model`), so a GPU decoder's lack of scaling is a cost for that decode; this evaluation does not price it yet.
 - The licence can change if needed.
 - Effort is not a constraint. The bottleneck is correctness and throughput at millions of files.
 
@@ -23,7 +23,7 @@ Status: evaluation, 2026-11-17. None of the four decoder options is implemented.
 | Option                                       | Batch API                   | Feasibility      | Progressive      | Output              | Licence                                | Verdict                           |
 |----------------------------------------------|-----------------------------|------------------|------------------|---------------------|----------------------------------------|-----------------------------------|
 | nvJPEG (`nvjpegDecodeBatched`, `GPU_HYBRID`) | Yes                         | High             | CPU Huffman      | RGB, device or host | NVIDIA EULA, redistributable component | **Primary for baseline files**    |
-| jpeggpu (our fork)                           | No; we would add one        | High with effort | Rejected         | YCbCr planes        | GPL-3.0 (we can change it)             | **Fallback and fully owned path** |
+| jpeggpu (upstream, with our patch)           | No; we would add one        | High with effort | Rejected         | YCbCr planes        | GPL-3.0 (the app's own licence can change to be GPL-compatible)             | **Fallback and fully owned path** |
 | GPUJPEG                                      | No; N decoders on N streams | Medium-low       | Rejected         | RGB 4:4:4           | BSD-2-Clause                           | Not for this dataset              |
 | parajpeg CUDA                                | No; a rewrite               | Low              | Yes, CPU entropy | RGB                 | MIT                                    | Not worth it                      |
 
@@ -39,12 +39,13 @@ and 1.1–2.9 ms wall. At batch 128, 0.85 ms wall for a 1 MP file. The 24 MP fil
 6 GB card's memory.
 
 **Pixels.** nvJPEG's default chroma upsampling differs from libjpeg-turbo's (about 29 dB on 4:2:0). Its
-`NVJPEG_FLAGS_UPSAMPLING_WITH_INTERPOLATION` flag brings it to about 64 dB on the 4:2:0 test file. Under decision 1
+`NVJPEG_FLAGS_UPSAMPLING_WITH_INTERPOLATION` flag brings it to about 61 dB on the phone photo (64 dB on pin-base420-1mp, from 50). Under decision 1
 that difference is acceptable, but the flag is the better choice for thumbnails.
 
 **Limits.**
 
 - Progressive files decode Huffman on the CPU. Lossless conversion to baseline, which we already have, avoids it.
+- Files with restart markers also decode Huffman on the CPU again in nvJPEG's batched `GPU_HYBRID` (phone photos at batch 64: 32 ms of CPU, against 0.5 ms without).
 - Batch memory bounds the largest images per batch. Camera originals need smaller batches or CPU fallback.
 - The decoded output can stay in device memory (the notes say the harness copies it to pinned host). Device output
   for the batched path is not yet measured.
@@ -70,13 +71,13 @@ options into two levels:
   DC prediction across segments, tmp-buffer sizing, and a 16 MiB scan-data limit per scan (`decode_sync.cu:722–727`).
 
 **Measured** (harness, Pinterest sample): 1.1–2.1 ms per image of latency, 0.3–1.6 ms of CPU per image. The
-harness numbers are planes-only, so they are not comparable with RGB decoders until the colour stage is added.
+harness numbers are planes-only, so they are not comparable with RGB decoders; `jpeggpu-rgb`, which runs our colour stage (1.6–5.4 ms), is.
 
 **Pixels.** Planes differ from libjpeg-turbo's by up to one level. With our colour stage, RGB differs by mean 0.03
 and max 3. Accepted under decision 1.
 
 **Colour.** Output is YCbCr planes, so we need the colour stage. `harness/colour.cu` already does libjpeg-turbo's
-fancy upsampling and YCbCr→RGB. It supports only 4:2:0, 4:2:2 and 4:4:4 and fails silently on other sampling. It
+fancy upsampling and YCbCr→RGB. It supports 4:2:0, 4:2:2, 4:4:0 and 4:4:4 (the h1v2 path arrived in 94c4dec0), and the harness caller rejects other sampling with an error (it accepts only 1x1, 2x1 and 2x2, so 4:4:0 is not reachable from the harness). It
 needs extending for batches and for validation of sampling factors.
 
 **Limits.**
@@ -85,7 +86,7 @@ needs extending for batches and for validation of sampling factors.
 - Each scan's entropy data is capped at 16 MiB.
 - Experimental upstream, validated only by MSE against nvJPEG.
 
-**Licence.** GPL-3.0. Under decision 3 we can change the app's licence. The other options don't need that.
+**Licence.** GPL-3.0. Under decision 4 we can change the app's licence. The other options don't need that.
 
 **Verdict.** The fallback and the fully owned path. It keeps the whole decode in our code, which matters if nvJPEG's
 limits or licence bite. It also works without the 50-image rule.
@@ -116,7 +117,7 @@ lower than the alternatives'.
 multi-image path.
 
 **Measured.** About 5–8 ms per Pinterest file, which is slower than the CPU decoder. An earlier note (`docs/gpu.md`,
-which is no longer in the repository) said the CUDA backend had never run on hardware. `JPEG_DECODERS.md` records
+which was never in this repository; it is most likely parajpeg upstream's own) said the CUDA backend had never run on hardware. `JPEG_DECODERS.md` records
 measured timings for parajpeg's CUDA backend, which conflicts with that note. The conflict needs
 resolving before any decision rests on it.
 
@@ -124,16 +125,16 @@ resolving before any decision rests on it.
 
 **Verdict.** Not worth it. Its CUDA path is slower than its CPU path for our file sizes, and it would need the most
 rework. parajpeg's CPU threaded decode stays the viewer's decoder under decision 2, but with one decode at a time:
-its thread pool has a single job slot and isn't safe for concurrent callers.
+its thread pool has a single job slot and isn't safe for concurrent callers (upstream; the app's pinned fork serializes its decodes in the shim, so concurrent callers wait).
 
 ## Cross-cutting parts of the pipeline
 
 - **Resize (MKS2021).** A custom CUDA kernel is feasible. Under decision 1 it need not be bit-exact with
   fast_image_resize. The upstream u8 path uses integer weights, 32-bit accumulation, and rounding. The app pins a
-  fork (`darktorres/fast_image_resize` at `0ea7089`), whose arithmetic I have not checked.
+  fork (`darktorres/fast_image_resize` at `32516f4`, the 6.2.0 port, pinned since 2026-11-23), whose arithmetic I have not checked.
 - **PDQ and ThumbHash.** Both can run as batched kernels. PDQ's float ordering needs care to be reproducible, but
   exact reproduction is not required. ThumbHash works on 100 px images, so its cost is small per image.
-- **Encode.** nvJPEG's encoder is single-image, and no GPU encoder in our set is batched. We will write one (see
+- **Encode.** nvJPEG's encoder is single-image, and no GPU encoder in our set is batched. We wrote one, as a standalone eval harness (`eval/jpeg-encoder`, not yet wired into the app; see
   `GPU_BATCHED_ENCODER_PLAN.md`).
 
 ## Recommended pipeline
@@ -154,8 +155,8 @@ the fallback, and the colour stage is the only extra piece it needs.
 ## Open verifications
 
 - nvJPEG batched decode into device memory: not yet measured.
-- The fork's MKS2021 arithmetic against upstream.
+- The fork's MKS2021 arithmetic against upstream (the pin is now `32516f4`, the 6.2.0 port; see the resize bullet).
 - The exact nvJPEG redistribution clause in the EULA.
 - The parajpeg CUDA "never run on hardware" note, which is no longer in the repository, against the timings in `JPEG_DECODERS.md`.
-- Whether the viewer's parajpeg calls are serialized in the app (the serializing shim lives in the fork, commit
+- Settled: the viewer's parajpeg calls are serialized in the app, as `docs/reference/JPEG_DECODERS.md:241-244` records (the serializing shim lives in the fork, commit
   `8e2c53a`, and isn't in this checkout).

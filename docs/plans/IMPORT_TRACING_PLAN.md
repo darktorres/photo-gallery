@@ -1,12 +1,12 @@
 # Import tracing: audit and plan
 
-> Record: content as of commit `a0b17b53`, 2026-12-07.
+> Record: content as of commit `a0b17b53`, 2026-12-07. Later edits (through 856bea70, 2026-12-10) added the Status table's notes, §1's measurements and F18-F22; the audit references (§2-§4) still match `a0b17b53`.
 >
 > The audit read the working tree at that commit, with the uncommitted mount-table changes in `crates/platform/src/mounts*` present.
 
 This plan makes every step and sub-step of every phase of an import traceable from the run log: what each thread is
 doing now, how long each step took, whether it burned CPU or waited and on what, how many items flowed through each
-stage, and which file or folder a slow step was on. It was prompted by a full import of a 14M-file volume (E:) whose
+stage, and which file or folder a slow step was on. It was prompted by an import run on E: (the volume has about 97.6M files, `NTFS_MFT_SCAN_PLAN.md`) whose
 scan showed minute-long stalls that the log could not explain (§1).
 
 The findings come from five read-only audits of the code (scan family; import pipeline, hashes and pairing; image passes
@@ -21,7 +21,7 @@ passes `just lint`, but its tests have not run), **Built** (code in, covered by 
 **Blocked** (Next names the prerequisite), **Deferred** and **Moot**. Decision ids are this plan's Q-numbers (§5). The
 decisions in §5 are made (2026-12-07); the API every task builds on is §7.
 
-Every task was written at once and validated together (2026-12-08). On Windows, `just test --no-fail-fast` passes (139
+Every task was written at once and validated together (2026-12-08; F18-F22 came later, in 856bea70 on 2026-12-10, and are not in that validation). On Windows, `just test --no-fail-fast` passes (139
 test binaries, no failure) and so does the whole of `just lint` (rustfmt, every clippy variant, rustdoc, machete, ruff,
 markdownlint, `tools/boundaries.py`, `check_doc_refs.py`). The Linux check has not run: it is every row's remaining Next
 unless the row names more.
@@ -74,7 +74,7 @@ What the validation found and fixed, beyond compile and lint fixes:
 | F21 | A pause is kept out of the open unit's time | Built 2026-12-09 | `log units` blamed a folder for 233.7 s, 232.7 of them paused. `pg_span::unit_paused`; the slow record carries `paused_ms`, `log units` shows it apart; tests `a_pause_inside_a_unit_is_kept_out_of_its_time`, `the_units_report_names_a_units_pauses_apart` | — |
 | F22 | Slow folders named from 1 s | Built 2026-12-09 | 14 folders of 3–5 s had no name in the E: log. `SLOW_FOLDER_MS` 5,000 → 1,000 (F8's per-class threshold); at most one record per second of walk work | — |
 | **Coverage per phase (§3)** | | | | |
-| C1 | Startup, coordinator, drive probes, lane plan, lane waits and triggers, mount watch | Built | `library/src/coordinator.rs`, `lane.rs`, `lanes.rs`; `platform/src/mounts.rs` thread hooks; pg-library's tests | — |
+| C1 | Startup, coordinator, drive probes, lane plan, lane waits and triggers, mount watch | Built | `library/src/coordinator.rs`, `lane.rs`, `lanes.rs`; `platform/src/mounts/threads.rs` thread hooks; pg-library's tests | — |
 | C2 | Scan walk: relist, claims, spill, workers, setup and teardown, `write_batch` breakdown, counts, pacing | Built | `scan/src/walk.rs`, `run.rs`; `catalog/src/writers.rs`; `the_walks_exclusive_steps_cover_its_time` (90%); the relist measured (§1): the probe was compiled again for every file, fixed by the planner stability guarantee (`a_cached_statement_is_not_compiled_again_for_its_bound_values`), and recompiles are now counted per statement (`sql.reprepare:` flows, `a_recompile_is_handed_over_once_with_its_statement`); `pg-driver sample` samples all threads in rounds (`rounds_sample_each_thread_once_per_round`). A scan now shows each statement compiled again at most once, after its setup's temporary tables (a schema change) | — |
 | C3 | Rebind and missing marks | Built | `catalog/src/pair.rs` (`rebind.*`), `seen.rs` | — |
 | C4 | Shared pipeline: feed under the dispenser lock, live windows for every pass, clean stage clocks, failures | Built | `jobs/src/pipeline.rs`, `gate.rs`, `governor.rs`, `source.rs`; `pulse_coverage.rs` | — |
@@ -87,14 +87,14 @@ What the validation found and fixed, beyond compile and lint fixes:
 | C11 | Crop and cut | Built | `crop/src/lib.rs`; `a_cut_is_covered_by_its_steps_and_its_flows_balance` | — |
 | C12 | Removal | Built | `library/src/removals.rs`; `catalog/src/removal.rs`; the removal tests | — |
 | C13 | App threads and the UI thread during an import | Built | `app/src/*`; `writeback` probe and folder-check threads; `desktop-*`; the driver's headless tests. Offscreen release run, 2026-12-08, on a scratch home with a 172,118-file folder (123 s): every thread is named and in its span, the UI records (`ui.refresh`, `ui.dispatch_slow`, `ui.lag_ms`) are there, and the verdict is `ended-cleanly`. The fault: the resident threads started during the open (the mounts, inbox, thumbnail cache and library services) adopt the open's step span they start in, so `app.open`, its steps and `library.start` stay open for the whole run (123 s each in the summary), and a step span whose resident thread waits for work for 120 s gets the `stalled (all idle)` warning (`app.mounts` at 120.6 s). Fixed: every `pg_jobs::Service` runs in a root span its caller declares with `pg_span::resident!` (`service.<name>`, `thumbcache.writer`), which the watchdog neither calls all-idle nor counts for the snapshot cadence (`watch.rs` tests). A second run (170 s) has `app.open` at 43 ms, `library.start` at 16 ms, `coord.route` at 8 ms, the lane's work under `service.lane`, and no stall warning with the mounts, coordinator and crop services idle for 153 s | — |
-| C14 | A `<pass>.config` event per pass and a `library.config` event per job start | Built | `library/src/tuning.rs`, `passes.rs` | — |
+| C14 | A `<pass>.config` event per pass and a `library.config` event per job start | Built | `library/src/runner.rs`, and each pass crate (e.g. `import/src/lib.rs`) | — |
 | C15 | Naming: one span per pass name, the `<area>.<step>` rule, thread names, connection roles | Built | LOGGING.md name list; `tools/crate-layers.txt`; `pulse_coverage.rs` reads `scan.root` | — |
 | **Defects found by the audit (§4)** | | | | |
 | D-1 | Spilled scan frames are never offered to the workers again | Built | The walk offers frames again as it reloads them from the spill (`scan/src/frames.rs`); `folders_back_from_the_spill_are_listed_by_the_workers` | — |
 | D-2 | The hashes owed-set build runs inside one claim, under the dispenser lock | Built | A `pipeline-feed` thread builds the set outside the lock (`jobs/src/pipeline.rs`) | — |
 | D-3 | A hung drive probe keeps every root collapsed into one lane for good | Built | `library/src/coordinator.rs`: an overdue probe is a broken answer, with backoff kept (`Probe::wanted`); `a_scan_held_by_a_hung_probe_is_routed_at_its_deadline_and_backed_off` | — |
 | D-4 | `keys_first` sleeps in an unbounded 100 ms loop while another instance holds the lease | Built | `library/src/coordinator.rs` | — |
-| D-5 | Connection roles are wrong (pool opens as `keeper`; hide, del, crop and the cut checker as `coordinator`) | Built | `Role::Pool`, `Role::Crop`; `app/src/catalogs.rs`; writeback opens as `Pool` | — |
+| D-5 | Connection roles are wrong (pool opens as `keeper`; hide, del, crop and the cut checker as `coordinator`) | Built | `Role::Pool`, `Role::Crop`; `app/src/catalogs.rs`; writeback opens as `Pool`; `Role::Removal` is used now, and `Role::Names` is still unused (reserved for a names.sqlite feeder; mount records go through `Pool`) | — |
 | D-6 | The placeholder feed walks every present file on a volume even when nothing is owed | Built | `PlaceholderMark` and the `placeholder_marks` table (`catalog/src/cursors.rs`; the migration to version 2, `catalog/src/migrations/v2_placeholder_marks.sql`); `a_marked_volume_reads_only_its_changes` | — |
 | D-7 | Unbounded `Vec`s: `sweep_orphans`, `removal_files_of`, `adopt_hidden_folders` | Built | `library/src/removals.rs` (`SWEEP_CHUNK`); `catalog/src/removal.rs` | — |
 | D-8 | Scan workers never break a listing when the walk stops | Built | `scan/src/walk.rs`; `a_stopped_walks_workers_break_their_listings` | — |
@@ -118,7 +118,7 @@ scan of `E:\`).
   subqueries (`WHERE file_id = ? ORDER BY missing` over `links_file`) tie their plan to the bound value, and rusqlite's
   statement cache clears the bindings after each use, which expires such a statement, so every file compiled the probe
   again. Every connection now runs with SQLite's planner stability guarantee (`pg_dbfile::install_progress`): the
-  rescan's relist takes 4.2 s and the first scan's 2.7 s (from 18.2 s). The E: run's relist rate (100k–150k rows per
+  rescan's relist takes 4.2 s and the first scan's 2.7 s (from 18.2 s). That was measured before 856bea70: a walk that began on an empty catalog now skips the relist's probe (`crates/catalog/src/seen.rs:65`), so the first-scan figure no longer describes that path. The E: run's relist rate (100k–150k rows per
   30 s) matches the slow rate measured here. After the fix, the relist's thread (2,000 samples of a rescan) spends about
   15% in the WAL's shared-memory locks, which each probe takes and releases (one read transaction per file), and about
   15% reading pages through the OS cache.
@@ -210,7 +210,7 @@ From `span/src`, `log/src/pipeline`, `dbfile` (progress handler), `catalog/src/t
 | Interval deltas (F3) | Keep the previous snapshot's tallies per `(sid, name)`, thread CPU and process counters; emit deltas over the real `dt`. Bounded by live spans × classes. |
 | Outlier records (F8) | `Timer::unit(id, \|\| label)`, per-class thresholds (absolute or k × running mean), a thread-local unit frame summing child steps, `Kind::Unit` record emitted only on an outlier. |
 | Correlation id (F13) | `pg_span::unit(u64)` thread-local guard; the layer adds `unit` to events (`layer.rs:696-718`), outliers and the stream. |
-| Per-file trace stream (F12) | Not through `tracing`: per-thread rings of fixed-width binary events (time delta, interned code, unit id, value), a drain thread writing `<run>.trace` in large writes. About 12 B per event, 14M files × 5 events ≈ 840 MB raw (inferred). |
+| Per-file trace stream (F12) | Not through `tracing`: per-thread rings of fixed-width binary events (time delta, interned code, unit id, value), a drain thread writing `<run>.trace` in large writes. About 32 B per event (`TRACE_RECORD_BYTES`), 14M files × 5 events ≈ 2.2 GB raw (inferred). |
 | Coverage test (F7) | Exclusive class kind plus a test capture routed through the real `FileLayer` (`layer.rs:801-805, 859` already use `set_submit`); assert exclusive steps cover ≥ X% of each thread's entered time per pass. |
 | Flow reconciliation (F16) | Count-only flow counters (per-thread shards) and an end-record `flows` section with a declared balance checked at close. |
 
@@ -541,10 +541,10 @@ recommendations assume churn across crates is acceptable and pick the most compl
 
 | ID | Question | Options | Recommendation |
 |---|---|---|---|
-| Q1 | Per-file trace stream | (a) none, outliers only; (b) behind a switch; (c) always on, sampled plus every outlier; (d) always on, every file | **(d)**, with compressed blocks. LOGGING.md's founding rule is that a stall can be read after the fact without anything switched on beforehand, which rules out (b); sampling (c) loses exactly the file that misbehaved unless it crossed an outlier threshold, and cross-phase tracing of one file needs every file. Binary per-thread rings drained by one thread into `<run>.trace` in zstd-compressed blocks (the ~840 MB raw estimate should compress several-fold, inferred). The rings are sized per thread, not per library, so RAM does not grow with library size. A full ring makes the emitter wait on the drain rather than drop, so no event is lost and no cap is introduced; the wait is itself counted and reported. Trace files get their own retention (fewer kept than run files), since they are large. |
-| Q2 | Stack sampling | (a) cdb wrapper only; (b) in-process sampler; (c) both | **(b) in-process, with the cdb recipe kept in LOGGING.md as a manual fallback.** A sampler thread suspends one target thread for microseconds (not the whole process), walks its stack with preallocated buffers (Windows: `SuspendThread`, `GetThreadContext`, `RtlVirtualUnwind`; Linux: a per-thread signal with a frame-pointer or unwind-table walk), and stores module-relative addresses folded into `<run>.stacks`, symbolised offline (`tools/profiling/callgraph/symbolize.py` on Windows, `addr2line` on Linux). The watchdog triggers it automatically for a thread whose open step is older than a threshold or that is busy-quiet, so the evidence is captured at the moment of the stall on any machine, without the SDK; `pg-driver sample` runs it on demand. |
-| Q3 | Where the defects (§4) go | (a) this plan; (b) a separate plan; (c) split by owner | **(a) this plan, sequenced after the framework and the coverage of the phase each touches**, so every fix is made with the tracing that shows its effect before and after. D-7 is also cross-referenced from `BOUNDED_MEMORY_PLAN.md`, which owns the bounded-memory rule. |
-| Q4 | Correlation id | (a) none; (b) catalog `FileId` only; (c) `FileIdentity` (volume, file ref) during the scan, then `FileId` | **(c).** The scan knows files by identity before they have an id; the scan's write records the identity-to-id mapping once in the trace stream, so a file can be followed from listing to thumbnail. Folders get their folder id. |
+| Q1 | Per-file trace stream | (a) none, outliers only; (b) behind a switch; (c) always on, sampled plus every outlier; (d) always on, every file | **(d)**, with compressed blocks. LOGGING.md's founding rule is that a stall can be read after the fact without anything switched on beforehand, which rules out (b); sampling (c) loses exactly the file that misbehaved unless it crossed an outlier threshold, and cross-phase tracing of one file needs every file. Binary per-thread rings drained by one thread into `<run>.trace` in zstd-compressed blocks (the ~2.2 GB raw estimate at the built 32-byte record should compress several-fold, inferred). The rings are sized per thread, not per library, so RAM does not grow with library size. A full ring makes the emitter wait on the drain rather than drop, so no event is lost and no cap is introduced; the wait is itself counted and reported. Trace files get their own retention (fewer kept than run files), since they are large. |
+| Q2 | Stack sampling | (a) cdb wrapper only; (b) in-process sampler; (c) both | **(b) in-process, with the cdb recipe kept in LOGGING.md as a manual fallback.** A sampler thread suspends one target thread for microseconds (not the whole process), walks its stack with preallocated buffers (Windows: `SuspendThread`, `GetThreadContext`, `RtlVirtualUnwind`; Linux: a per-thread signal with a frame-pointer walk (no unwind-table walk is built)), and stores module-relative addresses folded into `<run>.stacks`, symbolised offline (`tools/profiling/callgraph/symbolize.py` on Windows, `addr2line` on Linux). The watchdog triggers it automatically for a thread whose open step is older than a threshold or that is busy-quiet, so the evidence is captured at the moment of the stall on any machine, without the SDK; `pg-driver sample` runs it on demand. |
+| Q3 | Where the defects (§4) go | (a) this plan; (b) a separate plan; (c) split by owner | **(a) this plan, sequenced after the framework and the coverage of the phase each touches**, so every fix is made with the tracing that shows its effect before and after. D-7 applies the bounded-memory rule, which `BOUNDED_MEMORY_PLAN.md` owns; that plan does not cross-reference this one, and its rows 3.4.7 and 3.4.8 are still 'Not built'. |
+| Q4 | Correlation id | (a) none; (b) catalog `FileId` only; (c) `FileIdentity` (volume, file ref) during the scan, then `FileId` | **(c).** The scan knows files by identity before they have an id; the scan's write records the identity-to-id mapping once in the trace stream, so a file can be followed from listing to thumbnail. Folders get a per-walk `Unit::Folder(ordinal)` (the ordinal restarts at 0 each walk), not their catalog folder id. |
 | Q5 | Snapshot and record schema | (a) change in place; (b) versioned schema | **(b).** A `schema` field on the `session` record; readers accept both shapes, so old run files stay readable. |
 | Q6 | Record writer | (a) keep it; (b) a writer thread | **(b).** Emitters stop taking the global mutexes and sleeping; one thread serialises once and writes buffered. Likely related to the watchdog overshoots (inferred). |
 | Q7 | OS per-thread data | (a) keep Toolhelp and `GetThreadTimes`; (b) one `NtQuerySystemInformation(SystemProcessInformation)` per tick plus `QueryThreadCycleTime` for per-folder and per-batch steps | **(b)**, with `/proc/self/task/*/stat`, `schedstat` and `io` on Linux. Gives wait reasons and context switches, and CPU per step that is not quantised to 15.6 ms. |
@@ -603,10 +603,10 @@ pub fn unit_here<'a>(class: Class, unit: Unit, label: &'a dyn Fn() -> String) ->
 // Units and correlation (Q4). A UnitScope is a timer of its class that also sets the thread's current unit, sums the
 // child steps closed under it, writes the unit's trace records (§7.1 trace) and, when its class has `outlier_ms` and the
 // unit took at least that long, emits one `info` event, target `pg_span::unit`, message `<class>.slow`, fields `unit_kind`,
-// `unit`, `unit2`, `label`, `ms`, `cpu_ms`, `steps` (text `name=ms,…`). The label closure runs only then.
-pub enum Unit { File(u64), Identity { volume: u64, file_ref: u64 }, Folder(u64), Batch(u64), Other(u64) }
+// `unit`, `unit2`, `label`, `ms`, `paused_ms`, `cpu_ms`, `steps` (text `name=ms,…`); `ms` leaves out the pauses, and `pg_span::unit_paused(dur)` records one. The label closure runs only then.
+pub enum Unit { File(u64), Identity { volume: u64, file_ref: u64 }, Folder(u64), Batch(u64), Listing(u64), Other(u64) }
 pub fn current_unit() -> Option<Unit>;
-pub fn link_units(from: Unit, to: Unit);               // one trace record: the scan's identity becomes a catalog file id
+pub fn link_units(from: Unit, to: Unit);               // two trace records (LinkFrom, LinkTo): the scan's identity becomes a catalog file id
 
 // Live span counters (F5): cheap adds the watchdog reads; the close record takes the larger of these and `Counts`.
 pub fn live(span: &tracing::Span) -> Live;            // inert for a disabled span
@@ -652,11 +652,11 @@ pub struct IoCounters { pub read_bytes: u64, pub write_bytes: u64, pub other_byt
 // (the existing process I/O reading gains the "other" transfers)
 
 // F15: stack sampling. `new` samples threads of this process (the watchdog's automatic sampling); `attach` samples
-// another process (`pg-driver sample`; Windows through dbghelp's StackWalkEx, Linux through ptrace, where permitted).
+// another process (`pg-driver sample`; Windows through dbghelp's StackWalkEx, Linux is not built and returns `Unsupported`).
 pub struct Sampler;
 impl Sampler { pub fn new() -> io::Result<Sampler>; pub fn attach(pid: u32) -> io::Result<Sampler>; pub fn threads(&self) -> Vec<u64>; pub fn sample(&mut self, tid: u64) -> io::Result<Stack>; }
 pub struct Stack { pub frames: Vec<Frame> }
-pub struct Frame { pub module: u32, pub offset: u64 }   // module index into modules()
+pub struct Frame { pub module: u32, pub offset: u64 }   // index into `Sampler::modules()` (first-seen order); `NO_MODULE` is `u32::MAX`
 pub struct Module { pub path: PathBuf, pub base: u64, pub size: u64, pub debug_id: Option<String> }
 pub fn sampler::modules() -> Vec<Module>;
 ```
@@ -675,5 +675,5 @@ pub fn sampler::modules() -> Vec<Module>;
   (tallies, units and flows included) and returns its records; `pub fn assert_coverage(records: &[serde_json::Value],
   span: &str, min: f64)` asserts that, for every closed span of that name, the exclusive steps cover at least `min` of
   its active (not idle, paused or parked) thread time, and names the uncovered share on failure.
-- `pg-driver log steps <file>`, `pg-driver log units <file>`, `pg-driver log trace <file> [--unit …]`,
+- `pg-driver log steps <file> [--older-ms N]`, `pg-driver log units <file> [--top N]`, `pg-driver log trace <file> [--unit …] [--summary] [--course SECONDS]`, `pg-driver log windows`, `pg-driver log tail`,
   `pg-driver sample --pid <pid> [--tid <tid>] [--count N] [--interval-ms M]`; `summary` and `open` stream the file.

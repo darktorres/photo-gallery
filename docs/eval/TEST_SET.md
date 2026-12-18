@@ -2,7 +2,7 @@
 
 > Record: content as of commit `c21619b4`, 2026-11-28.
 
-Hardware, the test set and its labels, and the eval tooling. Measurements elsewhere use the quick-test subset (`eval/make_subset.py`: all labeled files plus 3,000 random others, ~9.3k images) unless they say otherwise. Raw outputs live in `D:\PhotoGallery\eval_smoke` (subset) and `D:\PhotoGallery\eval` (full set, not run yet). Browse them with `eval/viewer.py`.
+Hardware, the test set and its labels, and the eval tooling. Measurements elsewhere use the quick-test subset (`eval/make_subset.py`: all labeled files plus 3,000 random others, ~9.3k images) unless they say otherwise. Raw outputs live in `D:\PhotoGallery\eval_smoke` (subset) and `D:\PhotoGallery\eval` (full-set embeddings exist; the full k-NN verify is not run). Browse them with `eval/viewer.py`.
 
 ## Environment
 
@@ -10,7 +10,7 @@ Hardware, the test set and its labels, and the eval tooling. Measurements elsewh
 |--------------|--------------------------------------------------------------------------------------------------------------------------------|
 | CPU / RAM    | i7-8700 (6C/12T, AVX2), 64 GB                                                                                                  |
 | GPU          | RTX 2060, 6 GB, sm_75                                                                                                          |
-| Library      | E: 22 TB Exos HDD (21.4 TB used); C: has ~60 GB free after the 2026-10-28 cleanup (keep everything off it)                     |
+| Library      | E: 24 TB Exos HDD (21.4 TB used); C: has ~60 GB free after the 2026-10-28 cleanup (keep everything off it)                     |
 | Fast storage | D: 2 TB NVMe                                                                                                                   |
 | Eval Python  | `D:\PhotoGallery\venv-eval` (torch 2.15 + CUDA 13.4 since 2026-10-30, NVIDIA driver 621.01); global Python's torch is CPU-only |
 | Port 8765    | Used by a local test server outside the repo; the viewer takes the next free port (8766)                                       |
@@ -21,8 +21,8 @@ a copy of the Pinterest folder, copied to `D:\PhotoGallery\datasets\pinterest`.
 
 - 189,528 files, 30 GB, average 170 KB (p50 126 KB, p99 548 KB).
 - Counts, one definition (checked against `files.txt`, 187,806 rows, and the folder's extensions): **187,806 image files**
-  are the eval's images (every `files.txt` row); of them 187,614 are `.jpg` and 192 are `.png`, `.webp`, `.bmp` or `.gif`.
-  The other **1,722 files are videos** (189,528 − 187,806), excluded for now. Other docs cite these counts from here.
+  are the eval's images (every `files.txt` row); of them 187,614 are `.jpg` and 192 are `.png` or `.webp`.
+  The other **1,722 files are not images** (189,528 − 187,806), excluded for now: the 2026-11-17 snapshot in IMPORT_READS_PLAN counts 1,712 videos (875 WebM, 837 MP4), so 10 are unaccounted for until a recount. Other docs cite these counts from here.
 - **98.4% of files are `.mozjpeg.jpg` re-encodes**, so byte-identical matching finds few
   duplicates. The decoded-pixel hash and the perceptual tiers matter more.
 
@@ -44,7 +44,7 @@ run; `files.txt` paths patched in place so embeddings stay row-aligned). Now 679
 partner is not among the loose `dups2` files (best match ≤ 0.40), so it may be in `Photos/`
 or deleted. Finding it needs a full-set run.
 
-## Eval viewer: port collision (bug)
+## Eval viewer: port collision (fixed)
 
 - **Viewer port collision:** Python's `HTTPServer` sets `SO_REUSEADDR`, which on Windows lets
   it bind a port another server already uses and lose requests silently. The viewer now

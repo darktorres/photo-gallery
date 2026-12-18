@@ -1,6 +1,6 @@
 # Plan: detect low-quality images (fake resolution, bad resampling, similar)
 
-> Record: content as of commit `ae108879`, 2026-11-26.
+> Record: content as of commit `ae108879`, 2026-11-26. Later change: `2d4cdcc0` (2026-12-08) froze the catalog baseline at version 1 and made each layout change a migration; the Status notes below mark the other claims that were stale.
 
 ## Status
 
@@ -9,7 +9,7 @@ checked in phase 1.
 
 ## Goal
 
-Give each image a quality assessment, computed once on import like the other pixel facts, that says what is wrong
+Give each image a quality assessment, computed once on import like the other pixel facts (Status: the import decodes nothing and computes no pixel facts; the pixel work is separate passes after it, since `5fcff8bb`, 2026-11-17), that says what is wrong
 with it and how sure we are. The gallery can then filter, sort or badge images, for example "show me the upscaled
 ones" or "hide the heavily compressed ones".
 
@@ -54,11 +54,11 @@ Out:
 - `crates/analysis/src/borders.rs`: already measures local detail (gradients) and compares regions by sharpness. The
   blur measure should be shared, not duplicated.
 - `crates/analysis/src/pdq.rs`, `pg_model::pdq`: near-duplicate matching for the upscale comparison.
-- `crates/codec/src/decode.rs`: decoding. The quality pass must reuse the decode the import already does, not decode a
+- `crates/codec/src/decode.rs`: decoding. (Status: the import does no decode. The only full-size stored decode is the Borders pass's, `Analyzer::find_borders` at `crates/analysis/src/analyze.rs:248`, and the Hashes pass decodes at least 512x320, upright, at `analyze.rs:217`.) The quality pass must reuse the decode the import already does, not decode a
   second time (see `docs/plans/DECODE_ONCE_PLAN.md`).
-- `crates/exiftool`, `crates/metadata`: `Software` tags, JPEG header access.
+- `crates/exiftool`, `crates/metadata`: `Software` tags, JPEG header access. (Status: neither crate reads the Software tag or the quantization tables. `crates/exiftool` is a write driver. The JPEG quality reader is `pg_codec::encode::jpeg_quality`, `crates/codec/src/encode.rs:182`.)
 - `pg_model::versions`: the registry of what each analysis version computes. New facts bump it, and existing images
-  are re-analyzed in place.
+  are re-analyzed in place. (Status: before the first release nothing versioned is bumped; the registry covers every persisted artifact, and a change is an edit at version 1, `crates/model/src/versions.rs:5-12`.)
 - `crates/codec/src/resize.rs`: the app's own resize (MKS2021, sRGB bytes). Our thumbnails are derived from the
   originals, so the quality pass measures originals only. Do not measure thumbnails.
 
@@ -85,10 +85,10 @@ Each measure is computed on the decoded luma plane at full stored resolution, un
 7. **JPEG quality factor.** Estimated from the quantization tables (standard IJG tables scaled by quality). Store the
    estimated quality, or "non-standard tables". Also store chroma subsampling. Blocking and ringing metrics are
    optional extras.
-8. **Blur.** Variance of the Laplacian, computed on the luma plane, normalised by the image's mean luminance. Shared
+8. **Blur.** (Status: no Laplacian measure exists; `crates/analysis/src/borders.rs` has a mean-gradient detail measure, so the sharing below does not hold as named.) Variance of the Laplacian, computed on the luma plane, normalised by the image's mean luminance. Shared
    with `borders.rs`.
 9. **Clipping.** Fraction of pixels at 0 and 255, per channel.
-10. **Duplicate comparison (phase 4).** For each PDQ near-duplicate group, compare measure 1 across members. A member
+10. **Duplicate comparison (phase 4).** (Status: no PDQ groups exist; the pairing pass stores pairs, and grouping is planned, PLAN.md M3.) For each PDQ near-duplicate group, compare measure 1 across members. A member
     whose cutoff is no higher than a smaller member's, despite being larger, is flagged as a fake-resolution copy.
 
 Each measure is cheap on its own. Store the raw numbers, not only the verdicts, so thresholds can change without
@@ -102,15 +102,15 @@ re-analysis.
 - **Derived verdicts are computed from the raw measures** at read time (or in a view), with thresholds in one place.
   Changing a threshold must not need re-analysis.
 - **No version bump** before the first release (`crates/model/src/versions.rs`): a new measure is a change at version
-  1, and the stored columns are a baseline edit. Existing images of a development catalog are re-analyzed by asking for
+  1, and the stored columns are a baseline edit. (Status: since `2d4cdcc0` the catalog baseline is frozen at version 1; each layout change is a migration that raises `CATALOG_SCHEMA_VERSION`, now 7, `crates/model/src/versions.rs:67`.) Existing images of a development catalog are re-analyzed by asking for
   it (`Catalog::mark_pending` over every file, or a catalog made again), not by a changed version. A version of its own,
   if the measures get one, is registered in `pg_model::versions` at 1.
 - **Failure handling.** A measure that cannot be computed (image too small, unsupported format, degenerate content)
   stores "not measured", not zero. Images under `MIN_SIDE` (64 px, `pg_model::detection`) are skipped, as the border
   detector does.
 - **Cost budget.** Spectrum work is an FFT per image at full resolution, which is the expensive part. Measure the
-  cost in phase 1 against `docs/perf/budgets.json` before deciding on subsampling or a size cap for the spectrum.
-- **Native build only**, per project rules. Run `cargo test` for the touched crates and `cargo clippy -D warnings`.
+  cost in phase 1 against `docs/perf/budgets.json` before deciding on subsampling or a size cap for the spectrum. (Status: `docs/perf/budgets.json` is a one-off comparison for the notifications work, with no per-image or pixel-pass budget.)
+- **Native build only**, per project rules. Run `cargo test` for the touched crates and `just lint` (it runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, `tools/lint.py:21`, and the feature variants).
 
 ## Phases
 
@@ -126,7 +126,7 @@ Pick a sample from the library and label each image by hand. Start with about 20
 - blurred and clipped images
 
 The labels are the ground truth for all thresholds. Without them, every threshold is a guess. The labelled set and
-its labels go in `docs/eval/` (see `docs/eval/TEST_SET.md` for how eval sets are kept).
+its labels go in `$PG_ROOT/datasets`, outside the repo (see `docs/eval/TEST_SET.md`); raw outputs go in `$PG_ROOT/eval`, and `docs/eval/` holds only the results documents.
 
 ### Phase 1: prototype and measure (no pipeline changes)
 
@@ -143,8 +143,8 @@ its labels go in `docs/eval/` (see `docs/eval/TEST_SET.md` for how eval sets are
 
 - Port the kept measures into a new module in `crates/analysis` (or a submodule of `borders` for the shared blur
   measure).
-- Compute them in the existing pixel pass, on the already-decoded pixels. No second decode.
-- Store the raw measures in the catalog (a baseline edit, no version bump), and mark the development catalog's files
+- Compute them in the existing pixel pass, on the already-decoded pixels. No second decode. (Status: there is no single existing pixel pass. The Borders pass has the full-size stored pixels; the Hashes pass's are DCT-scaled and upright, so they do not suit measures at full stored resolution.)
+- Store the raw measures in the catalog (a migration, not a baseline edit, since `2d4cdcc0`, which raises `CATALOG_SCHEMA_VERSION`), and mark the development catalog's files
   pending so they are measured.
 - Tests: synthetic images with known properties (a bicubic upscale of a known image, a nearest-neighbour downscale, a
   known JPEG quality, a sharpened copy) and the labelled set's agreed results.
@@ -153,12 +153,12 @@ its labels go in `docs/eval/` (see `docs/eval/TEST_SET.md` for how eval sets are
 ### Phase 3: surface it in the gallery
 
 - Expose the derived verdicts and the effective resolution through the query layer (`crates/query`) and the grid's
-  filters. Start with a single "quality" filter with reasons shown in the info panel.
+  filters. Start with a single "quality" filter with reasons shown in the viewer's details panel (the app has no info panel; `crates/model/src/details.rs`).
 - Keep the UI change separate from the analysis change, so each can be reviewed and reverted on its own.
 
 ### Phase 4: duplicate-based upscale detection
 
-- Use the existing PDQ groups to compare measure 1 across members, as described in measure 10.
+- Use the existing PDQ groups to compare measure 1 across members, as described in measure 10. (Status: no PDQ groups exist yet; grouping is planned, PLAN.md M3, so this depends on that feature.)
 - Store the comparison result as its own fact. It is only defined for images that have a duplicate group.
 
 ## Verification

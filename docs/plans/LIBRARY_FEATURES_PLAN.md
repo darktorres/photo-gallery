@@ -2,7 +2,7 @@
 
 > Record: content as of commit `1d99ea4b`, 2026-11-29.
 
-Status: **design, not built.** Nothing here is in the code yet. Each feature states what it depends on. Every open decision
+Status: **partly built.** Culling flags (§3.5) are built as the verdict and the fix mark (`VERDICT_FIX_PLAN.md`); the rest is design, not built. Each feature states what it depends on. Every open decision
 is marked **Decide:** in its section, with the default this plan proposes. The decisions are listed only there, so a
 decision is changed in one place.
 
@@ -25,7 +25,7 @@ Features that the existing plans already cover are listed in §2 and are not des
 - Delete to the Recycle Bin from the app (`PLAN.md` §5). It is built with the duplicate review.
 - Cloud-file placeholders that the grid downloads (`OPEN_ITEMS.md`, "S-17.7"). A defect.
 - HEIC, AVIF, RAW and JPEG XL decoding (`PLAN.md` §8, "Later"). The code has no HEIC decoder.
-- Taskbar progress, window size and position, status-line text, inbox bell icon (`OPEN_ITEMS.md`).
+- Taskbar progress (`TASKBAR_PROGRESS_PLAN.md`, not built), window size and position, status-line text, inbox bell icon (built in `StatusBar.qml`; see `OPEN_ITEMS.md`).
 - A configurable Yandex similar-image count (`OPEN_ITEMS.md`).
 - Throttling while the UI is in use (`PLAN.md` §8 M4).
 - Browsing any folder, not only the catalog's (`PLAN.md` §8, "Later").
@@ -100,17 +100,15 @@ pattern can match.
 
 ### 3.5 Culling flags
 
-**Why:** ratings run 1 to 5, and 0 clears them. There is no fast way to mark a picture "pick" or "reject" while sorting a
-large import.
+**Why:** ratings run 1 to 5, and 0 clears them. There is now a fast way to mark a picture "pick" or "reject" while sorting a large import (`P`, `X`, `Q`, `U`, `E` in the grid and the viewer; `VERDICT_FIX_PLAN.md`).
 
 - A flag per file, separate from the rating: none, pick or reject. Keys set the flag and move to the next file.
 - A filter hides rejects, and a count shows how many are hidden.
 - A reject never deletes or moves the file.
 
-**Depends on:** nothing new. **Storage:** a `file_flags` table, or a column beside `file_ratings`.
+**Depends on:** nothing new. **Storage (built):** two tables, `verdicts(file_id, verdict 1..3, updated)` and `fixes(file_id, marked)` (`crates/catalog/src/baseline.sql:101-110`), not a `file_flags` table or a column beside `file_ratings`.
 
-**Decide:** the keys; whether a reject is written to the file as `XMP:Rating` −1, which other programs read as a rating,
-or kept only in the catalog (proposed: catalog only); whether rejects are hidden by default (proposed: yes).
+**Decided and built:** the keys are `P`, `X`, `Q`, `U`, `E`; verdicts are catalog only and never written to a file; rejects are hidden by default through `Query.hide_rejected` (`crates/model/src/query.rs:377`; `VERDICT_FIX_PLAN.md`, 'Outcome').
 
 ### 3.6 Shoots and bursts
 
@@ -144,15 +142,15 @@ decision).
 
 ### 4.1 Text search
 
-**Why:** a search box is how most users find a file. The facets filter; they do not search by typing.
+**Why:** a search box is how most users find a file. The filter bar already has a typed name search ("contains", `FilterBar.qml:539-548`, any case, through `Query.name` and `pg_contains`). What is missing is search across fields, not search by typing.
 
 - One box, matching across the library: file names and folder paths, camera make and model and the other fields the import
   reads, tags (§3.3), album names (§3.1), and captions (§5.4).
 - An optional prefix syntax, such as `rating:4` or `camera:"Canon"`, shares its vocabulary with the facets.
 - Semantic search (SigLIP) is a second mode on the same box, as §2 says.
 
-**Depends on:** a full-text index. SQLite FTS5 is the likely choice. Substring matches inside paths need the trigram tokenizer.
-The rusqlite fork is not in `vendor/`, so whether its bundled SQLite has FTS5 is not checked (§12).
+**Depends on:** a full-text index. SQLite FTS5 is the likely choice. Substring matches inside paths need the trigram tokenizer. `docs/plans/BOUNDED_MEMORY_PLAN.md` (7.16, `names.sqlite`, not started) already designs an FTS5 trigram index for the name filter, so the two may share one index.
+The rusqlite fork is not in `vendor/`. FTS5 is off in the workspace's feature build (`photo-gallery-defaults`, `Cargo.toml:50`; `docs/plans/BOUNDED_MEMORY_PLAN.md` Pre-4.1), so the answer is no until a build turns it on (Pre-4.2).
 
 **Cost:** an index over 70M paths adds to the catalog's size. It is measured against `CATALOG_SIZE_PLAN.md` before it is built.
 
@@ -204,8 +202,7 @@ radius (proposed: no, so the results are exact).
   so the map stays fast at 70M points.
 
 **Prerequisite:** GPS is not read. `crates/metadata` mentions GPS only in a comment. The import must read latitude, longitude
-and altitude, which adds columns to `analysis`. That is a schema change. `PLAN.md` §8 M2 says the schema has no migrations
-yet, and the next one would be `TO_2`.
+and altitude, which adds columns to `analysis`. That is a schema change. `PLAN.md` §8 M2 says the baseline is frozen at version 1 and every layout change is a migration; the catalog is at schema version 7 (`CATALOG_SCHEMA_VERSION`, `crates/model/src/versions.rs:67`).
 
 **Decide:** the basemap, from an online tile server or bundled offline; whether the map shows exact coordinates or only
 places (proposed: exact in the info panel, places on the map).
@@ -220,7 +217,7 @@ places (proposed: exact in the info panel, places on the map).
 **Depends on:** GPS reading (§4.5).
 
 **Licence:** a gazetteer such as GeoNames is published under an open licence that requires attribution. Check the exact
-licence and the attribution text before bundling (§12).
+licence and the attribution text before bundling (§16).
 
 **Decide:** the granularity (city, region or country); the dataset; the attribution text shown in the app.
 
@@ -266,8 +263,7 @@ tantivy, which `DATABASE.md` names.
 - Apple `.AAE` files, the edit recipe beside an iPhone photo.
 
 **What the code does now:** nothing with sidecars. The XMP that `crates/metadata` reads is inside the image. A grep of
-`crates/` finds only the catalog's own `-wal`, `-shm` and `-journal` files. How the scanner treats `.xmp` and `.json` files is
-not read (§12).
+`crates/` for `sidecar` finds no metadata sidecar: only the catalog's own `-wal`, `-shm` and `-journal` files, and the log's run-file liveness sidecar (`<start>-<pid>.live`). The scanner keeps only folders and files whose extension is in the media table (`crates/scan/src/walk.rs:214-218`, `crates/model/src/media.rs`), so `.xmp` and `.json` files are ignored and get no row.
 
 **Proposed:**
 
@@ -337,7 +333,7 @@ libraries (§13.1).
 
 **Why:** after tagging one picture from a trip, the user wants the same tags and rating on the others.
 
-- Copy a chosen set of fields from one file (rating, flag, tags, albums) and paste them onto the selection.
+- Copy a chosen set of fields from one file (rating, verdict, fix mark, tags, albums) and paste them onto the selection.
 - Each paste is one undo step (§12.1).
 - Pixel edits (rotation, crop, border marks) are not copied, because each file's pixels differ.
 
@@ -374,7 +370,7 @@ feature of this kind of app.
 decode with the other passes (`DECODE_ONCE_PLAN.md`) rather than read the originals again.
 
 **Cost:** unmeasured. The faces per second on this GPU, and the share of decode time for 70M images, need a measurement before
-the pass is planned (§12).
+the pass is planned (§16).
 
 **Privacy and licence:**
 
@@ -413,7 +409,7 @@ the original and removes the temp file on success, so no copy of the old bytes i
 
 **Depends on:** stacking (`MERGE_PLAN.md` §8) and the duplicate rule in §14.
 
-**Cost:** each edit is a full-size copy on disk. This needs a measurement on the library (§12).
+**Cost:** each edit is a full-size copy on disk. This needs a measurement on the library (§16).
 
 **Decide:** the root of an edit stack (proposed: the edit); whether edits go beside the original or in an edits folder
 (proposed: beside); whether write-back still rewrites an original's metadata (proposed: yes, when enabled).
@@ -574,7 +570,7 @@ export or from a button (proposed: a button).
 - Keep a folder mirrored with an album or a rule. Files are copied outward only.
 - A picture that leaves the set is removed from the target only after the user confirms. The source is never changed.
 - The target is never a library root. A target inside the library would be scanned again, so the sync refuses it.
-- `MOUNT_POINTS_PLAN.md` mentions sync folders as library roots that come in. This is the outward direction.
+- `MOUNT_POINTS_PLAN.md` keeps cloud-sync folders refused as library roots (decision 8), so it does not bring them in. This is the outward direction.
 
 **Decide:** whether removals from the target are confirmed each time or once per run (proposed: once per run); whether a network path
 can be a target (proposed: not in v1).
@@ -609,7 +605,7 @@ packaging that the wallpaper does not.
 
 **Why:** a user drags a picture from the grid into Explorer or another program.
 
-- Drag-out from the grid. It needs a C++ bridge like `crates/desktop/cpp/clipboard.cpp`, because QML's drag handlers do not start a
+- Drag-out from the grid. It needs a C++ bridge like `crates/desktop-shared/cpp/clipboard.cpp`, because QML's drag handlers do not start a
   file drag for other programs.
 
 **Decide:** whether drag-out copies or moves by default (proposed: copies).
@@ -659,7 +655,7 @@ batch list is kept after removal (proposed: no).
 
 ### 9.3 Ignore rules
 
-**Why:** the plans have folder removal but no rule for "skip files like this". Cloud temp files, `Thumbs.db` and generated previews end up in
+**Why:** the plans have folder removal but no rule for "skip files like this". Cloud temp files and `Thumbs.db` cannot enter the library (only `EXTENSIONS` files are recorded, and `crates/scan/src/skip.rs` skips some folders by name); generated previews with a media extension can end up in
 the library.
 
 - Glob patterns for file and folder names, checked by the scanner (`crates/scan`), so an ignored file is never listed.
@@ -703,14 +699,14 @@ files are listed in full (proposed: yes).
 ### 10.1 Catalog backup and restore
 
 **Why:** the catalog is the source of truth. Ratings, border marks, albums, tags and faces exist only in it unless write-back is on, and
-write-back covers images only. The copies the app keeps today (`catalog.sqlite.replaced`, from a rebuild) are not backups, because they
-exist only after a rebuild.
+write-back covers images only. The copies the app keeps today (`catalog.sqlite.replaced`, from a rebuild, and `catalog.sqlite.pre-v<N>.bak`, from a migration) are not backups, because they
+exist only after a rebuild or a migration.
 
 - A backup is a copy made while the app runs, with SQLite's online backup API or `VACUUM INTO`. It runs at a set interval, on idle, and on
   request.
 - Backups go to a folder on D:, not the system drive (`PLAN.md` §1).
 - Restore: with the app closed, a chosen backup becomes the catalog. The current catalog is kept as `catalog.sqlite.replaced`, the way a
-  rebuild keeps it, through `pg-dbfile`'s replace.
+  rebuild keeps it, by the rebuild's own state machine (`crates/catalog/src/rebuild.rs`, `move_parts`), not `pg-dbfile`'s replace.
 - Do not copy the catalog file while the app runs. A WAL catalog copied without its `-wal` file gives a stale snapshot (SEC-171 and SEC-188
   in `SECURITY_FLOW_REVIEW.md`).
 - The thumbnail cache is disposable (`PLAN.md` §6) and is not backed up.
@@ -720,7 +716,7 @@ without the user's say-so; the rule is shown in settings).
 
 ### 10.2 Catalog health and kept files
 
-**Why:** the app keeps `catalog.sqlite.replaced` files and never deletes them (`PLAN.md` §8 M2). They can take disk space without the user
+**Why:** the app keeps `catalog.sqlite.replaced` and `catalog.sqlite.pre-v<N>.bak` files and never deletes them (`PLAN.md` §8 M2). They can take disk space without the user
 knowing, and nothing in the app checks the catalog.
 
 - A health panel shows an integrity check (SQLite's own, on request), the size and date of each kept file, and the age of the newest backup
@@ -748,8 +744,7 @@ changes on disk with those two unchanged goes unnoticed. For an archive, that is
 
 ### 10.4 Free-space guard
 
-**Why:** jobs fail when a drive fills up. The inbox reports disk-full errors after they happen (`crates/app/src/inbox/journal.rs`), and I
-found no warning before a job starts. Thumbnails, edit stacks, exports, backups and moves all use space.
+**Why:** jobs fail when a drive fills up. The inbox reports its own write failures after they happen (`crates/app/src/inbox/journal.rs`). Before work starts, pg-spill refuses a claim the disk cannot hold (`crates/spill/src/error.rs`), and the catalog checks room before a migration or a VACUUM (`crates/catalog/src/lifecycle.rs`). Thumbnails, edit stacks, exports, backups and moves all use space.
 
 - Before a job starts, estimate its space need: the thumbnail cache's cap, the size of an edit copy, an export's total, a backup's size.
   Compare it with the free space on that drive plus a margin.
@@ -780,7 +775,7 @@ before any source is removed (proposed: yes).
 
 - Choose two folders or drives. List the files only in A, only in B, identical by hash, and present in both with different contents.
 - The lists come from the hashes already in the catalog. Missing hashes are computed on demand, with progress shown.
-- Read-only. The result can be exported as CSV (§8.1).
+- Read-only. The result can be exported as CSV (not yet specified: §8.1 covers file exports and has no CSV).
 
 **Decide:** match by content only, or by name and content (proposed: content, with names shown).
 
@@ -800,8 +795,7 @@ files stay on the local drive (proposed: yes).
 
 **Why:** files the app sends to the Recycle Bin disappear from the grid, and restoring them is left to Explorer.
 
-- A list of every file the app removed, with its original path, the time, its size and the reason (a duplicate removal, a move, a removed
-  folder). Each entry opens the Recycle Bin in Explorer.
+- A list of every file the app removed, with its original path, the time, its size and the reason (a duplicate removal, a move). Each entry opens the Recycle Bin in Explorer.
 - The entries come from the per-file history (§10.9). The list records what happened and never restores a file on its own. Taking an
   entry off the list does not empty the Recycle Bin.
 
@@ -841,7 +835,7 @@ the whole app); whether encryption is wanted at all.
 - Collapse duplicates in the grid: show only each group's keeper, with a toggle. This depends on grouping (`PLAN.md` §8 M3), so it comes after
   it.
 - Compare several images: a side-by-side view of 2, 4 or 9 selected images, with zoom and pan kept in step. Keys rate or pick each image
-  without leaving the view. The duplicate compare handles pairs; this handles a set.
+  without leaving the view. The duplicate compare, once built, handles pairs; this handles a set.
 
 **Decide:** the maximum count in the compare view (proposed: 9); whether the view sorts by rating (proposed: no).
 
@@ -849,7 +843,7 @@ the whole app); whether encryption is wanted at all.
 
 ### 12.1 Undo for catalog edits
 
-There is no undo in the desktop code (checked). Ratings, border marks, albums and tags can be changed by mistake. A short undo stack for
+There is no undo in the desktop code (checked). Ratings, border marks, verdicts, fix marks, albums and tags can be changed by mistake. A short undo stack for
 catalog edits is cheap. It does not cover the Recycle Bin, whose restore is done in Explorer (`PLAN.md` §5).
 
 **Depends on:** the per-file history (§10.9), so both use one log.
@@ -888,7 +882,7 @@ A full-screen, timed view that uses the existing viewer. It needs a delay settin
 ### 12.6 Command palette
 
 The app has many actions and shortcuts, and a user cannot find them all. A searchable list of every action, with its shortcut, makes them
-findable. The keys are already in `crates/desktop/src/keymap.rs` and `GlobalShortcuts.qml`.
+findable. The keys are already in `crates/desktop-shared/src/keymap.rs` (its Qt glue; the map is pg-client's, `crates/client/src/keys.rs`) and `crates/desktop-shared/qml/GlobalShortcuts.qml`.
 
 - One table of actions, which the shortcuts, the menus and the palette all read.
 
@@ -897,7 +891,7 @@ findable. The keys are already in `crates/desktop/src/keymap.rs` and `GlobalShor
 ### 12.7 Accessibility
 
 A desktop app should work with a screen reader, from the keyboard alone, with large text and in high contrast. Accessible names exist on a
-few controls only (`InboxPanel.qml`). Accessibility is in no plan, and `LANGUAGES.md` covers translation, not this.
+few controls (`InboxPanel.qml`, `LaneRow.qml`, `RatingBar.qml`, `StatusBar.qml`, `GridCell.qml` and others). Some plans specify accessibility per control (`VERDICT_FIX_PLAN.md`, `VOLUME_OFFLINE_PLAN.md`); no plan covers it as a whole, and `LANGUAGES.md` covers translation, not this.
 
 - An accessible name and role for every control, and the grid's current selection announced.
 - Every action reachable from the keyboard, with a visible focus ring.
@@ -928,7 +922,7 @@ calls `explorer.exe`, `SHOpenFolderAndSelectItems` or `ShellExecute`).
 
 - From the context menu and the keyboard: copy path, copy name, show in Explorer (selecting the file), and open with the default program or a
   chosen one.
-- Copying reuses the clipboard bridge (`crates/desktop/cpp/clipboard.cpp`), which today copies only the inbox's text.
+- Copying reuses the clipboard bridge (`crates/desktop-shared/cpp/clipboard.cpp`), which today copies only the inbox's text.
 
 **Cautions:** opening an online-only cloud file downloads it (`OPEN_ITEMS.md`, S-17.7), so the action says so first. Opening in another
 program runs that program on the original, and nothing is written back.
@@ -1016,7 +1010,7 @@ A household shares one library, and each person wants their own ratings, albums 
 - **Exports stay out of the library.** An export inside a library folder would be scanned and paired with its source.
 - **Write-back only on request.** A value is written into a file only when write-back is on, or the user asks. Each write changes only the
   fields the app owns, and keeps everything else in the file.
-- **Schema changes.** Every catalog addition is a schema change. From `TO_2` on, it is a migration step (`PLAN.md` §8 M2). Each feature names
+- **Schema changes.** Every catalog addition is a schema change. From schema version 2 on, it is a migration step (`PLAN.md` §8 M2; the catalog is at version 7). Each feature names
   its table or column.
 - **Size.** Every catalog addition gets a size estimate, checked against `CATALOG_SIZE_PLAN.md` and the 70M budget (`PLAN.md` §6).
 - **Privacy.** Location, face data and captions stay local. GPS is stripped on export by default.
@@ -1046,14 +1040,14 @@ The order follows dependencies. Within a group, features are independent unless 
 
 - **Full-text search:** whether the rusqlite fork's bundled SQLite has FTS5. The fork is not in `vendor/`, so its features could not be read
   from this checkout (§4.1).
-- **Sidecars:** whether the scanner accepts `.xmp` and `.json` files. No sidecar code was found, but the scanner's extension list was not read
+- **Sidecars:** whether the scanner accepts `.xmp` and `.json` files. Answered: the scanner records only the extensions in `pg_model::media::EXTENSIONS` (`crates/model/src/media.rs`), and `.xmp` and `.json` are not among them. No sidecar code was found
   (§5.1).
 - **Frame capture:** whether FFmpeg's seek gives the exact frame shown, not the nearest keyframe (checked only by reasoning; to test on the
   library's codecs).
 - **Battery rule:** the Windows power-status call, and whether the app can use it (§12.10).
 - **Gazetteer:** the GeoNames licence and its attribution text (§4.6).
 - **OCR:** whether the Windows OCR API can be used from a desktop app (§4.8).
-- **Absence checks:** no info panel and no Explorer action exist in `crates/desktop` (checked in the QML and the Rust code; confirm in the running app).
+- **Absence checks:** no info panel and no Explorer action exist in `crates/`, which now holds the desktop split across several crates (checked in the QML and the Rust code; confirm in the running app).
 - **Costs, not measured:** the size of an edit copy (§7.1), the face pass's throughput (§6.1), the full verify's time (§10.3), and the palette's
   storage at 70M (§4.2).
-- **Import and HEIC:** no HEIC decoder exists (checked). Whether a HEIC file is skipped or fails on import is not checked.
+- **Import and HEIC:** no HEIC decoder exists (checked). A HEIC file is not in `pg_model::media::EXTENSIONS` (`crates/model/src/media.rs`), so the scanner never lists it and it never reaches the import.

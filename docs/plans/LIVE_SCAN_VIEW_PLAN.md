@@ -1,8 +1,8 @@
 # Plan: live scan view, the tree and grid fill in as a folder is scanned
 
-> Record: content as of commit `e052e396`, 2026-12-08.
+> Record: content as of commit `e052e396`, 2026-12-08. (2026-12-18: 83 commits have landed since then (`git rev-list --count e052e396..HEAD`; the review's count of 16 was wrong), including `77b557b0`, `34674adb`, `1f962907` and `856bea70`. The code cited below has moved, and the notes say where.)
 
-Line citations were checked against `main` at `e052e396` (2026-12-08). "User decision" marks the user's own decisions. Step numbers are build steps, in build order (Steps, below).
+Line citations were checked against `main` at `e052e396` (2026-12-08; 2026-12-18: re-checked in this pass, e.g. `write_batch` is at `crates/scan/src/walk.rs:838`, `ScanWriter::enter` at `crates/catalog/src/writers.rs:677`, and `SeenCount::add` at `crates/catalog/src/seen_count.rs:177`). "User decision" marks the user's own decisions. Step numbers are build steps, in build order (Steps, below).
 
 ## Status
 
@@ -11,7 +11,7 @@ One row per build step. A row changes state only when its evidence (a commit, a 
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
 | 1 | The batch asks the disk before its transaction (user decision 2026-12-08) | Not started | — | `ScanLease::batch_questions`; ask-then-retry in `write_batch` |
-| 2 | Pair as you go: `settle_batch`, `Tx::commit_batch`, settled marks, clear stamps `changed` | Not started | — | Equivalence property test first (Verification) |
+| 2 | Pair as you go: `settle_batch`, `Tx::commit_batch`, settled marks, clear stamps `changed` | Not started | — | Equivalence property test first (Verification) (2026-12-18: settled-at-write marks have landed for first imports. A walk of a folder with no link writes its new files `unpaired = 0` and marks them SETTLED (`crates/catalog/src/seen_count.rs:25`, `Settling` at `:31`) (`77b557b0`), and a continued first import does the same for the folders it makes (`856bea70`). `settle_batch` and `commit_batch` still do not exist, so "Not started" stays right for the general rule. See `docs/plans/FAST_FIRST_IMPORT_PLAN.md`.) |
 | 3 | Hide unsettled rows (grid, facets, tree); import skips them | Not started | — | Lands with step 2, never before it. The tree already reads `folders.present` (`STARTUP_PLAN.md` 1.1); what is left for it here is to take the hidden links away |
 | 4 | Batches written by size or age (`BATCH_AGE`); `take` deadline | Not started | — | — |
 | 5 | `Control::catalog_changed` → `Change::Recorded`, runner wiring | Not started | — | — |
@@ -28,13 +28,13 @@ One row per build step. A row changes state only when its evidence (a commit, a 
 
 ## Context
 
-Importing a large folder shows nothing until the whole walk ends. The rows are already committed every 10 000 entries (`write_batch`, `crates/scan/src/walk.rs:704`), and browse reads only filter `links.missing = 0`. But the UI is told only by `Change::Scanned`, which `crates/library/src/passes.rs:284` publishes after `pg_scan::scan` returns.
+Importing a large folder shows nothing until the whole walk ends. The rows are already committed every 10 000 entries (`write_batch`, `crates/scan/src/walk.rs:704`; 2026-12-18: `write_batch` is at `crates/scan/src/walk.rs:838`, and its Walker method at `:1531`; the 10 000 figure is `BATCH` in `crates/scan/src/pace.rs:11`), and browse reads only filter `links.missing = 0`. But the UI is told only by `Change::Scanned`, which `crates/library/src/passes.rs:284` publishes after `pg_scan::scan` returns.
 
 Simply publishing more often would be wrong in three ways:
 
-1. **Data safety.** A file the scan has just added is `unpaired` until the end-of-walk pairing (`crates/catalog/src/pair.rs`). That pairing may delete it, with the old row taking its identity. A fresh row with children is never paired (`pair.rs:20`), so rating, turning or rejecting one mid-walk orphans the old row's ratings and analysis for good. Mid-walk the grid also shows duplicates: old row and fresh row at one name, or every file twice on a renumbered volume. The import's work query (`crates/catalog/src/cursors.rs:758`) already analyzes unsettled rows after a failed walk, with the same effect.
+1. **Data safety.** A file the scan has just added is `unpaired` until the end-of-walk pairing (`crates/catalog/src/pair.rs`). (2026-12-18: not for every walk. A first import's walk, and a walk that continues a stopped first import (for the folders it makes), write new files settled (`unpaired = 0`, the `SETTLED` mark: `crates/catalog/src/seen_count.rs:13-19`, `writers.rs:159-172`). Other walks still write new files unpaired.) That pairing may delete it, with the old row taking its identity. A fresh row with children is never paired (`pair.rs:20`; 2026-12-18: the sentence is on line 21 of `crates/catalog/src/pair.rs`; line 20 starts with the candidate-count rule), so rating, turning or rejecting one mid-walk orphans the old row's ratings and analysis for good. Mid-walk the grid also shows duplicates: old row and fresh row at one name, or every file twice on a renumbered volume. The import's work query (`crates/catalog/src/cursors.rs:758`) already analyzes unsettled rows after a failed walk, with the same effect.
 2. **Disruption.** Every reload resets the tree model, losing scroll and auto-opening single-child chains of partial trees. It also snaps the grid to the selection or top row, blinks the spinner and "Loading…", drops a pending Reveal, and lists a half-typed query.
-3. **Starvation.** The reader cancels a running read of the same kind (`crates/app/src/reader.rs:300`). The tree read is a count over all links, 53.6 s cold at 559k. So reloads faster than a read never land, and a background read blocks the user's reads.
+3. **Starvation.** The reader cancels a running read of the same kind (`crates/app/src/reader.rs:300`). The tree read is a count over all links, 53.6 s cold at 559k. (2026-12-18: the 53.6 s figure is from 2026-12-01, an earlier whole-files count query, before the files/links split in `ae11be8c` (2026-12-03); `docs/plans/BOUNDED_MEMORY_PLAN.md:1914` says so, and row 7.11 (`:303`) says the tree now reads `folders.present`, so this sentence describes an old query.) So reloads faster than a read never land, and a background read blocks the user's reads.
 
 Also, batches are only written by size, so a slow or sparse tree commits nothing for a long time.
 
@@ -72,11 +72,11 @@ Also, batches are only written by size, so a slow or sparse tree commits nothing
 
 ### 1. The batch asks the disk before its transaction (user decision)
 
-Today `ScanWriter::enter` and `record_file` call `holds`/`holds_file` inside the write tx (`crates/catalog/src/writers.rs:469-504, 559-…`, called at `crates/scan/src/walk.rs:758-780`), and `OnDisk` reads the disk (`crates/scan/src/holds.rs:40-54, 74-91`).
+Today `ScanWriter::enter` and `record_file` call `holds`/`holds_file` inside the write tx (2026-12-18: `ScanWriter::enter` is at `crates/catalog/src/writers.rs:677` and `record_file` at `:800`; the calls are at `crates/scan/src/walk.rs:894` and `:913-915`) (`crates/catalog/src/writers.rs:469-504, 559-…`, called at `crates/scan/src/walk.rs:758-780`), and `OnDisk` reads the disk (`crates/scan/src/holds.rs:40-54, 74-91`).
 
 - **`crates/catalog`:** add `ScanLease::batch_questions(&self, folders: &[(Location, Option<FileIdentity>)], files: &[(FolderLoc, FileIdentity, &Name)]) -> Result<Questions>`. It runs, read-only and outside any write tx, the lookups at the two decision points:
-  - a new folder row's `places_of(identity)` (`writers.rs:507`), filtered as `enter` filters (same volume, not leased by another walk);
-  - a file listed at a name it has no link at: its `unseen_links` places (`link_to_move`, `writers.rs:212-236`).
+  - a new folder row's `places_of(identity)` (`writers.rs:507`; 2026-12-18: `places_of` is at `crates/catalog/src/writers.rs:715` now), filtered as `enter` filters (same volume, not leased by another walk);
+  - a file listed at a name it has no link at: its `unseen_links` places (`link_to_move`, `writers.rs:212-236`; 2026-12-18: `link_to_move` is at `crates/catalog/src/writers.rs:411-435`).
 
   It returns the `(place, identity, Kind{Folder,File})` set. Its size is bounded by the batch.
 - **`crates/scan/src/walk.rs` `write_batch`:**
@@ -92,17 +92,17 @@ Today `ScanWriter::enter` and `record_file` call `holds`/`holds_file` inside the
 Settle at commit time exactly the fresh rows whose end-of-walk outcome is already fixed. Leave the rest `unpaired` for the existing end pass.
 
 - **`crates/catalog/src/pair.rs`:** new `pub(crate) fn settle_batch(tx, held, ids) -> Result<(Pairing, u64 /*deferred*/)>`.
-  - It runs in id order over the batch's new rows. It reads them with `fresh_rows` columns (`:938-948`) and requires `unpaired = 1 AND NOT has_children`.
+  - It runs in id order over the batch's new rows. It reads them with `fresh_rows` columns (`:938-948`; 2026-12-18: the columns are now the `FRESH_ROWS` constant at `crates/catalog/src/pair.rs:927`, and `fn fresh_rows` is at `:956`) and requires `unpaired = 1 AND NOT has_children`.
   - Let `P` be F's place (the `file_link!` link: folder, exact name) and `S` the walk's seen set (`temp.scan_seen`). For each fresh row F, three tests:
     - **Volatile:** another row with an identity (`volume NOT NULL`) has a link at P (missing or not) and is not in S. This covers tier 1, tier-3 clause 2, and rows that may later be seen, moved or displaced.
     - **Shared:** a stable candidate T has any other link.
-    - **MovePossible:** a row on another volume with F's `file_ref`, not in S, with any link under the root. This is a conservative tier 2: no size, mtime, ext or created filters, which can only remove candidates. It reads `all_volumes` once per batch (`:912`).
+    - **MovePossible:** a row on another volume with F's `file_ref`, not in S, with any link under the root. This is a conservative tier 2: no size, mtime, ext or created filters, which can only remove candidates. It reads `all_volumes` once per batch (`:912`; 2026-12-18: `fn all_volumes` is at `crates/catalog/src/pair.rs:914`, and `:912` is its doc comment).
   - If none of the three holds, look at T = rows at P with `volume IS NULL AND unpaired = 1` and a differing or unknown `created` (`REPLACED_BY` clause 1):
     - |T| = 0: clear.
-    - |T| = 1: `replace` (`:1116`).
+    - |T| = 1: `replace` (`:1116`; 2026-12-18: `fn replace` is at `crates/catalog/src/pair.rs:1124`).
     - |T| ≥ 2: count as ambiguous and clear.
   - Otherwise defer.
-  - The place query seeks `links_mn` like `SAME_NAME` (`:867`).
+  - The place query seeks `links_mn` like `SAME_NAME` (`:867`; 2026-12-18: `const SAME_NAME` is at `crates/catalog/src/pair.rs:868`).
   - **Clearing** stamps the change number: `next_seq!()`, then `UPDATE files SET unpaired = 0, changed = seq!() … RETURNING id`, then `UPDATE temp.scan_seen SET unpaired = 0`.
   - Add `Pairing.cleared`.
   - The end-of-walk clear (`:466-475`) also stamps `changed`.
@@ -111,18 +111,18 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
   - identity-less rows change only through pairing, which Shared excludes;
   - S only grows;
   - end-of-walk tier-2 candidates ⊆ MovePossible;
-  - batch order = id order (`FLUSH_FILES … ORDER BY n`, `writers.rs:59`).
+  - batch order = id order (`FLUSH_FILES … ORDER BY n`, `writers.rs:59`; 2026-12-18: `const FLUSH_FILES` is at `crates/catalog/src/writers.rs:166`, with `ORDER BY n` at `:171`).
 
   Settled rows never rely on "unseen ⇒ gone", so the rule holds for stopped walks too.
 - **`crates/catalog/src/writers.rs`:**
-  - `flush_staged` (`:80-119`) returns the new ids it already reads by `RETURNING`.
+  - `flush_staged` (`:80-119`) returns the new ids it already reads by `RETURNING`. (2026-12-18: `flush_staged` is now `crates/catalog/src/writers.rs:206` and writes an in-memory `Stage`; `RETURNING id, volume, file_ref, unpaired` is at `:172`, so each new id comes back with whether it was written settled.)
   - `ScanWriter` gets a `view: &Cell<bool>` set on any view-visible write: `write_changed`, `write_moved`, displacement, `kind_changed`, a staged link of a known file, `backfill`, `move_folder`, and a `respell` that rekeyed (make `respell_row` report it, `crates/catalog/src/tree.rs:325`).
 - **`crates/catalog/src/tx.rs`:** `Tx::commit_batch(self, scan, root) -> Result<BatchCommitted { pairing, deferred, view_changed }>` runs `flush_staged`, then `settle_batch`, then commits. `Tx::commit` stays for other callers.
-- **`crates/catalog/src/seen_count.rs`:** `Marks` counts settled rows; `SeenCount::add` subtracts them from `fresh` (`:57-69`), so the end pass's total is net.
+- **`crates/catalog/src/seen_count.rs`:** `Marks` counts settled rows; `SeenCount::add` subtracts them from `fresh` (`:57-69`), so the end pass's total is net. (2026-12-18: `SeenCount::add` is at `crates/catalog/src/seen_count.rs:177`. Settled rows are already kept out of `fresh` from the start: `Marks::count` (`:108`) counts a settled insert as seen but not fresh, and `Marks::unsettle` (`:128`) moves settled rows back to fresh.)
 - **`ScanLease::absorb_pairing(&self, into, batch)`:** absorb, then `spill_outbox`. It keeps the id lists ≤ two pages (`pair.rs:54`), so they stay bounded in N.
 - **`crates/scan/src/walk.rs`:**
-  - `write_batch` calls `commit_batch` and absorbs into the walk's `partial` Pairing. `Walker` borrows it, so `classify` (`crates/scan/src/run.rs:229`) still hands committed ids over on failure.
-  - `walk_leased` absorbs the end pass instead of assigning (`:2180,2183`).
+  - `write_batch` calls `commit_batch` and absorbs into the walk's `partial` Pairing. `Walker` borrows it, so `classify` (`crates/scan/src/run.rs:229`; 2026-12-18: `fn classify` is at `crates/scan/src/run.rs:271`) still hands committed ids over on failure.
+  - `walk_leased` absorbs the end pass instead of assigning (`:2180,2183`; 2026-12-18: the assignments are at `crates/scan/src/walk.rs:2360` and `:2363`, and `walk_leased` is at `:2146`).
   - `passes.rs` `after_pairing` (`:127-176`) is unchanged; it already handles `deleted_ids`/`replaced_ids`/outbox.
 - **Decisions taken** (most proper = exact equivalence):
   - Tier 1 stays end-of-walk: a candidate's volume may be mounted under the root. The old row stays visible meanwhile.
@@ -141,11 +141,11 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 
 ### 4. Batches written by size or age
 
-- **`crates/scan/src/pace.rs`:** `BATCH_AGE = 1 s`, `Pacing.batch_age`; `pacing_of` (`crates/scan/src/run.rs:116`) sets it.
+- **`crates/scan/src/pace.rs`:** `BATCH_AGE = 1 s`, `Pacing.batch_age`; `pacing_of` (`crates/scan/src/run.rs:116`; 2026-12-18: `fn pacing_of` is at `crates/scan/src/run.rs:129`) sets it.
 - **`crates/scan/src/walk.rs`:**
-  - `Batch` gets `opened: Option<Instant>`, set by small push methods that replace the direct pushes (`:866, 1410, 1455, 1506, 1608, 1646, 1673`).
-  - `Batch::due(pacing)` = `entries >= batch || opened.elapsed() >= batch_age`, used in `after_folder` (`:1371`) and `in_listing` (`:1658`).
-  - `take` (`:414-462`) gets a deadline and returns `Taken::Due`, so an aged batch is written while the walk waits on a slow worker listing (loop at `:2060`).
+  - `Batch` gets `opened: Option<Instant>`, set by small push methods that replace the direct pushes (`:866, 1410, 1455, 1506, 1608, 1646, 1673`; 2026-12-18: the direct pushes are now at `crates/scan/src/walk.rs:1002, 1578, 1623-1624, 1674, 1775-1776, 1814, 1841`).
+  - `Batch::due(pacing)` = `entries >= batch || opened.elapsed() >= batch_age`, used in `after_folder` (`:1371`) and `in_listing` (`:1658`; 2026-12-18: the checks are at `crates/scan/src/walk.rs:1539` (`after_folder`) and `:1826` (`in_listing`)).
+  - `take` (`:414-462`; 2026-12-18: `fn take` is at `crates/scan/src/walk.rs:475` and its call site at `:2240`) gets a deadline and returns `Taken::Due`, so an aged batch is written while the walk waits on a slow worker listing (loop at `:2060`).
   - Tracing: `batch_age_ms` in `scan.config`; `settled`/`deferred`/`aged`/`view_changed` on "scan batch written"; a nested tally `scan.batch_settle`.
 - Tests set `batch_age` explicitly: `ZERO` = a batch per folder; an hour = size only.
 
@@ -271,7 +271,7 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 
 - `crates/catalog/src/pair.rs` module docs (`:1-28`) and `Pairing`;
 - `crates/scan/src/lib.rs` (`:13-43`), the `crates/scan/src/walk.rs` header (a new "Batches" section), `crates/scan/src/pace.rs`;
-- `crates/catalog/src/writers.rs:55,547`, `crates/catalog/src/tx.rs:83`, `seen_count.rs`;
+- `crates/catalog/src/writers.rs:55,547`, `crates/catalog/src/tx.rs:83`, `seen_count.rs`; (2026-12-18: `writers.rs:55` is `STAGE_ROW` now and `:547` is inside the `ScanWriter` struct; the `Tx::commit` doc is at `tx.rs:95-98` and `pub fn commit` at `:99`)
 - the browse tree, grid and facets docs;
 - `crates/client/src/tree.rs`, `crates/client/src/controller.rs`, `crates/app/src/reader.rs`.
 
@@ -279,12 +279,12 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 
 - `GUI_THREAD_PLAN.md:996-999` and R3 `:490-498`: superseded by the scheduler.
 - `DECODE_ONCE_PLAN.md:936-941`: the tree refresh is per change, adaptive, not per `Round`.
-- `BOUNDED_MEMORY_PLAN.md:1735-1743` (stamp rule), `:1783`, `:1811`, and row 7.11 (`folders.present` now read).
+- `BOUNDED_MEMORY_PLAN.md:1735-1743` (stamp rule), `:1783`, `:1811`, and row 7.11 (`folders.present` now read). (2026-12-18: three lines were added above these passages, so they are at `:1738-1746`, `:1786` and `:1814` per the diff from `e052e396` to HEAD.)
 - `OPEN_ITEMS.md:148` (cause closed: rows are hidden and not imported until settled) and `:161`.
 
 ### 14. Measure, then fix the constants
 
-- Use the synthetic scan bench (`pg_scan::scan_with`, feature `bench`) for the batch hold time with settling and asking, and the `scan.batch_settle`/`scan.batch_ask` tallies, against the existing 200k-walk hold-bound test (`crates/scan/src/tests.rs:874`).
+- Use the synthetic scan bench (`pg_scan::scan_with`, feature `bench`) for the batch hold time with settling and asking, and the `scan.batch_settle`/`scan.batch_ask` tallies, against the existing 200k-walk hold-bound test (`crates/scan/src/tests.rs:874`; 2026-12-18: the test is `no_write_transaction_of_a_200_000_file_walk_holds_the_lock_long` at `crates/scan/src/tests.rs:915`).
 - If settling pushes holds toward the bound, settle in a second tx right after the commit; the hide rule keeps the gap invisible.
 - In an offscreen run (step 15), read the `ui.refresh` read/apply times and confirm or adjust `BATCH_AGE`, the floors, `K_READ`, `K_APPLY` and the 15 s budget. Record them in the plan's Status table.
 

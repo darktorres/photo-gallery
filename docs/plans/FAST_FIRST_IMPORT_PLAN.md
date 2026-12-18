@@ -2,7 +2,7 @@
 
 > Record: content as of commit `02bbdc55`, 2026-12-09.
 
-Line citations were checked against `02bbdc55`. The exception: `docs/plans/DATABASE.md` §9 and `eval/catalog-ceiling/`,
+Line citations were checked against `02bbdc55`; they have moved at HEAD, so read them as cites of that commit (rows R1–R3 and R6 cite code added in `856bea70`). The exception: `docs/plans/DATABASE.md` §9 and `eval/catalog-ceiling/`,
 which were checked in the working tree of that day. "User decision" marks the user's own decisions, past or owed;
 "inferred" marks what was not read from the code or a measurement. Step numbers are build steps, in build order.
 M-numbers are measurements; they come before any build step.
@@ -24,11 +24,11 @@ in the row.
 | P | The pairing's subtree test joins the link's own folder instead of `IN (SELECT … folders under the root)`, in `fresh_rows` and `MOVED` | Built 2026-12-09; measured | `link_folder_under_root!` (`sql.rs`); `FRESH_ROWS` and `MOVED` (`pair.rs`); plan tests `a_batch_of_fresh_rows_seeks_the_set_and_tests_each_rows_folder`, `tier_two_seeks_the_identity_index`; Results: after P | — |
 | W | The walk and the pairing hold the WAL under D18's ceiling | Built 2026-12-09 | `batch::background_transaction` begins `Catalog::tx` (every background pass's batch), the pairing's pages and the sweep's marks; test `a_walks_batches_pairing_and_sweep_hold_the_wal_under_its_ceiling`; measured (Results: V2 and W): WAL peak 538–554 MB at 1M and 5M; 13 ceiling checkpoints, 20.6 s, in a 5M walk | — |
 | D1 | User decision: V1 or V2, after M1–M4 | Decided 2026-12-09: V2, with W | User: "do both v2 and w"; D2 empty catalog only, D4 in Prepare, the builds an exception to the WAL ceiling (each followed by a TRUNCATE checkpoint) | — |
-| 1 | Deferred-objects marker; the schema check accepts it; Prepare finishes the owed DDL | Built 2026-12-09 | Migration v3 `deferred_ddl` (`migrations/v3_deferred_ddl.sql`); `schema::mismatch` leaves out what is set aside and missing (`pg_dbfile::Schema::without`); `open.rs` Prepare builds the rows of walks whose lease is gone (`deferred_ddl::build_orphaned`, `PreparePhase::Index`); the table's reads, gates and builds are the leaf `deferred_ddl.rs`, below `core` and `schema` (the module-cycle check), and the walk's and the catalog's methods `deferred.rs`; tests in both | — |
+| 1 | Deferred-objects marker; the schema check accepts it; Prepare finishes the owed DDL | Built 2026-12-09 | Migration v3 `deferred_ddl` (`migrations/v3_deferred_ddl.sql`); `schema::mismatch` leaves out what is set aside and missing (`pg_dbfile::Schema::without`); `open.rs` Prepare builds the rows of walks whose lease is gone (unless a pending walk continues the first import, R6) (`deferred_ddl::build_orphaned`, `PreparePhase::Index`); the table's reads, gates and builds are the leaf `deferred_ddl.rs`, below `core` and `schema` (the module-cycle check), and the walk's and the catalog's methods `deferred.rs`; tests in both | — |
 | 2 | Gates: passes and readers that need a deferred index wait for it | Built 2026-12-09 | `deferred_ddl::gate` in `import_cursor`, `pairing_work_on`, `placeholders_cursor`, `thumb_walk_page`, `thumb_candidates` (with a checkpoint); `Error::IndexesSetAside`, skipped by `skip_while_upgrading`; the Thumbs and Placeholders passes skip (`Catalog::walks_ready`); `Handed::IndexesBuilt` wakes every lane | — |
 | 3 | A first import into an empty catalog writes its rows settled (`unpaired = 0`) and skips the end pairing | Built 2026-12-09, per folder (step 3, as built) | `roots::holds_no_link`, `seen_count::SETTLED`, `writers::unsettle`; equivalence test `a_settled_first_walk_ends_as_the_one_the_pairing_decides`; Results: after step 3 (5M: 493 to 274 s) | — |
-| 4 | Defer the set around the walk; build it after the walk, before the Import pass | Built 2026-12-09 | `ScanLease::set_aside_indexes` after the lease (`pg_scan::run::walk_paced`), `Catalog::build_set_aside` when the walk ends however it ends; set `deferred_ddl::DEFERRABLE`; test `a_first_import_sets_its_indexes_aside_and_makes_them_again_however_it_ends`; measured (Results: V2 and W): 1M 49.5 → 42.0 s, 5M 298.0 → 262.8 s, builds 3.9 s and 20.6 s | — |
-| 5 | Crash and stop: owed builds resume | Built 2026-12-09 | A stopped or failed walk builds before it returns; a crash's are built by the next Prepare once the dead lease has expired (test `prepare_makes_a_crashed_walks_indexes_and_leaves_a_live_walks`), or by the next walk as it begins (`Catalog::build_orphaned`, test `a_walk_makes_a_crashed_walks_indexes_once_its_lease_has_expired`); a crash 30 s into a 1M walk measured: clean, rebuilt by the next walk, none owed after it | A crash mid-build (`abort=build`), not run: each build is one transaction, so it is the walk's case |
+| 4 | Defer the set around the walk; build it after the walk, before the Import pass | Built 2026-12-09 | `ScanLease::set_aside_indexes` after the lease (`pg_scan::run::walk_paced`), `Catalog::build_set_aside` when the walk ends, unless it was stopped (R6); set `deferred_ddl::DEFERRABLE`; test `a_first_import_sets_its_indexes_aside_and_makes_them_again_unless_stopped`; measured (Results: V2 and W): 1M 49.5 → 42.0 s, 5M 298.0 → 262.8 s, builds 3.9 s and 20.6 s | — |
+| 5 | Crash and stop: owed builds resume | Built 2026-12-09 | A failed walk builds before it returns; a stopped walk makes no index and leaves its rows owed (R6); a crash's are built by the next Prepare once the dead lease has expired, unless a pending walk will continue a first import (R6) (test `prepare_makes_a_crashed_walks_indexes_and_leaves_a_live_walks`), or by the next walk as it begins (`Catalog::build_orphaned`, test `a_walk_makes_a_crashed_walks_indexes_once_its_lease_has_expired`); a crash 30 s into a 1M walk measured: clean, rebuilt by the next walk, none owed after it | A crash mid-build (`abort=build`), not run: each build is one transaction, so it is the walk's case |
 | B | Breakdown of a first import after V2 and W: the walk's steps reconciled, a CPU profile, CPU against I/O, one variant per trigger and per deferred index | Measured 2026-12-09 | Results: the breakdown; `first_import_probe` `droptrig=` and its `PROC` line; the walk's `scan.batch_flush` no longer counts the catalog's flush twice (`scan.flush_staged`) | — |
 | T | The link triggers cost the same per row whatever the file's links: no sort, no temporary B-tree | Built 2026-12-09; measured with H–N | Migration v4 (`migrations/v4_link_triggers_unsorted.sql`): `links_file_*` take the greatest mtime, then the greatest size at it, by `max()`; the unpark triggers run only when a parked write exists; tests `the_unsorted_link_triggers_keep_the_sorted_ones_rules` (v3 against v4, 200 seeds × 40 operations), `a_links_write_sorts_nothing_in_its_triggers`; Results: all six | — |
 | H | The SQL profiling hook costs nothing per execution that it can do once per statement | Built 2026-12-09; measured with T–N | `pg_dbfile::profile` installs SQLite's trace callback itself (rusqlite's converted every start's text, trigger programs' included): a start is dropped on its first two bytes, the end reads `sqlite3_sql` and the recompile counter directly; the hook's state is the connection's client data; the `trace` feature dropped from `pg-dbfile` | — |
@@ -43,16 +43,17 @@ in the row.
 | R2 | A walk that began on an empty catalog skips the relist's per-entry probe | Built 2026-12-10; measured | `ScanLease::probe` answers `Changed { prior: None }` with no read when the walk began empty (as row L does for `prior_states`); tests `scan_lease.rs` (no row read), `run.rs` (a streamed folder with a hard-link pair across a batch commit and a write-back mid-listing, the same rows with and without probes); Results: the E: proposals | — |
 | R3 | Staging set-based, bounded by the batch | Built 2026-12-10; measured | The stage is held in memory by the transaction and written at the commit in multi-row inserts; `ScanWriter::classify` finds a batch's new identities in one statement per volume, so their records read nothing; a second name of a new file is found in memory; the flush's seen marks are one statement per set. Reopens `NTFS_MFT_SCAN_PLAN.md`'s "seen marks stay per row" for the new rows (recorded there). Test `the_batch_writer_writes_what_the_row_by_row_writer_did` (32 seeds, both path rules); Results: the E: proposals | — |
 | M7 | The inserts' split: the INSERT triggers and `links_mn`, three alternating 1M runs each | Measured 2026-12-10 | Results: the E: proposals (`first_import_probe` `notrig` and `drop=links_mn`) | D8 |
+| M8 | Real E: partial run on `856bea70` (R2, R3, R6) | Measured 2026-12-10 (paused at 2,534 s: 55.8M files, 112,790 folders) | Run log `20261210-124336-083-101516` (see FIRST_IMPORT_FOLLOWUPS_PLAN.md) | — |
 | R4 | A first import's INSERT-trigger work once per batch | Not started | M7: the triggers are 3.8–5.2 s of a 1M walk of 20–21 s | D8, the user's |
 | R5 | A pipelined writer: the walk decides batch N+1 while batch N commits | Not started | Phase 2 of the E: import ran 32k–42k files/s on one core (Results: M6); blocked today by `temp.scan_seen` being one connection's and `ScanLease` holding the catalog by `&mut` | Judged after R4 (decided 2026-12-09: later) |
-| R6 | A walk stopped for the app's close makes no index; a running build is interrupted | Built 2026-12-10 | `deferred_ddl` runs each build with a watcher that interrupts it at the stop (`sqlite3_interrupt`; the transaction rolls back and the row stays owed); `pg_scan::run` builds only when the walk completed; Prepare (D4) leaves owed rows to a pending walk that continues a first import (R1), and otherwise builds them; test `a_stop_interrupts_the_running_build_and_leaves_it_owed`, `a_first_import_sets_its_indexes_aside_and_makes_them_again_unless_stopped`; `IMPORT_FAILURES_PLAN.md` row B for the close | A preempted complete walk can leave Import gated until the next walk begins |
+| R6 | A walk stopped for the app's close makes no index; a running build is interrupted | Built 2026-12-10 | `deferred_ddl` runs each build with a watcher that interrupts it at the stop (`sqlite3_interrupt`; the transaction rolls back and the row stays owed); `pg_scan::run` builds when the walk ends, complete or failed, unless it was stopped; Prepare (D4) leaves owed rows to a pending walk that continues a first import (R1), and otherwise builds them; test `a_stop_interrupts_the_running_build_and_leaves_it_owed`, `a_first_import_sets_its_indexes_aside_and_makes_them_again_unless_stopped`; `IMPORT_FAILURES_PLAN.md` row B for the close | A preempted complete walk can leave Import gated until the next walk begins |
 
 ## Context
 
 **The goal.** E: holds about 100M files. Its first import should build the catalog much faster than today. The MFT
 sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/s (DATABASE.md §9).
 
-**Today's path.**
+**Today's path.** Status: this describes `02bbdc55`. The stage is now held in memory and written at the commit in multi-row inserts (R3); `ScanWriter::classify` finds a batch's new identities in one statement per volume (R3); a first import's rows are written settled (step 3, R1); the walk's page cache is 64 MiB (`WALK_CACHE_KIB`, row K), not the lane's 8 MiB.
 
 - The walk (`crates/scan/src/walk.rs:1977`) commits a batch every 10,000 entries (`write_batch`, `walk.rs:704-797`).
 - `ScanWriter::record_file` (`crates/catalog/src/writers.rs:559-659`) looks each file up by identity (`known`,
@@ -66,12 +67,12 @@ sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/
 
 - **The real import of E:** 2,000–6,500 files/s over the first 5.4M files of a run that did not finish, bound by
   `scan.write_batch`, with link inserts at 12–28 µs/row. Run log `D:\PhotoGallery\logs\20261208-181433-720-59472.log`
-  (not in the repo). The 2026-12-09 run: Results, M6.
+  (not in the repo). The 2026-12-09 run: Results, M6. A second, partial run on 2026-12-10, on `856bea70` (R2, R3, R6), paused at 2,534 s with 55.8M files and 112,790 folders (M8).
 - **Bench A** (DATABASE.md §9): one SQLite file loaded in rowid order without secondary indexes, then the 10 indexes,
   then the triggers. 25M in 179 s; 100M in 604 s (166k rec/s). Each CREATE INDEX runs on one core at about 440 ns/row,
   and tuning the sorter gained at most 9%.
 - **Bench S** (DATABASE.md §9): live indexes, one writer, no triggers, foreign keys off, a 64 MiB cache. 36k rec/s at
-  25M (`eval/catalog-ceiling/src/sqlite.rs:267-276, 303`).
+  25M (`eval/catalog-ceiling/src/sqlite.rs` at `eed7b881`: `live` at :266-282, the writers' 64 MiB cache at :310).
 - **Staged inserts** of 4,000 new files (`NTFS_MFT_SCAN_PLAN.md:945-950`): 71–89 ms with the triggers, 29–36 ms
   without. So the triggers cost about 10–13 µs per file on a small catalog.
 - **A rescan's relist** costs about 24 µs per entry on the walk's own thread (`IMPORT_TRACING_PLAN.md:58`, F5).
@@ -79,28 +80,28 @@ sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/
 **What bench A left out.**
 
 - **Its settings:** `journal_mode = OFF`, `synchronous = OFF`, `locking_mode = EXCLUSIVE` and `foreign_keys = OFF`
-  (`sqlite.rs:174-178`). The app runs WAL, `synchronous = NORMAL`, foreign keys on and `journal_size_limit`
+  (`sqlite.rs:180`). The app runs WAL, `synchronous = NORMAL`, foreign keys on and `journal_size_limit`
   (`crates/catalog/src/schema.rs:147-148`).
 - **The triggers' work:** it wrote `folders.present` and the counts row from the generator (`sqlite.rs:121-144`) and
-  dropped every trigger (`sqlite.rs:188-191`), so it never paid for the recompute.
+  dropped every trigger (`sqlite.rs:196-198`), so it never paid for the recompute.
 - **Everything around the write:** pairing, lookups, hard links, the walk, a crash, readers.
 
 **What this suggests (inferred).** Today's real import runs 5–18× slower than S, so most of its cost is not live index
 maintenance. The candidates, which M1/M2 must separate before a variant is chosen:
 
 - the per-file lookups (`known`, `writers.rs:385-392`; the identity re-join, `writers.rs:66-71`);
-- the trigger subqueries (`baseline.sql:776-784`);
+- the trigger subqueries (`baseline.sql:776-784`, before migration v4 replaced them);
 - the end pairing over every fresh row;
-- the lane's 8 MiB page cache (`Role::Lane` gets `DEFAULT_KIB`, `crates/catalog/src/role.rs:61, 65-82`) against indexes
+- the lane's 8 MiB page cache (before row K; the walk's cache is now 64 MiB) (`Role::Lane` gets `DEFAULT_KIB`, `crates/catalog/src/role.rs:61, 65-82`) against indexes
   of hundreds of MB.
 
 **Rules this plan keeps.**
 
 - RAM doesn't grow with the library, and nothing is capped. A fixed working set chosen for speed is allowed
-  (`BOUNDED_MEMORY_PLAN.md:399-404`).
-- The WAL ceiling is 512 MiB (D18, `BOUNDED_MEMORY_PLAN.md:709`).
+  (`BOUNDED_MEMORY_PLAN.md:401-406`).
+- The WAL ceiling is 512 MiB (D18, `BOUNDED_MEMORY_PLAN.md:711`).
 - "The INSERT triggers stay" (user decision, `NTFS_MFT_SCAN_PLAN.md:936`).
-- The schema is edited in place until the first release (`BOUNDED_MEMORY_PLAN.md:407-409`).
+- The schema is edited in place until the first release (`BOUNDED_MEMORY_PLAN.md:410-412`).
 
 ### Two facts that bind both variants
 
@@ -131,18 +132,18 @@ For each new file and link, today writes:
 | Index (`baseline.sql`) | Written per new file | Read during an import by | Deferrable |
 |---|---|---|---|
 | `files_identity` :441 | yes, in random order (inferred) | `known`/`identity_row` `writers.rs:385-395`; the `FLUSH_LINKS` join :66-71; `probe` `seen.rs:57-67`; `prior_states` `roots.rs:408`; tier 2 and `all_volumes` `pair.rs:897-922`; `thumb_volumes` :545 | No |
-| `files_seq` :500 | yes, appended (seq = batch number) | the placeholders page (`INDEXED BY`, `cursors.rs:669`); the thumbnail view's seq range (`writers.rs:1804`; the cache's own query not found) | Only if the census clears it; little to gain (inferred) |
+| `files_seq` :500 | yes, appended (seq = batch number) | the placeholders page (`INDEXED BY`, `cursors.rs:669`); the thumbnail query (`Catalog::thumb_candidates`, `work.rs:98`, with a checkpoint, gated on `files_seq`) | Only if the census clears it; little to gain (inferred) |
 | `files_to_import` :503 | yes, random | the Import pass (`INDEXED BY`, `cursors.rs:642`, `sql.rs:141`, `work.rs:450`) | **Yes**, with a gate; built before the lane's Import |
 | `files_present_order` :506 | yes, random | the thumbs and placeholders walks (`INDEXED BY`, `work.rs:448`) | **Yes**, with a gate |
 | `files_borders_due` :509 | no | borders (`cursors.rs:643`) | Nothing to gain |
-| `files_unpaired` :514 | yes, then deleted | the end pairing (`pair.rs:526`); the live view's tree count (`LIVE_SCAN_VIEW_PLAN.md:130`) | No; step 3 avoids writing to it |
+| `files_unpaired` :514 | yes, then deleted | the end pairing (`pair.rs:526`); the live view's tree count (`LIVE_SCAN_VIEW_PLAN.md:137`) | No; step 3 avoids writing to it |
 | `links_mn` :487 | yes, grouped by folder (inferred) | the grid, facets, lookup and pairing (above) | No |
 | `links_fm` :490 | yes, appended | the tree's `FOLDER_COUNTS` (`tree.rs:11-13`); `folder_rows_upto` `seen.rs:133-157`, on every folder from the walk and its workers (`walk.rs:514, 598`); the sweep (`roots.rs` `FOLDER_UNSEEN`); the foreign-key cascade from `folders(id, mid)` :403 | No |
 | `links_name` :495 | yes | maybe the `known` and `probe` subqueries (`writers.rs:389`, `seen.rs:63`); the planner's choice is unchecked | The census decides |
 | `links_file` :498 | yes, appended | the `links_file_inserted` subqueries :778-783; `file_link!` (`sql.rs:169-173`) in `fresh_rows`, `thumb_sources` and `UNSEEN_LINKS` (`writers.rs:200-204`); the foreign-key child of the cascade delete | No |
 
 So V2's deferrable set D starts as {`files_to_import`, `files_present_order`}; the census decides `files_seq` and
-`links_name`. These are two of the three indexes keyed by file reference, which are the random-order inserts
+`links_name`. These are four indexes keyed by file reference (`files_identity`, `files_to_import`, `files_present_order` and `files_borders_due`), which are the random-order inserts
 (inferred).
 
 ## The two variants
@@ -169,7 +170,7 @@ written settled (step 3), so the end pairing has nothing to do.
 | Schema check | Marker tolerance for about 9 indexes and 4 triggers | Marker tolerance for 2–4 indexes |
 | WAL (D18) | The load's commits and each CREATE INDEX go through the WAL: GBs at 100M (inferred), or an exclusive switch to journal DELETE | The same, for D's builds only |
 | Write lock held | Each CREATE INDEX holds it about 44 s at 100M (440 ns × 100M); about 9 of them | 2–4 of them |
-| Later roots, rescans, USN | Today's path | Today's path; step 3 only on an empty catalog |
+| Later roots, rescans, USN | Today's path | Today's path; step 3 as built is per folder, so a second root settles too |
 | Fits the MFT sweep (rows 7.1 and 7.2 not built, `NTFS_MFT_SCAN_PLAN.md:87-88`) | Well: a record carries all its names, so hard links need no dedupe (inferred) | Yes, through the same writer |
 | Size of the work | A new bulk writer, a bulk walk mode, the recompute, the marker, gates, resume | The marker, gates, one settled-write rule, the post-walk build |
 
@@ -343,7 +344,7 @@ by the medians). The walks' totals spread several seconds; the statements' times
 | live but `links_name` | 45.5 | 15.0 | 10.6 | 2,487 / 2,624 | built in 0.8 s |
 
 - The triggers are 28% of a first import's walk, two thirds of it `links_file_inserted` (6.3 µs a link here, against
-  4.5 in `link_insert_probe`'s isolated batches); the four single-trigger savings add to the all-off one (9.4 against
+  4.5 in `link_insert_probe`'s isolated batches; no committed probe of that name exists, so the figure is not traceable); the four single-trigger savings add to the all-off one (9.4 against
   10.3 s).
 - V2's gain is the two partial indexes' (2.4 s of the file insert each at 1M). `files_seq` saves 0.3 s and takes 0.4 s
   to build; `links_name` saves nothing measurable and takes 0.8 s: deferred, both cost more than they save (step N).
@@ -389,8 +390,8 @@ record; the idle profile's two inserts together took 90.1 CPU s, against 58.0 s 
 | A second root of 1M files into the 5M catalog (parallel) | 59.6 s | 88.9 s | 149 s |
 
 A rescan with few new files is cheap. A second root costs about a first import of its size: its pairing runs in full,
-because step 3's empty-catalog rule doesn't apply. Its cost is the second root's pages × its own folders, so P (the
-join) serves it, and step 3 doesn't.
+(measured before step 3; as built, step 3 is per folder, so a second root's walk settles too). Its cost is the second root's pages × its own folders, so P (the
+join) serves it, and step 3 does too, as built.
 
 A first run of the second root drew sizes and times from the record number alone. Every file on volume 2 then matched
 one on volume 1 as moved, and tier 2 ran 43 s for 200k files. That run was discarded and the generator fixed: a
@@ -429,7 +430,7 @@ would be about 820 s in the app's settings (inferred).
 A first import of E: (a 24 TB SATA HDD, ST24000NM001H) into an empty catalog, 2026-12-09, paused at 592 s, then stopped
 by closing the app. Run log `D:\PhotoGallery\logs\20261210-004640-694-92672.log` (the name is UTC), with its `.trace`
 and `.stacks` (not in the repo), read with `pg-driver log summary|steps|units|open` and `log trace --summary`. Citations
-in this section and in rows R1–R6 and M7 are at `41071774`. Times are the app's clock.
+in this section are at `41071774`, except that rows R1–R3 and R6 cite code added in `856bea70`. Times are the app's clock.
 
 - **The run.** The walk ran from 8.2 s to the pause at 592.3 s (584 s); its 816.9 s include 232.7 s paused. 12,654,803
   files in 27,435 folders, of E:'s ~97.6M (`NTFS_MFT_SCAN_PLAN.md:138`). The close stopped it at a folder boundary,
@@ -459,7 +460,7 @@ in this section and in rows R1–R6 and M7 are at `41071774`. Times are the app'
   (`GUI_THREAD_PLAN.md`); 98 volume-name write transactions that changed no row (`VOLUME_OFFLINE_PLAN.md` 4.10); six
   warnings: the three ceiling waits, "main thread not ticking", "background job still running at exit" and
   `pooled_catalog_not_closed` (the close: row R6 and `IMPORT_FAILURES_PLAN.md` row B).
-- **What the next start does:** it walks `E:\` again from the top on a catalog that is no longer empty, so every
+- **As built (R1):** a continued first import keeps V2 by adopting the owed indexes, and settles the new files of the folders it makes; L and R2 stay off. **Before R1 was built, the next start did this:** it walks `E:\` again from the top on a catalog that is no longer empty, so every
   first-import speedup is off (V2, L, step 3, the skipped pairing): ≈1.9 h for the remaining ~85M at the probe's rates
   against ≈39 min. Row R1.
 - **The 2026-12-08 "5.4M files"** (Context) was a partial run: another that day was stopped at 14.0M
@@ -471,12 +472,12 @@ in this section and in rows R1–R6 and M7 are at `41071774`. Times are the app'
 
 ### The E: proposals, measured (2026-12-10, 1M, idle machine)
 
-`first_import_probe` at 1M, HEAD `41071774` (`D:\pg-measure\fip\bin-41071774`) against the build with R1–R3, R6,
+`first_import_probe` at 1M, commit `41071774` (the HEAD of 2026-12-10) (`D:\pg-measure\fip\bin-41071774`) against the build with R1–R3, R6,
 `BOUNDED_MEMORY_PLAN.md` 3.1.4b–c and the tracing rows, alternating (`D:\pg-measure\fip\r10`, `r10b`, `r10c`).
 
 | Run | Walk, s | Notes |
 |---|---|---|
-| First import, HEAD | 27.3, 25.1, 26.4, 26.8, 25.0, 25.1 | |
+| First import, at `41071774` | 27.3, 25.1, 26.4, 26.8, 25.0, 25.1 | |
 | First import, new | 21.1, 20.1, 20.3, 21.0, 21.0, 19.8 | −5 s (−20%) |
 | New, `notrig` (M7) | 16.0, 15.8, 16.0 | the triggers: 3.8–5.2 s |
 | New, `drop=links_mn` (M7) | 18.8, 18.6, 18.8 | the index: 1.0–2.4 s; catalog 220 MB against 253 |
@@ -500,7 +501,7 @@ in this section and in rows R1–R6 and M7 are at `41071774`. Times are the app'
 
 ### WAL
 
-The walk and the pairing don't hold the WAL under D18's ceiling: only `WriteBatch` does (`batch.rs:134`; used by the
+Before row W, the walk and the pairing did not hold the WAL under D18's ceiling, and only `WriteBatch` did (as built, `batch::background_transaction`, `batch.rs:154`, holds it for them) (`batch.rs:134`; used by the
 upgrade). The lane checkpoints at the end of its round (`library/src/lane.rs:389`). The WAL reached about 1.1 GB during
 the 1M pairing and 1.2 GB at 5M, in the probe and so in the app's lane too (inferred: the same code path). Row W.
 
@@ -521,7 +522,7 @@ the 1M pairing and 1.2 GB at 5M, in the probe and so in the app's lane too (infe
 ## Recommendation
 
 **Build P first, then step 3. V2's deferral after that, if the user wants the third of the walk it gives** (D1 is the
-user's decision). The reasons from before the measurements:
+user's decision, made 2026-12-09 as V2 with W; P, step 3, V2 and W are built, so this is the record of that choice). The reasons from before the measurements:
 
 1. It keeps LIVE_SCAN_VIEW_PLAN whole. V1 blanks the view for exactly the case that plan is for.
 2. It keeps the triggers (`NTFS_MFT_SCAN_PLAN.md:936`).
@@ -558,13 +559,14 @@ See Measurements. D1 follows them.
 
 ### 1. The deferred-objects marker and the schema check
 
+- Status (as built): migration v3 (`migrations/v3_deferred_ddl.sql`) has `scan INTEGER NOT NULL` in place of `why`; the reads are `deferred_ddl::missing` and `gate`; the builds are `deferred_ddl::build` and `build_orphaned`; `make_index` is unchanged in `rebuild.rs`, with no `build_owed`.
 - **`crates/catalog/src/baseline.sql`:** a new table `deferred_ddl(name TEXT PRIMARY KEY, kind TEXT, sql TEXT, why
   TEXT)`, modelled on `rebuild_ddl` (`rebuild.rs:90-95`).
 - **`crates/catalog/src/schema.rs`, `mismatch`** (:370): the expected schema minus the objects listed there. A listed
   object that is present is fine; an unlisted difference is still drift.
-- **`open.rs` and `Prepare`** (`open.rs:125, 240-244`): owed DDL isn't drift. `Catalog::deferred() -> BTreeSet<&str>`
+- **`open.rs` and `Prepare`** (`open.rs:125, 240-244`): owed DDL isn't drift. `Catalog::deferred() -> BTreeSet<&str>` (not built: as built, the reads are `deferred_ddl::missing` and `gate`)
   reads the table.
-- **`rebuild.rs`:** factor out `make_index` (:1709-1719; one index per transaction, resumable through `note_step` and
+- **`rebuild.rs`** (not built: `make_index` is unchanged): factor out `make_index` (:1709-1719; one index per transaction, resumable through `note_step` and
   `is_done`, :561-577) as `build_owed`, which both the rebuild and the marker use.
 - **Tests:**
   - a catalog with a listed dropped index opens, and an unlisted one is still drift;
@@ -624,16 +626,17 @@ the rest of the walk.
 - **`crates/scan/src/walk.rs:2179`:** unchanged. `fresh_rows` finds none (`pair.rs:943`), so the pairing reads nothing.
 - **LIVE_SCAN_VIEW_PLAN:** rows are final when they commit, so on a first import that plan's steps 2 and 3 have nothing
   to hide.
-- **Tests:** an equivalence property test like `LIVE_SCAN_VIEW_PLAN.md:276`. A random first walk (hard links, a file
+- **Tests:** an equivalence property test like `LIVE_SCAN_VIEW_PLAN.md:300`. A random first walk (hard links, a file
   listed twice with different `created`, followed links) gives the same canonical dump with the rule on as with the
   end pairing, including stopped walks.
 
 ### 4. (V2) Defer D around the walk
 
+- Status (as built): the rule is an empty catalog (D2), widened by D7 to a continued first import; the builds run after `walk_leased` returns only when the walk was not stopped (R6), through `Catalog::build_set_aside` (`crates/catalog/src/deferred.rs:99`). The text below is the planned form.
 - **`crates/scan/src/run.rs`, `walk_paced`** (:131), when `first_import` holds and a size estimate is at or above the
   threshold (D2):
   - before the walk, in one transaction: save D's DDL to `deferred_ddl` and `DROP INDEX` each;
-  - after `walk_leased` returns, complete or stopped: `build_owed`.
+  - after `walk_leased` returns, unless stopped: `build_set_aside` (as built; the planned `build_owed` was not made).
 - **`crates/library/src/passes.rs`** (:249): the Scans pass ends only after the builds, so the lane's own Import (next in
   the round) never waits.
 - **Tracing:** `scan.defer` and `scan.index` steps, with each index's ms and rows.
@@ -646,7 +649,7 @@ the rest of the walk.
 
 - **V2:** `Prepare` finds rows in `deferred_ddl` and builds them, resumably; the user sees `PreparePhase::Index`
   (`rebuild.rs:1299`) at startup. The alternative (D4) is to start with the gates on and build in the first lane round.
-- **A preempted walk** (`passes.rs:292-294`) builds D before it returns, so a preemption never leaves D owed.
+- **A preempted walk** (`passes.rs:292-294`) builds D before it returns, so a preemption never leaves D owed. Superseded by R6: a stop interrupts the builds and leaves D owed.
 - **Tests:** kill points through `pg_dbfile`'s fault hooks: after the drop, mid-walk, and between two builds. On
   reopen, the catalog has the expected schema and the counts oracle holds (`counts.rs:210-237`).
 
@@ -701,6 +704,8 @@ files with several links with the triggers live.
 These are the INSERT triggers on `files` and `links`. There is no INSERT trigger on `folders`, `mfolders`,
 `directories` or `volumes`.
 
+Status: migration v4 (`migrations/v4_link_triggers_unsorted.sql`) replaced the link triggers listed in this table. Their live bodies differ from the `baseline.sql` cites below, and they no longer use `ORDER BY mtime DESC, size DESC LIMIT 1`.
+
 | Trigger (`baseline.sql`) | State it keeps | Set-based recompute after the load | Reuse |
 |---|---|---|---|
 | `counts_files_inserted` :1039-1045 | The counts row: files, present, pending, borders_due | `counts::derive` (`counts.rs:161-167`). Or set `cur_files` to the first bulk id before the load, so the trigger skips those rows (`counts.rs:4-8`), then `recount_family_in_steps` (:173-189, unused so far); the status then stays exact during the load | Yes, SQL |
@@ -733,6 +738,7 @@ Every run sets `PG_HOME`, `PG_CATALOG_DIR` and `PG_PREFS` to a scratch folder, n
 on an idle machine.
 
 - **Source:** the synthetic listing (`pg_scan::scan_with`, feature `bench`, `crates/scan/src/synthetic.rs`).
+  - Status: built in the bench probe (`fn generate`, `crates/bench/examples/first_import_probe.rs:685`, Pareto sizes), not in `crates/scan/src/synthetic.rs`, whose `generate` has no Pareto or hard-link logic.
   - Its generator is extended to E:'s shape: Pareto folder sizes, about 170 files per folder, some hard links (copy the
     shape of `eval/catalog-ceiling/src/gen.rs`).
   - Its `TreeListing` holds the tree in RAM; that's a bench, not the app.
@@ -756,7 +762,7 @@ on an idle machine.
   - for each D index: the CREATE INDEX time, the peak WAL size, and how long the write lock is held;
   - for V1: all 9 indexes, the recompute table above, and V1b (a) against (b).
 - **M4:** bench A at 25M with WAL, `synchronous = NORMAL`, foreign keys on and `temp_store = FILE` (a variant of
-  `sqlite.rs:174-178`), against A's 179 s.
+  `sqlite.rs:180`), against A's 179 s.
 - **M5:** kill the process (`taskkill`) at each phase at 1M. Record the time to resume, `integrity_check`, the counts
   oracle and what the UI shows.
 - **M6:** the real E: with the chosen variant. The user starts it. Run 2026-12-09, partly (Results: M6).
@@ -771,17 +777,17 @@ on an idle machine.
   - crash resume and the counts oracle.
 - With V1, also bulk against the live path on the same synthetic walk, compared as a canonical dump without ids (files,
   links, `folders.present`, counts, the order of the stamps).
-- An offscreen run on a 50k-file synthetic library, as in `LIVE_SCAN_VIEW_PLAN.md:303-311`: the tree and grid fill in
+- An offscreen run on a 50k-file synthetic library, as in `LIVE_SCAN_VIEW_PLAN.md:330-338`: the tree and grid fill in
   (V2), and there is no `ui.dispatch_slow`.
 
 ## Risks
 
 - **D18:** CREATE INDEX at 100M writes GBs into the WAL (inferred). One index can't be built in 5M-sized steps, so the
-  options are a temporary exception to the ceiling, or journal DELETE under an exclusive hold. M3 decides.
+  options are a temporary exception to the ceiling, or journal DELETE under an exclusive hold. M3 was to decide; the decision of 2026-12-09 (below) settled it.
 - **The write lock:** each build holds it for about 44 s at 100M. Ratings and other lanes wait, so the busy timeout
   must cover it.
 - **The deferrable set drifting:** a new `INDEXED BY` on a D index would break the gating. The census test guards it.
-- **Step 3's proof** rests on "no other scan lease" and "no `DISPLACE`". The property test must cover followed links and
+- **Step 3's proof** (as built: the rule is per folder and depends on no other lease; a DISPLACE un-settles the walk's rows by `writers::unsettle`, `writers.rs:298`) rests on "no other scan lease" and "no `DISPLACE`". The property test must cover followed links and
   identities shared across roots (`writers.rs:610-613`).
 - **V1 only:**
   - every reader is gated, and walks can't be preempted;
@@ -821,8 +827,8 @@ on an idle machine.
   run's writer phase matches the probe's per-row costs; its listing phase does not compare (Results: M6).
 - The identity re-join's share (M2 (d)): it needs a code change to measure.
 - The 100M figures in Results, which are scaled from 1M and 5M, not measured.
-- Which index the planner takes for the `known` and `probe` subqueries.
-- The thumbnail cache's query that reads `files_seq` (`writers.rs:1804` says one exists; it wasn't found).
+- Which index the planner takes for the `known` and `probe` subqueries (checked: `links_file`, see FIRST_IMPORT_FOLLOWUPS_PLAN.md W10).
+- The thumbnail cache's query that reads `files_seq` is `Catalog::thumb_candidates` (`work.rs:98`, with a checkpoint); row 2 gates it.
 - The insert order and cost per index in walk order.
 - The WAL size and lock hold time of a 100M CREATE INDEX in WAL mode.
 - That a first-import folder is never re-keyed.

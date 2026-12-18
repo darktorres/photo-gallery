@@ -7,20 +7,20 @@
 A file's width/height are only known after the import reads its header. Today "no size yet" is encoded as numbers
 that look like measurements, and each layer invents its own default:
 
-- SQL read: `coalesce(a.width, 0), coalesce(a.height, 0)` (`crates/catalog/src/browse/read/grid.rs:25`). A failed
-  analysis (the `a.error IS NULL` join, line 41) reads the same as "not imported yet".
-- Model: `Entry.width/height: u32`, 0 = unknown (`crates/model/src/grid.rs:25-27`); `Entry::aspect()` returns 1.0
-  (`:98`), `shown_size()` returns (0, 0) (`:93`); only the private `stored_size()` already returns `Option` (`:138`).
+- SQL read: `coalesce(a.width, 0), coalesce(a.height, 0)` (`crates/catalog/src/browse/read/grid.rs:26`). A failed
+  analysis (the `a.error IS NULL` join, line 60) reads the same as "not imported yet".
+- Model: `Entry.width/height: u32`, 0 = unknown (`crates/model/src/grid.rs:42,44`); `Entry::aspect()` returns 1.0
+  (`:179`), `shown_size()` returns (0, 0) (`:174`); only the private `stored_size()` already returns `Option` (`:219`).
 - Layout: `clamp_aspect` maps non-finite to 1.0 (`crates/client/src/layout.rs:25`); `Grid::placement`
-  (`crates/client/src/grid.rs:267`) and `GalleryModel::aspect` (`crates/desktop/src/gallery/items.rs:63`) default a
-  missing entry to 1.0; `image_aspect` (`items.rs:47`) uses a slightly different rule (w == 0 and h > 0 gives 0.0);
+  (`crates/client/src/grid.rs:288`) and `GalleryModel::aspect` (`crates/desktop-gallery/src/gallery/items.rs:71`) default a
+  missing entry to 1.0; `image_aspect` (`items.rs:48`) uses a slightly different rule (w == 0 and h > 0 gives 0.0);
   the layout proptest feeds 0/NaN/inf aspects because the API takes raw `f64` (`layout.rs:248-260`).
-- QML: `shownImageAspects[index] ?? 1`, `shownAspects[index] ?? 1` (`GridRow.qml:197-198`); `Viewer.qml:78`,
-  `MediaView.qml:36` and Rust `viewport.rs:90` test `fw > 0 && fh > 0`; `pg_wording::info(path, (u32,u32), ..)`
-  tests `w > 0` for "not imported" (`crates/wording/src/lib.rs:233-251`).
-- Yandex panel: `Hit.size` is `Option<(u32, u32)>` (`crates/app/src/yandex.rs:193`) but `hit_aspect` flattens it to
-  1.0 and `hit_size` to (0, 0) (`crates/desktop/src/yandex.rs:84-94`).
-- Change detection: `turned.reshaped |= fresh.aspect() != entry.aspect()` (`crates/client/src/grid.rs:514`).
+- QML: `shownImageAspects[index] ?? 1`, `shownAspects[index] ?? 1` (`crates/desktop-gallery/qml/GridRow.qml:273-274`); `Viewer.qml:89`,
+  `MediaView.qml:52` and Rust `crates/client/src/viewport.rs:90` test `fw > 0 && fh > 0`; `pg_wording::info(path, (u32,u32), ..)`
+  tests `w > 0` for "not imported" (`crates/wording/src/lib.rs:283-291`).
+- Yandex panel: `Hit.size` is `Option<(u32, u32)>` (`crates/app/src/yandex.rs:221`) but `hit_aspect` flattens it to
+  1.0 and `hit_size` to (0, 0) (now `crates/desktop-search/src/yandex.rs`: `hit_aspect` at `:165`, `hit_size` at `:173`).
+- Change detection: `turned.reshaped |= fresh.aspect() != entry.aspect()` (`crates/client/src/grid.rs:636`).
 
 The codebase already models unknowns properly elsewhere (`Borders::Unknown`, `Entry::NO_DURATION`/`duration_ms()`,
 `stored_size() -> Option`). Size is the odd one out. The SQL shape filter and sorts (`crates/query/src/lib.rs`) are
@@ -49,7 +49,7 @@ Rule for what takes `Size`: anything that is a FILE'S measured or stated pixel s
 travels: `Detection.width/height`, `FileBorders`, `CropSource`, `Probe`, `Info.full_*`, `Dims`, `animation::Frame`,
 `Shown.full` (`render/src/display.rs:83`), `edit::crop`/`cut` and `encode::size`/`cropped` image arguments, the image
 arguments of `MinSize::fit_scale` (unguarded division today, `decode.rs:87`) and `jpeg_scale_denom*`
-(`model/src/analysis.rs:151,158`; the golden CSV keeps its usize rows, the test converts), `Sink::present(width,
+(`model/src/analysis.rs:176,183`; the golden CSV keeps its usize rows, the test converts), `Sink::present(width,
 height)`, `Label::suffix`, `Picture/Fetched/Measured.size`, `store_borders`, `wording::info`, the viewport.
 Only true buffers and requests stay raw: `Rgb { width, height: usize }` and scratch buffers (a 0x0 `Rgb` is the normal
 empty buffer), resize targets/outputs and their `.max(1)` floors, and `MinSize`/`View` request boxes.
@@ -61,12 +61,12 @@ prefers another name.
 
 Corrections from the producer inventory: pg-metadata has no size fields; `VideoFacts` has none (a video's size is in
 `Analysis`); pg-yandex parses no sizes; pg-container has only the GIF `u16` rectangle and `vp8x_with_canvas`.
-Existing zero guards that become `Size` constructors: `video/src/lib.rs:127-130,310-312`, `codec/rewrite/op.rs:25`,
+Existing zero guards that become `Size` constructors: `video/src/lib.rs:145,329`, `codec/rewrite/op.rs:25`,
 `codec/rewrite/bmp.rs:23`, `codec/rewrite/gif.rs:17,93`, `edit/src/crop.rs:36,50,86` (`l + r < width`, unchecked u32
 add today). Resize `.max(1)` floors stay (outputs, not file sizes).
 
 Same disease, deliberately NOT in this change (separate Phase 1/3 types, to do next): `coalesce(a.frames, 1)` and
-`coalesce(a.orientation, 1)` in the same `entry_columns!` (an unknown frame count/orientation read as a plausible
+`coalesce(a.orientation, 1)` in the same `entry_columns!`, and `coalesce(a.exif_orientation, a.orientation, 1)` (`crates/catalog/src/browse/read/grid.rs:29`, which the lists at line 209 also leave out) (an unknown frame count/orientation read as a plausible
 value), and `Entry::NO_DURATION` (`u32::MAX`). `Frames`, `DurationMs`/`PosterMs` and `Orientation` own those.
 
 Out of scope: when the import publishes `imported` (grid reload timing), the thumbnail passes, distinguishing "not
@@ -75,8 +75,8 @@ imported yet" from "analysis failed" in `Entry` (both `None`; the failed state i
 
 ## Heads-up before implementing
 
-- Another session may work in this checkout on the Yandex panel. During planning, `crates/desktop/src/yandex.rs` and
-  `bridges/yandex_state.rs` had uncommitted changes this session did not make; they were committed as `9e3078ca`.
+- Another session may work in this checkout on the Yandex panel. During planning, `crates/desktop-search/src/yandex.rs` (before the split, `1aa9ab10`, `crates/desktop/src/yandex.rs`) and
+  `crates/desktop-search/src/bridges/yandex_state.rs` had uncommitted changes this session did not make; they were committed as `9e3078ca`.
   Section E's Yandex-panel edits touch those files. Before editing, run `git status` and read the current state of the
   files; if they are modified, confirm with the user first, and never overwrite or revert another session's work.
   Line numbers in this plan for those files may have moved.
@@ -93,10 +93,10 @@ New `crates/model/src/dimensions.rs` (named apart from `size.rs`, which holds th
   Option<Size>` (zero is not a size), `TryFrom<(u32, u32)>`, `width()`/`height() -> u32`, `transposed()`,
   `aspect() -> Aspect`, `pixels() -> u64` (megapixel math), `Display` as `W×H` for the status line.
   `oriented(self, orientation: Orientation) -> Size` (and a `Turns` variant) replaces the hand-written
-  `if swaps_axes() { (h, w) } else { (w, h) }` copies: `crates/codec/src/decode.rs:40` (`Info::upright`),
-  `crates/analysis/src/analyze.rs:157` and `:229`, `crates/video/src/lib.rs:133`, `crates/catalog/src/lookup.rs:217`
+  `if swaps_axes() { (h, w) } else { (w, h) }` copies: `crates/codec/src/decode.rs:39-40` (`Info::upright`),
+  `crates/analysis/src/analyze.rs:264` and `:349`, `crates/video/src/lib.rs:150` and `:338`, `crates/catalog/src/lookup.rs:241`
   (`crop_source`, whose `CropSource.width/height` become a `Size`), `Entry::shown_size`/`stored_size`
-  (`model/src/grid.rs:94,140`).
+  (`model/src/grid.rs:175,221`).
 - `Aspect`: a validated width ÷ height (finite, > 0). Built only from a `Size` (`Size::aspect`), never from a
   raw float, so 0/NaN/inf aspects are unrepresentable. `get() -> f64`; `PartialEq`.
 - `specta`/serde derives only if the producer types need them (check `Analysis` and the `specta` feature).
@@ -104,24 +104,24 @@ New `crates/model/src/dimensions.rs` (named apart from `size.rs`, which holds th
 ### B. `Entry` and the catalog read
 
 - `Entry.width/height` -> `size: Option<Size>`. `Option<Size>` is 8 bytes, so the `size_of::<Entry>() == 64`
-  assertion (`grid.rs:54`) holds (update its comment).
+  assertion (`grid.rs:54`) does not hold at 64: `Entry` is 80 bytes now (`crates/model/src/grid.rs:76`), so that assertion and its comment need updating.
 - `shown_size() -> Option<Size>` (transposed for pending quarter turns), `aspect() -> Option<Aspect>`,
   `stored_size()` built on `size` (keeps the orientation transpose). `content/shown_cut/side_line/shown` keep working
   through it.
-- `entry_columns!`/`entry_from_row` (`crates/catalog/src/browse/read/grid.rs:25,61`): drop `coalesce(.., 0)` on the two
+- `entry_columns!`/`entry_from_row` (`crates/catalog/src/browse/read/grid.rs:24,96`): drop `coalesce(.., 0)` on the two
   columns, read `Option<u32>` x2, map `(None, None) -> None`, `(Some, Some) -> Size::new` (zero -> error), a half
-  pair -> `IntegralValueOutOfRange`. Other readers: `crates/catalog/src/inbox.rs:239,252` (build `Entry`),
-  `lookup.rs:207` (`crop_source`), `borders.rs:45`, `queue.rs:362` (turn swap, SQL-side), `sql.rs:50`
+  pair -> `IntegralValueOutOfRange`. Other readers: `crates/catalog/src/inbox.rs:239,252` (build `InboxEntry`, imported as `Entry`; not a size reader),
+  `lookup.rs:222` (`crop_source`), `borders.rs:48`, `queue.rs:393` (turn swap, SQL-side), `sql.rs:51`
   (`has_borders!`, SQL-side, unchanged).
 
 ### C. Producers (Phase 1's `Size`)
 
-- `Analysis.width/height` (`crates/model/src/analysis.rs:31-33`) -> `size: Size`; the writer
-  (`crates/catalog/src/writers.rs:527-528`) stores `size.width()/height()`.
+- `Analysis.width/height` (`crates/model/src/analysis.rs:56-58`) -> `size: Size`; the writer
+  (`crates/catalog/src/writers.rs:1043-1044`) stores `size.width()/height()`.
 - `pg-codec` `Info.full_width/full_height`, `Dims`, `animation::Frame` size -> `Size`.
-- `pg-video` probe (refuses zero today, `lib.rs ~128, ~310`) returns `Size`; `display_width`/aspect math over `Size`.
-- `pg-container` (confirmed: no pg-model dependency, and it should not gain one): it holds few sizes. `GifImage`
-  `width/height: u16` (`lib.rs:871-873`, read at `:1004-1005`, zero possible) becomes a checked frame rectangle
+- `pg-video` probe (refuses zero today, `crates/video/src/lib.rs:145` and `:329`) returns `Size`; `display_width`/aspect math over `Size`.
+- `pg-container` (its only internal dependency is pg-model, `crates/container/Cargo.toml`, so the plan's "no pg-model" premise is out of date): it holds few sizes. `GifImage`
+  `width/height: u16` (`lib.rs:912,914`, read at `:1048`, zero possible) becomes a checked frame rectangle
   (`NonZeroU16` sides, the Phase 4 table's "checked GIF frame rectangle"); `vp8x_with_canvas(fields, width, height)`
   (`lib.rs:758`, documented "each at least 1") takes `NonZeroU32`. Callers in pg-codec/pg-analysis convert to
   `Size` at the boundary.
@@ -152,22 +152,22 @@ Zero guards such as `video` `.max(1)`, `Probe`'s refusals and `MIN_SIDE` compari
   cells by count (each contributes the placeholder width), so no fake aspect exists inside the algorithm either.
   `frames(&[Option<Aspect>], ..)`, `Placement { width_of: Fn(usize) -> Width }`; an index past the list is a typed
   `None`, not a bare `1.0`.
-- `Grid::placement` (`grid.rs:267`) and `Grid::plan` (`grid.rs:288`) pass `Entry::aspect()` straight through.
-- `turned.reshaped` (`grid.rs:514`): compares `Option<Aspect>`, so unknown -> measured 1:1 counts as a reshape (it IS
+- `Grid::placement` (`crates/client/src/grid.rs:288`) and `Grid::plan` (`crates/client/src/grid.rs:309`) pass `Entry::aspect()` straight through.
+- `turned.reshaped` (`crates/client/src/grid.rs:636`): compares `Option<Aspect>`, so unknown -> measured 1:1 counts as a reshape (it IS
   a change: the cell stops being a placeholder). The cost is one extra relayout in that case.
 - The proptest strategy and `crates/client/tests/laws.rs` generate `Size`s (including extreme ratios like 1 x u32::MAX
   and u32::MAX x 1) instead of raw floats.
 
 ### E. Desktop, QML, wording, viewport
 
-- `crates/desktop/src/gallery/items.rs`: the aspect roles change meaning. `ROLE_ASPECTS` becomes the cell's laid-out
+- `crates/desktop-gallery/src/gallery/items.rs`: the aspect roles change meaning. `ROLE_ASPECTS` becomes the cell's laid-out
   width in row heights (from the layout, never an image aspect). `ROLE_IMAGE_ASPECTS` is only meaningful when the
   new `ROLE_SIZED` bool (`itemSized`) is true, derived from `Entry::aspect().is_some()`; its different rule
   (`h > 0`) goes. `full_width/full_height` no
   longer encode unknown as 0: the gallery state gains an explicit `viewedSized: bool` beside `viewedFullWidth/Height`
   (`gallery_state.rs:47-48,114-115`, `gallery_bridge.rs:80-82`, `model.rs:407-410`), and the ints are only read when it
   is true; `items.rs:234` passes `Option<Size>` to wording.
-- QML: the two `?? 1` in `GridRow.qml:197-198` go. `GridCell.qml:71` takes `itemWidth` (width in row heights) and
+- QML: the two `?? 1` in `crates/desktop-gallery/qml/GridRow.qml:273-274` go. `GridCell.qml:71` takes `itemWidth` (width in row heights) and
   `itemSized`; a cell whose entry has not arrived (list shorter than `index`, a transient) is not shown instead of
   being given a default; the borders overlay (`GridCell.qml:233-235`) draws only when `itemSized`. `GridCell.qml:90`
   comment reworded. QML tests that pass explicit aspects (`tst_gridcell_animation/fade/warning.qml`,
@@ -175,25 +175,25 @@ Zero guards such as `video` `.max(1)`, `Probe`'s refusals and `MIN_SIDE` compari
   `fw > 0 && fh > 0`; `viewport.rs:90` likewise through `Option<Size>`. QML tests and stubs are updated to match
   (`tests/qml/stubs/pg/gallery/GalleryModel.qml:20-21` gets `viewedSized`, `tst_media_view.qml:75-88` sets it false
   instead of `fw: 0, fh: 0`).
-- `pg_wording::info` takes `Option<Size>` (`crates/wording/src/lib.rs:233-251`; test at `:1019-1022`).
-- `pg_client::viewport` (`viewport.rs:61-62,90,135`): `set_media` takes `Option<Size>`; `zoomable`/`fit_zoom` match on
-  it; `crates/desktop/src/viewport.rs:55` builds `Option<Size>` from the QML ints and the `viewedSized` flag.
-- `crates/driver/src/borders.rs:29-45` (the border wire): a zero width or height read from the stream is an error,
+- `pg_wording::info` takes `Option<Size>` (`crates/wording/src/lib.rs:283-291`; test at `:1342`).
+- `pg_client::viewport` (`crates/client/src/viewport.rs:37-38` for `fw`/`fh`, `:89-96` for `zoomable`/`fit_zoom`, `:135`): `set_media` takes `Option<Size>`; `zoomable`/`fit_zoom` match on
+  it; `crates/desktop-gallery/src/viewport.rs:56` builds `Option<Size>` from the QML ints and the `viewedSized` flag.
+- `crates/driver/src/borders.rs:27-62` (`serve`, the border wire; the `[0, 0, w, h]` pass-through is at `:60`): a zero width or height read from the stream is an error,
   not passed through as `[0, 0, w, h]`; the dimensions become a `Size` where they are read.
 - Yandex: `hit_aspect` -> `Option<Aspect>` from `hit.size`; `layout::frames(&[Option<Aspect>], ..)`. The Yandex
   roles/properties (`ROLE_IMAGE_WIDTH/HEIGHT`, `previewWidth/Height`) gain an explicit `sized` counterpart;
-  `ResultTile.qml:177` and `YandexPanel.qml:310` test it instead of `> 0`; `hit_size` no longer returns (0, 0).
+  `crates/desktop-search/qml/ResultTile.qml:162` and `YandexPanel.qml:469` test it instead of `> 0`; `hit_size` no longer returns (0, 0).
 
 ### F. Docs
 
 - Reword the "0 until imported / 1 before the import" comments: `model/grid.rs:24,92,97`, `items.rs:46,119`,
-  `desktop/yandex.rs:8,84`, `GridCell.qml:90`, `Viewer.qml:43`, `MediaView.qml:81`, `client/grid.rs:261`,
+  `desktop/yandex.rs:8,84`, `GridCell.qml:116`, `Viewer.qml:43`, `MediaView.qml:81`, `client/grid.rs:261`,
   `client/layout.rs:248-249`.
 - `docs/plans/VALUE_PROVENANCE_PLAN.md` Phase 1: record that the `Size` item (and `Entry` holding `Option<Size>`)
   landed, with the name and module (follow how other plans are closed out in git history).
 - `docs/webclient/WEB_CLIENT_DESIGN.md:516,1312` and `WEB_CLIENT_RECONCILED.md:879,933`: the wire still carries
   `u32 w, u32 h` with 0 = unknown; reword "1.0 when either is 0" to the placeholder rule (an unsized cell is a tile as wide as its row is high; it has no aspect) and fix the
-  stale line references (`grid.rs:98-101`, `layout.rs:25-27`). `docs/plans/IMPORT_READS_PLAN.md:20` likewise.
+  stale line references (`grid.rs:98-101` (those lines are now `crates/model/src/grid.rs:173-182`), `layout.rs:25-27` (still `clamp_aspect`)). `docs/plans/IMPORT_READS_PLAN.md:20` likewise.
 
 ## Pending (not done by this change)
 
@@ -230,8 +230,8 @@ checked and the app already shows the proper grid for an imported folder, so no 
 - The bare 1:20-20:1 limits in `Aspect::clamped` are magic numbers; name them.
 - The `Size` name collides with `pg_render::player::Size` and `SortKey::Size` (kept because VALUE_PROVENANCE_PLAN names
   it); revisit if it causes confusion.
-- The SQL `width = height, height = width` swap (`queue.rs:362`) and `coalesce(?6, width)` in `store_borders`
-  (`writers.rs:822`) stay raw SQL; inherent to the stored columns, low value to change.
+- The SQL `width = height, height = width` swap (`queue.rs:393`) and `coalesce(?6, width)` in `store_borders`
+  (`writers.rs:1452`) stay raw SQL; inherent to the stored columns, low value to change.
 - The cxx-qt properties still hold some integer when `sized` is false (ignored by contract, not by type).
 
 ### Conflict to resolve: how an absent size crosses the Qt boundary
@@ -253,13 +253,13 @@ among `QT_SENTINEL_SWEEP.md`'s sites.
 3. `pg-yandex` + `pg-app` Yandex types.
 4. `pg-catalog`: writers, read, fixtures, tests.
 5. `pg-client` (layout, grid, viewport), `pg-wording`.
-6. `pg-desktop` (Rust), then QML + QML tests, then docs.
+6. `pg-desktop` (Rust; since `1aa9ab10` the code is in `pg-desktop-gallery` and `pg-desktop-search`), then QML + QML tests, then docs.
 
 ## Tests
 
-- Update the pins: `crates/catalog/src/browse/read/tests.rs:891` (`((0, 0), 1.0)` -> `(None, None)`), `yandex.rs:689-692`,
-  `crates/wording/src/lib.rs:1019-1022`, the layout tests/properties and `laws.rs`, `crates/client/src/grid.rs:562-580` and
-  `tests/grid_laws.rs:12-30` builders, `catalog/browse/read/tests.rs:77-82`, `catalog/fixture/raw.rs:220-237`
+- Update the pins: `crates/catalog/src/browse/read/tests.rs:1204` (`((0, 0), 1.0)` -> `(None, None)`), `crates/desktop-search/src/yandex.rs:851-853`,
+  `crates/wording/src/lib.rs:1342`, the layout tests/properties and `laws.rs`, `crates/client/src/grid.rs:729` (`fn entry`) and
+  `tests/grid_laws.rs:12` builders, `catalog/browse/read/tests.rs:88`, `catalog/fixture/raw.rs:241`
   (`AnalysisRow` keeps `Option<i64>` as the raw row), plus every test constructing `Analysis`/codec `Info` (counts
   per crate in the inventory).
 - New: `Size::new` rejects 0 and `TryFrom` agrees; `Size`/`Aspect` properties (aspect finite and positive, transposed
@@ -273,9 +273,9 @@ among `QT_SENTINEL_SWEEP.md`'s sites.
 
 - Native Windows (memory: not Docker/WSL; batch cargo check/test after all edits, not after each): `cargo check` the
   workspace, then `cargo test` for `pg-model`, `pg-container`, `pg-codec`, `pg-video`, `pg-analysis`, `pg-catalog`,
-  `pg-client`, `pg-wording`, `pg-app`, `pg-yandex`, `pg-library`, then `pg-desktop` Rust tests and the QML tests with
+  `pg-client`, `pg-wording`, `pg-app`, `pg-yandex`, `pg-library`, then the Rust tests of `pg-desktop-gallery` and `pg-desktop-search` (formerly `pg-desktop`) and the QML tests (under `crates/desktop/tests/qml`) with
   `QT_QPA_PLATFORM=offscreen` against the existing Qt build (no Qt rebuild). The wasm32 build of `pg-model`/`pg-client`
-  (`just lint`, `crates/README.md:290`) must still pass: no `std` in the new module.
+  (`just lint`, `crates/README.md:299`) must still pass: no `std` in the new module.
 - Behaviour: no visible change. The `Grid` layouts in the client tests are identical before and after for lists with
   unknown entries; the QML grid tests pass unchanged.
 - Never run `gallery.exe` on `D:/PhotoGallery`; any manual run uses `PG_HOME`/`PG_CATALOG_DIR`/`PG_PREFS` on a scratch

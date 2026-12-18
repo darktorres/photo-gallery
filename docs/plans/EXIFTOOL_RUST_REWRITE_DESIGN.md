@@ -52,7 +52,7 @@ exiftool-rs runs ExifTool's own modules (dumped Perl data, Perl table code, port
 written in Rust. Its output is ExifTool's; its cost is ExifTool's design. **Measured** on warm reads (interpreter and
 modules already loaded), in instructions per read:
 
-| File         | A purpose-built reader (photo-gallery's pg-metadata, six fields) | exiftool-rs, nine tags | exiftool-rs, all tags |
+| File         | A purpose-built reader (photo-gallery's pg-metadata, four fields) | exiftool-rs, nine tags | exiftool-rs, all tags |
 | ------------ | ---------------------------------------------------------------: | ---------------------: | --------------------: |
 | camera.jpg   |                                                            55.7K |                  14.0M |                 17.8M |
 | sample.jpg   |                                                             0.9K |                   2.3M |                  2.7M |
@@ -75,7 +75,7 @@ Both follow from running ExifTool's design, so the engine does not.
 
 ## What ExifTool contains
 
-ExifTool 13.64's `lib/Image` is 225 modules and 320K lines. The largest are Nikon (14.2K lines), TagLookup (14.2K,
+ExifTool 13.64's `lib/Image` is 225 modules and 329K lines, 320K of them non-blank. The largest, counted in non-blank lines, are Nikon (14.2K), TagLookup (14.2K,
 writing's index), Canon (12.0K), Sony (11.8K), NikonCustom (11.4K) and the French language module (11.3K; `Lang/`
 has 18 language modules besides English).
 
@@ -156,7 +156,7 @@ A `Source` trait: reads by offset and length into a buffer, with a known total l
 video's box headers are read without its media, a JPEG's thumbnail only when asked for.
 
 A source may also provide the file's system metadata: name, directory, size, modify, access and inode-change times,
-permissions. ExifTool's System group (`ExifTool.pm` 1320–1508) comes from these, not from the bytes. A file source
+permissions. ExifTool's System group (`ExifTool.pm` 1321–1637) comes from these, not from the bytes. A file source
 provides them, a slice source provides what the caller passes, and a System tag a source cannot provide is absent.
 
 The result owns what was read: the blocks fetched from the source (a slice source's bytes are borrowed instead, at
@@ -403,14 +403,14 @@ classifier (lists of formulas, chained substitutions) would take some of it.
 - **Scope of comparison.** Tags outside a phase's scope (Composite before phase 4, maker notes before phase 2) are
   excluded by group, explicitly. Warnings are compared on full reads only; requested-tag reads are compared on their
   tags. System tags are compared only for file sources.
-- **exiftool-rs as a faster stand-in** for Perl only after it is re-based on 13.64 (it ports 13.60) and shown to
+- **exiftool-rs as a faster stand-in** for Perl only after it is re-based on 13.64 (the local fork branch the measurements used ports 13.60; upstream ported 13.64 on 2026-12-06 and released v1.1.0, following 13.66, on 2026-12-07) and shown to
   agree with Perl on the corpus.
 - **Fuzzing** of every container and decoder, with the limits above, in CI.
 - **Round trips** for writing: write, read back, compare; and Perl ExifTool reads the written file the same.
 
 ## Performance
 
-No figure is promised. A purpose-built reader's cost (pg-metadata: 0.9K to 253K instructions for six fields) says
+No figure is promised. A purpose-built reader's cost (pg-metadata: 0.9K to 253K instructions for four fields) says
 the engine can be one to two orders of magnitude cheaper than exiftool-rs, but full extraction with maker notes has
 not been built anywhere to measure. Phase 1 measures it and sets the budgets:
 
@@ -464,7 +464,7 @@ Planned only once the licence is settled.
   pg-model's, reading from the buffer the import already holds; only if the engine's licence is compatible with
   photo-gallery's (today photo-gallery has none, and `deny.toml` allows neither GPL nor Artistic). Once the engine
   covers the import's fields with zero differences, pg-metadata's readers would be retired and their tests moved to
-  the engine's suite as regression cases; photo-gallery's own writers (pg-codec's rewriters) stay until phase 5.
+  the engine's suite as regression cases; photo-gallery's own writers stay until phase 5: pg-codec's rewriters, pg-metadata's in-place orientation patcher (`patch_orientation`), and the Perl ExifTool that pg-exiftool runs for ratings and added orientations (pg-writeback).
 - **exiftool-rs** is not a consumer; it is a possible stand-in oracle (see Correctness).
 
 ## Open questions
@@ -492,6 +492,6 @@ sub a typed reference.
 
 - Three runs give identical output, byte for byte.
 - Every tag name `exiftool -list` prints (21,586) is in the dump; the dump has 1,593 more, the SubDirectory and hidden
-  entries `-list` leaves out.
+  entries `-list` leaves out. (21,586 + 1,593 = 23,179, which does not match the 23,177 in the table above; a recount with `eval/exiftool-dump/check.py` settles which is right.)
 - All 177 anonymous subs deparsed; all 19,463 non-ASCII strings are valid UTF-8 and none carries Perl's UTF-8 flag;
   no number needed more precision than its text; no reference cycles; no warnings while loading.

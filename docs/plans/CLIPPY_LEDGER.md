@@ -1,6 +1,6 @@
 # Clippy ledger: rules to enable
 
-> Record: content as of commit `94c4dec0`, 2026-11-26.
+> Record: content as of commit `94c4dec0`, 2026-11-26. Later commits changed `tools/lint.py` (a655a828, 601fbbf4, 863b3550), split the desktop crate into area crates (1aa9ab10, 2026-12-05) and added `pg-sqlite`; where a line below describes the configuration, check it against the tree.
 
 Tracks which clippy lints the workspace should enable, the code that each one would flag, and where each change stands.
 Baseline recorded 2026-11-05 at commit `c988b9c`.
@@ -12,12 +12,12 @@ Baseline recorded 2026-11-05 at commit `c988b9c`.
   Phase 2 lints `print_stdout` and `print_stderr` are at deny, the Phase 3 lints `unwrap_used`, `expect_used` and
   `indexing_slicing` too, and the Phase 4 lints (`cast_lossless`, `cast_possible_truncation`, `cast_sign_loss`,
   `cast_possible_wrap`, `cast_precision_loss`, `as_conversions`) too.
-- Each crate opts in with `[lints] workspace = true`. The vendored crates in `vendor/` are outside the workspace.
-- `[workspace.lints.rust]` sets `unreachable_pub` at warn (Phase 12, `e1477ee`), `missing_docs` at warn (Phase 9 of the consistency program: every public item and field has a doc comment) and `unsafe_code` at deny (Phase 8 of the consistency program). The crates without unsafe code say `#![forbid(unsafe_code)]` at their root; an unsafe item carries `#[expect(unsafe_code, reason)]`. `UnsafePolicy` in `tools/test_ci_files.py` checks both.
-- `clippy.toml` bans `std::collections::HashMap`, `HashSet` and `RandomState`.
-- `just lint` (`tools/lint.py`) runs `cargo clippy --workspace --all-targets --locked --timings -- -D warnings`, then the
+- Each crate opts in with `[lints] workspace = true`. `vendor/` holds only a README now (no crates are copied there any more); the forks are git dependencies pinned by `rev` in the root `Cargo.toml`.
+- `[workspace.lints.rust]` sets `unreachable_pub` at warn (Phase 12, `e1477ee`), `missing_docs` at warn (Phase 9 of the consistency program: every public item and field has a doc comment) and `unsafe_code` at deny (Phase 8 of the consistency program). The crates without unsafe code say `#![forbid(unsafe_code)]` at their root; an unsafe item carries `#[expect(unsafe_code, reason)]`. `UnsafePolicy` in `tools/test_ci_files.py` checks the forbid side (crates outside `UNSAFE_CRATES` forbid it, the unsafe crates do not, and the workspace denies `unsafe_code`); the `expect` on each unsafe item is left to the compiler's deny.
+- `clippy.toml` bans `std::collections::HashMap`, `HashSet` and `RandomState` (`disallowed-types`), and `disallowed-methods` bans `std::time::SystemTime::now`, `std::env::temp_dir`, `pg_platform::names::rule_path_in` and `rule_path_of`, with the test allowances. `crates/wording/clippy.toml` is the one crate-level file: it repeats the root's test allowances and hash-collection bans, and adds bans on the wall clock, threads and file reads.
+- `just lint` (`tools/lint.py`) runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, then the
   same clippy command with `--locked` for each crate whose feature the workspace step does not turn on (`pg-gallery` `dhat-heap`,
-  `pg-model` `specta`, `pg-app` `fault`, `pg-driver` `fault`) and for `fuzz/Cargo.toml`. Every step passes `-D warnings`,
+  `pg-model` `specta`, `pg-app` `fault`, `pg-driver` `fault`, `pg-dbfile` and `pg-catalog` `instrumented`, `pg-desktop` `qt-thread-test`) and for `fuzz/Cargo.toml`. Every step passes `-D warnings`,
   so a lint at `warn` fails the gate.
 
 ## Baseline counts
@@ -80,9 +80,9 @@ To be enabled in one change. Each lint has zero hits in the current tree, so the
 | `unused_macro_rules`                                            | warn  | 0    | none                                             | not started |
 | `non_ascii_idents`                                              | warn  | 0    | none                                             | not started |
 | clippy cargo group, except `multiple_crate_versions` (Phase 12) | warn  | 0    | none                                             | not started |
-| the 171 names below                                             | deny  | 0    | Add each name at `deny`; no code change expected | not started |
+| the 162 names below                                             | deny  | 0    | Add each name at `deny`; no code change expected | not started |
 
-These 171 lints are not in the default set, have zero hits in the current tree on Windows and WSL, and are not named
+These 162 lints are not in the default set, have zero hits in the current tree on Windows and WSL, and are not named
 elsewhere in this ledger. Enabling them is configuration only: each has zero sites, so the gate stays clean and the
 change adds no churn. Enable them at `deny` in `[workspace.lints.clippy]` in one change. A `warn` stage does not fit the
 gate: `just lint` runs clippy with `-D warnings` (see Current configuration), so a warn-level lint fails it. With zero
@@ -91,8 +91,8 @@ hits, `deny` passes the gate directly.
 Before adding a name, check it against the toolchain's lint list (`cargo clippy -- -W help`). Some names in the
 list are deprecated or renamed, and enabling those does nothing, so they are left out until they are checked.
 
-alloc_instead_of_core as_pointer_underscore as_ptr_cast_mut as_underscore branches_sharing_code cargo_common_metadata
-cfg_not_test checked_conversions clear_with_drain cloned_instead_of_copied coerce_container_to_any collapsible_else_if
+alloc_instead_of_core as_pointer_underscore as_ptr_cast_mut as_underscore branches_sharing_code
+cfg_not_test checked_conversions clear_with_drain cloned_instead_of_copied coerce_container_to_any
 collection_is_never_read comparison_chain copy_iterator create_dir debug_assert_with_mut_call
 default_union_representation definition_in_module_root disallowed_script_idents doc_broken_link
 doc_comment_double_space_linebreaks doc_include_without_cfg doc_link_code doc_link_with_quotes
@@ -108,14 +108,14 @@ large_include_file large_stack_arrays large_stack_frames large_types_passed_by_v
 literal_string_with_formatting_args macro_use_imports manual_assert manual_bit_width manual_ilog2
 manual_instant_elapsed manual_is_power_of_two manual_is_variant_and manual_let_else manual_string_new match_bool
 match_wild_err_arm maybe_infinite_iter mismatching_type_param_order missing_fields_in_debug
-mixed_read_write_in_expression mod_module_files mut_mut mutex_atomic mutex_integer needless_bitwise_bool
-needless_collect needless_continue needless_raw_string_hashes needless_type_cast negative_feature_names
-no_effect_underscore_binding no_mangle_with_rust_abi non_std_lazy_statics non_zero_suggestions nonminimal_bool
-option_as_ref_cloned option_option overly_complex_bool_expr path_buf_push_overwrite pathbuf_init_then_push
+mixed_read_write_in_expression mut_mut mutex_atomic mutex_integer needless_bitwise_bool
+needless_collect needless_continue needless_raw_string_hashes needless_type_cast
+no_effect_underscore_binding no_mangle_with_rust_abi non_std_lazy_statics non_zero_suggestions
+option_as_ref_cloned option_option path_buf_push_overwrite pathbuf_init_then_push
 pointer_format ptr_as_ptr ptr_cast_constness ptr_offset_by_literal pub_underscore_fields pub_without_shorthand
-range_minus_one rc_buffer rc_mutex read_zero_byte_vec redundant_else redundant_feature_names redundant_test_prefix
+range_minus_one rc_buffer rc_mutex read_zero_byte_vec redundant_else redundant_test_prefix
 ref_as_ptr ref_binding_to_reference ref_option ref_option_ref same_functions_in_if_condition same_length_and_capacity
-same_name_method search_is_some self_only_used_in_recursion set_contains_or_insert should_panic_without_expect
+same_name_method self_only_used_in_recursion set_contains_or_insert should_panic_without_expect
 single_char_pattern single_option_map str_split_at_newline string_add_assign string_lit_chars_any
 suspicious_operation_groupings suspicious_xor_used_as_pow trailing_empty_array trait_duplication_in_bounds
 transmute_ptr_to_ptr transmute_undefined_repr trivial_regex tuple_array_conversions type_repetition_in_bounds
@@ -123,7 +123,7 @@ unicode_not_nfc uninhabited_references unnecessary_debug_formatting unnecessary_
 unnecessary_rest_pattern unnecessary_safety_comment unnecessary_safety_doc unnecessary_struct_initialization
 unnecessary_trailing_comma unnecessary_wraps unnested_or_patterns unsafe_derive_deserialize unused_async
 unused_async_trait_impl unused_rounding used_underscore_items useless_let_if_seq verbose_bit_mask volatile_composites
-while_float wildcard_dependencies with_capacity_zero zero_sized_map_values
+while_float with_capacity_zero zero_sized_map_values
 
 ## Phase 6: correctness and panic-freedom
 
@@ -152,13 +152,13 @@ once the sites are fixed.
 ## Phase 7: unsafe code (decided)
 
 `unsafe_code` flags every `unsafe` block, function and impl. The baseline run counted 472 lint hits (compiler diagnostics,
-not source lines; the grep counts are in `VALUE_PROVENANCE_IDEAS.md` and `NIGHTLY_AND_BUILD_FLAGS_PLAN.md`). 446 hits are in `desktop`,
+not source lines; the grep counts are in `VALUE_PROVENANCE_IDEAS.md` and `NIGHTLY_AND_BUILD_FLAGS_PLAN.md`). At the baseline (94c4dec0), 446 hits were in `desktop` (split into area crates in 1aa9ab10, 2026-12-05; `gallery.rs` no longer exists, and the `gallery` crate now forbids unsafe code),
 spread over 23 hand-written files (`gallery.rs` and `shell.rs` hold 170 between them), 20 are in `platform`, and the
 rest are in `gallery`, `trace` and `video`. The policy is recorded in the table below.
 
 | Lint                            | Level | Hits | Work                                                                                                                                                                                                                                                                                                                                                                                                                                    | Status         |
 |---------------------------------|-------|------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------|
-| `unsafe_code`                   | deny  | 472  | Done. The workspace denies it; the 30 crate roots without `unsafe` say `#![forbid(unsafe_code)]`. The five crates with unsafe (`dedup`, `desktop`, `platform`, `trace`, `video`) say `#[expect(unsafe_code, reason)]` on each item, or on the module when all of its unsafe is one FFI layer (`platform`, `video`'s `ffi`). A cxx-qt bridge module carries its expect on its declaration in `desktop/src/lib.rs`. No crate-level expect | done (Phase 8) |
+| `unsafe_code`                   | deny  | 472  | Done. The workspace denies it; the 34 crate roots without `unsafe` say `#![forbid(unsafe_code)]` (`bench` has no lib or main root). The 12 crates with unsafe (`dbfile`, `dedup`, `desktop`, `desktop-gallery`, `desktop-library`, `desktop-media`, `desktop-search`, `desktop-shared`, `platform`, `sqlite`, `trace`, `video`) say `#[expect(unsafe_code, reason)]` on each item, or on the module when all of its unsafe is one FFI layer (`platform`, `video`'s `ffi`). Each area crate's cxx-qt bridge module carries its expect on its declaration (`desktop/src/lib.rs:9`, `desktop-gallery/src/lib.rs:7`, and the other bridge crates' `lib.rs:7-8`). `pg-sqlite` is the one crate-level expect: `#![expect(unsafe_code, ...)]` at the top of its `lib.rs`, since the whole crate is one FFI layer | done (Phase 8) |
 | `borrow_as_ptr`                 | warn  | 8    | `ptr::from_ref` or `ptr::from_mut` instead of `&x as *const _`                                                                                                                                                                                                                                                                                                                                                                          | not started    |
 | `multiple_unsafe_ops_per_block` | warn  | 58   | One operation per `unsafe` block, each with its own `// SAFETY:` line                                                                                                                                                                                                                                                                                                                                                                   | not started    |
 | `cast_ptr_alignment`            | warn  | 1    | Read unaligned data with `read_unaligned`, or prove the alignment with a comment                                                                                                                                                                                                                                                                                                                                                        | not started    |
@@ -199,7 +199,7 @@ Mechanical changes with no behaviour change. Warn, then deny once the sites are 
 | `shadow_same`                          | warn  | 10   | Remove the rebinding of a name to the value it already has                                                                           | not started |
 | `return_and_then`                      | warn  | 8    | `.and_then(\|x\| Some(y))` becomes `.map(\|x\| y)`                                                                                   | not started |
 | `decimal_literal_representation`       | warn  | 6    | Write the large literal in hex, as the lint asks                                                                                     | not started |
-| `self_named_module_files`              | warn  | 5    | Rename `foo/mod.rs` to `foo.rs`; the module directory stays                                                                          | not started |
+| `self_named_module_files`              | warn  | 5    | Rename `foo.rs` to `foo/mod.rs`; the module directory stays                                                                          | not started |
 | `default_trait_access`                 | warn  | 5    | `Default::default()` becomes `Type::default()`                                                                                       | not started |
 | `ignored_unit_patterns`                | warn  | 5    | `Ok(_)` becomes `Ok(())` where the value is `()`                                                                                     | not started |
 | `else_if_without_else`                 | warn  | 4    | Add the final `else`, or restructure the chain                                                                                       | not started |
@@ -304,7 +304,7 @@ Not measured: eight names in the rustc list were not recognised by the compiler 
 | Lint                 | Level | Hits        | Work                                                                                                                                                                                                                                                                             | Status               |
 |----------------------|-------|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------|
 | `disallowed_methods` | deny  | not counted | Adopt at `deny` in `crates/model/clippy.toml`, banning `SystemTime::now` and `std::fs`, since the library docs describe `model` as pure and WASM-safe. That file replaces the root one, so the root's settings are repeated there                                                | decided: adopt       |
-| `disallowed_types`   | deny  | not counted | Adopt at `deny` workspace-wide, banning `std::process::Command`. Each place that spawns a process (`pg-exiftool`, `video`, the platform process code, the tools) takes `#[expect(clippy::disallowed_types, reason = "...")]`. Crates with their own `clippy.toml` repeat the ban | decided: adopt       |
+| `disallowed_types`   | deny  | not counted | Adopt at `deny` workspace-wide, banning `std::process::Command`. Each place that spawns a process (`pg-exiftool`, `video`'s build script, `pg-platform`'s process, drive, file, sampler, testing and mount code, `pg-testkit`'s holder, `pg-library`'s runner, and several tests) takes `#[expect(clippy::disallowed_types, reason = "...")]`. Crates with their own `clippy.toml` repeat the ban | decided: adopt       |
 | `disallowed_macros`  | warn  | not counted | Not adopted. `print_stdout` and `print_stderr` already deny the same macros                                                                                                                                                                                                      | decided: not adopted |
 
 ## Phase 14: not recommended
@@ -356,11 +356,11 @@ here only with a decision recorded in the Work column.
 The whole restriction group is not enabled. Clippy's `blanket_clippy_restriction_lints` lint warns against enabling it,
 and each lint is enabled on its own merits.
 
-The first four hit counts are from the current tree. The last seven are from the baseline counts above.
+The first four hit counts are from the current tree. The seven baseline counts above (`use_self` through `missing_panics_doc`) are not the last seven rows; the source of the rows after them is not stated.
 
 ## Test code
 
-Test code is excluded from the counts above. Allow the panic-family lints there through `clippy.toml`:
+Test code is excluded from the counts above. The panic-family lints are allowed there through `clippy.toml` (done: lines 2–8 of the root file):
 
 ```toml
 allow-unwrap-in-tests = true

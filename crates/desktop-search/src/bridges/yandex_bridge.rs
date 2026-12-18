@@ -80,6 +80,12 @@ pub mod qobject {
         #[cxx_name = "stepPreview"]
         fn step_preview(self: Pin<&mut YandexSearch>, by: i32);
 
+        /// The result a key step takes the keys to from `item`: 0 left, 1 right, 2 up, 3 down, in the panel's layout, with the
+        /// similar images' block `secondTop` below the other sizes'. -1 where the step leaves the results.
+        #[qinvokable]
+        #[cxx_name = "neighbor"]
+        fn neighbor(self: &YandexSearch, item: i32, step: i32, second_top: f64) -> i32;
+
         fn set_layout_width(self: Pin<&mut YandexSearch>, value: f64);
 
         /// Upload the catalog's file `file_id` (a real, as QML holds file ids) and read its other sizes and similar images.

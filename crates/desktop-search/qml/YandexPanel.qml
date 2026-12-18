@@ -4,6 +4,9 @@
 // YandexSearch object's (src/yandex.rs), which works on background threads and announces each change: its rows are
 // the results, so each ResultTile reads its roles, and the preview shows the item this file sets it to.
 // Over a dimmed window, like the library panel. The results are ResultTile, the full-size view YandexPreview.
+// The keys: each group (the other sizes, the similar images) is one Tab stop, and holds the keys on one result: the arrows
+// step to the neighbour in the layout (YandexSearch.neighbor), Space picks, Enter shows it at full size. A click makes its
+// result the current one, and the preview's close gives the keys back to the result it showed.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -20,6 +23,12 @@ ModalPanel {
 
     // A result is shown at full size (a modal panel over this one: the page reports it, PanelKind.YandexPreview).
     readonly property bool previewOpen: preview.shown
+
+    // The keyboard's place: the result (its index in the search) the keys are on, -1 for none. Each group holds the keys for
+    // its own results, and the result it holds them on is drawn with a frame. The keys' home is the group holding that result:
+    // the panel itself while there is none (the first results take the keys when they arrive, `firstResults`).
+    property int current: -1
+    home: panel.current < 0 ? null : (panel.current < yandex.otherCount ? otherBlock : similarBlock)
 
     // The window's pixel ratio, for the preview (YandexPreview).
     required property real dpr
@@ -38,6 +47,8 @@ ModalPanel {
 
     function openPanel() {
         preview.shown = false;
+        // A new search replaces the results: the keys start on the panel, not on a result of the last one.
+        panel.current = -1;
         // The popup gives the keys to its content when it opens (Escape closes), not to the viewer's photo stepping behind.
         panel.shown = true;
         openGuard.restart();
@@ -52,6 +63,118 @@ ModalPanel {
 
     function close() {
         panel.shown = false;
+    }
+
+    // A result takes the keys: its group holds them (a click on it, a step, the preview's close), and the list shows it.
+    function focusResult(i: int) {
+        if (i < 0 || i >= yandex.otherCount + yandex.similarCount)
+            return;
+        panel.current = i;
+        (i < yandex.otherCount ? otherBlock : similarBlock).forceActiveFocus();
+        panel.reveal(i);
+    }
+
+    // A step of the keys (0 left, 1 right, 2 up, 3 down): the result it takes them to, in the layout (YandexSearch.neighbor).
+    function stepTo(step: int) {
+        const to = yandex.neighbor(panel.current, step, similarBlock.y - otherBlock.y);
+        if (to >= 0)
+            panel.focusResult(to);
+    }
+
+    // The keys a group takes on its result: Space picks (Shift+Space picks the range), Enter shows it at full size, and the
+    // arrows step to the neighbour. A key repeat does not pick or open again (F41).
+    function blockKey(e) {
+        if (panel.current < 0)
+            return;
+        const mods = e.modifiers & ~Qt.KeypadModifier;
+        const plain = mods === Qt.NoModifier && !e.isAutoRepeat;
+        if (e.key === Qt.Key_Space && !e.isAutoRepeat && mods === Qt.ShiftModifier)
+            yandex.pickTo(panel.current);
+        else if (e.key === Qt.Key_Space && plain)
+            yandex.togglePick(panel.current);
+        else if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && plain)
+            preview.open(panel.current);
+        else if (e.key === Qt.Key_Left)
+            panel.stepTo(0);
+        else if (e.key === Qt.Key_Right)
+            panel.stepTo(1);
+        else if (e.key === Qt.Key_Up)
+            panel.stepTo(2);
+        else if (e.key === Qt.Key_Down)
+            panel.stepTo(3);
+        else
+            return;
+        e.accepted = true;
+    }
+
+    // A group took the keys (a Tab into it): its current result is kept when it is its own, else its first result is.
+    function groupTook(first: int, count: int) {
+        if (count <= 0)
+            return;
+        if (panel.current >= first && panel.current < first + count)
+            panel.reveal(panel.current);
+        else
+            panel.focusResult(first);
+    }
+
+    // The list scrolls so the result's frame is on screen (its top, or its bottom, edge).
+    function reveal(i: int) {
+        const tile = (i < yandex.otherCount ? otherRepeater : similarRepeater).itemAt(i);
+        if (!tile)
+            return;
+        const top = tile.contentTop;
+        const bottom = top + tile.frameHeight;
+        if (top < resultsFlick.contentY)
+            resultsFlick.contentY = top;
+        else if (bottom > resultsFlick.contentY + resultsFlick.height)
+            resultsFlick.contentY = bottom - resultsFlick.height;
+    }
+
+    // A result is marked unavailable: it is gone, and the keys go to the result that takes its place in its group, or the last
+    // of the group when it was the last; the panel when the group is empty.
+    function markTile(i: int) {
+        const wasOther = i < yandex.otherCount;
+        yandex.markUnavailable(i);
+        const first = wasOther ? 0 : yandex.otherCount;
+        const count = wasOther ? yandex.otherCount : yandex.similarCount;
+        if (count > 0) {
+            panel.focusResult(Math.min(i, first + count - 1));
+        } else {
+            panel.current = -1;
+            panel.contentItem.forceActiveFocus();
+        }
+    }
+
+    // The preview closed on a result: the keys go back to its tile.
+    function closedPreview(i: int) {
+        if (panel.shown && i >= 0)
+            panel.focusResult(i);
+    }
+
+    // Whether the panel has the keys, so that results arriving may take them: nothing has them, or they are on the popup or
+    // something in it (the popup gets them when it opens, after its transition, so the first results may come before that).
+    // The panel is a popup: its items hang from the popup's own item (the contentItem's parent), not from the popup object.
+    function holdsKeys() {
+        const popupItem = panel.contentItem.parent ?? panel.contentItem;
+        let f = panel.Window.window ? panel.Window.window.activeFocusItem : null;
+        if (!f)
+            return true;
+        while (f) {
+            if (f === popupItem)
+                return true;
+            f = f.parent;
+        }
+        return false;
+    }
+
+    // The first results arrive while the panel holds the keys with no result: the first one takes them.
+    function firstResults() {
+        if (panel.current >= 0 || !panel.shown || panel.previewOpen || !panel.holdsKeys())
+            return;
+        if (yandex.otherCount > 0)
+            panel.focusResult(0);
+        else if (yandex.similarCount > 0)
+            panel.focusResult(yandex.otherCount);
     }
 
     // For the test hook --yandex-preview: show result `item` at full size once the search has its results.
@@ -124,6 +247,7 @@ ModalPanel {
     // laid out in the width of the list they are in, at the gallery's gap (their frames, `layout::GAP`).
     YandexSearch {
         id: yandex
+        objectName: "search"
         layoutWidth: sections.width
     }
 
@@ -231,23 +355,43 @@ ModalPanel {
                         picked: yandex.otherPicked
                     }
                     // The group's block: its results at their frames, which YandexSearch lays out in the panel's width.
+                    // The group is one Tab stop: it holds the keys on the current result (`panel.current`) when that is its own.
                     Item {
                         id: otherBlock
+                        objectName: "otherGroup"
                         Layout.fillWidth: true
                         Layout.preferredHeight: yandex.otherHeight
+                        activeFocusOnTab: true
+                        Keys.onPressed: e => panel.blockKey(e)
+                        onActiveFocusChanged: {
+                            if (activeFocus)
+                                panel.groupTook(0, yandex.otherCount);
+                        }
                         Repeater {
+                            id: otherRepeater
+                            objectName: "otherRepeater"
                             model: yandex
                             ResultTile {
                                 visible: isOther
+                                keyed: otherBlock.activeFocus && index === panel.current
                                 // Animations play only while the list is at rest and the preview is closed.
                                 mayPlay: !resultsFlick.moving && !preview.shown
                                 blockY: otherBlock.y
                                 viewTop: resultsFlick.contentY
                                 viewHeight: resultsFlick.height
-                                onToggled: chosen => yandex.togglePick(chosen)
-                                onRangeTo: chosen => yandex.pickTo(chosen)
-                                onPreviewRequested: chosen => preview.open(chosen)
-                                onMarkRequested: chosen => yandex.markUnavailable(chosen)
+                                onToggled: chosen => {
+                                    panel.focusResult(chosen);
+                                    yandex.togglePick(chosen);
+                                }
+                                onRangeTo: chosen => {
+                                    panel.focusResult(chosen);
+                                    yandex.pickTo(chosen);
+                                }
+                                onPreviewRequested: chosen => {
+                                    panel.focusResult(chosen);
+                                    preview.open(chosen);
+                                }
+                                onMarkRequested: chosen => panel.markTile(chosen)
                             }
                         }
                     }
@@ -260,20 +404,39 @@ ModalPanel {
                     }
                     Item {
                         id: similarBlock
+                        objectName: "similarGroup"
                         Layout.fillWidth: true
                         Layout.preferredHeight: yandex.similarHeight
+                        activeFocusOnTab: true
+                        Keys.onPressed: e => panel.blockKey(e)
+                        onActiveFocusChanged: {
+                            if (activeFocus)
+                                panel.groupTook(yandex.otherCount, yandex.similarCount);
+                        }
                         Repeater {
+                            id: similarRepeater
+                            objectName: "similarRepeater"
                             model: yandex
                             ResultTile {
                                 visible: !isOther
+                                keyed: similarBlock.activeFocus && index === panel.current
                                 mayPlay: !resultsFlick.moving && !preview.shown
                                 blockY: similarBlock.y
                                 viewTop: resultsFlick.contentY
                                 viewHeight: resultsFlick.height
-                                onToggled: chosen => yandex.togglePick(chosen)
-                                onRangeTo: chosen => yandex.pickTo(chosen)
-                                onPreviewRequested: chosen => preview.open(chosen)
-                                onMarkRequested: chosen => yandex.markUnavailable(chosen)
+                                onToggled: chosen => {
+                                    panel.focusResult(chosen);
+                                    yandex.togglePick(chosen);
+                                }
+                                onRangeTo: chosen => {
+                                    panel.focusResult(chosen);
+                                    yandex.pickTo(chosen);
+                                }
+                                onPreviewRequested: chosen => {
+                                    panel.focusResult(chosen);
+                                    preview.open(chosen);
+                                }
+                                onMarkRequested: chosen => panel.markTile(chosen)
                             }
                         }
                     }
@@ -291,6 +454,7 @@ ModalPanel {
     // One result at full size: see YandexPreview.
     YandexPreview {
         id: preview
+        objectName: "preview"
         dpr: panel.dpr
         otherCount: yandex.otherCount
         similarCount: yandex.similarCount
@@ -305,7 +469,19 @@ ModalPanel {
         sizeText: yandex.previewWidth > 0 ? yandex.previewWidth + "×" + yandex.previewHeight : ""
         picked: yandex.previewPicked
         onPickRequested: chosen => yandex.togglePick(chosen)
-        onMarkRequested: chosen => yandex.markUnavailable(chosen)
+        onMarkRequested: chosen => panel.markTile(chosen)
+        // Closed, the keys go back to the result it showed last.
+        onClosed: item => panel.closedPreview(item)
+    }
+    // The first results that arrive may take the keys (`firstResults`).
+    Connections {
+        target: yandex
+        function onOtherCountChanged() {
+            panel.firstResults();
+        }
+        function onSimilarCountChanged() {
+            panel.firstResults();
+        }
     }
     // The search previews the item the preview is open on, and none while it is closed.
     Binding {

@@ -2,8 +2,9 @@
 // it is picked. The tile is a delegate of the search's results model (YandexSearch), so its roles are what it shows,
 // its frame (where and how big it is in its group's block) included. A click toggles the pick, Shift-click gives every
 // result from the last one clicked to this one that one's state (`rangeTo`). A click picks at once; a double-click shows
-// it at full size (`previewRequested`) and takes back the pick its first click made. The keyboard does the same: Tab
-// reaches a tile, Space picks it (Shift+Space range-picks, as Shift-click does) and Enter shows it at full size.
+// it at full size (`previewRequested`) and takes back the pick its first click made. The keys are the group's, not the
+// tile's (YandexPanel): a group is one Tab stop, and the result it holds the keys on is drawn with a frame (`keyed`). The
+// menu (Mark unavailable) opens where Qt's ContextMenu asks: the right button and the menu key.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -12,31 +13,14 @@ import QtMultimedia
 import pg.gallery
 import pg.gallery.media
 
-FocusScope {
+Item {
     id: tile
 
-    // The keys of a tile that has the focus: the pick and the open, as the mouse gives them.
-    activeFocusOnTab: true
     Words {
         id: words
     }
-    // Each key acts once per press: a held Space would pick and unpick at each repeat, a held Enter would open and close
-    // the preview. Shift+Space picks the range; any other modifier on Space or Enter does nothing (F41).
-    Keys.onPressed: e => {
-        const mods = e.modifiers & ~Qt.KeypadModifier;
-        if (e.key === Qt.Key_Space) {
-            if (!e.isAutoRepeat && mods === Qt.ShiftModifier)
-                tile.rangeTo(tile.index);
-            else if (!e.isAutoRepeat && mods === Qt.NoModifier)
-                tile.toggled(tile.index);
-        } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-            if (!e.isAutoRepeat && mods === Qt.NoModifier)
-                tile.previewRequested(tile.index);
-        } else {
-            return;
-        }
-        e.accepted = true;
-    }
+    // The result holds the group's keys: a frame, as the keyboard's place.
+    property bool keyed: false
 
     // The result's index in the search (its row): the other sizes first, then the similar images.
     required property int index
@@ -134,13 +118,13 @@ FocusScope {
             }
         }
     }
-    // The keyboard's place: a frame while the tile has the focus.
+    // The keyboard's place: a frame while the group holds the keys on this result.
     Rectangle {
         anchors.fill: parent
         color: "transparent"
         border.color: Theme.pickedBadge
         border.width: 2
-        visible: tile.activeFocus
+        visible: tile.keyed
     }
     // Picked: a check in the accent colour, in the top-right corner.
     Rectangle {
@@ -213,7 +197,8 @@ FocusScope {
             tile.previewRequested(tile.index);
         }
     }
-    // A right click opens a menu with the one action, so a stray click cannot mark a picture.
+    // The menu with the one action, so a stray click cannot mark a picture: Qt's ContextMenu opens it for the right button
+    // and the menu key (and Shift+F10, which no key handler sees on Windows).
     Menu {
         id: tileMenu
         MenuItem {
@@ -221,9 +206,5 @@ FocusScope {
             onTriggered: tile.markRequested(tile.index)
         }
     }
-    MouseArea {
-        anchors.fill: parent
-        acceptedButtons: Qt.RightButton
-        onClicked: mouse => tileMenu.popup(mouse.x, mouse.y)
-    }
+    ContextMenu.menu: tileMenu
 }

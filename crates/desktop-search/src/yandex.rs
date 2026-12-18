@@ -83,6 +83,84 @@ fn original_url(id: u64) -> String {
     ImageRequest::Yandex { id, original: true }.url()
 }
 
+/// The step the keys take across the results: left and right one result along the order (other sizes, then similar
+/// images), up and down to the row above or below in the layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The result before this one in the order.
+    Left,
+    /// The result after this one in the order.
+    Right,
+    /// The row above, in the layout.
+    Up,
+    /// The row below, in the layout.
+    Down,
+}
+
+impl Step {
+    /// The step a number names, as the panel passes it: 0 left, 1 right, 2 up, 3 down. `None` for any other number.
+    pub fn from_code(code: i32) -> Option<Step> {
+        Some(match code {
+            0 => Step::Left,
+            1 => Step::Right,
+            2 => Step::Up,
+            3 => Step::Down,
+            _ => return None,
+        })
+    }
+}
+
+/// The result a step takes the keys to from `item`, in the panel's layout. `frames` are the results' frames in order:
+/// the first `split` are the other sizes and the rest the similar images, each frame at its group's block. The second
+/// block's top lies `second_top` below the first's, so a frame's top is its `y` plus that for the second group. Up and down
+/// take the nearest row above or below the item's top, and the result in that row whose centre is nearest in x; a row of
+/// the other group is reached the same way. `None` where the step leaves the results.
+pub fn neighbour(frames: &[layout::Frame], split: usize, second_top: f64, item: usize, step: Step) -> Option<usize> {
+    match step {
+        Step::Left => item.checked_sub(1),
+        Step::Right => (item + 1 < frames.len()).then_some(item + 1),
+        Step::Up | Step::Down => vertical(frames, split, second_top, item, step),
+    }
+}
+
+/// The row above (`Up`) or below (`Down`) for [`neighbour`]: the nearest row, then the result nearest in x to `item`.
+fn vertical(frames: &[layout::Frame], split: usize, second_top: f64, item: usize, step: Step) -> Option<usize> {
+    /// Frames whose tops differ by less than this are one row.
+    const SAME_ROW: f64 = 0.5;
+    let top = |i: usize| frames[i].y + if i < split { 0.0 } else { second_top };
+    let centre = |i: usize| frames[i].x + frames[i].width / 2.0;
+    frames.get(item)?;
+    let (y, x) = (top(item), centre(item));
+    // The best candidate so far: its row's distance from `item`, then its distance in x.
+    let mut best: Option<(f64, f64, usize)> = None;
+    for i in (0..frames.len()).filter(|&i| i != item) {
+        let dy = top(i) - y;
+        let ahead = match step {
+            Step::Up => dy < -SAME_ROW,
+            Step::Down => dy > SAME_ROW,
+            Step::Left | Step::Right => false,
+        };
+        if !ahead {
+            continue;
+        }
+        let (row, across) = (dy.abs(), (centre(i) - x).abs());
+        let better = match best {
+            None => true,
+            Some((best_row, best_across, _)) => {
+                if (row - best_row).abs() <= SAME_ROW {
+                    across < best_across
+                } else {
+                    row < best_row
+                }
+            }
+        };
+        if better {
+            best = Some((row, across, i));
+        }
+    }
+    best.map(|(_, _, i)| i)
+}
+
 /// A result's aspect ratio, for its frame: its file's, or square until the file is in.
 fn hit_aspect(hit: &Hit) -> f64 {
     match hit.size {
@@ -418,6 +496,14 @@ impl qobject::YandexSearch {
         self.refresh_preview();
     }
 
+    /// The result a key step takes the keys to from `item` (`neighbour`), in the panel's layout, with the similar images'
+    /// block `second_top` below the other sizes'. -1 where the step leaves the results, or the step is no step.
+    pub fn neighbor(&self, item: i32, step: i32, second_top: f64) -> i32 {
+        let (Ok(item), Some(step)) = (usize::try_from(item), Step::from_code(step)) else { return -1 };
+        let split = usize::try_from(self.other_count).unwrap_or(0);
+        neighbour(&self.frames, split, second_top, item, step).map_or(-1, qt_int)
+    }
+
     /// The previous (`by` -1) or next (`by` 1) result of the preview, wrapping round the results.
     pub fn step_preview(self: Pin<&mut Self>, by: i32) {
         let total = self.other_count + self.similar_count;
@@ -669,6 +755,59 @@ impl qobject::YandexSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The layout the keys walk in these tests: other sizes 0..5 (rows `[0,1,2]` and `[3,4]`), similar images 5..7 (one row,
+    /// `[5,6]`) whose block lies 250 below the other sizes'.
+    fn layout_of_seven() -> Vec<layout::Frame> {
+        let frame = |x: f64, y: f64| layout::Frame { x, y, width: 90.0, height: 90.0 };
+        vec![
+            frame(0.0, 0.0),
+            frame(100.0, 0.0),
+            frame(200.0, 0.0),
+            frame(0.0, 100.0),
+            frame(100.0, 100.0),
+            frame(0.0, 0.0),
+            frame(100.0, 0.0),
+        ]
+    }
+
+    #[test]
+    fn the_keys_walk_the_layout_and_go_from_one_group_into_the_other() {
+        let frames = layout_of_seven();
+        let step = |item: usize, step: Step| neighbour(&frames, 5, 250.0, item, step);
+        // Left and right go one result along the order, across the groups too; the ends have no neighbour.
+        assert_eq!(step(2, Step::Right), Some(3));
+        assert_eq!(step(4, Step::Right), Some(5));
+        assert_eq!(step(5, Step::Left), Some(4));
+        assert_eq!(step(0, Step::Left), None);
+        assert_eq!(step(6, Step::Right), None);
+        // Up and down take the nearest row, and in it the result nearest in x: from the middle of the first row, down is the
+        // middle of the second.
+        assert_eq!(step(1, Step::Down), Some(4));
+        assert_eq!(step(4, Step::Up), Some(1));
+        assert_eq!(step(3, Step::Up), Some(0));
+        // Down from the last row of the other sizes goes into the similar images' row, to the result whose centre is nearest
+        // item 4's (both at x 100: 6, not 5).
+        assert_eq!(step(4, Step::Down), Some(6));
+        // The similar images' row goes up to the nearest row above it: the second group's top is 250 below, so the second row
+        // of the other sizes (top 100) is nearer than the first (top 0), and the item nearest in x there is 3.
+        assert_eq!(step(5, Step::Up), Some(3));
+        // The bottom row has no row below, and the top row none above.
+        assert_eq!(step(6, Step::Down), None);
+        assert_eq!(step(1, Step::Up), None);
+    }
+
+    #[test]
+    fn a_step_code_names_one_of_the_four_steps() {
+        assert_eq!(Step::from_code(0), Some(Step::Left));
+        assert_eq!(Step::from_code(1), Some(Step::Right));
+        assert_eq!(Step::from_code(2), Some(Step::Up));
+        assert_eq!(Step::from_code(3), Some(Step::Down));
+        assert_eq!(Step::from_code(4), None);
+        assert_eq!(Step::from_code(-1), None);
+        // No results: every step is none.
+        assert_eq!(neighbour(&[], 0, 0.0, 0, Step::Right), None);
+    }
 
     #[test]
     fn a_tile_asks_for_its_picture_only_once_the_file_is_in() {

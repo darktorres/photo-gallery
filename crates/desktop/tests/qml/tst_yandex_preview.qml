@@ -3,6 +3,7 @@
 // Rust types (the search, the players, the key map): the tests check what the preview does with them.
 import QtQuick
 import QtTest
+import QtQuick.Controls.Basic
 import pg.gallery
 import pg.gallery.search
 
@@ -116,7 +117,9 @@ TestCase {
         }
     }
 
-    function test_a_right_click_on_the_preview_marks_its_item_and_nothing_under_it() {
+    // The menu is the preview's ContextMenu (Qt's: the right button and the menu key open it; a test cannot send those), and
+    // its one action marks the item shown. The right press does not reach what is under the preview.
+    function test_the_preview_context_menu_marks_its_item_and_a_right_press_reaches_nothing_under_it() {
         const w = createTemporaryObject(overC, tc);
         verify(w !== null);
         const p = findChild(w, "overPreview");
@@ -128,7 +131,8 @@ TestCase {
         compare(w.rightPresses, 0, "the right press reached the item under the preview");
         const menu = findChild(p, "previewMarkMenu");
         verify(menu !== null);
-        verify(menu.visible, "the preview's menu did not open");
+        // The right-button area over the preview carries the context menu (the popup itself cannot).
+        compare(findChild(p, "previewRightClick").ContextMenu.menu, menu, "the preview's context menu is its mark menu");
         menu.itemAt(0).click();
         compare(marked, [1]);
     }

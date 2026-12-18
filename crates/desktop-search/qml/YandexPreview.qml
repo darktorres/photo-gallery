@@ -75,6 +75,20 @@ ModalPanel {
         preview.item = -1;
     }
 
+    // The result shown when the preview last closed: the list gives the keys back to its tile (YandexPanel). Kept while it
+    // is shown, since `item` is cleared when it closes (by Escape, by close(), or when its result is marked away).
+    property int lastItem: -1
+    onItemChanged: {
+        if (preview.item >= 0)
+            preview.lastItem = preview.item;
+    }
+    // Closed (by any way): says which result it showed last, so the keys go back to that tile.
+    signal closed(int item)
+    onShownChanged: {
+        if (!preview.shown)
+            preview.closed(preview.lastItem);
+    }
+
     // The previous (-1) or next (1) result: the search wraps round its results, and says which one is shown now.
     signal stepRequested(int by)
     function step(by: int) {
@@ -301,14 +315,15 @@ ModalPanel {
         source: preview.nextUrl
     }
 
-    // A right click on the preview opens the menu with the one action, for the item shown. Declared last, it is the topmost
-    // item: a right press is taken here, so it never reaches a grid tile under the preview (which would mark that tile's
-    // picture instead).
+    // A right press on the preview is taken here, so it never reaches a grid tile under the preview (which would mark that
+    // tile's picture instead). It opens nothing itself: the menu with the one action is its ContextMenu (Qt's: the right
+    // button's context menu, and the menu key), for the item shown. (The popup itself cannot carry a ContextMenu: it is
+    // not an item.)
     MouseArea {
         objectName: "previewRightClick"
         anchors.fill: parent
         acceptedButtons: Qt.RightButton
-        onClicked: mouse => markMenu.popup(mouse.x, mouse.y)
+        ContextMenu.menu: markMenu
     }
     Menu {
         id: markMenu

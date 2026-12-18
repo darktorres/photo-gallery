@@ -310,6 +310,89 @@ TestCase {
         compare(retrySelectedSpy.count, 1);
     }
 
+    // The files past the fixture's first are removed after each test (the fixture's `files` is shared).
+    function cleanup() {
+        while (files.count > 1)
+            files.remove(1);
+    }
+
+    // F31: the failed files are one Tab stop. Its Reveal buttons are not stops; Up and Down move its current row, and
+    // Enter or Space reveals that row's file.
+    function test_the_failed_files_are_one_tab_stop_and_the_keys_reveal_the_current_one() {
+        for (const [index, id] of [[1, 8], [2, 9]])
+            files.append({
+                path: "D:/photos/" + id + ".jpg",
+                error: "not a JPEG",
+                fileId: id,
+                firstSeen: 1762790200,
+                isNew: false,
+                retried: false,
+                root: "",
+                reason: "",
+                isFolder: false
+            });
+        const p = panel();
+        const list = findChild(p.contentItem, "inboxList");
+        tryVerify(() => list.itemAtIndex(2) !== null);
+        mouseClick(list.itemAtIndex(2));
+        const fl = findChild(p.contentItem, "inboxFiles");
+        tryVerify(() => fl.visible && fl.count === 3);
+        verify(fl.activeFocusOnTab, "the files list is a Tab stop");
+        compare(findChild(p.contentItem, "inboxReveal1").focusPolicy, Qt.NoFocus, "a Reveal button is not a Tab stop");
+        compare(findChild(p.contentItem, "inboxReveal2").focusPolicy, Qt.NoFocus);
+        fl.forceActiveFocus();
+        tryVerify(() => fl.activeFocus);
+        compare(fl.currentIndex, 0);
+        keyClick(Qt.Key_Down);
+        compare(fl.currentIndex, 1);
+        keyClick(Qt.Key_Down);
+        keyClick(Qt.Key_Down);
+        compare(fl.currentIndex, 2, "the last file stays current");
+        keyClick(Qt.Key_Return);
+        compare(revealSpy.count, 1);
+        compare(revealSpy.signalArguments[0][0], 9);
+        keyClick(Qt.Key_Up);
+        keyClick(Qt.Key_Space);
+        compare(revealSpy.count, 2);
+        compare(revealSpy.signalArguments[1][0], 8);
+        verify(fl.activeFocus, "the keys stay on the list");
+    }
+
+    // A click on Dismiss is taken once per double-click time: the next notice takes the selection, so the second click of a
+    // double click would dismiss it too (F09's Dismiss, F44's rule for clicks).
+    function test_a_double_click_on_dismiss_dismisses_one() {
+        const p = panel();
+        const list = findChild(p.contentItem, "inboxList");
+        tryVerify(() => list.itemAtIndex(0) !== null);
+        mouseClick(list.itemAtIndex(0));
+        const dismiss = findChild(p.contentItem, "inboxDismiss");
+        mouseClick(dismiss);
+        mouseClick(dismiss);
+        compare(dismissSelectedSpy.count, 1, "the second click within the double-click time is not taken");
+        wait(Application.styleHints.mouseDoubleClickInterval + 50);
+        mouseClick(dismiss);
+        compare(dismissSelectedSpy.count, 2, "a click after the interval is taken");
+    }
+
+    // Ctrl+C copies the selected part of the details when there is one, else the whole notice; the list keeps the keys.
+    function test_ctrl_c_copies_the_selected_part_of_the_details_else_the_notice() {
+        const p = panel();
+        const list = findChild(p.contentItem, "inboxList");
+        tryVerify(() => list.itemAtIndex(0) !== null);
+        mouseClick(list.itemAtIndex(0));
+        const details = findChild(p.contentItem, "inboxDetails");
+        verify(details.visible);
+        list.forceActiveFocus();
+        tryVerify(() => list.activeFocus);
+        details.select(0, 4);
+        keyClick(Qt.Key_C, Qt.ControlModifier);
+        compare(copySpy.count, 0, "the selected part goes to the clipboard, not the notice");
+        details.deselect();
+        keyClick(Qt.Key_C, Qt.ControlModifier);
+        compare(copySpy.count, 1, "no selection: the whole notice is copied");
+        verify(list.activeFocus, "the list keeps the keys");
+    }
+
     // "Loading" shows until the ledger's list is delivered, and an error when its read fails.
     function test_a_ledgers_list_says_it_is_loading_and_why_it_failed() {
         const p = panel();

@@ -219,6 +219,13 @@ fn ledger_key(kind: LedgerKind) -> String {
 
 /// The ledgers the inbox lists, as `Notices.passes`' bits (bit [`kind_code`]). A pass's unreadable files (an
 /// `UnreadableFiles` row) name no ledger, so they set no bit: the status bar's link would open nothing.
+/// The row selected after the one at `row` is dismissed, with `left` rows left: the row that takes its place, or the last
+/// one (none when no row is left).
+fn row_after_dismiss(row: i32, left: usize) -> Option<i32> {
+    let last = i32::try_from(left.checked_sub(1)?).ok()?;
+    Some(row.min(last))
+}
+
 fn passes_of(entries: &[InboxEntry]) -> i32 {
     entries
         .iter()
@@ -667,6 +674,11 @@ impl qobject::Notices {
         }
         self.as_mut().unselect();
         self.as_mut().dismiss(row);
+        // The notice that takes the dismissed one's place is selected, or the last one (D7: Space dismisses one after another).
+        // Its details stay closed, as the dismissal closed them.
+        if let Some(next) = row_after_dismiss(row, self.rows.len()) {
+            self.as_mut().select(next);
+        }
     }
 
     /// Try the selected entry's failed files again, when it can be retried.
@@ -908,6 +920,15 @@ mod tests {
         // Closed again: the listing's.
         keep_seen(&[ledger(thumbs, 9)], true);
         assert_eq!((seen_at_open(thumbs), seen_at_open(LedgerKind::ScanFolders)), (Some(9), None));
+    }
+
+    /// A dismissed row hands its place to the notice that follows it, or to the last one; none is left when none is.
+    #[test]
+    fn a_dismissed_row_hands_its_place_to_the_next_notice() {
+        assert_eq!(row_after_dismiss(2, 5), Some(2), "the next notice takes the row");
+        assert_eq!(row_after_dismiss(4, 4), Some(3), "the last one, when the dismissed row was the last");
+        assert_eq!(row_after_dismiss(0, 1), Some(0));
+        assert_eq!(row_after_dismiss(0, 0), None, "no notice left: nothing selected");
     }
 
     /// An entry's key is its identity: a new revision of a row, a ledger listed up to a newer serial, keep it.

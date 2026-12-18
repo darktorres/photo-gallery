@@ -61,6 +61,33 @@ TestCase {
         return column.itemAt(at);
     }
 
+    SignalSpy {
+        id: inboxSpy
+        signalName: "inboxRequested"
+    }
+
+    // The toast is a Tab stop while it shows (F50): Enter and Space open the inbox, as a click does; hidden, it is not a stop.
+    function test_the_toast_is_a_tab_stop_that_opens_the_inbox() {
+        const b = createTemporaryObject(barC, tc);
+        verify(b !== null);
+        b.toast = "Cropped copies saved";
+        const row = findChild(b, "toastRow");
+        verify(row.visible);
+        verify(row.activeFocusOnTab, "the message is a Tab stop while it shows");
+        inboxSpy.target = b;
+        inboxSpy.clear();
+        tc.Window.window.requestActivate();
+        tryVerify(() => tc.Window.window.active, 3000, "the test window is active");
+        row.forceActiveFocus();
+        tryVerify(() => row.activeFocus);
+        keyClick(Qt.Key_Return);
+        compare(inboxSpy.count, 1);
+        keyClick(Qt.Key_Space);
+        compare(inboxSpy.count, 2);
+        b.toast = "";
+        verify(!row.visible, "no toast, no stop");
+    }
+
     // An info toast's timer runs, unless the toast is held (the screenshots); a warning's never runs.
     function test_an_info_toast_goes_by_itself_unless_held() {
         const b = createTemporaryObject(barC, tc);

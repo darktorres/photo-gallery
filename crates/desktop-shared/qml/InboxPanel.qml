@@ -98,6 +98,21 @@ ModalPanel {
             panel.dismissSelectedRequested();
     }
 
+    // A click on Dismiss is taken once per double-click time: the next notice takes the selection, so a second click would
+    // dismiss it as well (as the rating bar's clicks are). A key press is not held back.
+    Timer {
+        id: dismissGuard
+        interval: Application.styleHints.mouseDoubleClickInterval
+    }
+    function dismissClicked(byKey: bool) {
+        if (!byKey) {
+            if (dismissGuard.running)
+                return;
+            dismissGuard.restart();
+        }
+        panel.dismissSelected();
+    }
+
     function retrySelected() {
         if (panel.selected >= 0 && panel.selectedCanRetry)
             panel.retrySelectedRequested();
@@ -185,7 +200,10 @@ ModalPanel {
                     } else if (event.key === Qt.Key_Delete) {
                         panel.dismissSelected();
                     } else if (event.key === Qt.Key_C && mods === Qt.ControlModifier) {
-                        if (at >= 0 && !panel.copying)
+                        // The part of the details that is selected, when there is one; else the whole notice (F44).
+                        if (detailsText.selectedText.length > 0)
+                            detailsText.copy();
+                        else if (at >= 0 && !panel.copying)
                             panel.copyRequested(at);
                     } else if (event.key === Qt.Key_R && plain) {
                         panel.retrySelected();
@@ -287,6 +305,7 @@ ModalPanel {
                 visible: panel.detailsOpen && panel.selected >= 0 && panel.selectedPass < 0
                 KeyTextArea {
                     objectName: "inboxDetails"
+                    id: detailsText
                     text: panel.selectedText
                     textFormat: TextEdit.PlainText
                     readOnly: true
@@ -334,7 +353,27 @@ ModalPanel {
                     model: panel.failedFiles
                     // While the list can't be read, its rows are the previous read's: they are not shown under the error.
                     visible: panel.failedError.length === 0
-                    activeFocusOnTab: false
+                    // One Tab stop for all the files (F31): Up and Down move its current row, Enter or Space reveals that row's
+                    // file. Its Reveal buttons are not Tab stops, so Tab reaches the list whatever the view shows.
+                    activeFocusOnTab: true
+                    focusPolicy: Qt.ClickFocus
+                    currentIndex: 0
+                    onCountChanged: currentIndex = Math.max(0, Math.min(count - 1, currentIndex))
+                    Keys.onPressed: event => {
+                        if (files.count === 0 || (event.modifiers & ~Qt.KeypadModifier) !== Qt.NoModifier)
+                            return;
+                        if (event.key === Qt.Key_Up)
+                            files.currentIndex = Math.max(0, files.currentIndex - 1);
+                        else if (event.key === Qt.Key_Down)
+                            files.currentIndex = Math.min(files.count - 1, files.currentIndex + 1);
+                        else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && !event.isAutoRepeat) {
+                            if (files.currentItem)
+                                files.currentItem.reveal();
+                        } else
+                            return;
+                        files.positionViewAtIndex(files.currentIndex, ListView.Contain);
+                        event.accepted = true;
+                    }
                     ScrollBar.vertical: ScrollBar {}
                     // The scans' folders, under the library folder that holds each (a file has none).
                     section.property: "root"
@@ -360,6 +399,19 @@ ModalPanel {
                         height: 40
                         Accessible.role: Accessible.ListItem
                         Accessible.name: file.path
+                        // Reveal: the file's folder (a scan's folder) or the file, asked of the window (the list's Enter and the button).
+                        function reveal() {
+                            if (file.isFolder)
+                                panel.folderRevealRequested(file.index);
+                            else
+                                panel.revealRequested(file.fileId);
+                        }
+                        // The current row, while the list has the keys.
+                        Rectangle {
+                            anchors.fill: parent
+                            visible: files.activeFocus && file.ListView.isCurrentItem
+                            color: Theme.currentRow
+                        }
                         RowLayout {
                             anchors.fill: parent
                             anchors.rightMargin: 8
@@ -387,12 +439,9 @@ ModalPanel {
                                 text: words.text("ui-inbox-reveal")
                                 flat: true
                                 busy: panel.revealing
-                                onClicked: {
-                                    if (file.isFolder)
-                                        panel.folderRevealRequested(file.index);
-                                    else
-                                        panel.revealRequested(file.fileId);
-                                }
+                                // A click only: the list's Tab stop and its Enter reveal the rows (F31).
+                                focusPolicy: Qt.NoFocus
+                                onClicked: file.reveal()
                             }
                         }
                     }
@@ -453,7 +502,8 @@ ModalPanel {
                     text: words.text("ui-inbox-dismiss")
                     enabled: panel.selected >= 0
                     focusPolicy: Qt.TabFocus
-                    onClicked: panel.dismissSelected()
+                    // Dismiss stays on: the next notice takes the selection (D7), so a second click is the first one's again.
+                    onClicked: panel.dismissClicked(activeFocus)
                 }
                 Item {
                     Layout.fillWidth: true

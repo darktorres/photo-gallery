@@ -93,30 +93,51 @@ ToolBar {
                 elide: Text.ElideMiddle
                 Layout.maximumWidth: 500
             }
-            // The newest notice, as a toast: a warning or an error stays until it is dismissed or replaced; a click opens
-            // the inbox.
-            RowLayout {
+            // The newest notice, as a toast: a warning or an error stays until it is dismissed or replaced. A click, or Enter or
+            // Space on it, opens the inbox: the message is a Tab stop while it shows (F50).
+            Item {
+                id: toastRow
+                objectName: "toastRow"
                 visible: bar.toast.length > 0
-                spacing: 4
                 Layout.maximumWidth: 500
-                // A warning's or an error's mark: ⚠ with VS16 (U+FE0F), the emoji, alone in the emoji font
-                // (Theme.emojiFamily).
-                Label {
-                    visible: bar.toastLevel > 0
-                    text: "⚠️"
-                    font.family: Theme.emojiFamily
-                    textFormat: Text.PlainText
+                implicitWidth: messageRow.implicitWidth
+                implicitHeight: messageRow.implicitHeight
+                activeFocusOnTab: true
+                Keys.onReturnPressed: bar.inboxRequested()
+                Keys.onEnterPressed: bar.inboxRequested()
+                Keys.onSpacePressed: bar.inboxRequested()
+                Accessible.role: Accessible.Button
+                Accessible.name: bar.toast
+                Accessible.onPressAction: bar.inboxRequested()
+                Rectangle {
+                    anchors.fill: parent
+                    visible: toastRow.activeFocus
+                    color: "transparent"
+                    border.color: Theme.selectionOutline
                 }
-                Label {
-                    text: bar.toast
-                    textFormat: Text.PlainText
-                    color: bar.toastLevel > 0 ? Theme.statusWarning : Theme.statusText
-                    elide: Text.ElideMiddle
-                    Layout.fillWidth: true
-                    Layout.maximumWidth: implicitWidth
-                }
-                TapHandler {
-                    onTapped: bar.inboxRequested()
+                RowLayout {
+                    id: messageRow
+                    anchors.fill: parent
+                    spacing: 4
+                    // A warning's or an error's mark: ⚠ with VS16 (U+FE0F), the emoji, alone in the emoji font
+                    // (Theme.emojiFamily).
+                    Label {
+                        visible: bar.toastLevel > 0
+                        text: "⚠️"
+                        font.family: Theme.emojiFamily
+                        textFormat: Text.PlainText
+                    }
+                    Label {
+                        text: bar.toast
+                        textFormat: Text.PlainText
+                        color: bar.toastLevel > 0 ? Theme.statusWarning : Theme.statusText
+                        elide: Text.ElideMiddle
+                        Layout.fillWidth: true
+                        Layout.maximumWidth: implicitWidth
+                    }
+                    TapHandler {
+                        onTapped: bar.inboxRequested()
+                    }
                 }
             }
             Timer {

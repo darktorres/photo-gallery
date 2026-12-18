@@ -56,7 +56,7 @@ fn main() -> Result<(), String> {
                 "qml/ViewsMenu.qml",
                 "qml/LaneRow.qml",
                 "qml/FolderPickerDialog.qml",
-                "qml/ModalOverlay.qml",
+                "qml/ModalPanel.qml",
                 "qml/OpenFailed.qml",
                 "qml/Preparing.qml",
                 "qml/TurnedVideoOutput.qml",

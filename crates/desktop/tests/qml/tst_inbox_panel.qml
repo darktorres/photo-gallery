@@ -109,7 +109,7 @@ TestCase {
             id: inbox
             width: tc.width
             height: tc.height
-            open: true
+            shown: true
             notices: entries
             failedFiles: files
             failedTotal: 2
@@ -173,7 +173,7 @@ TestCase {
             spy.target = p;
         for (const spy of [dismissedSpy, copySpy, dismissSelectedSpy, clearSpy, retrySelectedSpy, revealSpy, selectSpy, detailsSpy])
             spy.clear();
-        tryVerify(() => findChild(p, "inboxList").activeFocus);
+        tryVerify(() => findChild(p.contentItem, "inboxList").activeFocus);
         return p;
     }
 
@@ -183,7 +183,7 @@ TestCase {
 
     function test_the_list_has_the_keys_when_it_opens() {
         const p = panel();
-        const list = findChild(p, "inboxList");
+        const list = findChild(p.contentItem, "inboxList");
         compare(list.count, 3);
         compare(p.selected, -1, "nothing is selected until the user moves");
     }
@@ -192,30 +192,38 @@ TestCase {
         const p = panel();
         keyClick(Qt.Key_Escape);
         compare(dismissedSpy.count, 1);
-        mouseClick(findChild(p, "inboxClose"));
+        mouseClick(findChild(p.contentItem, "inboxClose"));
         compare(dismissedSpy.count, 2);
     }
 
-    function test_tab_wraps_within_the_panel() {
+    // The popup keeps Tab inside the panel (F16): Tab and Shift+Tab move between its controls and never leave it.
+    function test_tab_stays_inside_the_panel() {
         const p = panel();
-        const list = findChild(p, "inboxList");
-        const close = findChild(p, "inboxClose");
-        keyClick(Qt.Key_Backtab);
-        verify(close.activeFocus);
-        keyClick(Qt.Key_Tab);
-        verify(list.activeFocus);
-        // Forward from the list, through the panel's buttons, and round to the list again: never out of the panel.
-        for (let i = 0; i < 8 && !close.activeFocus; i++)
+        const list = findChild(p.contentItem, "inboxList");
+        tryVerify(() => list.activeFocus);
+        for (let i = 0; i < 10; i++) {
             keyClick(Qt.Key_Tab);
-        verify(close.activeFocus);
-        keyClick(Qt.Key_Tab);
-        verify(list.activeFocus);
+            verify(within(list.Window.window.activeFocusItem, p.contentItem), "Tab left the panel");
+        }
+        for (let i = 0; i < 10; i++) {
+            keyClick(Qt.Key_Backtab);
+            verify(within(list.Window.window.activeFocusItem, p.contentItem), "Shift+Tab left the panel");
+        }
+    }
+
+    // Whether `item` is `root` or one of its descendants.
+    function within(item, root) {
+        for (let i = item; i; i = i.parent) {
+            if (i === root)
+                return true;
+        }
+        return false;
     }
 
     // A click asks the window for the row and for its details; the window's answer shows them.
     function test_a_click_asks_for_the_row_and_shows_its_details() {
         const p = panel();
-        const list = findChild(p, "inboxList");
+        const list = findChild(p.contentItem, "inboxList");
         tryVerify(() => list.itemAtIndex(1) !== null);
         mouseClick(list.itemAtIndex(1));
         compare(lastSelected(), 1);
@@ -224,13 +232,13 @@ TestCase {
         verify(p.detailsOpen);
         compare(p.selectedKey, "row:2:2");
         compare(p.selectedText, "2 saved in <b>D:/out</b>");
-        verify(findChild(p, "inboxDetails").visible);
-        mouseClick(findChild(p, "inboxCopy"));
+        verify(findChild(p.contentItem, "inboxDetails").visible);
+        mouseClick(findChild(p.contentItem, "inboxCopy"));
         compare(copySpy.count, 1);
         compare(copySpy.signalArguments[0][0], 1);
-        mouseClick(findChild(p, "inboxDismiss"));
+        mouseClick(findChild(p.contentItem, "inboxDismiss"));
         compare(dismissSelectedSpy.count, 1);
-        mouseClick(findChild(p, "inboxClear"));
+        mouseClick(findChild(p.contentItem, "inboxClear"));
         compare(clearSpy.count, 1);
     }
 
@@ -284,36 +292,36 @@ TestCase {
     // A ledger's row offers Retry, and its files with Reveal; the files' list is asked for by the window, not here.
     function test_a_ledger_lists_its_files_with_reveal_and_offers_retry() {
         const p = panel();
-        const list = findChild(p, "inboxList");
+        const list = findChild(p.contentItem, "inboxList");
         tryVerify(() => list.itemAtIndex(2) !== null);
-        verify(!findChild(p, "inboxRetry").visible);
+        verify(!findChild(p.contentItem, "inboxRetry").visible);
         mouseClick(list.itemAtIndex(2));
         compare(p.selectedPass, 0);
-        verify(findChild(p, "inboxLedger").visible);
-        verify(findChild(p, "inboxRetry").visible);
-        verify(!findChild(p, "inboxShowFiles").visible);
+        verify(findChild(p.contentItem, "inboxLedger").visible);
+        verify(findChild(p.contentItem, "inboxRetry").visible);
+        verify(!findChild(p.contentItem, "inboxShowFiles").visible);
         // The files' list is laid out once it shows.
-        tryVerify(() => findChild(p, "inboxReveal0") !== null && findChild(p, "inboxReveal0").width > 0);
-        waitForRendering(p);
-        mouseClick(findChild(p, "inboxReveal0"));
+        tryVerify(() => findChild(p.contentItem, "inboxReveal0") !== null && findChild(p.contentItem, "inboxReveal0").width > 0);
+        waitForRendering(p.contentItem);
+        mouseClick(findChild(p.contentItem, "inboxReveal0"));
         compare(revealSpy.count, 1);
         compare(revealSpy.signalArguments[0][0], 7);
-        mouseClick(findChild(p, "inboxRetry"));
+        mouseClick(findChild(p.contentItem, "inboxRetry"));
         compare(retrySelectedSpy.count, 1);
     }
 
     // "Loading" shows until the ledger's list is delivered, and an error when its read fails.
     function test_a_ledgers_list_says_it_is_loading_and_why_it_failed() {
         const p = panel();
-        const list = findChild(p, "inboxList");
+        const list = findChild(p.contentItem, "inboxList");
         tryVerify(() => list.itemAtIndex(2) !== null);
         mouseClick(list.itemAtIndex(2));
-        verify(!findChild(p, "inboxLoading").visible);
+        verify(!findChild(p.contentItem, "inboxLoading").visible);
         p.failedLoading = true;
-        verify(findChild(p, "inboxLoading").visible);
+        verify(findChild(p.contentItem, "inboxLoading").visible);
         p.failedLoading = false;
         p.failedError = "database is locked";
-        const error = findChild(p, "inboxFilesError");
+        const error = findChild(p.contentItem, "inboxFilesError");
         verify(error.visible);
         // The read's error, worded (the stub of Words answers with the id and the value it was given).
         compare(error.text, "ui-inbox-unreadable:database is locked");
@@ -351,6 +359,6 @@ TestCase {
         p.expandRow = 3;
         compare(p.selected, 3);
         tryCompare(p, "selectedPass", 2);
-        verify(findChild(p, "inboxShowFiles").visible);
+        verify(findChild(p.contentItem, "inboxShowFiles").visible);
     }
 }

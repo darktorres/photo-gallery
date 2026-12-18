@@ -17,7 +17,10 @@ import QtQuick.Controls.Fusion
 import QtQuick.Layouts
 import pg.gallery
 
-ModalOverlay {
+ModalPanel {
+    // The keys go to the list when the panel opens; the popup keeps Tab inside the panel.
+    home: list
+
     id: panel
     Words {
         id: words
@@ -115,7 +118,7 @@ ModalOverlay {
         expanded = true;
         panel.expandApplied();
     }
-    onOpenChanged: expand()
+    onShownChanged: expand()
     onExpandRowChanged: expand()
     Component.onCompleted: expand()
 
@@ -148,10 +151,8 @@ ModalOverlay {
                 onCountChanged: panel.expand()
                 // The selection is the panel's (`selected`), not the view's current row.
                 currentIndex: -1
-                // The keys go to the list when the panel opens (ModalOverlay is a focus scope).
                 focus: true
                 activeFocusOnTab: true
-                KeyNavigation.backtab: closeButton
                 ScrollBar.vertical: ScrollBar {}
                 Accessible.role: Accessible.List
                 Accessible.name: words.text("ui-inbox-title")
@@ -472,7 +473,6 @@ ModalOverlay {
                     objectName: "inboxClose"
                     text: words.text("ui-close")
                     activeFocusOnTab: true
-                    KeyNavigation.tab: list
                     onClicked: panel.dismissed()
                 }
             }

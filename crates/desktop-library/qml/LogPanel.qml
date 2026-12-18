@@ -15,7 +15,10 @@ import QtQuick.Layouts
 import pg.gallery
 import pg.gallery.library
 
-ModalOverlay {
+ModalPanel {
+    // The keys go to the list when the panel opens; the popup keeps Tab inside the panel.
+    home: list
+
     id: panel
     Words {
         id: words
@@ -63,7 +66,7 @@ ModalOverlay {
     }
 
     // Opened again: the view is at the newest record and follows it, as when it was first opened.
-    onOpenChanged: if (panel.open) {
+    onShownChanged: if (panel.shown) {
         following = true;
         list.positionViewAtEnd();
     }
@@ -331,10 +334,8 @@ ModalOverlay {
                     Layout.fillHeight: true
                     clip: true
                     model: panel.log
-                    // The keys go to the list when the panel opens (ModalOverlay is a focus scope).
                     focus: true
                     activeFocusOnTab: true
-                    KeyNavigation.backtab: closeButton
                     // The newest record is at the bottom, and the view stays there as records come while it follows them.
                     onCountChanged: {
                         panel.refreshTopRow();
@@ -494,7 +495,6 @@ ModalOverlay {
                     objectName: "logClose"
                     text: words.text("ui-close")
                     activeFocusOnTab: true
-                    KeyNavigation.tab: list
                     onClicked: panel.dismissed()
                 }
             }

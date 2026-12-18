@@ -7,7 +7,7 @@ import QtQuick.Controls.Fusion
 import QtQuick.Layouts
 import pg.gallery
 
-ModalOverlay {
+ModalPanel {
     id: panel
     Words {
         id: words

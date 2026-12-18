@@ -136,7 +136,8 @@ const RAW_CONTROLS: &[&str] = &[
     "Popup",
 ];
 
-/// The set itself: its files wrap Qt's controls, so they use them.
+/// The set itself: its files wrap Qt's controls, so they use them. ModalPanel is the panels' base, a `Popup` that gives the
+/// keys to its content and back on close (plan 3.1); the panels build on it, so they use no popup of their own.
 const CONTROL_SET: &[&str] = &[
     "KeyButton.qml",
     "KeyCheckBox.qml",
@@ -149,6 +150,7 @@ const CONTROL_SET: &[&str] = &[
     "KeyTextArea.qml",
     "KeyTextEdit.qml",
     "KeyToolButton.qml",
+    "ModalPanel.qml",
 ];
 
 /// The files that still use a raw control (plan 2.5): the list of what still has to move. It only gets shorter, and a file

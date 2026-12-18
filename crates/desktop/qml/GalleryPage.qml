@@ -246,7 +246,6 @@ Item {
         onChosen: library.addPicked()
         onFailed: message => featurePopup.show(message)
         onShownChanged: shown => shell.setPanelShown(PanelKind.FolderPicker, shown)
-        onHidden: page.refocus()
     }
     FolderPicking {
         id: cropPicking
@@ -258,7 +257,6 @@ Item {
         }
         onFailed: message => featurePopup.show(message)
         onShownChanged: shown => shell.setPanelShown(PanelKind.FolderPicker, shown)
-        onHidden: page.refocus()
     }
 
     // Where the filter bar's "Save cropped copies" puts them: the folder is asked for, then they are made.
@@ -281,7 +279,6 @@ Item {
             if (galleryModel.cutBordersConfirmed() === 0)
                 featurePopup.show(words.text("ui-nothing-to-crop"));
         }
-        onClosed: page.refocus()
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
@@ -296,7 +293,6 @@ Item {
         id: removeDialog
         // The library keeps the folder it was asked about, by its id and path: the dialog holds only its name.
         onConfirmed: library.confirmRemove()
-        onClosed: page.refocus()
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
@@ -310,7 +306,6 @@ Item {
     DeleteViewDialog {
         id: deleteViewDialog
         onConfirmed: shell.deleteView(deleteViewDialog.view)
-        onClosed: page.refocus()
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
@@ -325,7 +320,6 @@ Item {
         id: discardDialog
         // The library keeps the removal it was asked about, by its exact path: the dialog holds only its name.
         onConfirmed: library.confirmDiscard()
-        onClosed: page.refocus()
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
@@ -823,7 +817,7 @@ Item {
             active: false
             sourceComponent: Component {
                 LibraryPanel {
-                    open: page.libraryOpen
+                    shown: page.libraryOpen
                     roots: library.roots
                     keptRemovals: library.keptRemovals
                     removingRemovals: library.removingRemovals
@@ -838,7 +832,6 @@ Item {
                     onDismissed: {
                         page.libraryOpen = false;
                     }
-                    onHidden: grid.takeFocus()
                     onVisibleChanged: shell.setPanelShown(PanelKind.Library, visible)
                     // Made already open: no visibleChanged comes, so the shell is told here.
                     Component.onCompleted: shell.setPanelShown(PanelKind.Library, visible)
@@ -918,9 +911,6 @@ Item {
                     id: yandexPanel
                     dpr: page.pixelRatio
                     previewWhenFound: testHooks.yandexPreview
-                    // Back to the viewer it was opened from, so its arrow keys work again; the grid only if the viewer
-                    // is gone.
-                    onClosed: page.refocus()
                     onVisibleChanged: shell.setPanelShown(PanelKind.Yandex, visible)
                     onPreviewOpenChanged: shell.setPanelShown(PanelKind.YandexPreview, previewOpen)
                     Connections {
@@ -965,7 +955,7 @@ Item {
             active: false
             sourceComponent: Component {
                 LogPanel {
-                    open: page.logOpen
+                    shown: page.logOpen
                     log: logModel
                     // The model's calls are made here, where the model is owned; each result is set back on the panel.
                     onHomeRequested: logModel.showHead()
@@ -984,7 +974,6 @@ Item {
                     onSelectRowRequested: row => logModel.select(logModel.offsetAt(row))
                     onTopRowRequested: row => topRowOffset = row >= 0 ? logModel.offsetAt(row) : -1
                     onDismissed: page.logOpen = false
-                    onHidden: page.refocus()
                     onVisibleChanged: shell.setPanelShown(PanelKind.Log, visible)
                     Component.onCompleted: shell.setPanelShown(PanelKind.Log, visible)
                 }
@@ -998,7 +987,7 @@ Item {
             active: false
             sourceComponent: Component {
                 InboxPanel {
-                    open: page.inboxOpen
+                    shown: page.inboxOpen
                     notices: inboxModel
                     selected: inboxModel.selectedRow
                     selectedKey: inboxModel.selectedKey
@@ -1046,7 +1035,6 @@ Item {
                         inboxModel.dismissAll();
                     }
                     onDismissed: page.inboxOpen = false
-                    onHidden: page.refocus()
                     // The pass is one-shot: spent by the entry it expanded.
                     onExpandApplied: page.inboxExpandPass = -1
                     onVisibleChanged: shell.setPanelShown(PanelKind.Inbox, visible)

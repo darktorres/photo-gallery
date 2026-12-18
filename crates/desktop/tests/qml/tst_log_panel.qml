@@ -79,7 +79,7 @@ TestCase {
             id: log
             width: tc.width
             height: tc.height
-            open: true
+            shown: true
             log: logRecords
         }
     }
@@ -123,7 +123,7 @@ TestCase {
 
     function test_the_list_has_the_keys_when_it_opens() {
         const p = panel();
-        const list = findChild(p, "logList");
+        const list = findChild(p.contentItem, "logList");
         tryVerify(() => list.activeFocus);
         compare(list.count, 2);
         compare(logRecords.selectedOffset, -1);
@@ -131,34 +131,45 @@ TestCase {
 
     function test_escape_dismisses_it() {
         const p = panel();
-        tryVerify(() => findChild(p, "logList").activeFocus);
+        tryVerify(() => findChild(p.contentItem, "logList").activeFocus);
         keyClick(Qt.Key_Escape);
         compare(dismissedSpy.count, 1);
     }
 
     function test_close_dismisses_it() {
         const p = panel();
-        mouseClick(findChild(p, "logClose"));
+        mouseClick(findChild(p.contentItem, "logClose"));
         compare(dismissedSpy.count, 1);
     }
 
-    function test_tab_wraps_within_the_panel() {
+    // The popup keeps Tab inside the panel (F16): Tab and Shift+Tab move between its controls and never leave it.
+    function test_tab_stays_inside_the_panel() {
         const p = panel();
-        const list = findChild(p, "logList");
-        const close = findChild(p, "logClose");
+        const list = findChild(p.contentItem, "logList");
         tryVerify(() => list.activeFocus);
-        keyClick(Qt.Key_Tab);
-        verify(close.activeFocus);
-        keyClick(Qt.Key_Tab);
-        verify(list.activeFocus);
-        keyClick(Qt.Key_Backtab);
-        verify(close.activeFocus);
+        for (let i = 0; i < 10; i++) {
+            keyClick(Qt.Key_Tab);
+            verify(within(list.Window.window.activeFocusItem, p.contentItem), "Tab left the panel");
+        }
+        for (let i = 0; i < 10; i++) {
+            keyClick(Qt.Key_Backtab);
+            verify(within(list.Window.window.activeFocusItem, p.contentItem), "Shift+Tab left the panel");
+        }
+    }
+
+    // Whether `item` is `root` or one of its descendants.
+    function within(item, root) {
+        for (let i = item; i; i = i.parent) {
+            if (i === root)
+                return true;
+        }
+        return false;
     }
 
     // A click selects the row by its offset, and the panel shows the row's whole message with its detail below.
     function test_a_click_on_a_row_selects_it_by_its_offset() {
         const p = panel();
-        const list = findChild(p, "logList");
+        const list = findChild(p.contentItem, "logList");
         tryVerify(() => list.activeFocus);
         tryVerify(() => list.itemAtIndex(1) !== null);
         mouseClick(list.itemAtIndex(1));
@@ -170,7 +181,7 @@ TestCase {
     // to the end follows again.
     function test_it_follows_the_end_until_the_user_scrolls_away() {
         const p = panel(200);
-        const list = findChild(p, "logList");
+        const list = findChild(p.contentItem, "logList");
         tryVerify(() => list.atYEnd);
         verify(p.following);
         record("one more", "");
@@ -195,7 +206,7 @@ TestCase {
     // stays where the key put it. (A keyboard move from rest has no movementEnded, so the key itself has to say so.)
     function test_a_key_that_moves_the_view_away_stops_it_following() {
         const p = panel(200);
-        const list = findChild(p, "logList");
+        const list = findChild(p.contentItem, "logList");
         tryVerify(() => list.atYEnd);
         tryVerify(() => list.activeFocus);
         verify(p.following);
@@ -212,7 +223,7 @@ TestCase {
     // Home and End are the file's first and newest records: the model is asked for each, and End follows the newest again.
     function test_home_and_end_ask_for_the_first_and_newest_records() {
         const p = panel(200);
-        const list = findChild(p, "logList");
+        const list = findChild(p.contentItem, "logList");
         tryVerify(() => list.activeFocus);
         keyClick(Qt.Key_Home);
         compare(logRecords.headRequests, 1);
@@ -225,7 +236,7 @@ TestCase {
     // The window's top: scrolled to it, the records before the window are asked for, and PageUp at the file's head asks for none.
     function test_the_window_top_asks_for_the_records_before_it() {
         const p = panel(200);
-        const list = findChild(p, "logList");
+        const list = findChild(p.contentItem, "logList");
         tryVerify(() => list.activeFocus);
         logRecords.windowStart = 500;
         p.following = false;
@@ -240,7 +251,7 @@ TestCase {
     // A page that joins the rows above the view keeps the view on its rows: the list moves by the rows the model says it added.
     function test_a_page_keeps_the_view_on_its_rows() {
         const p = panel(200);
-        const list = findChild(p, "logList");
+        const list = findChild(p.contentItem, "logList");
         tryVerify(() => list.atYEnd);
         logRecords.windowStart = 500;
         logRecords.canPage = true;
@@ -255,9 +266,9 @@ TestCase {
     // The level check boxes: a click on one clears its bit (debug is bit 3), and the snapshot toggle asks for the snapshots.
     function test_the_level_check_boxes_and_the_snapshot_toggle_answer_the_model() {
         const p = panel();
-        mouseClick(findChild(p, "logLevel3"));
+        mouseClick(findChild(p.contentItem, "logLevel3"));
         compare(logRecords.levelMask, 23, "all levels less debug");
-        mouseClick(findChild(p, "logSnapshots"));
+        mouseClick(findChild(p.contentItem, "logSnapshots"));
         compare(logRecords.showSnapshots, true);
     }
 
@@ -265,12 +276,12 @@ TestCase {
     function test_delete_older_runs_asks_twice() {
         const p = panel();
         logRecords.deletableCount = 2;
-        mouseClick(findChild(p, "logDelete"));
-        verify(findChild(p, "logDeleteQuestion").visible);
+        mouseClick(findChild(p.contentItem, "logDelete"));
+        verify(findChild(p.contentItem, "logDeleteQuestion").visible);
         compare(logRecords.deleteRequests, 0, "the first click deletes nothing");
         // The confirm button is laid out beside Cancel once the row is polished; a click before that lands on Cancel.
-        const confirm = findChild(p, "logDeleteConfirm");
-        tryVerify(() => confirm.x < findChild(p, "logDeleteCancel").x, 2000, "the confirm button is laid out before Cancel");
+        const confirm = findChild(p.contentItem, "logDeleteConfirm");
+        tryVerify(() => confirm.x < findChild(p.contentItem, "logDeleteCancel").x, 2000, "the confirm button is laid out before Cancel");
         mouseClick(confirm);
         compare(logRecords.deleteRequests, 1);
     }
@@ -281,8 +292,8 @@ TestCase {
         logRecords.runCount = 2;
         logRecords.runNames = ["run-0", "run-1"];
         logRecords.currentRun = 0;
-        compare(findChild(p, "logRun").count, 2, "one entry per run");
-        compare(findChild(p, "logRun").model[logRecords.currentRun], "run-0", "this run is the marked one");
+        compare(findChild(p.contentItem, "logRun").count, 2, "one entry per run");
+        compare(findChild(p.contentItem, "logRun").model[logRecords.currentRun], "run-0", "this run is the marked one");
         p.chooseRun(1);
         compare(logRecords.openedRun, 1);
     }
@@ -294,7 +305,7 @@ TestCase {
         compare(logRecords.verbosityDirectives, "trace");
         logRecords.verbosityError = "invalid directive";
         p.chooseVerbosity(1);
-        verify(findChild(p, "logVerbosityError").visible);
-        compare(findChild(p, "logVerbosityError").text, "invalid directive");
+        verify(findChild(p.contentItem, "logVerbosityError").visible);
+        compare(findChild(p.contentItem, "logVerbosityError").text, "invalid directive");
     }
 }

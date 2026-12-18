@@ -1,6 +1,6 @@
 // One Yandex result at full size (a result tile's double-click), loaded from its URL: fitted to the window, enlarged when
 // it is smaller, or 1:1 (one file pixel per screen pixel) by a click on it or the button. ←/→ step through all the
-// results, Space picks or unpicks (`pickRequested`), Escape goes back to the list (`closed`). The panel owns the search:
+// results, Space picks or unpicks (`pickRequested`), Escape goes back to the list (the popup closes). The panel owns the search:
 // it passes the URL, the size text and the pick state of the item shown.
 pragma ComponentBehavior: Bound
 
@@ -12,7 +12,7 @@ import QtMultimedia
 import pg.gallery
 import pg.gallery.media
 
-Rectangle {
+ModalPanel {
     id: preview
     Words {
         id: words
@@ -38,7 +38,8 @@ Rectangle {
     // The item's animation URL (`""` for a still), and its file's EXIF orientation: the mirror and the quarter turns the
     // still and the animation are shown with (Orientation::parts; the file's own tag, as a result's has no catalog turns).
     required property string animationUrl
-    required property bool mirrored
+    // (Not `mirrored`: a popup's own, read-only property.)
+    required property bool flipped
     required property int turns
     // Whether the animation has drawn a frame: the still then gives way to it, until the item changes.
     property bool framesShown: false
@@ -51,8 +52,6 @@ Rectangle {
     signal pickRequested(int item)
     // The user asked to mark the item's picture unavailable: it leaves the results, here and in every later search.
     signal markRequested(int item)
-    // Back to the list.
-    signal closed
 
     readonly property int total: preview.otherCount + preview.similarCount
 
@@ -68,14 +67,12 @@ Rectangle {
         preview.item = i;
         preview.actual = false;
         wheelSteps.reset();
-        preview.visible = true;
-        preview.forceActiveFocus();
+        preview.shown = true;
     }
 
     function close() {
-        preview.visible = false;
+        preview.shown = false;
         preview.item = -1;
-        preview.closed();
     }
 
     // The previous (-1) or next (1) result: the search wraps round its results, and says which one is shown now.
@@ -97,10 +94,10 @@ Rectangle {
     }
     onActualChanged: centre.restart()
 
-    anchors.fill: parent
-    visible: false
-    color: Theme.previewFill
-    Keys.onPressed: e => {
+    // The full-window fill is the preview's own, and a click on it does nothing: only Close leaves it.
+    scrim: Theme.previewFill
+    scrimDismisses: false
+    onContentKey: e => {
         const action = keymap.panelAction(e.key, e.modifiers);
         if (action < 0)
             return;
@@ -245,11 +242,11 @@ Rectangle {
                 anchors.centerIn: parent
                 width: sourceSize.width / preview.dpr * picture.zoom
                 height: sourceSize.height / preview.dpr * picture.zoom
-                rotation: (preview.mirrored ? (4 - ((preview.turns % 4) + 4) % 4) % 4 : ((preview.turns % 4) + 4) % 4) * 90
+                rotation: (preview.flipped ? (4 - ((preview.turns % 4) + 4) % 4) % 4 : ((preview.turns % 4) + 4) % 4) * 90
                 transform: Scale {
                     origin.x: full.width / 2
                     origin.y: full.height / 2
-                    xScale: preview.mirrored ? -1 : 1
+                    xScale: preview.flipped ? -1 : 1
                 }
                 source: preview.imageUrl
                 asynchronous: true
@@ -268,7 +265,7 @@ Rectangle {
                 visible: preview.framesShown
                 swapsAxes: preview.swapped
                 turns: preview.turns
-                mirrored: preview.mirrored
+                mirrored: preview.flipped
                 fillMode: VideoOutput.PreserveAspectFit
             }
             ResultAnimationPlayer {

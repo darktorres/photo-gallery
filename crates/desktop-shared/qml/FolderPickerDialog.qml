@@ -9,8 +9,10 @@ import QtQuick.Controls.Fusion
 import QtQuick.Layouts
 import pg.gallery
 
-ModalOverlay {
+ModalPanel {
     id: overlay
+    // The list takes the keys when the dialog opens.
+    home: folderList
     Words {
         id: words
     }
@@ -27,13 +29,10 @@ ModalOverlay {
     signal openRow(int row)
     signal chooseRow(int row)
     signal chooseHere
-    // Closed without a choice (Cancel, Escape, or a click on the backdrop).
+    // Closed without a choice (Cancel, Escape, or a click on the backdrop). The owner clears `shown` on each of these.
     signal cancelled
 
-    onDismissed: {
-        overlay.open = false;
-        overlay.cancelled();
-    }
+    onDismissed: overlay.cancelled()
 
     // A click on a folder starts this timer: a click within the double-click time is the second half of a double click
     // on the folder that was opened, and does not open the folder the new listing shows under the pointer.
@@ -43,7 +42,7 @@ ModalOverlay {
     }
     // The listing is replaced when a folder is opened, which destroys the row that had the keys: they go to the list.
     onNamesChanged: {
-        if (overlay.open)
+        if (overlay.shown)
             folderList.forceActiveFocus();
     }
 
@@ -118,10 +117,7 @@ ModalOverlay {
                         objectName: "choose"
                         text: words.text("ui-choose")
                         flat: true
-                        onClicked: {
-                            overlay.open = false;
-                            overlay.chooseRow(folderRow.index);
-                        }
+                        onClicked: overlay.chooseRow(folderRow.index)
                     }
                 }
             }
@@ -133,10 +129,7 @@ ModalOverlay {
                 KeyButton {
                     objectName: "chooseHere"
                     text: words.text("ui-choose-here")
-                    onClicked: {
-                        overlay.open = false;
-                        overlay.chooseHere();
-                    }
+                    onClicked: overlay.chooseHere()
                 }
                 KeyButton {
                     objectName: "cancel"

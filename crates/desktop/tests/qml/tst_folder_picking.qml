@@ -1,7 +1,8 @@
 // FolderPicking, the one folder pick each place declares (the add, the crop and the Yandex save): declared as GalleryPage
-// declares it, inside the window's page, its dialog fills that page and sits above it, and it carries its purpose. Run by `just qmltest`.
+// declares it, inside the window's page, its dialog is a popup over the window, and it carries its purpose. Run by `just qmltest`.
 import QtQuick
 import QtTest
+import QtQuick.Controls
 import pg.gallery
 
 TestCase {
@@ -25,18 +26,14 @@ TestCase {
         }
     }
 
-    function test_the_dialog_fills_the_page_it_is_declared_in() {
+    // The dialog is a popup: it is drawn over the window (the overlay), not over the place it is declared in, and fills it.
+    function test_the_dialog_is_a_popup_over_the_window() {
         const page = createTemporaryObject(pageC, tc);
         verify(page !== null);
-        const picking = page.children[0];
-        compare(picking.dialogItem.width, page.width);
-        compare(picking.dialogItem.height, page.height);
-    }
-
-    function test_the_dialog_sits_above_the_page() {
-        const page = createTemporaryObject(pageC, tc);
-        verify(page !== null);
-        verify(page.children[0].dialogItem.z > 0);
+        const dialog = page.children[0].dialogItem;
+        verify(dialog.parent === Overlay.overlay, "the dialog's parent is the window's overlay");
+        compare(dialog.width, Overlay.overlay.width);
+        compare(dialog.height, Overlay.overlay.height);
     }
 
     function test_the_pick_carries_its_purpose() {

@@ -1,6 +1,6 @@
 // A folder pick, declared once for each place that asks for a folder (the library's add, the filter bar's crop and the Yandex
 // save). It owns the picker (`FolderPicker`: the system's dialog, where that is used) and the app's own dialog for the systems
-// without it (`FolderPickerDialog`). The dialog fills the place the pick is declared in and sits above it. `purpose` says
+// without it (`FolderPickerDialog`, a popup over the window). `purpose` says
 // what the folder is for (`FolderPicker.AddFolder` and the others). `pick()` asks for a folder, and `chooseCommandLine()` takes
 // the command line's. `chosen` follows a folder the picker chose (its action then takes it); `failed(message)` says why a
 // dialog could not open; `shownChanged(shown)` follows the app's dialog opening or closing, and `hidden` follows it being
@@ -34,24 +34,32 @@ Item {
     FolderPicker {
         id: picker
         onDone: picking.chosen()
-        onOpenInApp: dialog.open = true
+        onOpenInApp: dialog.shown = true
         // A dialog that could not open is said by the owner; a folder the app's dialog cannot list is said in the dialog.
         onFailed: (purpose, message) => picking.failed(message)
     }
 
+    // The dialog is a popup over the window: the owner clears its flag on each choice, before the picker takes it.
     FolderPickerDialog {
         id: dialog
-        anchors.fill: parent
-        z: 100
         names: picker.names
         here: picker.here
         failure: picker.listError
         onGoUp: picker.up()
         onOpenRow: row => picker.enter(row)
-        onChooseRow: row => picker.choose(row)
-        onChooseHere: picker.chooseHere()
-        onCancelled: picker.cancel()
+        onChooseRow: row => {
+            dialog.shown = false;
+            picker.choose(row);
+        }
+        onChooseHere: {
+            dialog.shown = false;
+            picker.chooseHere();
+        }
+        onCancelled: {
+            dialog.shown = false;
+            picker.cancel();
+        }
         onVisibleChanged: picking.shownChanged(dialog.visible)
-        onHidden: picking.hidden()
+        onClosed: picking.hidden()
     }
 }

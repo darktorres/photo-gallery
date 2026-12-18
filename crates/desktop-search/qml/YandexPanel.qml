@@ -12,16 +12,14 @@ import QtQuick.Layouts
 import pg.gallery
 import pg.gallery.search
 
-Rectangle {
+ModalPanel {
     id: panel
     Words {
         id: words
     }
 
-    signal closed
-
     // A result is shown at full size (a modal panel over this one: the page reports it, PanelKind.YandexPreview).
-    readonly property bool previewOpen: preview.visible
+    readonly property bool previewOpen: preview.shown
 
     // The window's pixel ratio, for the preview (YandexPreview).
     required property real dpr
@@ -39,10 +37,9 @@ Rectangle {
     }
 
     function openPanel() {
-        preview.visible = false;
-        visible = true;
-        // The keys come here (Escape closes), not to the viewer's photo stepping behind.
-        forceActiveFocus();
+        preview.shown = false;
+        // The popup gives the keys to its content when it opens (Escape closes), not to the viewer's photo stepping behind.
+        panel.shown = true;
         openGuard.restart();
     }
 
@@ -54,8 +51,7 @@ Rectangle {
     }
 
     function close() {
-        visible = false;
-        closed();
+        panel.shown = false;
     }
 
     // For the test hook --yandex-preview: show result `item` at full size once the search has its results.
@@ -95,10 +91,8 @@ Rectangle {
         }
     }
 
-    anchors.fill: parent
-    visible: false
-    color: Theme.panelScrim
-    focus: visible
+    // A click on the scrim closes it, but not while the open's double click is still going (the second click lands here).
+    scrimDismisses: !openGuard.running
     // The panel's actions, as the codes keymap.panelAction returns (the Rust side lists them in the same order).
     enum PanelAction {
         Close,
@@ -113,21 +107,17 @@ Rectangle {
         id: keymap
     }
 
-    Keys.onPressed: e => {
+    onContentKey: e => {
         if (keymap.panelAction(e.key, e.modifiers) !== YandexPanel.PanelAction.Close)
             return;
         close();
         e.accepted = true;
     }
-    // Clicks on the dimmed background close it. No click or wheel reaches the viewer below: the results' Flickable
-    // passes the wheel on at its ends, and the viewer would step to the next picture (its wheel), so it is not reached.
-    MouseArea {
-        anchors.fill: parent
-        onClicked: {
-            if (!openGuard.running)
-                panel.close();
-        }
-        onWheel: wheel => wheel.accepted = true
+    // Escape (that the key map did not take) and a click on the scrim close it. No click or wheel reaches the viewer below: the
+    // scrim takes both, and the results' Flickable passes the wheel on at its ends, so the viewer would step to the next picture.
+    onDismissed: {
+        if (panel.shown)
+            panel.close();
     }
 
     // The results are its rows, and its state comes across when it changes (the change pump, src/yandex.rs). They are
@@ -139,13 +129,12 @@ Rectangle {
 
     // Where the picked results are saved: the picker asks for the folder, then they are saved into it (`done`).
     // The save's folder pick. A dialog that could not open is said on the status line (this pick is only the save's); a folder
-    // the dialog cannot list is said in the dialog itself. Hidden, the keys go back to the panel (Escape closes it).
+    // the dialog cannot list is said in the dialog itself. Closed, the keys go back to the panel (its popup).
     FolderPicking {
         id: savePicking
         purpose: FolderPicker.YandexSave
         onChosen: yandex.downloadPicked()
         onFailed: message => yandex.showFailure(message)
-        onHidden: panel.forceActiveFocus()
     }
 
     Pane {
@@ -251,7 +240,7 @@ Rectangle {
                             ResultTile {
                                 visible: isOther
                                 // Animations play only while the list is at rest and the preview is closed.
-                                mayPlay: !resultsFlick.moving && !preview.visible
+                                mayPlay: !resultsFlick.moving && !preview.shown
                                 blockY: otherBlock.y
                                 viewTop: resultsFlick.contentY
                                 viewHeight: resultsFlick.height
@@ -277,7 +266,7 @@ Rectangle {
                             model: yandex
                             ResultTile {
                                 visible: !isOther
-                                mayPlay: !resultsFlick.moving && !preview.visible
+                                mayPlay: !resultsFlick.moving && !preview.shown
                                 blockY: similarBlock.y
                                 viewTop: resultsFlick.contentY
                                 viewHeight: resultsFlick.height
@@ -310,20 +299,19 @@ Rectangle {
         nextUrl: yandex.previewNextUrl
         // The item's animation ("" for a still), set after its turn: the turn is the file's own (Orientation::parts).
         animationUrl: yandex.previewAnimationUrl
-        mirrored: yandex.previewMirrored
+        flipped: yandex.previewMirrored
         turns: yandex.previewTurns
         onStepRequested: by => yandex.stepPreview(by)
         sizeText: yandex.previewWidth > 0 ? yandex.previewWidth + "×" + yandex.previewHeight : ""
         picked: yandex.previewPicked
         onPickRequested: chosen => yandex.togglePick(chosen)
         onMarkRequested: chosen => yandex.markUnavailable(chosen)
-        onClosed: panel.forceActiveFocus()
     }
     // The search previews the item the preview is open on, and none while it is closed.
     Binding {
         target: yandex
         property: "previewItem"
-        value: preview.visible ? preview.item : -1
+        value: preview.shown ? preview.item : -1
     }
     // The results changed under the preview (a dead result went, so the picture moved up or died): the search says where
     // the picture is now. One change, not one per removed row, so the preview follows the search's index.
@@ -331,7 +319,7 @@ Rectangle {
         target: yandex
         function onPreviewItemChanged() {
             if (yandex.previewItem < 0) {
-                if (preview.visible)
+                if (preview.shown)
                     preview.close();
             } else if (preview.item !== yandex.previewItem) {
                 preview.item = yandex.previewItem;

@@ -26,7 +26,7 @@ TestCase {
             prevUrl: ""
             nextUrl: ""
             animationUrl: ""
-            mirrored: false
+            flipped: false
             turns: 0
         }
     }
@@ -110,7 +110,7 @@ TestCase {
                 prevUrl: ""
                 nextUrl: ""
                 animationUrl: ""
-                mirrored: false
+                flipped: false
                 turns: 0
             }
         }
@@ -124,7 +124,7 @@ TestCase {
         p.open(1);
         const marked = [];
         p.markRequested.connect(i => marked.push(i));
-        mouseClick(p, 400, 300, Qt.RightButton);
+        mouseClick(p.contentItem, 400, 300, Qt.RightButton);
         compare(w.rightPresses, 0, "the right press reached the item under the preview");
         const menu = findChild(p, "previewMarkMenu");
         verify(menu !== null);

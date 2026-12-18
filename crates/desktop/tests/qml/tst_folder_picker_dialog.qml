@@ -1,5 +1,5 @@
 // FolderPickerDialog (the app's own folder dialog, on the systems without the system's): it shows the folders and the
-// folder it is in that its owner gives it, and reports each choice as its signal, closing on a choice or a cancel. The
+// folder it is in that its owner gives it, and reports each choice as its signal; its owner closes it. The
 // choices themselves are the picker's (Rust); these tests check only what the dialog shows and reports. Run by `just qmltest`.
 import QtQuick
 import QtTest
@@ -17,7 +17,7 @@ TestCase {
         FolderPickerDialog {
             width: 800
             height: 700
-            open: true
+            shown: true
             names: ["Alpha", "Beta"]
             here: "C:\\Pics"
         }
@@ -47,7 +47,7 @@ TestCase {
     // The dialog as the test needs it: shown, laid out, with its listing made.
     function shown() {
         const d = createTemporaryObject(dialogC, tc);
-        waitForRendering(d);
+        waitForRendering(d.contentItem);
         return d;
     }
 
@@ -60,7 +60,8 @@ TestCase {
         compare(find(list.itemAtIndex(1), "open").text, "Beta");
     }
 
-    function test_choosing_here_reports_it_and_closes() {
+    // The dialog reports each choice and leaves it open: its owner clears `shown` (FolderPicking does).
+    function test_choosing_here_reports_it() {
         const d = shown();
         const chosen = createTemporaryObject(spyC, tc, {
             target: d,
@@ -68,7 +69,7 @@ TestCase {
         });
         mouseClick(find(d, "chooseHere"));
         compare(chosen.count, 1);
-        compare(d.open, false);
+        compare(d.shown, true, "the owner closes it");
     }
 
     function test_a_folder_opens_by_its_row_and_stays_open() {
@@ -80,10 +81,10 @@ TestCase {
         mouseClick(find(find(d, "folders").itemAtIndex(1), "open"));
         compare(opened.count, 1);
         compare(opened.signalArguments[0][0], 1, "the row that was clicked");
-        compare(d.open, true, "opening a folder does not close the dialog");
+        compare(d.shown, true, "opening a folder does not close the dialog");
     }
 
-    function test_choose_on_a_row_reports_that_row_and_closes() {
+    function test_choose_on_a_row_reports_that_row() {
         const d = shown();
         const chosen = createTemporaryObject(spyC, tc, {
             target: d,
@@ -92,10 +93,10 @@ TestCase {
         mouseClick(find(find(d, "folders").itemAtIndex(0), "choose"));
         compare(chosen.count, 1);
         compare(chosen.signalArguments[0][0], 0);
-        compare(d.open, false);
+        compare(d.shown, true, "the owner closes it");
     }
 
-    function test_up_goes_up_and_cancel_closes_without_a_choice() {
+    function test_up_goes_up_and_cancel_is_no_choice() {
         const d = shown();
         const up = createTemporaryObject(spyC, tc, {
             target: d,
@@ -111,11 +112,11 @@ TestCase {
         });
         mouseClick(find(d, "up"));
         compare(up.count, 1);
-        compare(d.open, true, "going up does not close the dialog");
+        compare(d.shown, true, "going up does not close the dialog");
         mouseClick(find(d, "cancel"));
         compare(cancelled.count, 1);
         compare(chosen.count, 0, "a cancel is no choice");
-        compare(d.open, false);
+        compare(d.shown, true, "the owner closes it");
     }
 
     function test_dismissing_the_dialog_is_a_cancel() {
@@ -126,6 +127,6 @@ TestCase {
         });
         d.dismissed();
         compare(cancelled.count, 1);
-        compare(d.open, false);
+        compare(d.shown, true, "the owner closes it");
     }
 }

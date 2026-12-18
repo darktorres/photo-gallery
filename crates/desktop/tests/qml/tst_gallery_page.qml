@@ -192,6 +192,60 @@ TestCase {
         tryVerify(() => page.keysOnGrid, 5000, "closing the log gives the grid the keys back");
     }
 
+    // 0.2.2: the grid has the keys, and each key it takes goes to the core with its modifiers (the core decides what it does).
+    function test_the_grid_sends_its_keys_to_the_core() {
+        win.requestActivate();
+        tryVerify(() => win.active, 5000, "the test window is active");
+        tryVerify(() => page.ready, 5000, "the stub shell completes startup");
+        tryVerify(() => gridView().activeFocus, 5000, "the grid owns the keys");
+        page.shellCore.calls = [];
+        keyClick(Qt.Key_Right);
+        keyClick(Qt.Key_Right, Qt.ShiftModifier);
+        keyClick(Qt.Key_Return);
+        keyClick(Qt.Key_Space);
+        // The Shift press that QTest sends with the chord is a key of its own: the test reads the keys it sends, not it.
+        const keys = page.shellCore.calls.filter(c => c[0] === "keyPressed" && c[1] !== Qt.Key_Shift);
+        compare(keys.length, 4, "each key the grid takes reaches the core");
+        compare(keys[0][1], Qt.Key_Right);
+        compare(keys[0][2], 0, "a plain key has no modifiers");
+        compare(keys[1][1], Qt.Key_Right);
+        compare(keys[1][2], Qt.ShiftModifier, "Shift reaches the core with the key");
+        compare(keys[2][1], Qt.Key_Return);
+        compare(keys[3][1], Qt.Key_Space);
+        verify(gridView().activeFocus, "the core took none of them, so the grid keeps the keys");
+    }
+
+    // 0.2.3: the viewer's keys reach the core and the model: a step moves the viewed item (the core clamps it), a digit rates
+    // it, a verdict key sets its verdict, and 3 toggles its fix mark. Escape closes it and gives the keys back.
+    function test_the_viewers_keys_reach_the_core() {
+        const viewer = findChild(page, "viewer");
+        verify(viewer !== null, "the page has its viewer");
+        page.shellCore.count = 3;
+        tryVerify(() => gridView().activeFocus, 5000, "the grid owns the keys before the viewer opens");
+        viewer.show(0);
+        tryVerify(() => page.layerOpen, 5000, "the viewer is open");
+        tryVerify(() => viewer.index === 0, 5000, "the viewer shows the first item");
+        page.shellCore.calls = [];
+
+        keyClick(Qt.Key_Right);
+        tryVerify(() => viewer.index === 1, 5000, "Right steps to the next item");
+        keyClick(Qt.Key_Left);
+        tryVerify(() => viewer.index === 0, 5000, "Left steps back");
+        keyClick(Qt.Key_5);
+        keyClick(Qt.Key_4);
+        keyClick(Qt.Key_3);
+        const calls = page.shellCore.calls;
+        verify(calls.some(c => c[0] === "rate" && c[1] === 0 && c[2] === 5), "the digit 5 rates the shown item 5");
+        verify(calls.some(c => c[0] === "setVerdictInViewer" && c[1] === 0 && c[2] === 3), "the digit 4 sets the shown item's pick");
+        verify(calls.some(c => c[0] === "toggleFixInViewer" && c[1] === 0), "the digit 3 toggles the shown item's fix mark");
+        verify(!calls.some(c => c[0] === "keyPressed"), "the viewer takes its keys: the grid's key path does not see them");
+
+        keyClick(Qt.Key_Escape);
+        tryVerify(() => !page.layerOpen, 5000, "Escape closes the viewer");
+        tryVerify(() => gridView().activeFocus, 5000, "closing the viewer gives the keys back to the grid");
+        page.shellCore.count = 0;
+    }
+
     // A refused action says why in a panel (D6): it takes the keys while it shows, and Escape closes it and gives them back.
     function test_a_refused_action_says_why_and_escape_closes_it() {
         const popup = findChild(page, "featurePopup");

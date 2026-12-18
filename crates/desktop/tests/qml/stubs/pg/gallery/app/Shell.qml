@@ -36,6 +36,19 @@ QtObject {
     signal viewerCloseRequested
     signal revealShown
 
+    // The calls the page makes on the core, in order, each as [name, arguments...]: the grid's keys, and the viewer's
+    // gestures (rating, verdict, fix mark). A test reads them and clears them. The core decides the keys: this stub takes none.
+    property var calls: []
+
+    function keyPressed(key, modifiers, autoRepeat) {
+        calls = calls.concat([["keyPressed", key, modifiers, autoRepeat]]);
+        return false;
+    }
+    function rate(item, rating) { calls = calls.concat([["rate", item, rating]]); }
+    function setVerdict(item, verdict) { calls = calls.concat([["setVerdict", item, verdict]]); }
+    function setVerdictInViewer(item, verdict) { calls = calls.concat([["setVerdictInViewer", item, verdict]]); }
+    function toggleFixInViewer(item) { calls = calls.concat([["toggleFixInViewer", item]]); }
+
     function globalAction(code) {
     }
 

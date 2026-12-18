@@ -19,28 +19,48 @@ ModalPanel {
     ListModel {
         id: rootRows
     }
-    function syncRoots() {
-        const want = panel.roots;
+    // The removals' rows (plan 5.3.4): the same, for the folders being removed for good, kept or still going, so a removal that
+    // stays keeps its delegate and its Discard button's focus.
+    ListModel {
+        id: keptRows
+    }
+    ListModel {
+        id: removingRows
+    }
+    // Brings the rows in step with the list `want` of paths: a row that stays is moved, not made again.
+    function syncRows(rows, want) {
         for (let i = 0; i < want.length; i++) {
-            if (i < rootRows.count && rootRows.get(i).path === want[i])
+            if (i < rows.count && rows.get(i).path === want[i])
                 continue;
             let found = -1;
-            for (let j = i + 1; j < rootRows.count; j++) {
-                if (rootRows.get(j).path === want[i]) {
+            for (let j = i + 1; j < rows.count; j++) {
+                if (rows.get(j).path === want[i]) {
                     found = j;
                     break;
                 }
             }
             if (found >= 0)
-                rootRows.move(found, i, 1);
+                rows.move(found, i, 1);
             else
-                rootRows.insert(i, {path: want[i]});
+                rows.insert(i, {path: want[i]});
         }
-        while (rootRows.count > want.length)
-            rootRows.remove(rootRows.count - 1);
+        while (rows.count > want.length)
+            rows.remove(rows.count - 1);
+    }
+    function syncRoots() {
+        syncRows(rootRows, panel.roots);
+    }
+    function syncRemovals() {
+        syncRows(keptRows, panel.keptRemovals);
+        syncRows(removingRows, panel.removingRemovals);
     }
     onRootsChanged: syncRoots()
-    Component.onCompleted: syncRoots()
+    onKeptRemovalsChanged: syncRemovals()
+    onRemovingRemovalsChanged: syncRemovals()
+    Component.onCompleted: {
+        syncRoots();
+        syncRemovals();
+    }
     // The library's folders (library.roots), whether there are any, and whether the write-back setting is on.
     required property var roots
     // The removals not finished: those waiting for an unfinished write (Discard gives them up), and those still going.
@@ -211,14 +231,15 @@ ModalPanel {
                     font.bold: true
                 }
                 Repeater {
-                    model: panel.keptRemovals
+                    objectName: "keptRemovals"
+                    model: keptRows
                     delegate: RowLayout {
                         id: keptRow
                         required property int index
-                        required property string modelData
+                        required property string path
                         Layout.fillWidth: true
                         Label {
-                            text: keptRow.modelData
+                            text: keptRow.path
                             textFormat: Text.PlainText
                             elide: Text.ElideMiddle
                             color: Theme.captionText
@@ -236,13 +257,14 @@ ModalPanel {
                     }
                 }
                 Repeater {
-                    model: panel.removingRemovals
+                    objectName: "removingRemovals"
+                    model: removingRows
                     delegate: RowLayout {
                         id: removingRow
-                        required property string modelData
+                        required property string path
                         Layout.fillWidth: true
                         Label {
-                            text: removingRow.modelData
+                            text: removingRow.path
                             textFormat: Text.PlainText
                             elide: Text.ElideMiddle
                             color: Theme.captionText

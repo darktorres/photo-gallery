@@ -7,6 +7,10 @@ import pg.gallery.view
 
 TestCase {
     id: tc
+    // The wording facade the cells read their names with (the test stub).
+    Words {
+        id: wordsFacade
+    }
     name: "GridCellFrame"
     // Items created under a non-visible TestCase are not visible (see tst_wheellistview).
     visible: true
@@ -42,6 +46,7 @@ TestCase {
             itemThumbhashUrl: "image://thumbhash/frame"
             showBorders: false
             keysOn: true
+            words: wordsFacade
             current: 0
         }
     }
@@ -62,5 +67,36 @@ TestCase {
         compare(frame.border.color, Theme.selectionOutlineIdle);
         cell.keysOn = true;
         compare(frame.border.color, Theme.selectionOutline, "the frame returns to the keys' colour when the grid takes them");
+    }
+
+    // A cell's name for a screen reader (plan 5.9): its rating, verdict and fix mark in words, and whether it is selected.
+    // The file's name is not read yet (it is not in the row's values).
+    function test_a_cell_is_named_by_its_rating_verdict_and_fix_mark_and_says_if_selected() {
+        const cell = createTemporaryObject(cellC, tc, {
+            itemRating: 3,
+            itemVerdict: 3,
+            itemFix: true
+        });
+        verify(cell !== null);
+        const expected = [
+            wordsFacade.phrase("ui-stars", 3, wordsFacade.count(3), ""),
+            wordsFacade.text("ui-verdict-pick"),
+            wordsFacade.text("ui-fix")
+        ].join(", ");
+        compare(cell.Accessible.name, expected);
+        compare(cell.Accessible.selected, true, "the current cell is selected");
+        cell.current = -1;
+        compare(cell.Accessible.selected, false, "a cell that is not current is not selected");
+        compare(cell.Accessible.name, expected, "its name stays the same");
+    }
+
+    function test_an_unjudged_unrated_cell_has_no_name_beyond_its_state() {
+        const cell = createTemporaryObject(cellC, tc, {
+            itemRating: 0,
+            itemVerdict: 0,
+            itemFix: false
+        });
+        verify(cell !== null);
+        compare(cell.Accessible.name, "", "no rating, verdict or fix mark: no words");
     }
 }

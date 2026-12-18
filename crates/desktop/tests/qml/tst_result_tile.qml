@@ -111,6 +111,22 @@ TestCase {
         SignalSpy {}
     }
 
+    // A result's name for a screen reader (plan 5.9): its size, and that it is picked (the wording stub answers with the id).
+    function test_a_result_is_named_by_its_size_and_its_pick() {
+        const t = createTemporaryObject(tileC, tc, {
+            picked: false
+        });
+        verify(t !== null);
+        compare(t.Accessible.name, "4×4", "an unpicked result says its size");
+        compare(t.Accessible.checked, false);
+        t.picked = true;
+        compare(t.Accessible.name, "4×4, ui-picked", "a picked result says it is picked");
+        compare(t.Accessible.checked, true);
+        t.imageWidth = 0;
+        t.imageHeight = 0;
+        compare(t.Accessible.name, "ui-picked", "a result whose file is not in has no size to say");
+    }
+
     function test_a_click_picks_at_once() {
         const t = createTemporaryObject(tileC, tc, {
             animationUrl: ""

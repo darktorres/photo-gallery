@@ -163,6 +163,27 @@ private:
             if (!hasFocusedChild) focusLeaves.append(candidate->objectName());
         }
         record.insert("focusLeaves", focusLeaves);
+        // An observe may name the properties to read: {"read": [{"name": objectName, "property": p}]} logs each value of the
+        // first item with that objectName (a state the focus does not show: a current row, a count, a flag).
+        if (event.value("read").isArray() && window) {
+            const auto children = window->findChildren<QObject *>();
+            QJsonArray reads;
+            for (const auto &entry : event.value("read").toArray()) {
+                const QJsonObject want = entry.toObject();
+                const QString name = want.value("name").toString();
+                const QByteArray property = want.value("property").toString().toLatin1();
+                QJsonObject read;
+                read.insert("name", name);
+                read.insert("property", QString::fromLatin1(property));
+                for (const QObject *child : children) {
+                    if (child->objectName() != name) continue;
+                    read.insert("value", QJsonValue::fromVariant(child->property(property.constData())));
+                    break;
+                }
+                reads.append(read);
+            }
+            record.insert("read", reads);
+        }
         log.write(QJsonDocument(record).toJson(QJsonDocument::Compact));
         log.write("\n");
         log.flush();

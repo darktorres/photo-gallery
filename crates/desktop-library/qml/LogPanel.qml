@@ -251,6 +251,7 @@ ModalPanel {
                 }
                 KeyDropDown {
                     objectName: "logRun"
+                    Accessible.name: words.text("ui-log-run")
                     Layout.preferredWidth: 360
                     model: panel.log.runNames
                     delegate: KeyItemDelegate {
@@ -284,6 +285,7 @@ ModalPanel {
                 }
                 KeyDropDown {
                     objectName: "logVerbosity"
+                    Accessible.name: words.text("ui-log-verbosity")
                     model: panel.verbosityNames
                     onActivated: index => panel.chooseVerbosity(index)
                 }

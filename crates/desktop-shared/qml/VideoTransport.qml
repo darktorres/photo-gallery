@@ -78,6 +78,7 @@ Rectangle {
         }
         KeySlider {
             id: seek
+            Accessible.name: words.text("ui-position")
             Layout.fillWidth: true
             from: 0
             to: Math.max(1, transport.duration)
@@ -108,6 +109,7 @@ Rectangle {
             Accessible.name: ToolTip.text
         }
         KeySlider {
+            Accessible.name: words.text("ui-volume")
             from: 0
             to: 1
             value: transport.volume

@@ -5,6 +5,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Fusion
+import pg.gallery
 
 Label {
     id: popup
@@ -22,11 +23,18 @@ Label {
     style: Text.Outline
     styleColor: Theme.textOutline
 
+    // The wording: a screen reader says what the popup shows, the symbol being no words (plan 5.9).
+    Words {
+        id: words
+    }
+    readonly property var verdictWords: ["", "ui-verdict-reject", "ui-verdict-maybe", "ui-verdict-pick"]
+
     // A rating's symbol: ☆ (no rating) is a symbol; the other ratings are emoji.
     function show(r: int) {
         text = Ratings.symbol(r);
         font.family = r === 0 ? Theme.symbolFamily : Theme.emojiFamily;
         font.strikeout = false;
+        Accessible.announce(words.phrase("ui-stars", r, words.count(r), ""));
         fade.restart();
     }
 
@@ -35,6 +43,7 @@ Label {
         text = Ratings.verdictSymbol(v);
         font.family = Theme.emojiFamily;
         font.strikeout = false;
+        Accessible.announce(words.text(popup.verdictWords[v]));
         fade.restart();
     }
 
@@ -43,6 +52,7 @@ Label {
         text = Ratings.fixSymbol();
         font.family = Theme.emojiFamily;
         font.strikeout = !on;
+        Accessible.announce(words.text(on ? "ui-fix" : "ui-clear-fix-tooltip"));
         fade.restart();
     }
 

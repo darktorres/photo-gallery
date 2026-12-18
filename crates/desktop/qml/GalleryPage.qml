@@ -708,6 +708,7 @@ Item {
 
                 FolderTree {
                     id: tree
+                    objectName: "folderTree"
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top

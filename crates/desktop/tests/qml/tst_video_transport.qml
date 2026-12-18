@@ -45,4 +45,29 @@ TestCase {
         verify(buttons >= 2, "the transport holds its play and mute buttons, found " + buttons);
         compare(unnamed.length, 0, "buttons with no name: " + unnamed.join(" "));
     }
+
+    // The keys' Tab stops (plan 5.7.2): play and mute are Tab stops; the sliders are not (a focused slider takes the arrows,
+    // which step the viewer), so Tab goes from the buttons on to the next control.
+    function test_play_and_mute_are_tab_stops_and_the_sliders_are_not() {
+        const transport = createTemporaryObject(transportC, tc);
+        verify(transport !== null);
+        const buttons = [];
+        const sliders = [];
+        function walk(item) {
+            for (const child of item.children) {
+                if (child.checkable !== undefined && child.text !== undefined)
+                    buttons.push(child);
+                if (child.from !== undefined && child.to !== undefined && child.value !== undefined)
+                    sliders.push(child);
+                walk(child);
+            }
+        }
+        walk(transport);
+        compare(buttons.length, 2, "the play and mute buttons");
+        for (const button of buttons)
+            compare(button.focusPolicy, Qt.TabFocus, "a button is a Tab stop: " + button.text);
+        compare(sliders.length, 2, "the position and volume sliders");
+        for (const slider of sliders)
+            compare(slider.focusPolicy, Qt.NoFocus, "a slider is kept out of the Tab order");
+    }
 }

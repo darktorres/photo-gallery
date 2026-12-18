@@ -1,7 +1,8 @@
 // A drop-down of the window's one set of controls (plan 2.1). Its list takes the keys when it opens, however it was opened
-// (a click or a key), and the keys go back where they were when it closes, unless something else took them. A repeated
-// Space or Enter does nothing (a held key picks at each repeat otherwise). Taken by Tab, not by a click, so a pick with the
-// mouse leaves the keys where they were. Escape closes the list, and only the list (its popup takes it).
+// (a click or a key), and the keys go back where they were when it closes, unless something else took them. Space opens a
+// closed box on its release (Qt's button-press keys); Enter picks from the open list and does nothing on a closed box (Qt
+// accepts it only while the list is open); a repeated Space or Enter does nothing. Taken by Tab, not by a click, so a pick
+// with the mouse leaves the keys where they were. Escape closes the list, and only the list (its popup takes it).
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -47,7 +48,7 @@ ComboBox {
     }
 
     Keys.onPressed: event => {
-        // A held Space or Enter opens the list once: the repeats do nothing.
+        // A held Space or Enter does nothing on its repeats (the list opens or picks once, on the release).
         if (event.isAutoRepeat && (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter))
             event.accepted = true;
     }

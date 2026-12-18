@@ -116,6 +116,9 @@ Pane {
     // One end of a range.
     component Bound: KeyField {
         id: field
+        // The range's name for a screen reader: its label (the caption before it) and the end (plan 5.9).
+        required property string fieldName
+        Accessible.name: field.fieldName + ", " + words.text(field.end === 0 ? "ui-range-from" : "ui-range-to")
         // The field (input.rs Field::ALL) and the end (Edge: 0 the low end, 1 the high end), as the core numbers them.
         required property int facet
         required property int end
@@ -278,6 +281,7 @@ Pane {
                     }
                     KeyDropDown {
                         id: fixBox
+                        Accessible.name: words.text("ui-fix")
                         model: bar.fixChoices
                         currentIndex: filters.fixIndex
                         // Tabbed to, not clicked to (as the review box): the arrow keys step the box, not the grid.
@@ -342,10 +346,12 @@ Pane {
                     Bound {
                         facet: bar.fieldSize
                         end: 0
+                        fieldName: words.text("ui-size-mb")
                     }
                     Bound {
                         facet: bar.fieldSize
                         end: 1
+                        fieldName: words.text("ui-size-mb")
                     }
                     Caption {
                         text: words.text("ui-megapixels")
@@ -353,10 +359,12 @@ Pane {
                     Bound {
                         facet: bar.fieldMegapixels
                         end: 0
+                        fieldName: words.text("ui-megapixels")
                     }
                     Bound {
                         facet: bar.fieldMegapixels
                         end: 1
+                        fieldName: words.text("ui-megapixels")
                     }
                     Caption {
                         text: words.text("ui-duration-s")
@@ -364,10 +372,12 @@ Pane {
                     Bound {
                         facet: bar.fieldDuration
                         end: 0
+                        fieldName: words.text("ui-duration-s")
                     }
                     Bound {
                         facet: bar.fieldDuration
                         end: 1
+                        fieldName: words.text("ui-duration-s")
                     }
                 }
 
@@ -379,11 +389,13 @@ Pane {
                     Bound {
                         facet: bar.fieldTaken
                         end: 0
+                        fieldName: words.text("ui-taken")
                         isDate: true
                     }
                     Bound {
                         facet: bar.fieldTaken
                         end: 1
+                        fieldName: words.text("ui-taken")
                         isDate: true
                     }
                     Caption {
@@ -392,11 +404,13 @@ Pane {
                     Bound {
                         facet: bar.fieldModified
                         end: 0
+                        fieldName: words.text("ui-modified")
                         isDate: true
                     }
                     Bound {
                         facet: bar.fieldModified
                         end: 1
+                        fieldName: words.text("ui-modified")
                         isDate: true
                     }
                 }
@@ -407,6 +421,7 @@ Pane {
                         text: words.text("ui-duplicates")
                     }
                     KeyDropDown {
+                        Accessible.name: words.text("ui-duplicates")
                         model: bar.duplicateChoices
                         currentIndex: filters.duplicatesIndex
                         // Tabbed to, not clicked to: a pick leaves the focus where it was, and the arrow keys keep the
@@ -467,6 +482,7 @@ Pane {
                     }
                     KeyDropDown {
                         id: reviewBox
+                        Accessible.name: words.text("ui-review")
                         model: bar.reviewChoices
                         currentIndex: filters.borderMarkedIndex
                         // Tabbed to, not clicked to (as the duplicates box): the arrow keys step the box, not the grid.
@@ -526,6 +542,7 @@ Pane {
                     KeyField {
                         id: nameField
                         objectName: "nameField"
+                        Accessible.name: words.text("ui-name")
                         placeholderText: words.text("ui-contains")
                         selectByMouse: true
                         font.pixelSize: 12

@@ -7,6 +7,10 @@ import pg.gallery.view
 
 TestCase {
     id: tc
+    // The wording facade the cells read their names with (the test stub).
+    Words {
+        id: wordsFacade
+    }
     name: "GridCellWarning"
     // Items created under a non-visible TestCase are not visible (see tst_wheellistview).
     visible: true
@@ -41,6 +45,7 @@ TestCase {
             itemThumbhashUrl: "image://thumbhash/warning"
             showBorders: false
             keysOn: true
+            words: wordsFacade
             current: -1
         }
     }

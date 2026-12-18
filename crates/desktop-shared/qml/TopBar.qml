@@ -124,6 +124,8 @@ ToolBar {
         }
         KeyDropDown {
             id: sortBox
+            objectName: "sortBox"
+            Accessible.name: words.text("ui-sort")
             model: bar.sortNames
             // Taken by Tab, not by a click: a pick with the mouse leaves the focus where it was, and the arrow keys step
             // the box as they should (the keys go to it once it is tabbed to).
@@ -169,6 +171,7 @@ ToolBar {
             // Taken by Tab, not by a click: dragging it leaves the grid's focus (and Ctrl+plus/minus) where it was.
             focusPolicy: Qt.TabFocus
             onMoved: bar.sizeChosen(value)
+            Accessible.name: words.text("ui-size")
             Layout.preferredWidth: 220
         }
         // The row height in pixels, typed in directly; the slider and the keys set it too, and this box follows them.
@@ -177,6 +180,7 @@ ToolBar {
             from: bar.minRowHeight
             to: bar.maxRowHeight
             editable: true
+            Accessible.name: words.text("ui-size")
             onValueModified: bar.sizeChosen(value)
             Layout.preferredWidth: 110
             // Follows the row height whatever set it (a typed value would otherwise break a plain binding).

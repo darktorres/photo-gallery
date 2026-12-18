@@ -116,6 +116,23 @@ TestCase {
         compare(rowButton(list, 1, "rescanRoot") !== null, true);
     }
 
+    // The removals' rows (plan 5.3.4): a removal that stays keeps its row when another is added above it, as the folders do.
+    function test_a_removal_that_stays_keeps_its_row() {
+        const p = panel();
+        p.hasRemovals = true;
+        p.keptRemovals = ["D:/old", "D:/kept"];
+        const kept = findChild(p, "keptRemovals");
+        tryVerify(() => kept.count === 2);
+        const stays = kept.itemAt(1);
+        compare(stays.path, "D:/kept");
+        p.keptRemovals = ["D:/new", "D:/old", "D:/kept"];
+        tryVerify(() => kept.count === 3);
+        tryVerify(() => kept.itemAt(2) === stays, 2000, "the removal that stays is the same row, moved down");
+        compare(kept.itemAt(0).path, "D:/new");
+        p.hasRemovals = false;
+        p.keptRemovals = [];
+    }
+
     // A click on a row makes it the current row and gives the list the keys.
     function test_a_click_on_a_row_makes_it_current_and_takes_the_keys() {
         const p = panel();

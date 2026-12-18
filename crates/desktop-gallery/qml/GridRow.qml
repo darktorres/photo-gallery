@@ -49,6 +49,8 @@ Item {
     // The item the cells are drawn in: over the view, and not scrolled with its rows (see cellRow).
     required property Item cellLayer
     required property bool showBorders
+    // The wording facade (the grid's), for the cells' names (plan 5.9).
+    required property var words
     required property bool keysOn
     required property int current
     required property bool settling
@@ -288,6 +290,7 @@ Item {
                 volumeStates: rowItem.volumeStates
                 volumeNotes: rowItem.volumeNotes
                 showBorders: rowItem.showBorders
+                words: rowItem.words
                 keysOn: rowItem.keysOn
                 current: rowItem.current
                 rowUse: rowItem.use

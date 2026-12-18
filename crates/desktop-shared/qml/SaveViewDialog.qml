@@ -81,6 +81,7 @@ ModalPanel {
                     Item {}
                 }
                 placeholderText: words.text("ui-view-name")
+                Accessible.name: words.text("ui-view-name")
                 Layout.fillWidth: true
                 // Enter saves only with a name, as the Save button does.
                 onAccepted: dialog.save()

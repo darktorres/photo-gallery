@@ -176,6 +176,7 @@ Item {
         delegate: GridRow {
             cellLayer: rowLayer
             gap: root.gap
+            words: words
             showBorders: root.showBorders
             keysOn: root.keysOn
             current: root.current

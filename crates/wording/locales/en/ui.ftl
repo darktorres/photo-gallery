@@ -220,6 +220,14 @@ ui-group-count = { $text } ({ $other })
 ui-filters-tooltip = Filter by type, extension, rating, verdict, fix mark, size, date, duplicates… (F)
 ui-library = Library…
 ui-size = Size
+# The sort box in the top bar, for a screen reader's name (its entries say what it sorts by).
+ui-sort = Sort
+# The two ends of a range field, for a screen reader's name (the field's label comes first).
+ui-range-from = from
+ui-range-to = to
+# The video's position and volume sliders, for a screen reader's name.
+ui-position = Position
+ui-volume = Volume
 ui-px = px
 
 # The video transport

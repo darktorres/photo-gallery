@@ -217,6 +217,9 @@ mod tests {
         // sources, so it is named here. So are the verdict chips' words and the fix box's choices, which `choice_label`
         // and `describe` word.
         used.insert("ui-unrated".to_string());
+        // A range field's two ends are chosen by a ternary in `FilterBar.qml` (`words.text(field.end === 0 ? … : …)`), which the
+        // scan above does not read, so they are named here.
+        used.extend(["ui-range-from", "ui-range-to"].map(str::to_string));
         used.extend(
             [
                 "ui-verdict-unjudged",

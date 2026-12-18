@@ -10,6 +10,10 @@ import pg.gallery.view
 
 TestCase {
     id: tc
+    // The wording facade the rows' cells read their names with (the test stub).
+    Words {
+        id: wordsFacade
+    }
     name: "GridRow"
     // Items created under a non-visible TestCase are not visible, so the row would make no cells (see tst_wheellistview).
     visible: true
@@ -91,6 +95,7 @@ TestCase {
                 gap: 4
                 showBorders: false
                 keysOn: true
+                words: wordsFacade
                 current: -1
                 settling: list.rowSettling
                 aboveWaiting: list.rowAboveWaiting
@@ -431,6 +436,7 @@ TestCase {
                 gap: 4
                 showBorders: false
                 keysOn: true
+                words: wordsFacade
                 current: -1
                 settling: false
                 onCellClicked: itemIndex => longList.clicks.push(itemIndex)
@@ -721,6 +727,7 @@ TestCase {
                 gap: 4
                 showBorders: false
                 keysOn: true
+                words: wordsFacade
                 current: -1
                 settling: fz.rowSettling
             }

@@ -56,6 +56,17 @@ Item {
     // The tile plays its animation: an animated result, shown, on screen, with the panel allowing it.
     readonly property bool playing: tile.visible && tile.animationUrl !== "" && tile.mayPlay && tile.onScreen
 
+    // The result for a screen reader (plan 5.9): its size, once the file is in, and whether it is picked. Its picture is not
+    // read; a click toggles the pick, which is what the state says.
+    readonly property string resultName: [
+        tile.imageWidth > 0 ? tile.imageWidth + "×" + tile.imageHeight : "",
+        tile.picked ? words.text("ui-picked") : ""
+    ].filter(part => part !== "").join(", ")
+    Accessible.role: Accessible.ListItem
+    Accessible.name: tile.resultName
+    Accessible.checkable: true
+    Accessible.checked: tile.picked
+
     signal toggled(int item)
     signal rangeTo(int item)
     signal previewRequested(int item)

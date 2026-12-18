@@ -9,6 +9,8 @@ import pg.gallery
 
 ModalPanel {
     id: panel
+    // The folders' list has the keys when the panel opens (its Up and Down move the row; Tab goes on to the row's buttons).
+    home: rootList
     Words {
         id: words
     }
@@ -68,31 +70,99 @@ ModalPanel {
             Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                // The folders: one Tab stop and the panel's home (F43). Up and Down move the current row, and the view follows it;
+                // Tab goes on to the current row's two buttons, and no other row's are stops.
                 WheelListView {
+                    id: rootList
+                    objectName: "rootList"
                     anchors.fill: parent
                     clip: true
                     model: panel.roots
+                    activeFocusOnTab: true
+                    focusPolicy: Qt.ClickFocus
+                    currentIndex: 0
+                    onCountChanged: currentIndex = Math.max(0, Math.min(count - 1, currentIndex))
+                    // The list has the keys before its row moves, so the button that had them leaves the Tab order (the row's
+                    // buttons are stops only in the current row).
+                    Keys.onPressed: event => {
+                        if ((event.modifiers & ~Qt.KeypadModifier) !== Qt.NoModifier || rootList.count === 0)
+                            return;
+                        if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
+                            return;
+                        rootList.forceActiveFocus();
+                        rootList.currentIndex = event.key === Qt.Key_Up ? Math.max(0, rootList.currentIndex - 1) : Math.min(rootList.count - 1, rootList.currentIndex + 1);
+                        rootList.positionViewAtIndex(rootList.currentIndex, ListView.Contain);
+                        event.accepted = true;
+                    }
+                    // Tab goes on to the current row's Rescan (the Tab from its Remove leaves the row, see the buttons).
+                    Keys.onTabPressed: event => {
+                        const row = rootList.currentItem;
+                        if (row && row.rescanKey) {
+                            row.rescanKey.forceActiveFocus();
+                            event.accepted = true;
+                        }
+                    }
                     ScrollBar.vertical: ScrollBar {}
-                    delegate: RowLayout {
+                    delegate: Item {
                         id: rootRow
                         required property string modelData
                         required property int index
+                        readonly property bool current: rootRow.ListView.isCurrentItem
+                        // The row's buttons, for the list's Tab.
+                        readonly property Item rescanKey: rescanButton
+                        readonly property Item removeKey: removeButton
                         width: ListView.view.width
-                        Label {
-                            text: rootRow.modelData
-                            textFormat: Text.PlainText
-                            elide: Text.ElideMiddle
-                            Layout.fillWidth: true
+                        implicitHeight: rootLine.implicitHeight
+                        // The current row, while the list has the keys.
+                        Rectangle {
+                            anchors.fill: parent
+                            visible: rootList.activeFocus && rootRow.current
+                            color: Theme.currentRow
                         }
-                        KeyButton {
-                            text: words.text("ui-rescan-folder")
-                            flat: true
-                            onClicked: panel.rescanRootRequested(rootRow.index)
+                        // A click on the row makes it current and gives the list the keys.
+                        TapHandler {
+                            onTapped: {
+                                rootList.currentIndex = rootRow.index;
+                                rootList.forceActiveFocus();
+                            }
                         }
-                        KeyButton {
-                            text: words.text("ui-remove")
-                            flat: true
-                            onClicked: panel.removeRequested(rootRow.index)
+                        RowLayout {
+                            id: rootLine
+                            anchors.fill: parent
+                            Label {
+                                text: rootRow.modelData
+                                textFormat: Text.PlainText
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+                            // Not Tab stops of their own: the list takes Tab to the current row's buttons (see its Keys), so no
+                            // other row's button is reached, and a click does not take the keys from the list.
+                            KeyButton {
+                                id: rescanButton
+                                objectName: "rescanRoot"
+                                text: words.text("ui-rescan-folder")
+                                flat: true
+                                focusPolicy: Qt.NoFocus
+                                onClicked: panel.rescanRootRequested(rootRow.index)
+                                // Tab goes on to Remove; Shift+Tab goes back to the list.
+                                Keys.onTabPressed: event => {
+                                    rootRow.removeKey.forceActiveFocus();
+                                    event.accepted = true;
+                                }
+                            }
+                            KeyButton {
+                                id: removeButton
+                                objectName: "removeRoot"
+                                text: words.text("ui-remove")
+                                flat: true
+                                focusPolicy: Qt.NoFocus
+                                onClicked: panel.removeRequested(rootRow.index)
+                                // Tab leaves the row (the next control in the panel's order); Shift+Tab is the list's (below).
+                                Keys.onTabPressed: event => {
+                                    event.accepted = true;
+                                    removeButton.nextItemInFocusChain(true).forceActiveFocus();
+                                }
+                            }
                         }
                     }
                 }

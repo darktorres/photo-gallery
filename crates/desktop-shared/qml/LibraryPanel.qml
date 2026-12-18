@@ -14,6 +14,33 @@ ModalPanel {
     Words {
         id: words
     }
+    // The folders' rows: kept in step with `roots` by `syncRoots`, which moves, inserts and removes rows (a row whose folder
+    // stays keeps its delegate, its focus and its place), instead of making every row again at each change (F38).
+    ListModel {
+        id: rootRows
+    }
+    function syncRoots() {
+        const want = panel.roots;
+        for (let i = 0; i < want.length; i++) {
+            if (i < rootRows.count && rootRows.get(i).path === want[i])
+                continue;
+            let found = -1;
+            for (let j = i + 1; j < rootRows.count; j++) {
+                if (rootRows.get(j).path === want[i]) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found >= 0)
+                rootRows.move(found, i, 1);
+            else
+                rootRows.insert(i, {path: want[i]});
+        }
+        while (rootRows.count > want.length)
+            rootRows.remove(rootRows.count - 1);
+    }
+    onRootsChanged: syncRoots()
+    Component.onCompleted: syncRoots()
     // The library's folders (library.roots), whether there are any, and whether the write-back setting is on.
     required property var roots
     // The removals not finished: those waiting for an unfinished write (Discard gives them up), and those still going.
@@ -77,7 +104,7 @@ ModalPanel {
                     objectName: "rootList"
                     anchors.fill: parent
                     clip: true
-                    model: panel.roots
+                    model: rootRows
                     activeFocusOnTab: true
                     focusPolicy: Qt.ClickFocus
                     currentIndex: 0
@@ -105,7 +132,7 @@ ModalPanel {
                     ScrollBar.vertical: ScrollBar {}
                     delegate: Item {
                         id: rootRow
-                        required property string modelData
+                        required property string path
                         required property int index
                         readonly property bool current: rootRow.ListView.isCurrentItem
                         // The row's buttons, for the list's Tab.
@@ -130,7 +157,7 @@ ModalPanel {
                             id: rootLine
                             anchors.fill: parent
                             Label {
-                                text: rootRow.modelData
+                                text: rootRow.path
                                 textFormat: Text.PlainText
                                 elide: Text.ElideMiddle
                                 Layout.fillWidth: true

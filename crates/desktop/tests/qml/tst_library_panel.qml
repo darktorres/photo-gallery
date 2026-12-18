@@ -97,6 +97,25 @@ TestCase {
         tryVerify(() => rowButton(list, 2, "rescanRoot").activeFocus, 2000, "Tab goes to the new current row, not the one left behind");
     }
 
+    // F38: a change of the folders keeps the rows of the folders that stay (the same delegates, in their new places); only the
+    // folders added and removed make rows.
+    function test_a_change_of_folders_keeps_the_rows_that_stay() {
+        const p = panel();
+        const list = findChild(p, "rootList");
+        tryVerify(() => list.itemAtIndex(2) !== null);
+        const archive = list.itemAtIndex(1);
+        const scans = list.itemAtIndex(2);
+        p.roots = ["G:/new", "D:/photos", "D:/archive", "E:/scans"];
+        tryVerify(() => list.count === 4);
+        tryVerify(() => list.itemAtIndex(2) === archive, 2000, "the archive's row is the same row, moved down by the new folder");
+        verify(list.itemAtIndex(3) === scans, "the scans' row is the same row too");
+        compare(list.itemAtIndex(0).path, "G:/new");
+        p.roots = ["D:/photos", "E:/scans"];
+        tryVerify(() => list.count === 2);
+        tryVerify(() => list.itemAtIndex(1) === scans, 2000, "the scans' row stays when the archive goes");
+        compare(rowButton(list, 1, "rescanRoot") !== null, true);
+    }
+
     // A click on a row makes it the current row and gives the list the keys.
     function test_a_click_on_a_row_makes_it_current_and_takes_the_keys() {
         const p = panel();

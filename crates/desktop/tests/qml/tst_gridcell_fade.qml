@@ -55,6 +55,7 @@ TestCase {
             itemThumbUrl: tc.thumbUrl
             itemThumbhashUrl: "image://thumbhash/fade"
             showBorders: false
+            keysOn: true
             current: -1
         }
     }

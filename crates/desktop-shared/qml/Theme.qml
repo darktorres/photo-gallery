@@ -29,6 +29,9 @@ QtObject {
     readonly property color pickedBadge: "#4a90e2"
     // A grid cell's selection outline, and a chosen row in a list (the window's palette highlight is the same blue).
     readonly property color selectionOutline: "#4aa3ff"
+    // The selected photo's frame while the grid does not hold the keys (5.8, F26): a paler blue, so the frame shows where the
+    // keys are, as in file managers.
+    readonly property color selectionOutlineIdle: "#8aa6c4"
     readonly property color chosenRow: "#2f5f93"
     readonly property color pickedText: "#ffffff"
     // A result tile's size label, and the dark backing it sits on, so it reads over any picture.

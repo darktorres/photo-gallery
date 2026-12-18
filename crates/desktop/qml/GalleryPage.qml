@@ -83,6 +83,9 @@ Item {
     // B: the grid and the viewer show what cropping the borders would cut. The window starts with the prefs' (or
     // --borders), and the controller saves the user's toggles.
     readonly property bool showBorders: shell.showBorders
+    // The grid holds the keys (plan 5.8): no layer is open over the page, the window is active, and the grid has the focus.
+    // (`grid.keyHome` is the list that takes the keys; the GalleryGrid around it never has the focus itself.)
+    readonly property bool keysOnGrid: LayerStack.top === page && grid.keyHome.activeFocus && page.Window.active
     // Border detection is on (the Library panel's choice): the borders controls act only then.
     readonly property bool bordersOn: appSettings.detectBorders
     // The library panel is shown; made the first time (libraryLoader).
@@ -740,6 +743,7 @@ Item {
                 SplitView.fillWidth: true
                 gallery: galleryModel
                 current: page.current
+                keysOn: page.keysOnGrid
                 showBorders: page.showBorders && page.bordersOn
                 // Only once the library has started: before that the roots are not read, and the text would say there are none.
                 noFolders: page.ready && library.roots.length === 0

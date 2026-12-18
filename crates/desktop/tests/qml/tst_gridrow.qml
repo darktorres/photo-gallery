@@ -90,6 +90,7 @@ TestCase {
                 rowHeight: 100
                 gap: 4
                 showBorders: false
+                keysOn: true
                 current: -1
                 settling: list.rowSettling
                 aboveWaiting: list.rowAboveWaiting
@@ -429,6 +430,7 @@ TestCase {
                 rowHeight: 288
                 gap: 4
                 showBorders: false
+                keysOn: true
                 current: -1
                 settling: false
                 onCellClicked: itemIndex => longList.clicks.push(itemIndex)
@@ -718,6 +720,7 @@ TestCase {
                 rowHeight: 100
                 gap: 4
                 showBorders: false
+                keysOn: true
                 current: -1
                 settling: fz.rowSettling
             }

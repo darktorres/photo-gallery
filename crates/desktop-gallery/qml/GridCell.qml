@@ -42,6 +42,8 @@ Item {
     required property string itemThumbhashUrl
     required property bool showBorders
     required property int current
+    // Whether the grid holds the keys: the selected frame is drawn in the keys' colour, and in a paler one while it does not.
+    required property bool keysOn
     // The drive the file is on (its volume id; 0 for none), and the legend of the drives from the model: each drive's state
     // (0 online, 1 offline, 2 unavailable, 3 not read yet) and its note (empty when online or not read yet). The cell reads
     // its own by id, so an id the legend does not hold reads online (the first paint, before the records are in).
@@ -297,7 +299,8 @@ Item {
     Rectangle {
         anchors.fill: parent
         color: "transparent"
-        border.color: Theme.selectionOutline
+        objectName: "selectionFrame"
+        border.color: cell.keysOn ? Theme.selectionOutline : Theme.selectionOutlineIdle
         border.width: 3
         visible: cell.item === cell.current
     }

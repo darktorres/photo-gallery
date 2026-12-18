@@ -27,6 +27,7 @@ TestCase {
             gallery: galleryStub
             current: -1
             showBorders: false
+            keysOn: true
             noFolders: false
             filtering: false
             importing: false

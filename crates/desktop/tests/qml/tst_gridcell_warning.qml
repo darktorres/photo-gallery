@@ -40,6 +40,7 @@ TestCase {
             itemPlays: false
             itemThumbhashUrl: "image://thumbhash/warning"
             showBorders: false
+            keysOn: true
             current: -1
         }
     }

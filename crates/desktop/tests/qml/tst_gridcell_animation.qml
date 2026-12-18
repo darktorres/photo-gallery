@@ -39,6 +39,7 @@ TestCase {
             itemThumbUrl: ""
             itemThumbhashUrl: ""
             showBorders: false
+            keysOn: true
             current: -1
         }
     }

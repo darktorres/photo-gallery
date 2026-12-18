@@ -49,6 +49,7 @@ Item {
     // The item the cells are drawn in: over the view, and not scrolled with its rows (see cellRow).
     required property Item cellLayer
     required property bool showBorders
+    required property bool keysOn
     required property int current
     required property bool settling
     // The row's place in the view (the delegate's index). The image loader serves queued requests newest first, so the
@@ -287,6 +288,7 @@ Item {
                 volumeStates: rowItem.volumeStates
                 volumeNotes: rowItem.volumeNotes
                 showBorders: rowItem.showBorders
+                keysOn: rowItem.keysOn
                 current: rowItem.current
                 rowUse: rowItem.use
                 onCellClicked: itemIndex => {

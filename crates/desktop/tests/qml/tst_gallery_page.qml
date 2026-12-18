@@ -179,6 +179,19 @@ TestCase {
         tryVerify(() => gridView().activeFocus, 5000, "closing the viewer gives the keys back to the grid");
     }
 
+    // The grid holds the keys on the page (plan 5.8): true with no layer open, false while a panel has them, and true again
+    // once it closes.
+    function test_the_page_says_the_grid_holds_the_keys_only_with_no_layer_open() {
+        tryVerify(() => gridView().activeFocus, 5000, "the grid owns the keys before the log opens");
+        tryVerify(() => page.keysOnGrid, 5000, "the page says the grid holds the keys");
+        page.logOpen = true;
+        tryVerify(() => page.logOpen, 5000, "the log is open");
+        tryVerify(() => !page.keysOnGrid, 5000, "with the log open, the grid does not hold the keys");
+        page.logOpen = false;
+        tryVerify(() => !page.logOpen, 5000, "the log is closed");
+        tryVerify(() => page.keysOnGrid, 5000, "closing the log gives the grid the keys back");
+    }
+
     // A refused action says why in a panel (D6): it takes the keys while it shows, and Escape closes it and gives them back.
     function test_a_refused_action_says_why_and_escape_closes_it() {
         const popup = findChild(page, "featurePopup");

@@ -60,6 +60,7 @@ TestCase {
             itemThumbhashUrl: "image://thumbhash/volume"
             itemThumbUrl: "image://thumb/volume/100"
             showBorders: false
+            keysOn: true
             current: -1
         }
     }

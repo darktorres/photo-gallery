@@ -22,6 +22,8 @@ Item {
     readonly property var volumeStatesOfGallery: root.gallery.volumeStates
     required property int current
     required property bool showBorders
+    // Whether the grid holds the keys (the page's keysOnGrid): the selected frame's colour (GridCell).
+    required property bool keysOn
     // The empty-list message: no library folders, a filter that matches nothing, or an import under way.
     required property bool noFolders
     required property bool filtering
@@ -175,6 +177,7 @@ Item {
             cellLayer: rowLayer
             gap: root.gap
             showBorders: root.showBorders
+            keysOn: root.keysOn
             current: root.current
             settling: root.settling
             // Animations play only with the viewer closed, the list settled and at rest (a scroll stops them).

@@ -104,8 +104,8 @@ Rectangle {
         const action = keymap.panelAction(e.key, e.modifiers);
         if (action < 0)
             return;
-        // A held key repeats the steps; the pick and the rest act once per press (a held Space would flip the pick).
-        if (e.isAutoRepeat && action !== YandexPanel.PanelAction.StepBack && action !== YandexPanel.PanelAction.StepForward) {
+        // A held key repeats only the actions the key map says repeat (the steps); the pick and the rest act once per press.
+        if (e.isAutoRepeat && !keymap.panelRepeats(action)) {
             e.accepted = true;
             return;
         }
@@ -167,7 +167,7 @@ Rectangle {
             elide: Text.ElideRight
         }
         // No focus for the buttons: the arrow keys and Space stay the preview's.
-        Button {
+        KeyButton {
             // "Picked ✓": the symbol's font.
             text: preview.picked ? words.text("ui-picked") : words.text("ui-pick")
             font.family: Theme.symbolFamily
@@ -175,19 +175,19 @@ Rectangle {
             focusPolicy: Qt.NoFocus
             onClicked: preview.pickRequested(preview.item)
         }
-        Button {
+        KeyButton {
             text: words.text("ui-mark-unavailable")
             enabled: preview.item >= 0
             focusPolicy: Qt.NoFocus
             onClicked: preview.markRequested(preview.item)
         }
-        Button {
+        KeyButton {
             text: preview.actual ? words.text("ui-fit") : words.text("ui-one-to-one")
             enabled: picture.zoomable
             focusPolicy: Qt.NoFocus
             onClicked: preview.actual = !preview.actual
         }
-        Button {
+        KeyButton {
             text: words.text("ui-back")
             focusPolicy: Qt.NoFocus
             onClicked: preview.close()

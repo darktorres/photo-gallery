@@ -4,13 +4,22 @@
 import QtQuick
 
 QtObject {
+    // The modifiers as the real map reads them: an arrow, Enter, Space or Backspace is the plain key only (Mods::none).
+    function noModifiers(modifiers) {
+        return (modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === 0;
+    }
     function viewerAction(key, modifiers, kind, hasBorders) {
         if (key === Qt.Key_Escape)
             return 0;
-        if (key === Qt.Key_Left)
+        if (key === Qt.Key_Enter && noModifiers(modifiers))
+            return 0;
+        if ((key === Qt.Key_Left || key === Qt.Key_Backspace) && noModifiers(modifiers))
             return 1;
-        if (key === Qt.Key_Right)
+        if ((key === Qt.Key_Right || key === Qt.Key_Space) && noModifiers(modifiers))
             return 2;
+        // + and - zoom, with Alt and the Windows key refused.
+        if ((key === Qt.Key_Plus || key === Qt.Key_Equal || key === Qt.Key_Minus) && !(modifiers & (Qt.AltModifier | Qt.MetaModifier)))
+            return key === Qt.Key_Minus ? 8 : 7;
         if (key === Qt.Key_0 || key === Qt.Key_5)
             return 3;
         // Up picks and Down rejects; the digits 1, 2 and 4 set reject, maybe and pick, and 3 toggles the fix mark.
@@ -44,8 +53,24 @@ QtObject {
     function viewerHintLabel(kind, hasBorders, index) {
         return "";
     }
+    // The Yandex panels' actions as the real map has them (Close 0, StepBack 1, StepForward 2, Pick 3, OneToOne 4).
     function panelAction(key, modifiers) {
+        if (key === Qt.Key_Escape)
+            return 0;
+        if (key === Qt.Key_Left && noModifiers(modifiers))
+            return 1;
+        if (key === Qt.Key_Right && noModifiers(modifiers))
+            return 2;
+        if (key === Qt.Key_Space && noModifiers(modifiers))
+            return 3;
         return -1;
+    }
+    // Whether a held key repeats the action: the steps only (ViewerAction 1, 2, 7 and 8; PanelAction 1 and 2).
+    function viewerRepeats(code) {
+        return code === 1 || code === 2 || code === 7 || code === 8;
+    }
+    function panelRepeats(code) {
+        return code === 1 || code === 2;
     }
     // The window's shortcuts' sequences, as pg_client's Global has them (GlobalShortcuts.GlobalAction's order).
     function globalSequence(code) {

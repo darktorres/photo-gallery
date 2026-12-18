@@ -67,12 +67,12 @@ Dialog {
     }
 
     footer: DialogButtonBox {
-        Button {
+        KeyButton {
             id: cancelBtn
             text: words.text("ui-cancel")
             DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
         }
-        Button {
+        KeyButton {
             id: confirmBtn
             text: dialog.confirmText
             DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole

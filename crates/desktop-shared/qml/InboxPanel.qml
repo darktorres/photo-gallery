@@ -156,33 +156,42 @@ ModalOverlay {
                 Accessible.role: Accessible.List
                 Accessible.name: words.text("ui-inbox-title")
                 readonly property int rowHeight: 30
+                // The moves repeat, so a held arrow goes on through the list. Nothing else repeats: a held Delete would
+                // dismiss a notice at each repeat. A modifier on an arrow, Enter or Space does nothing (F41); Ctrl+C copies.
                 Keys.onPressed: event => {
                     const page = Math.max(1, Math.floor(list.height / list.rowHeight) - 1);
                     const at = panel.selected;
-                    const ctrl = (event.modifiers & Qt.ControlModifier) !== 0;
-                    if (event.key === Qt.Key_Up)
-                        panel.moveTo(at - 1);
-                    else if (event.key === Qt.Key_Down)
-                        panel.moveTo(at + 1);
-                    else if (event.key === Qt.Key_Home)
-                        panel.moveTo(0);
-                    else if (event.key === Qt.Key_End)
-                        panel.moveTo(list.count - 1);
-                    else if (event.key === Qt.Key_PageUp)
-                        panel.moveTo(at - page);
-                    else if (event.key === Qt.Key_PageDown)
-                        panel.moveTo(Math.max(at, 0) + page);
-                    else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space)
+                    const mods = event.modifiers & ~Qt.KeypadModifier;
+                    const plain = mods === Qt.NoModifier;
+                    const moving = [Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End, Qt.Key_PageUp, Qt.Key_PageDown].includes(event.key);
+                    if (moving && plain) {
+                        if (event.key === Qt.Key_Up)
+                            panel.moveTo(at - 1);
+                        else if (event.key === Qt.Key_Down)
+                            panel.moveTo(at + 1);
+                        else if (event.key === Qt.Key_Home)
+                            panel.moveTo(0);
+                        else if (event.key === Qt.Key_End)
+                            panel.moveTo(list.count - 1);
+                        else if (event.key === Qt.Key_PageUp)
+                            panel.moveTo(at - page);
+                        else
+                            panel.moveTo(Math.max(at, 0) + page);
+                    } else if (event.isAutoRepeat) {
+                        // A held key that acts once does nothing more.
+                    } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && plain) {
                         panel.detailsOpenRequested(at >= 0 && !panel.detailsOpen);
-                    else if (event.key === Qt.Key_Delete)
+                    } else if (event.key === Qt.Key_Delete) {
                         panel.dismissSelected();
-                    else if (event.key === Qt.Key_C && ctrl) {
+                    } else if (event.key === Qt.Key_C && mods === Qt.ControlModifier) {
                         if (at >= 0 && !panel.copying)
                             panel.copyRequested(at);
-                    } else if (event.key === Qt.Key_R && event.modifiers === Qt.NoModifier)
+                    } else if (event.key === Qt.Key_R && plain) {
                         panel.retrySelected();
-                    else
+                    } else if (!moving && event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter && event.key !== Qt.Key_Space) {
                         return;
+                    }
+                    // Otherwise a key with a modifier, which does nothing here.
                     event.accepted = true;
                 }
                 delegate: Rectangle {
@@ -372,11 +381,11 @@ ModalOverlay {
                                     Layout.fillWidth: true
                                 }
                             }
-                            Button {
+                            KeyButton {
                                 objectName: "inboxReveal" + file.index
                                 text: words.text("ui-inbox-reveal")
                                 flat: true
-                                enabled: !panel.revealing
+                                busy: panel.revealing
                                 onClicked: {
                                     if (file.isFolder)
                                         panel.folderRevealRequested(file.index);
@@ -408,24 +417,25 @@ ModalOverlay {
             RowLayout {
                 // The action buttons are taken by Tab, not by a click: a click on one (which then hides or disables it) would
                 // leave the keys with no receiver, where the list has them when the panel opens.
-                Button {
+                KeyButton {
                     objectName: "inboxRetry"
                     visible: panel.selectedCanRetry
                     focusPolicy: Qt.TabFocus
                     text: words.text("ui-inbox-retry")
                     onClicked: panel.retrySelected()
                 }
-                Button {
+                KeyButton {
                     objectName: "inboxShowFiles"
                     visible: panel.selectedCanShowFiles
                     focusPolicy: Qt.TabFocus
                     text: words.text("ui-inbox-show-files")
                     onClicked: panel.showFilesRequested()
                 }
-                Button {
+                KeyButton {
                     objectName: "inboxCopy"
                     text: words.text("ui-inbox-copy")
-                    enabled: panel.selected >= 0 && !panel.copying
+                    enabled: panel.selected >= 0
+                    busy: panel.copying
                     focusPolicy: Qt.TabFocus
                     onClicked: panel.copyRequested(panel.selected)
                 }
@@ -437,7 +447,7 @@ ModalOverlay {
                     implicitWidth: 22
                     implicitHeight: 22
                 }
-                Button {
+                KeyButton {
                     objectName: "inboxDismiss"
                     text: words.text("ui-inbox-dismiss")
                     enabled: panel.selected >= 0
@@ -447,7 +457,7 @@ ModalOverlay {
                 Item {
                     Layout.fillWidth: true
                 }
-                Button {
+                KeyButton {
                     objectName: "inboxClear"
                     text: words.text("ui-inbox-clear")
                     enabled: list.count > 0
@@ -457,7 +467,7 @@ ModalOverlay {
                         panel.clearRequested();
                     }
                 }
-                Button {
+                KeyButton {
                     id: closeButton
                     objectName: "inboxClose"
                     text: words.text("ui-close")

@@ -13,6 +13,12 @@ ListModel {
 
     // The space between the cells, in pixels: the real one is the constant `pg_client::layout::GAP`.
     readonly property real gap: 4
+    property int current: -1
+    property int anchor: -1
+    property int hidden: 0
+    property bool holding: false
+    property bool croppable: false
+    property string selectionInfo: ""
 
     property string viewedKey: ""
     property var viewedNeighbourKeys: []
@@ -53,6 +59,10 @@ ListModel {
     // A verdict was written (its code, 0 for a clear), and the fix mark (whether it is now marked).
     signal verdictWritten(int verdict)
     signal fixWritten(bool on)
+    signal aboutToLoad
+    signal loaded(int index)
+    signal listReloadRequested
+    signal placeRequested(int item, bool contain)
     // The full-size image's URL (the real one comes from the Rust grammar: pg_client::image).
     property string viewedFullUrl: ""
 
@@ -63,4 +73,8 @@ ListModel {
     function cutBordersConfirmed() {
         return 0;
     }
+    function saveCroppedCopiesPicked() { return 0; }
+    function rowOf(index) { return -1; }
+    function relayout(width, rowHeight, top) { return -1; }
+    function placeList(index) {}
 }

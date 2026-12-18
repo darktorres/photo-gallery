@@ -157,6 +157,17 @@ pub fn grid_key(key: i32, modifiers: i32, has_current: bool) -> Option<GridKey> 
     key_of(key).and_then(|k| keys::grid(k, mods_of(modifiers), has_current))
 }
 
+/// Whether a held key repeats the viewer action with this code: the codes of `Viewer::repeats` (the steps and the zoom), as
+/// the test `the_repeating_codes_are_the_repeating_actions` checks against each action.
+fn viewer_code_repeats(code: i32) -> bool {
+    matches!(code, 1 | 2 | 7 | 8)
+}
+
+/// Whether a held key repeats the panel action with this code: the codes of `Panel::repeats` (the steps).
+fn panel_code_repeats(code: i32) -> bool {
+    matches!(code, 1 | 2)
+}
+
 /// The viewer's code and argument for a key press; (-1, 0) when the viewer doesn't use it.
 fn viewer_of(key: i32, modifiers: i32, kind: i32, has_borders: bool) -> (i32, i32) {
     let shown = shown_of(kind, has_borders);
@@ -185,6 +196,17 @@ impl qobject::KeyMap {
     /// The argument of the viewer's action for a key press (its rating, 0 for the actions without one).
     pub fn viewer_arg(&self, key: i32, modifiers: i32, kind: i32, has_borders: bool) -> i32 {
         viewer_of(key, modifiers, kind, has_borders).1
+    }
+
+    /// Whether a held key repeats the viewer action with this `ViewerAction` code. A repeat of one that doesn't is taken
+    /// and does nothing.
+    pub fn viewer_repeats(&self, code: i32) -> bool {
+        viewer_code_repeats(code)
+    }
+
+    /// Whether a held key repeats the panel action with this `PanelAction` code.
+    pub fn panel_repeats(&self, code: i32) -> bool {
+        panel_code_repeats(code)
     }
 
     /// The grid's hint line, from `keys::grid_hint` and worded by `pg_wording::hint`.
@@ -319,6 +341,38 @@ mod tests {
         assert_eq!(media_of(MEDIA_ANIMATED), Media::Animated);
         assert_eq!(media_of(MEDIA_VIDEO), Media::Video);
         assert_eq!(media_of(-1), Media::Still);
+    }
+
+    /// The codes that repeat are the actions that repeat (`Viewer::repeats`, `Panel::repeats`), for every action.
+    #[test]
+    fn the_repeating_codes_are_the_repeating_actions() {
+        let viewer_actions = [
+            Viewer::Close,
+            Viewer::Step { forward: false },
+            Viewer::Step { forward: true },
+            Viewer::Rate(0),
+            Viewer::Turn { forward: true },
+            Viewer::Turn { forward: false },
+            Viewer::RealSize,
+            Viewer::ZoomIn,
+            Viewer::ZoomOut,
+            Viewer::Loupe,
+            Viewer::Borders,
+            Viewer::MarkBorder,
+            Viewer::Hide,
+            Viewer::PlayPause,
+            Viewer::Mute,
+            Viewer::FindSimilar,
+            Viewer::SetVerdict(None),
+            Viewer::ToggleFix,
+        ];
+        for action in viewer_actions {
+            let code = viewer_code(action).0;
+            assert_eq!(viewer_code_repeats(code), action.repeats(), "{action:?} (code {code})");
+        }
+        for action in [Panel::Close, Panel::Step { forward: false }, Panel::Step { forward: true }, Panel::Pick, Panel::OneToOne] {
+            assert_eq!(panel_code_repeats(panel_code(action)), action.repeats(), "{action:?}");
+        }
     }
 
     /// Alt and Meta are read as modifiers, so an Alt or Meta chord on a letter does nothing (`Mods::plain`).

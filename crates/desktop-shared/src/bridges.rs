@@ -10,6 +10,7 @@ pub mod command_line_bridge;
 pub mod command_line_state;
 pub mod deadline_bridge;
 pub mod gui_app_bridge;
+pub mod held_keys;
 pub mod instance_bridge;
 pub mod keymap_bridge;
 pub mod keymap_state;

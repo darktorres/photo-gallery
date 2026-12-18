@@ -83,7 +83,7 @@ ToolBar {
             text: (bar.loading && bar.fileCount === 0 ? words.text("ui-loading") : bar.filterActive > 0 ? words.phrase("ui-files-of", 0, words.count(bar.fileCount), bar.filterCountsFailed ? words.text("ui-count-failed") : bar.filterCountsPending ? words.text("ui-count-pending") : words.count(bar.filterTotal)) : words.phrase("ui-files", bar.fileCount, words.count(bar.fileCount), "")) + (bar.hidden > 0 ? " · " : "")
         }
         // The rejected files the hide leaves out: a flat button that lists them (the hide off), elided to its width.
-        Button {
+        KeyButton {
             id: hiddenButton
             visible: bar.hidden > 0
             flat: true
@@ -114,7 +114,7 @@ ToolBar {
             checked: bar.recursive
             onToggled: bar.recursiveToggled(checked)
         }
-        Button {
+        KeyButton {
             text: (bar.filterActive > 0 ? words.phrase("ui-filters-count", 0, words.count(bar.filterActive), "") : words.text("ui-filters")) + (bar.filtersOpen ? " ▴" : " ▾")
             font.family: Theme.symbolFamily
             highlighted: bar.filterActive > 0
@@ -122,7 +122,7 @@ ToolBar {
             ToolTip.visible: hovered
             ToolTip.text: words.text("ui-filters-tooltip")
         }
-        ComboBox {
+        KeyDropDown {
             id: sortBox
             model: bar.sortNames
             // Taken by Tab, not by a click: a pick with the mouse leaves the focus where it was, and the arrow keys step
@@ -132,7 +132,7 @@ ToolBar {
             onActivated: i => bar.sortActivated(i)
             Layout.preferredWidth: 160
         }
-        Button {
+        KeyButton {
             text: bar.descending ? "↓" : "↑"
             onClicked: bar.descendingToggled()
             ToolTip.visible: hovered
@@ -151,7 +151,7 @@ ToolBar {
         Item {
             Layout.fillWidth: true
         }
-        Button {
+        KeyButton {
             text: words.text("ui-library")
             onClicked: bar.libraryRequested()
         }
@@ -170,7 +170,7 @@ ToolBar {
             Layout.preferredWidth: 220
         }
         // The row height in pixels, typed in directly; the slider and the keys set it too, and this box follows them.
-        SpinBox {
+        KeyNumberBox {
             id: sizeBox
             from: bar.minRowHeight
             to: bar.maxRowHeight

@@ -130,6 +130,9 @@ Item {
 
     WheelListView {
         id: grid
+        objectName: "gridView"
+        // The photos are a Tab stop: Tab reaches them from the filter bar and the top bar (plan 2.3).
+        activeFocusOnTab: true
         anchors.fill: parent
         anchors.margins: root.gap
         // The scrollbar's lane: on the right of the grid, not over the rows (its 16 px, and a gap).
@@ -243,7 +246,7 @@ Item {
     }
 
     // An empty list that the hide leaves rejects out says so, and offers to show them (as the top bar's button does).
-    Button {
+    KeyButton {
         flat: true
         visible: root.gallery.count === 0 && !root.gallery.loading && root.hidden > 0
         anchors.horizontalCenter: parent.horizontalCenter

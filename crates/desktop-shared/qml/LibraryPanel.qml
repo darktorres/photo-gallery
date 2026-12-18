@@ -84,12 +84,12 @@ ModalOverlay {
                             elide: Text.ElideMiddle
                             Layout.fillWidth: true
                         }
-                        Button {
+                        KeyButton {
                             text: words.text("ui-rescan-folder")
                             flat: true
                             onClicked: panel.rescanRootRequested(rootRow.index)
                         }
-                        Button {
+                        KeyButton {
                             text: words.text("ui-remove")
                             flat: true
                             onClicked: panel.removeRequested(rootRow.index)
@@ -131,7 +131,7 @@ ModalOverlay {
                             text: words.text("ui-removal-kept")
                             color: Theme.captionText
                         }
-                        Button {
+                        KeyButton {
                             text: words.text("ui-discard-removal")
                             flat: true
                             onClicked: panel.discardRequested(keptRow.index)
@@ -187,16 +187,16 @@ ModalOverlay {
                 ToolTip.text: words.text("ui-thumb-cache-tooltip")
             }
             RowLayout {
-                Button {
+                KeyButton {
                     text: words.text("ui-add-folder")
                     onClicked: panel.addRequested()
                 }
-                Button {
+                KeyButton {
                     text: words.text("ui-rescan-all")
                     enabled: panel.hasRoots
                     onClicked: panel.rescanRequested()
                 }
-                Button {
+                KeyButton {
                     text: words.text("ui-open-unavailable-folder")
                     visible: panel.yandexMarkCount > 0
                     onClicked: panel.openUnavailableFolderRequested()
@@ -204,7 +204,7 @@ ModalOverlay {
                 Item {
                     Layout.fillWidth: true
                 }
-                Button {
+                KeyButton {
                     text: words.text("ui-close")
                     onClicked: panel.dismissed()
                 }

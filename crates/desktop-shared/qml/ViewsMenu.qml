@@ -6,7 +6,7 @@ import QtQuick
 import QtQuick.Controls.Fusion
 import pg.gallery
 
-Button {
+KeyButton {
     id: views
     Words {
         id: words

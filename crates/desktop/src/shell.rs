@@ -22,7 +22,6 @@ use pg_client::controller::listing::Event as ListingEvent;
 use pg_client::controller::panels;
 use pg_client::controller::size;
 use pg_client::controller::{Command, CurrentAct, Event};
-use pg_client::keys::GridKey;
 use pg_client::revision::{Revisions, Ticket};
 use pg_client::sort::choice_index;
 use pg_model::ids::{FileId, FileStamp};
@@ -252,8 +251,8 @@ impl qobject::Shell {
         self.dispatch(Event::CurrentChanged(usize::try_from(index).ok()));
     }
 
-    /// A grid key press. `auto_repeat` is the key's repeat (a key held down): the keys that act on the item once per press
-    /// are not repeated (the verdict, the fix mark, the turn, the border mark), and the press is taken all the same.
+    /// A grid key press. `auto_repeat` is the key's repeat (a key held down): an action that does not repeat
+    /// (`GridKey::repeats`) takes the press and does nothing with the repeat.
     pub(crate) fn key_pressed(mut self: Pin<&mut Self>, key: i32, modifiers: i32, auto_repeat: bool) -> bool {
         // While the viewer is open, its keys are its own: the grid leaves them.
         if controller::with(|c| c.panels().viewer_open()) {
@@ -263,8 +262,7 @@ impl qobject::Shell {
         let Some(grid) = keymap::grid_key(key, modifiers, has_current) else {
             return false;
         };
-        let acts_once = matches!(grid, GridKey::Turn { .. } | GridKey::MarkBorder | GridKey::ToggleFix);
-        if auto_repeat && acts_once {
+        if auto_repeat && !grid.repeats() {
             return true;
         }
         // Border detection off: B and N do nothing, and the window says why (the borders' popup).
@@ -330,6 +328,8 @@ impl qobject::Shell {
     }
 
     pub(crate) fn set_viewer_open(self: Pin<&mut Self>, on: bool) {
+        // A layer opened or closed: the keys held now are spent (the window's key filter, cpp/held_keys.cpp).
+        pg_desktop_shared::bridges::held_keys::ffi::held_keys_layer_changed();
         self.dispatch(Event::Panel(panels::Event::SetViewerOpen(on)));
     }
 
@@ -373,6 +373,8 @@ impl qobject::Shell {
     /// A modal panel opened or closed (the window reports each one): the shell mirrors which are open, for the shortcuts'
     /// rule.
     pub(crate) fn set_panel_shown(mut self: Pin<&mut Self>, kind: i32, shown: bool) {
+        // A layer opened or closed: the keys held now are spent (the window's key filter, cpp/held_keys.cpp).
+        pg_desktop_shared::bridges::held_keys::ffi::held_keys_layer_changed();
         if shown {
             self.as_mut().panel_opened(kind);
         } else {

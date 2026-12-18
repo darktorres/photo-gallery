@@ -20,6 +20,28 @@ Item {
         id: words
     }
 
+    // A layer is open over the page: a panel, or the viewer. Its own Escape closes it; the page's keys wait for it.
+    readonly property bool layerOpen: libraryOpen || logOpen || inboxOpen || viewerItem.visible
+        || (yandexLoader.item !== null && yandexLoader.item.visible)
+
+    // Escape and Enter that no control took (a field, a button, the tree, the divider) go to the grid, from anywhere on the page
+    // (D3, 2.3). With a layer open, that layer's keys come first and this one is not reached.
+    function keysToGrid(event) {
+        if (!event.isAutoRepeat && !page.layerOpen)
+            grid.takeFocus();
+        event.accepted = true;
+    }
+
+    // The tree column's width moves by `by` pixels, within the tree's minimum and the grid's (2.4).
+    function resizeTree(by: real, event) {
+        const wanted = treeColumn.SplitView.preferredWidth + by;
+        treeColumn.SplitView.preferredWidth = Math.max(treeColumn.SplitView.minimumWidth, Math.min(wanted, split.width - 160));
+        event.accepted = true;
+    }
+    Keys.onEscapePressed: event => page.keysToGrid(event)
+    Keys.onReturnPressed: event => page.keysToGrid(event)
+    Keys.onEnterPressed: event => page.keysToGrid(event)
+
     // The window the page is in, for its signals: its frames and its closing.
     required property ApplicationWindow window
     // Whether that window is active, and its screen's pixel ratio.
@@ -573,6 +595,7 @@ Item {
 
         TopBar {
             id: topBar
+            objectName: "topBar"
             folder: shell.folder
             recursive: shell.recursive
             folderKind: shell.folderKind
@@ -592,14 +615,10 @@ Item {
             rowHeight: page.rowHeight
             minRowHeight: shell.minRowHeight
             maxRowHeight: shell.maxRowHeight
-            onFiltersToggled: {
-                shell.toggleFilters();
-                grid.takeFocus();
-            }
+            onFiltersToggled: shell.toggleFilters()
             onRecursiveToggled: on => {
                 shell.setRecursive(on);
                 page.followListedRow();
-                grid.takeFocus();
             }
             // The sort box keeps its own focus (TopBar: TabFocus), so stepping it by keys does not leave it.
             onSortActivated: i => {
@@ -615,10 +634,7 @@ Item {
                     return;
                 shell.sortBy(i);
             }
-            onDescendingToggled: {
-                shell.toggleDescending();
-                grid.takeFocus();
-            }
+            onDescendingToggled: shell.toggleDescending()
             onViewChosen: name => page.applyView(name)
             onViewDeleteRequested: name => page.askDeleteView(name)
             onSaveViewRequested: page.askSaveView()
@@ -668,7 +684,7 @@ Item {
             onNothingToCrop: featurePopup.show(words.text("ui-nothing-to-crop"))
             onSaveCropsRequested: page.askSaveCrops()
             onCutBordersRequested: page.askCutBorders()
-            // A control that keeps keyboard focus after a click hands it back to the grid (its keys go there).
+            // A control that the query changed under (Clear) hands the keys back to the grid, until 4.2.
             onFocusGridRequested: grid.takeFocus()
             anchors.left: parent.left
             anchors.right: parent.right
@@ -677,12 +693,27 @@ Item {
         }
 
         SplitView {
+            id: split
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: filterBar.visible ? filterBar.bottom : topBar.bottom
             anchors.bottom: bottomBar.top
 
+            // The divider between the tree and the grid (2.4, F45): a Tab stop with a ring. Left and Right move it by a step; a held
+            // key keeps moving it. Qt's SplitView has no keys of its own. The grid keeps at least as much as the tree's minimum.
+            handle: Rectangle {
+                id: divider
+                objectName: "divider"
+                implicitWidth: 6
+                color: divider.activeFocus ? Theme.selectionOutline : "transparent"
+                activeFocusOnTab: true
+                Keys.onLeftPressed: event => page.resizeTree(-16, event)
+                Keys.onRightPressed: event => page.resizeTree(16, event)
+            }
+
             Item {
+                id: treeColumn
+                objectName: "treeColumn"
                 SplitView.preferredWidth: 320
                 SplitView.minimumWidth: 160
 
@@ -716,6 +747,7 @@ Item {
                 // The screenshots photograph the stills: a playing animation would never let the window settle.
                 animate: !testHooks.screenshot
                 id: grid
+                objectName: "grid"
                 SplitView.fillWidth: true
                 gallery: galleryModel
                 current: page.current
@@ -738,6 +770,7 @@ Item {
 
         Viewer {
             id: viewerItem
+            objectName: "viewer"
             anchors.fill: parent
             dpr: page.pixelRatio
             gallery: galleryModel
@@ -1022,10 +1055,18 @@ Item {
         }
     }
 
+    // A press outside a text entry that has the keys leaves it, and the grid has them (F19). It sits over the page and takes no
+    // press. It is off while a panel or the viewer is open: each panel has its own from 3.1.
+    FieldPress {
+        home: grid
+        active: !page.layerOpen
+    }
+
     // The page is made: ask for where the user was. Nothing here waits for the catalog;
     // the tree and the files arrive later, in either order (treeLoaded, gridLoaded), and the second of them
     // finishes the start (started).
     Component.onCompleted: {
+        grid.takeFocus();
         // The folder, subfolders, sort and query are the listing's and the filter bar's as they start (the controller's
         // start: the session's, then the test hooks' --sort, --query and --apply-view).
         // The start's size, borders, dev mode and filter bar are the controller's, from the prefs and the options. The

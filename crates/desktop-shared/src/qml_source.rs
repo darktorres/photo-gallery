@@ -139,6 +139,21 @@ impl<'a> Qml<'a> {
         out
     }
 
+    /// Every object's type name and line: a `Label { .. }` and the object of an inline component (`component Chip: Button`,
+    /// whose object definition is the component's own).
+    pub(crate) fn object_types(&self) -> Vec<(usize, &'a str)> {
+        let mut out = Vec::new();
+        self.visit(self.tree.root_node(), &mut |node| {
+            if node.kind() != "ui_object_definition" {
+                return;
+            }
+            if let Some(type_name) = node.child_by_field_name("type_name") {
+                out.push((node.start_position().row + 1, self.source(type_name)));
+            }
+        });
+        out
+    }
+
     /// Calls `f` on every node of the tree, parents first, in order.
     fn visit(&self, node: Node<'_>, f: &mut impl FnMut(Node<'_>)) {
         f(node);

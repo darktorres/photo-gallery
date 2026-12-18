@@ -86,11 +86,11 @@ Rectangle {
             text: words.phrase("ui-group-count", 0, header.title, words.count(header.count))
             font.bold: true
         }
-        Button {
+        KeyButton {
             text: header.picked === header.count ? words.text("ui-select-none") : words.text("ui-select-all")
             flat: true
-            // Not while a search or a save runs: the save works on its snapshot, so a change now would not reach it.
-            enabled: !yandex.busy
+            // Busy while a search or a save runs: the save works on its snapshot, so a change now would not reach it.
+            busy: yandex.busy
             onClicked: yandex.setPicked(header.first, header.count, header.picked !== header.count)
         }
     }
@@ -180,21 +180,22 @@ Rectangle {
                 Item {
                     Layout.fillWidth: true
                 }
-                Button {
+                KeyButton {
                     text: words.phrase("ui-save-picked", yandex.pickedCount, words.count(yandex.pickedCount), "")
-                    enabled: yandex.pickedCount > 0 && !yandex.busy
+                    enabled: yandex.pickedCount > 0
+                    busy: yandex.busy
                     onClicked: {
                         // The picker opens in the folder saved into last, or the photo's.
                         savePicking.pick();
                     }
                 }
                 // The search's results page on Yandex, in the browser: the same search, to look at it there.
-                Button {
+                KeyButton {
                     text: words.text("ui-open-in-browser")
                     enabled: yandex.searchPageUrl !== ""
                     onClicked: Qt.openUrlExternally(yandex.searchPageUrl)
                 }
-                Button {
+                KeyButton {
                     text: words.text("ui-close")
                     onClicked: panel.close()
                 }

@@ -18,6 +18,7 @@
 //! The QML is read by its syntax tree (`crate::qml_source`), so a comment that names a colour or a `text:` binding is not
 //! a literal or a binding.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -114,6 +115,87 @@ fn no_colour_literal_outside_theme() {
         }
     }
     assert!(literals.is_empty(), "a colour literal outside Theme.qml (name it there as a token): {literals:#?}");
+}
+
+/// Qt's own controls. The window takes each one through its own set (plan 2.1, D1): a `Button` that the keys pass over, a list
+/// that doesn't give them back, a field that doesn't put back its text.
+const RAW_CONTROLS: &[&str] = &[
+    "Button",
+    "ToolButton",
+    "CheckBox",
+    "ComboBox",
+    "TextField",
+    "TextArea",
+    "TextEdit",
+    "SpinBox",
+    "Slider",
+    "ItemDelegate",
+    "Menu",
+    "MenuItem",
+    "Dialog",
+    "Popup",
+];
+
+/// The set itself: its files wrap Qt's controls, so they use them.
+const CONTROL_SET: &[&str] = &["KeyButton.qml", "KeyDropDown.qml", "KeyField.qml", "KeyNumberBox.qml"];
+
+/// The files that still use a raw control (plan 2.5): the list of what still has to move. It only gets shorter, and a file
+/// is taken off it once its last raw control is gone (the test says so).
+const STILL_RAW: &[&str] = &[
+    // 2.1: check boxes, sliders, text areas, menus, ToolButton, Dialog, Popup, ItemDelegate.
+    "ConfirmDialog.qml",
+    "FolderPickerDialog.qml",
+    "FolderTree.qml",
+    "GalleryPage.qml",
+    "Hud.qml",
+    "InboxPanel.qml",
+    "LibraryPanel.qml",
+    "LogPanel.qml",
+    "OpenFailed.qml",
+    "RatingBar.qml",
+    "ResultTile.qml",
+    "SaveViewDialog.qml",
+    "TopBar.qml",
+    "VideoTransport.qml",
+    "ViewsMenu.qml",
+    "YandexPanel.qml",
+    "YandexPreview.qml",
+];
+
+#[test]
+fn raw_qt_controls_only_in_the_control_set_and_the_listed_files() {
+    let mut raw = Vec::new();
+    let mut files = BTreeSet::new();
+    for (name, src) in qml_files() {
+        if CONTROL_SET.contains(&name.as_str()) {
+            continue;
+        }
+        for (line, kind) in Qml::parse(&src).object_types() {
+            if RAW_CONTROLS.contains(&kind) {
+                raw.push(format!("{name}:{line}: {kind}"));
+                files.insert(name.clone());
+            }
+        }
+    }
+    let unlisted: Vec<String> = raw
+        .iter()
+        .filter(|hit| !STILL_RAW.contains(&hit.split(':').next().unwrap_or_default()))
+        .cloned()
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "a raw Qt control outside the set (KeyButton, KeyDropDown, KeyField, KeyNumberBox): use the set's one, or list the file in STILL_RAW: {unlisted:#?}"
+    );
+    let stale: Vec<&&str> = STILL_RAW.iter().filter(|name| !files.contains(**name)).collect();
+    assert!(stale.is_empty(), "these no longer use a raw control; take them off STILL_RAW: {stale:#?}");
+}
+
+#[test]
+fn a_raw_control_is_found_as_an_object_and_in_an_inline_component() {
+    // A component's own type is an object too; a control named in a comment or a string is not one.
+    let src = "Item {\n  // Button { }\n  property string s: \"ComboBox {\"\n  Button { id: b }\n}\ncomponent Chip: ToolButton {\n}\n";
+    let kinds: Vec<(usize, &str)> = Qml::parse(src).object_types();
+    assert_eq!(kinds, [(1, "Item"), (4, "Button"), (6, "ToolButton")]);
 }
 
 #[test]

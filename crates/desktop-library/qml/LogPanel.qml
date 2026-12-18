@@ -221,7 +221,7 @@ ModalOverlay {
                     text: words.text("ui-log-run")
                     color: Theme.hintText
                 }
-                ComboBox {
+                KeyDropDown {
                     objectName: "logRun"
                     Layout.preferredWidth: 360
                     model: panel.log.runNames
@@ -235,7 +235,7 @@ ModalOverlay {
                     currentIndex: panel.log.viewedRun
                     onActivated: index => panel.chooseRun(index)
                 }
-                Button {
+                KeyButton {
                     objectName: "logDelete"
                     visible: !panel.confirmingDelete
                     enabled: panel.log.deletableCount > 0
@@ -249,7 +249,7 @@ ModalOverlay {
                     textFormat: Text.PlainText
                     color: Theme.statusWarning
                 }
-                Button {
+                KeyButton {
                     objectName: "logDeleteConfirm"
                     visible: panel.confirmingDelete
                     text: words.text("ui-delete")
@@ -258,7 +258,7 @@ ModalOverlay {
                         panel.deleteOlderRunsRequested();
                     }
                 }
-                Button {
+                KeyButton {
                     objectName: "logDeleteCancel"
                     visible: panel.confirmingDelete
                     text: words.text("ui-cancel")
@@ -276,7 +276,7 @@ ModalOverlay {
                     text: words.text("ui-log-verbosity")
                     color: Theme.hintText
                 }
-                ComboBox {
+                KeyDropDown {
                     objectName: "logVerbosity"
                     model: panel.verbosityNames
                     onActivated: index => panel.chooseVerbosity(index)
@@ -489,7 +489,7 @@ ModalOverlay {
                 Item {
                     Layout.fillWidth: true
                 }
-                Button {
+                KeyButton {
                     id: closeButton
                     objectName: "logClose"
                     text: words.text("ui-close")

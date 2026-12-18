@@ -59,5 +59,16 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "panelAction"]
         fn panel_action(self: &KeyMap, key: i32, modifiers: i32) -> i32;
+
+        /// Whether a held key repeats the viewer action with this `ViewerAction` code. A key's repeat for an action that
+        /// does not repeat is taken and does nothing.
+        #[qinvokable]
+        #[cxx_name = "viewerRepeats"]
+        fn viewer_repeats(self: &KeyMap, code: i32) -> bool;
+
+        /// Whether a held key repeats the panel action with this `PanelAction` code.
+        #[qinvokable]
+        #[cxx_name = "panelRepeats"]
+        fn panel_repeats(self: &KeyMap, code: i32) -> bool;
     }
 }

@@ -91,9 +91,11 @@ RowLayout {
         }
         // The link by the keyboard too: Tab reaches it while it is a link, and Enter or Space opens the ledger.
         activeFocusOnTab: laneRow.failedLinked
+        // Once per press, and the plain key only (F41): a held Enter opens the ledger once.
         Keys.onPressed: event => {
             if (laneRow.failedLinked && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space)) {
-                laneRow.failedRequested(laneRow.failedPass);
+                if (!event.isAutoRepeat && (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier)
+                    laneRow.failedRequested(laneRow.failedPass);
                 event.accepted = true;
             }
         }
@@ -116,7 +118,7 @@ RowLayout {
         id: toggleCell
         Layout.preferredWidth: 80
         implicitHeight: laneToggle.implicitHeight
-        Button {
+        KeyButton {
             id: laneToggle
             objectName: "laneToggle"
             anchors.verticalCenter: toggleCell.verticalCenter

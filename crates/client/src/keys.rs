@@ -60,6 +60,12 @@ impl Mods {
     pub fn plain(self) -> bool {
         !self.ctrl && !self.alt && !self.meta
     }
+
+    /// No modifier at all. The arrows, Home, End, Enter, Space and Backspace act only then: Shift+Space or Ctrl+Left is
+    /// not the plain key, and does nothing in the grid, the viewer or a panel.
+    pub fn none(self) -> bool {
+        !self.ctrl && !self.shift && !self.alt && !self.meta
+    }
 }
 
 /// A grid action.
@@ -169,6 +175,24 @@ fn verdict_hint(verdict: Option<Verdict>) -> Option<Hint> {
 }
 
 impl GridKey {
+    /// Whether a key held down repeats this action: the steps and the row size only. Everything else acts once per press,
+    /// so a held key never does more than the user meant (a held F would open and close the filters at each repeat).
+    pub fn repeats(self) -> bool {
+        match self {
+            GridKey::Step { .. } | GridKey::Resize { .. } => true,
+            GridKey::Open
+            | GridKey::Rate(_)
+            | GridKey::SetVerdict(_)
+            | GridKey::ToggleFix
+            | GridKey::Turn { .. }
+            | GridKey::Filters
+            | GridKey::Borders
+            | GridKey::MarkBorder
+            | GridKey::First
+            | GridKey::Last => false,
+        }
+    }
+
     /// The hint that names this action's key in the grid's line, or `None` for an action the line does not name (Home
     /// and End: the arrows move the selection, and the line says so).
     pub fn hint(self) -> Option<Hint> {
@@ -187,6 +211,27 @@ impl GridKey {
 }
 
 impl Viewer {
+    /// Whether a key held down repeats this action: a step to the neighbour and the zoom. (Seeking and the volume repeat
+    /// when they have keys, task 5.7.) The others act once per press.
+    pub fn repeats(self) -> bool {
+        match self {
+            Viewer::Step { .. } | Viewer::ZoomIn | Viewer::ZoomOut => true,
+            Viewer::Close
+            | Viewer::Rate(_)
+            | Viewer::SetVerdict(_)
+            | Viewer::ToggleFix
+            | Viewer::Turn { .. }
+            | Viewer::RealSize
+            | Viewer::Loupe
+            | Viewer::Borders
+            | Viewer::MarkBorder
+            | Viewer::Hide
+            | Viewer::PlayPause
+            | Viewer::Mute
+            | Viewer::FindSimilar => false,
+        }
+    }
+
     /// The hint that names this action's key in the viewer's line: Up and Down pick and reject, and the line names them as
     /// "↑" and "↓"; the digits 0 and 5 rate. `None` for an action no key does (a verdict the buttons set).
     pub fn hint(self) -> Option<Hint> {
@@ -216,13 +261,13 @@ pub fn grid(key: Key, mods: Mods, has_current: bool) -> Option<GridKey> {
     Some(match key {
         Key::Plus if mods.ctrl => GridKey::Resize { grow: true },
         Key::Minus if mods.ctrl => GridKey::Resize { grow: false },
-        Key::Left => GridKey::Step { dx: -1, dy: 0 },
-        Key::Right => GridKey::Step { dx: 1, dy: 0 },
-        Key::Up => GridKey::Step { dx: 0, dy: -1 },
-        Key::Down => GridKey::Step { dx: 0, dy: 1 },
-        Key::Home => GridKey::First,
-        Key::End => GridKey::Last,
-        Key::Enter | Key::Space if has_current => GridKey::Open,
+        Key::Left if mods.none() => GridKey::Step { dx: -1, dy: 0 },
+        Key::Right if mods.none() => GridKey::Step { dx: 1, dy: 0 },
+        Key::Up if mods.none() => GridKey::Step { dx: 0, dy: -1 },
+        Key::Down if mods.none() => GridKey::Step { dx: 0, dy: 1 },
+        Key::Home if mods.none() => GridKey::First,
+        Key::End if mods.none() => GridKey::Last,
+        Key::Enter | Key::Space if has_current && mods.none() => GridKey::Open,
         // A letter or digit acts only when `Mods::plain` holds: a Ctrl, Alt or Meta chord (Ctrl+R, Alt+R, Ctrl+digit) does
         // nothing here.
         Key::Digit(n @ (0 | 5)) if has_current && mods.plain() => GridKey::Rate(n),
@@ -241,11 +286,13 @@ pub fn grid(key: Key, mods: Mods, has_current: bool) -> Option<GridKey> {
 /// The viewer's action for a key, given what it shows.
 pub fn viewer(key: Key, mods: Mods, shown: Shown) -> Option<Viewer> {
     Some(match key {
-        Key::Escape | Key::Enter => Viewer::Close,
-        Key::Left | Key::Backspace => Viewer::Step { forward: false },
-        Key::Right | Key::Space => Viewer::Step { forward: true },
-        Key::Up => Viewer::SetVerdict(Some(Verdict::Pick)),
-        Key::Down => Viewer::SetVerdict(Some(Verdict::Reject)),
+        // Escape has no modifier rule: it closes the viewer whatever is held. Enter is the plain key only.
+        Key::Escape => Viewer::Close,
+        Key::Enter if mods.none() => Viewer::Close,
+        Key::Left | Key::Backspace if mods.none() => Viewer::Step { forward: false },
+        Key::Right | Key::Space if mods.none() => Viewer::Step { forward: true },
+        Key::Up if mods.none() => Viewer::SetVerdict(Some(Verdict::Pick)),
+        Key::Down if mods.none() => Viewer::SetVerdict(Some(Verdict::Reject)),
         // As in the grid, a letter or digit acts only under `Mods::plain`.
         Key::Digit(n @ (0 | 5)) if mods.plain() => Viewer::Rate(n),
         Key::Digit(1) if mods.plain() => Viewer::SetVerdict(Some(Verdict::Reject)),
@@ -254,8 +301,10 @@ pub fn viewer(key: Key, mods: Mods, shown: Shown) -> Option<Viewer> {
         Key::Digit(4) if mods.plain() => Viewer::SetVerdict(Some(Verdict::Pick)),
         Key::Letter('R') if mods.plain() => Viewer::Turn { forward: mods.shift },
         Key::Letter('Z') if mods.plain() => Viewer::RealSize,
-        Key::Plus => Viewer::ZoomIn,
-        Key::Minus => Viewer::ZoomOut,
+        // Ctrl and Shift are allowed (Ctrl sizes the grid's rows with them, and Shift is part of many keyboards' +). Alt and
+        // the Windows key are not.
+        Key::Plus if !mods.alt && !mods.meta => Viewer::ZoomIn,
+        Key::Minus if !mods.alt && !mods.meta => Viewer::ZoomOut,
         Key::Letter('L') if mods.plain() => Viewer::Loupe,
         Key::Letter('B') if mods.plain() => Viewer::Borders,
         Key::Letter('N') if shown.has_borders && mods.plain() => Viewer::MarkBorder,
@@ -310,13 +359,23 @@ pub enum Panel {
     OneToOne,
 }
 
+impl Panel {
+    /// Whether a key held down repeats this action: the steps through the results. Close, Pick and 1:1 act once.
+    pub fn repeats(self) -> bool {
+        match self {
+            Panel::Step { .. } => true,
+            Panel::Close | Panel::Pick | Panel::OneToOne => false,
+        }
+    }
+}
+
 /// The panels' action for a key and its modifiers (which panel has the focus decides what it does).
 pub fn panel(key: Key, mods: Mods) -> Option<Panel> {
     Some(match key {
         Key::Escape => Panel::Close,
-        Key::Left => Panel::Step { forward: false },
-        Key::Right => Panel::Step { forward: true },
-        Key::Space => Panel::Pick,
+        Key::Left if mods.none() => Panel::Step { forward: false },
+        Key::Right if mods.none() => Panel::Step { forward: true },
+        Key::Space if mods.none() => Panel::Pick,
         Key::Letter('Z') if mods.plain() => Panel::OneToOne,
         _ => return None,
     })
@@ -705,6 +764,104 @@ mod tests {
         assert_eq!(viewer(Key::Plus, NONE, STILL), Some(Viewer::ZoomIn));
         assert_eq!(viewer(Key::Minus, NONE, STILL), Some(Viewer::ZoomOut));
         assert!(viewer_hint(Media::Still, STILL).contains(&Hint::Zoom));
+    }
+
+    #[test]
+    fn an_arrow_space_enter_or_backspace_with_any_modifier_is_not_the_plain_key() {
+        let arrows = [Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::Enter, Key::Space, Key::Backspace];
+        let bordered = Shown { has_borders: true, ..STILL };
+        for mods in every_mods().into_iter().filter(|m| *m != NONE) {
+            for key in arrows {
+                assert_eq!(grid(key, mods, true), None, "{key:?} with {mods:?} in the grid");
+                assert_eq!(viewer(key, mods, bordered), None, "{key:?} with {mods:?} in the viewer");
+                assert_eq!(panel(key, mods), None, "{key:?} with {mods:?} in a panel");
+            }
+        }
+    }
+
+    #[test]
+    fn escape_closes_the_viewer_with_any_modifier_and_enter_only_plain() {
+        for mods in every_mods() {
+            assert_eq!(viewer(Key::Escape, mods, STILL), Some(Viewer::Close), "Escape with {mods:?}");
+        }
+        assert_eq!(viewer(Key::Enter, CTRL, STILL), None);
+        assert_eq!(viewer(Key::Enter, SHIFT, STILL), None);
+        assert_eq!(viewer(Key::Enter, NONE, STILL), Some(Viewer::Close));
+    }
+
+    #[test]
+    fn the_viewer_zoom_takes_ctrl_and_shift_but_not_alt_or_the_windows_key() {
+        for mods in [NONE, CTRL, SHIFT] {
+            assert_eq!(viewer(Key::Plus, mods, STILL), Some(Viewer::ZoomIn), "+ with {mods:?}");
+            assert_eq!(viewer(Key::Minus, mods, STILL), Some(Viewer::ZoomOut), "- with {mods:?}");
+        }
+        for mods in [ALT, META] {
+            assert_eq!(viewer(Key::Plus, mods, STILL), None, "+ with {mods:?}");
+            assert_eq!(viewer(Key::Minus, mods, STILL), None, "- with {mods:?}");
+        }
+    }
+
+    #[test]
+    fn only_steps_and_row_size_repeat_in_the_grid() {
+        let repeating = [
+            GridKey::Step { dx: 1, dy: 0 },
+            GridKey::Resize { grow: true },
+            GridKey::Resize { grow: false },
+        ];
+        for action in repeating {
+            assert!(action.repeats(), "{action:?} repeats");
+        }
+        let once = [
+            GridKey::Open,
+            GridKey::Rate(5),
+            GridKey::SetVerdict(Verdict::Pick),
+            GridKey::ToggleFix,
+            GridKey::Turn { forward: true },
+            GridKey::Filters,
+            GridKey::Borders,
+            GridKey::MarkBorder,
+            GridKey::First,
+            GridKey::Last,
+        ];
+        for action in once {
+            assert!(!action.repeats(), "{action:?} acts once per press");
+        }
+    }
+
+    #[test]
+    fn only_steps_and_zoom_repeat_in_the_viewer_and_panels() {
+        let repeating = [
+            Viewer::Step { forward: true },
+            Viewer::Step { forward: false },
+            Viewer::ZoomIn,
+            Viewer::ZoomOut,
+        ];
+        for action in repeating {
+            assert!(action.repeats(), "{action:?} repeats");
+        }
+        let once = [
+            Viewer::Close,
+            Viewer::Rate(0),
+            Viewer::SetVerdict(Some(Verdict::Reject)),
+            Viewer::SetVerdict(None),
+            Viewer::ToggleFix,
+            Viewer::Turn { forward: false },
+            Viewer::RealSize,
+            Viewer::Loupe,
+            Viewer::Borders,
+            Viewer::MarkBorder,
+            Viewer::Hide,
+            Viewer::PlayPause,
+            Viewer::Mute,
+            Viewer::FindSimilar,
+        ];
+        for action in once {
+            assert!(!action.repeats(), "{action:?} acts once per press");
+        }
+        assert!(Panel::Step { forward: false }.repeats());
+        for action in [Panel::Close, Panel::Pick, Panel::OneToOne] {
+            assert!(!action.repeats(), "{action:?} acts once per press");
+        }
     }
 
     /// Every key the maps read, and each `Key::Digit` and `Key::Letter` the keys can make.

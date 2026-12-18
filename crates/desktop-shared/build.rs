@@ -38,6 +38,11 @@ fn main() -> Result<(), String> {
         QmlModule::new("pg.gallery")
             .qml_files([
                 "qml/GlobalShortcuts.qml",
+                "qml/KeyButton.qml",
+                "qml/KeyDropDown.qml",
+                "qml/KeyField.qml",
+                "qml/KeyNumberBox.qml",
+                "qml/FieldPress.qml",
                 "qml/WheelListView.qml",
                 "qml/WheelStepper.qml",
                 "qml/WheelFlickable.qml",
@@ -85,6 +90,7 @@ fn main() -> Result<(), String> {
         "src/bridges/command_line_bridge.rs",
         "src/bridges/deadline_bridge.rs",
         "src/bridges/gui_app_bridge.rs",
+        "src/bridges/held_keys.rs",
         "src/bridges/instance_bridge.rs",
         "src/bridges/keymap_bridge.rs",
         "src/bridges/mascots_bridge.rs",
@@ -100,6 +106,7 @@ fn main() -> Result<(), String> {
     .cpp_file("cpp/picker.cpp")
     .cpp_file("cpp/screenshot.cpp")
     .cpp_file("cpp/gui_app.cpp")
+    .cpp_file("cpp/held_keys.cpp")
     .cpp_file("cpp/instance.cpp")
     // The window icon, set in app_icon.cpp (drawn by tools/make_icon.py), and the mascots Mascot.qml picks from.
     .qrc_resources(resources);

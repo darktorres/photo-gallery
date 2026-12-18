@@ -354,9 +354,8 @@ Rectangle {
         const action = keymap.viewerAction(e.key, e.modifiers, kind, hasBorders);
         if (action < 0)
             return;
-        // A held key repeats: the steps and the zoom repeat; every other action acts once per press (a repeat would
-        // rate, turn or toggle again and again).
-        if (e.isAutoRepeat && action !== Viewer.ViewerAction.StepBack && action !== Viewer.ViewerAction.StepForward && action !== Viewer.ViewerAction.ZoomIn && action !== Viewer.ViewerAction.ZoomOut) {
+        // A held key repeats only the actions the key map says repeat (the steps and the zoom); the others act once per press.
+        if (e.isAutoRepeat && !keymap.viewerRepeats(action)) {
             e.accepted = true;
             return;
         }

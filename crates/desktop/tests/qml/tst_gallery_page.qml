@@ -1,0 +1,168 @@
+// The real page, composed with the QML harness stubs. The page starts with focus on its grid.
+import QtQuick
+import QtQuick.Controls.Fusion
+import QtQuick.Window
+import QtTest
+import pg.gallery.app
+
+TestCase {
+    id: tc
+    name: "GalleryPage"
+    visible: true
+    when: windowShown
+    width: 900
+    height: 700
+
+    ApplicationWindow {
+        id: win
+        width: 900
+        height: 700
+        visible: true
+        title: "GalleryPage test"
+
+        GalleryPage {
+            id: page
+            anchors.fill: parent
+            window: win
+            windowActive: true
+            pixelRatio: 1
+        }
+    }
+
+    function test_the_grid_has_focus_when_the_page_starts() {
+        win.requestActivate();
+        tryVerify(() => win.active, 5000, "the test window is active");
+        tryVerify(() => page.shellCore.reloadCalls > 0, 5000, "the page requests its first listing");
+        tryVerify(() => page.ready, 5000, "the stub shell completes startup");
+        const grid = findChild(page, "grid");
+        verify(grid !== null, "the page grid exists");
+        const gridView = findChild(grid, "gridView");
+        verify(gridView !== null, "the grid's list exists");
+        tryVerify(() => gridView.activeFocus, 5000, "the grid owns keyboard focus at startup");
+    }
+
+    // The grid's list, found once the page is ready.
+    function gridView() {
+        return findChild(findChild(page, "grid"), "gridView");
+    }
+
+    // An item and each of its parents are visible and enabled (rule 1: the keys are on a visible, enabled item).
+    function shownAndEnabled(item) {
+        for (let i = item; i; i = i.parent) {
+            if (!i.visible || !i.enabled)
+                return false;
+        }
+        return true;
+    }
+
+    // Opens a panel by its flag, checks rule 1 and that the grid lost the keys, then Escape closes it and gives them back.
+    function checkPanelTakesAndReturnsKeys(name, setOpen, isOpen) {
+        tryVerify(() => gridView().activeFocus, 5000, name + ": the grid owns the keys before it opens");
+        setOpen(true);
+        tryVerify(() => isOpen(), 5000, name + ": the panel is open");
+        tryVerify(() => win.activeFocusItem !== null && shownAndEnabled(win.activeFocusItem),
+            5000, name + ": the keys are on a visible, enabled item");
+        verify(!gridView().activeFocus, name + ": the open panel has the keys, not the grid");
+        keyClick(Qt.Key_Escape);
+        tryVerify(() => !isOpen(), 5000, name + ": Escape closes the panel");
+        tryVerify(() => gridView().activeFocus, 5000, name + ": closing the panel gives the keys back to the grid");
+    }
+
+    // F19: a press outside the name field, with the field holding the keys, gives the keys to the grid.
+    function test_a_press_outside_the_name_field_leaves_it_for_the_grid() {
+        // The page starts first: the test order is not the file's (the startup test may run later).
+        win.requestActivate();
+        tryVerify(() => win.active, 5000, "the test window is active");
+        tryVerify(() => page.ready, 5000, "the stub shell completes startup");
+        tryVerify(() => gridView().activeFocus, 5000, "the grid owns the keys before the filter bar opens");
+        page.shellCore.filtersOpen = true;
+        let name = null;
+        tryVerify(() => {
+            name = findChild(page, "nameField");
+            return name !== null && name.visible;
+        }, 5000, "the name field is shown");
+        name.forceActiveFocus();
+        tryVerify(() => name.activeFocus, 5000, "the name field takes the keys");
+        // The top bar's margin: a press there takes no keys itself (the grid takes them only on a cell's click).
+        const bar = findChild(page, "topBar");
+        verify(bar !== null, "the top bar exists");
+        mouseClick(bar, 2, bar.height / 2);
+        tryVerify(() => gridView().activeFocus, 5000, "a press outside the field gives the keys to the grid");
+    }
+
+    // D3: Escape that no control took goes to the grid. The name field keeps Escape for its own text first (KeyField), then passes it on.
+    function test_escape_from_the_name_field_goes_to_the_grid_when_no_layer_is_open() {
+        win.requestActivate();
+        tryVerify(() => win.active, 5000, "the test window is active");
+        tryVerify(() => page.ready, 5000, "the stub shell completes startup");
+        page.shellCore.filtersOpen = true;
+        let name = null;
+        tryVerify(() => {
+            name = findChild(page, "nameField");
+            return name !== null && name.visible;
+        }, 5000, "the name field is shown");
+        name.forceActiveFocus();
+        tryVerify(() => name.activeFocus, 5000, "the name field takes the keys");
+        keyClick(Qt.Key_Escape);
+        tryVerify(() => gridView().activeFocus, 5000, "Escape goes to the grid from the field");
+    }
+
+    // 2.3 and 2.1 (F11): Enter is not taken by the name field (KeyField), so it goes on to the page, and the grid has the keys.
+    function test_enter_from_the_name_field_goes_to_the_grid() {
+        win.requestActivate();
+        tryVerify(() => win.active, 5000, "the test window is active");
+        tryVerify(() => page.ready, 5000, "the stub shell completes startup");
+        page.shellCore.filtersOpen = true;
+        let name = null;
+        tryVerify(() => {
+            name = findChild(page, "nameField");
+            return name !== null && name.visible;
+        }, 5000, "the name field is shown");
+        name.forceActiveFocus();
+        tryVerify(() => name.activeFocus, 5000, "the name field takes the keys");
+        keyClick(Qt.Key_Return);
+        tryVerify(() => gridView().activeFocus, 5000, "Enter leaves the field and the grid takes the keys");
+    }
+
+    // 2.4 (F45): the divider is a Tab stop; Right widens the tree column by a step, Left narrows it, and the tree keeps its minimum.
+    function test_the_divider_moves_the_tree_column_by_the_keys() {
+        win.requestActivate();
+        tryVerify(() => win.active, 5000, "the test window is active");
+        tryVerify(() => page.ready, 5000, "the stub shell completes startup");
+        const divider = findChild(page, "divider");
+        verify(divider !== null, "the divider exists");
+        const tree = findChild(page, "treeColumn");
+        verify(tree !== null, "the tree column exists");
+        const before = tree.SplitView.preferredWidth;
+        divider.forceActiveFocus();
+        tryVerify(() => divider.activeFocus, 5000, "the divider takes the keys");
+        keyClick(Qt.Key_Right);
+        compare(tree.SplitView.preferredWidth, before + 16, "Right widens the tree by a step");
+        keyClick(Qt.Key_Left);
+        keyClick(Qt.Key_Left);
+        compare(tree.SplitView.preferredWidth, before - 16, "Left narrows it by a step");
+        for (let i = 0; i < 40; i++)
+            keyClick(Qt.Key_Left);
+        compare(tree.SplitView.preferredWidth, tree.SplitView.minimumWidth, "the tree keeps its minimum width");
+        tree.SplitView.preferredWidth = before;
+    }
+
+    // Each test leaves the filter bar closed, also when it fails (a failed test would otherwise leave it open for the next).
+    function cleanup() {
+        page.shellCore.filtersOpen = false;
+        // The keys go back to the grid, where the page's tests expect them (the divider and the panels may have taken them).
+        findChild(page, "grid").takeFocus();
+    }
+
+    function test_the_log_takes_the_keys_and_escape_gives_them_back() {
+        checkPanelTakesAndReturnsKeys("log", v => page.logOpen = v, () => page.logOpen);
+    }
+
+    function test_the_inbox_takes_the_keys_and_escape_gives_them_back() {
+        checkPanelTakesAndReturnsKeys("inbox", v => page.inboxOpen = v, () => page.inboxOpen);
+    }
+
+    function test_the_library_takes_the_keys_and_escape_gives_them_back() {
+        checkPanelTakesAndReturnsKeys("library", v => page.libraryOpen = v, () => page.libraryOpen);
+    }
+}

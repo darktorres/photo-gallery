@@ -37,7 +37,7 @@ MODULES = [
     ("pg.gallery", CRATES / "desktop-shared" / "qml", STUBS),
     ("pg.gallery.view", CRATES / "desktop-gallery" / "qml", STUBS / "view"),
     ("pg.gallery.media", None, STUBS / "media"),
-    ("pg.gallery.search", CRATES / "desktop-search" / "qml", None),
+    ("pg.gallery.search", CRATES / "desktop-search" / "qml", STUBS / "search"),
     ("pg.gallery.library", CRATES / "desktop-library" / "qml", STUBS / "library"),
     ("pg.gallery.app", CRATES / "desktop" / "qml", STUBS / "app"),
 ]

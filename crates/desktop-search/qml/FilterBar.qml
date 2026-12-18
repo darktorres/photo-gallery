@@ -48,7 +48,7 @@ Pane {
     signal duplicatesBlocked
     // A cut is under way (the library is busy): the cut button is off until it is done.
     property bool busy: false
-    // The keys go back to the grid: a control that the query changed under (a chip, Clear) hands them over.
+    // The keys go back to the grid: a control that the query changed under (Clear) hands them over (until 4.2).
     signal focusGridRequested
 
     // The bar opened or closed (the window reports it). The model counts the choices while the bar is open.
@@ -94,7 +94,7 @@ Pane {
 
     // A choice in a list facet, one row of a FacetChoices: highlighted while the query has it (`chosen`). Each
     // delegate's `onClicked` toggles its row's key in its facet (`Filters.toggle`).
-    component Chip: Button {
+    component Chip: KeyButton {
         required property string key
         required property string label
         required property int count
@@ -114,7 +114,7 @@ Pane {
     }
 
     // One end of a range.
-    component Bound: TextField {
+    component Bound: KeyField {
         id: field
         // The field (input.rs Field::ALL) and the end (Edge: 0 the low end, 1 the high end), as the core numbers them.
         required property int facet
@@ -130,6 +130,8 @@ Pane {
         font.pixelSize: 12
         color: bad ? Theme.invalidText : palette.text
         onTextEdited: filters.setBound(facet, end, text)
+        // Escape puts back the bound that is applied (a half-typed date is not), before the keys move on (D1).
+        onReverting: reload()
         Component.onCompleted: reload()
         Connections {
             target: filters
@@ -222,7 +224,6 @@ Pane {
                             text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
                             onClicked: {
                                 filters.toggle(Filters.Types, key);
-                                bar.focusGridRequested();
                             }
                         }
                     }
@@ -243,7 +244,6 @@ Pane {
                             font.family: index === 0 ? Theme.symbolFamily : Theme.emojiFamily
                             onClicked: {
                                 filters.toggle(Filters.Ratings, key);
-                                bar.focusGridRequested();
                             }
                         }
                     }
@@ -261,14 +261,13 @@ Pane {
                             text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
                             onClicked: {
                                 filters.toggle(Filters.Verdicts, key);
-                                bar.focusGridRequested();
                             }
                         }
                     }
                     Caption {
                         text: words.text("ui-fix")
                     }
-                    ComboBox {
+                    KeyDropDown {
                         id: fixBox
                         model: bar.fixChoices
                         currentIndex: filters.fixIndex
@@ -299,7 +298,6 @@ Pane {
                             text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
                             onClicked: {
                                 filters.toggle(Filters.Exts, key);
-                                bar.focusGridRequested();
                             }
                         }
                     }
@@ -316,7 +314,6 @@ Pane {
                             text: label
                             onClicked: {
                                 filters.toggle(Filters.Shapes, key);
-                                bar.focusGridRequested();
                             }
                         }
                     }
@@ -394,7 +391,7 @@ Pane {
                     Caption {
                         text: words.text("ui-duplicates")
                     }
-                    ComboBox {
+                    KeyDropDown {
                         model: bar.duplicateChoices
                         currentIndex: filters.duplicatesIndex
                         // Tabbed to, not clicked to: a pick leaves the focus where it was, and the arrow keys keep the
@@ -422,7 +419,6 @@ Pane {
                             text: label
                             onClicked: {
                                 filters.toggle(Filters.Status, key);
-                                bar.focusGridRequested();
                             }
                         }
                     }
@@ -442,14 +438,13 @@ Pane {
                                     filters.toggle(Filters.Borders, key);
                                 else
                                     bar.bordersBlocked();
-                                bar.focusGridRequested();
                             }
                         }
                     }
                     Caption {
                         text: words.text("ui-review")
                     }
-                    ComboBox {
+                    KeyDropDown {
                         id: reviewBox
                         model: bar.reviewChoices
                         currentIndex: filters.borderMarkedIndex
@@ -468,7 +463,7 @@ Pane {
                         font.pixelSize: 12
                         Layout.preferredWidth: 170
                     }
-                    Button {
+                    KeyButton {
                         text: words.phrase("ui-save-crops", 0, words.count(bar.croppable), "")
                         font.pixelSize: 12
                         onClicked: {
@@ -483,11 +478,11 @@ Pane {
                         ToolTip.delay: 500
                         ToolTip.text: words.text("ui-crop-tooltip")
                     }
-                    Button {
+                    KeyButton {
                         text: words.text("ui-cut-originals")
                         font.pixelSize: 12
-                        // Off while a job runs: a second cut would queue the same originals again.
-                        enabled: !bar.busy
+                        // Busy while a job runs: a second cut would queue the same originals again. It keeps the keys (F34).
+                        busy: bar.busy
                         onClicked: {
                             if (!bar.bordersOn)
                                 bar.bordersBlocked();
@@ -507,8 +502,9 @@ Pane {
                     Caption {
                         text: words.text("ui-name")
                     }
-                    TextField {
+                    KeyField {
                         id: nameField
+                        objectName: "nameField"
                         placeholderText: words.text("ui-contains")
                         selectByMouse: true
                         font.pixelSize: 12
@@ -519,6 +515,8 @@ Pane {
                             text = filters.name;
                         }
                         onTextEdited: filters.editName(text)
+                        // Escape puts back the applied name (D1).
+                        onReverting: reload()
                         Component.onCompleted: reload()
                         Connections {
                             target: filters
@@ -527,11 +525,12 @@ Pane {
                             }
                         }
                     }
-                    Button {
+                    KeyButton {
                         text: words.text("ui-clear")
                         enabled: filters.active > 0
                         font.pixelSize: 12
                         // Clearing turns this button off, which takes the focus it has: the keys go back to the grid.
+                        // Kept until 4.2 (F23): the filter bar's own Clear is the one jump the plan keeps for now.
                         onClicked: {
                             filters.clear();
                             bar.focusGridRequested();

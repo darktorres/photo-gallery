@@ -36,13 +36,13 @@ Dialog {
     title: words.text("ui-save-view-title")
     modal: true
     footer: DialogButtonBox {
-        Button {
+        KeyButton {
             text: words.text("ui-save")
             // A view needs a name: with none the dialog stays open. (Spaces alone are not checked here.)
             enabled: viewName.text.length > 0
             DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
         }
-        Button {
+        KeyButton {
             text: words.text("ui-cancel")
             DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
         }
@@ -60,7 +60,7 @@ Dialog {
             text: (dialog.folder.length ? dialog.folder : dialog.folderKind === 1 ? words.text("ui-drive-roots") : words.text("ui-all-folders")) + (dialog.recursive ? " " + words.text("ui-and-subfolders") : "") + " · " + dialog.filters + " · " + dialog.sortName + (dialog.descending ? " ↓" : " ↑")
             color: Theme.captionText
         }
-        TextField {
+        KeyField {
             id: viewName
             // Without a caret, a photographed window has nothing that blinks. (cursorVisible can't carry this: the field
             // sets it itself when it gains focus.) Null is the default caret.

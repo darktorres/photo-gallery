@@ -67,7 +67,7 @@ ModalOverlay {
             }
             RowLayout {
                 Layout.fillWidth: true
-                Button {
+                KeyButton {
                     objectName: "up"
                     text: words.text("ui-folder-up")
                     onClicked: overlay.goUp()
@@ -114,7 +114,7 @@ ModalOverlay {
                             }
                         }
                     }
-                    Button {
+                    KeyButton {
                         objectName: "choose"
                         text: words.text("ui-choose")
                         flat: true
@@ -130,7 +130,7 @@ ModalOverlay {
                 Item {
                     Layout.fillWidth: true
                 }
-                Button {
+                KeyButton {
                     objectName: "chooseHere"
                     text: words.text("ui-choose-here")
                     onClicked: {
@@ -138,7 +138,7 @@ ModalOverlay {
                         overlay.chooseHere();
                     }
                 }
-                Button {
+                KeyButton {
                     objectName: "cancel"
                     text: words.text("ui-cancel")
                     onClicked: overlay.dismissed()

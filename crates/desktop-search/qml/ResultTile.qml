@@ -20,14 +20,18 @@ FocusScope {
     Words {
         id: words
     }
+    // Each key acts once per press: a held Space would pick and unpick at each repeat, a held Enter would open and close
+    // the preview. Shift+Space picks the range; any other modifier on Space or Enter does nothing (F41).
     Keys.onPressed: e => {
+        const mods = e.modifiers & ~Qt.KeypadModifier;
         if (e.key === Qt.Key_Space) {
-            if ((e.modifiers & Qt.ShiftModifier) !== 0)
+            if (!e.isAutoRepeat && mods === Qt.ShiftModifier)
                 tile.rangeTo(tile.index);
-            else
+            else if (!e.isAutoRepeat && mods === Qt.NoModifier)
                 tile.toggled(tile.index);
         } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-            tile.previewRequested(tile.index);
+            if (!e.isAutoRepeat && mods === Qt.NoModifier)
+                tile.previewRequested(tile.index);
         } else {
             return;
         }

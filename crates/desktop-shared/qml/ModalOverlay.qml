@@ -17,7 +17,7 @@ FocusScope {
 
     visible: overlay.open
     // The keys go to the panel when it opens.
-    Component.onCompleted: forceActiveFocus()
+    Component.onCompleted: if (visible) forceActiveFocus()
     onVisibleChanged: {
         if (visible) {
             forceActiveFocus();

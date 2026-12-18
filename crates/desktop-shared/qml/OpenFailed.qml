@@ -60,7 +60,7 @@ FocusScope {
             anchors.right: parent.right
             spacing: 8
 
-            Button {
+            KeyButton {
                 id: retryItem
                 text: words.text("ui-try-again")
                 focus: true
@@ -68,13 +68,13 @@ FocusScope {
                 Keys.onEnterPressed: clicked()
                 onClicked: failed.retryRequested()
             }
-            Button {
+            KeyButton {
                 id: folderItem
                 visible: failed.hasFolder
                 text: words.text("ui-open-folder")
                 onClicked: failed.folderRequested()
             }
-            Button {
+            KeyButton {
                 id: quitItem
                 text: words.text("ui-quit")
                 onClicked: failed.quitRequested()

@@ -134,7 +134,7 @@ ToolBar {
                         toastTimer.restart();
                 }
             }
-            Button {
+            KeyButton {
                 id: inboxButton
                 Accessible.name: words.text("ui-inbox-title")
                 flat: true
@@ -165,7 +165,7 @@ ToolBar {
                     }
                 }
             }
-            Button {
+            KeyButton {
                 visible: bar.devMode
                 text: words.text("ui-log")
                 flat: true

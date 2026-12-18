@@ -3,6 +3,8 @@
 
 #include "gui_app.h"
 
+#include "held_keys.h"
+
 #include <QtCore/QByteArray>
 #include <QtCore/QObject>
 #include <QtCore/QString>
@@ -108,6 +110,8 @@ std::unique_ptr<QGuiApplication> new_gui_application(rust::Slice<const std::uint
     auto app = std::make_unique<QGuiApplication>(arguments->argc(), arguments->argv());
     arguments->setParent(app.get());
     use_segoe_for_offscreen();
+    // The window's key filter (held_keys.h): on the application, so it outlives a live reload of the QML.
+    install_held_keys(app.get());
     return app;
 }
 

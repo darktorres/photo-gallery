@@ -1,6 +1,7 @@
 # Import reads, round 3: measure what matters first, then act
 
-> Record: content as of commit `1b361db7`, 2026-11-21. (Status, 2026-12-18: the code cited below has moved since. The gallery CLI is gone (`dce78ba0`); `pg-perf`, `PG_PERF_LOG` and `--perf` are gone (`094bc085`); the pass byte budget is gone (`14856c5f`); readers are tuned per drive (`71d9b1f2`, `01f6b2da`, `89bd8f23`). Line references are re-checked at HEAD where noted below. The steps and their measurements were not re-run.)
+> Record: content as of commit `1b361db7`, 2026-11-21.
+> (Status, 2026-12-18: the code cited below has moved since. The gallery CLI is gone (`dce78ba0`); `pg-perf`, `PG_PERF_LOG` and `--perf` are gone (`094bc085`); the pass byte budget is gone (`14856c5f`); readers are tuned per drive (`71d9b1f2`, `01f6b2da`, `89bd8f23`). Line references are re-checked at HEAD where noted below. The steps and their measurements were not re-run.)
 
 ## Context
 

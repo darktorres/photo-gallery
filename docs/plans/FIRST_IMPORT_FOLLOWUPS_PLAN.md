@@ -1,6 +1,7 @@
 # Plan: follow-ups from the E: import of 2026-12-10
 
-> Record: content as of commit `856bea70`, 2026-12-10. (Status: the doc was amended in `96717839`, and the citations into the driver's V5 files in its rows are to that commit's tree.)
+> Record: content as of commit `856bea70`, 2026-12-10.
+> (Status: the doc was amended in `96717839`, and the citations into the driver's V5 files in its rows are to that commit's tree.)
 
 The user deleted the catalog and logs, started a fresh import of E: (24 TB HDD), paused it at 2,534.0 s (42 minutes) and
 closed the app. The build is inferred to be `856bea70`: the log records only `gallery 0.1.0-dev` (O22), but the commit

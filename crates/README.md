@@ -57,7 +57,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   XXH3, PDQ) when the Hashes pass asks, and holds the border detector (`pg_model::versions::BORDERS_VERSION`).
 - `dedup` (`pg-dedup`): the tier-1 duplicates: the all-pairs join (`join`, which the pairing pass runs), and the
   union-find that groups pairs.
-- `render` (`pg-render`): (2026-12-18: out of order. `render` depends on `jobs` (`crates/render/Cargo.toml:16`, `pg-jobs`), and `tools/crate-layers.txt:51` lists `render: codec jobs metadata model platform video span`, so `jobs` is a layer below `render`, not above it.) the display images made from the files, upright (the one reader of the EXIF orientation for
+- `render` (`pg-render`): (2026-12-18: out of order. `render` depends on `jobs` (`crates/render/Cargo.toml`, `pg-jobs`), and `tools/crate-layers.txt` lists `render: codec jobs metadata model platform video span`, so `jobs` is a layer below `render`, not above it.) the display images made from the files, upright (the one reader of the EXIF orientation for
   a decode): the grid's thumbnails (`maker`, whose `MakeError` says
   whether a file couldn't be read or doesn't decode, and `pg_model::versions::THUMBS_VERSION`), the viewer's images (`display`: the decode a
   view asks for, a kept decode reused while it covers the view, the fit and the zoomed region, a video's poster, the

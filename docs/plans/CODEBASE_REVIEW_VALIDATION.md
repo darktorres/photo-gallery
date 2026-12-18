@@ -1,6 +1,7 @@
 # Codebase review validation: open findings
 
-> Record: reduced to the open rows in commit `9ef787c0`, 2026-11-28. Later commits have edited rows since: e8b2db6e, 7b398a58, 8054bcc3, 44f93756 and 1ee87e84 (2026-12-07). Where a sentence below describes code, check it against the tree.
+> Record: content as of commit `9ef787c0`, 2026-11-28.
+> Reduced to the open rows in that commit. Later commits have edited rows since: e8b2db6e, 7b398a58, 8054bcc3, 44f93756 and 1ee87e84 (2026-12-07). Where a sentence below describes code, check it against the tree.
 
 <!-- markdownlint-disable-file MD060 -->
 

@@ -78,4 +78,4 @@ device, so masked paths under `/proc` are correct, not a failure.
 
 The container runs the Linux checks, benches, fuzzer and the eval's Linux parts. The Windows job (`just lint`, `just test`, the Qt desktop app,
 `just shots`) still runs on Windows. The container does not reproduce a Windows drive or a WSL drvfs mount; the one
-check that needs one (S-17.7's renumbering, the S-17.7 plan (`docs/temp/S17_7_PLAN.md`, removed in edb432f3 on 2026-11-14; `git show 7086cc5:docs/temp/S17_7_PLAN.md` still has it)) needed WSL only to run binaries, and WSL is retired (`docs/reference/REFACTOR_DESIGN.md`), so no check needs it now.
+check that needs one (S-17.7's renumbering, the S-17.7 plan (removed in edb432f3 on 2026-11-14; `git show 7086cc5:docs/temp/S17_7_PLAN.md` still has it)) needed WSL only to run binaries, and WSL is retired (`docs/reference/REFACTOR_DESIGN.md`), so no check needs it now.

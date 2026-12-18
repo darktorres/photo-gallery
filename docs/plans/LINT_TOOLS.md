@@ -1,6 +1,7 @@
 # Lint and analysis tools: status and decisions
 
-> Record: content as of commit `8561ca80`, 2026-11-27. Rows were edited later (5b97f85e, 863b3550); the corrections in this file are checked against the tree as of 2026-12-18.
+> Record: content as of commit `8561ca80`, 2026-11-27.
+> Rows were edited later (5b97f85e, 863b3550); the corrections in this file are checked against the tree as of 2026-12-18.
 
 A ledger of the Rust checks the project runs, the ones it could run, and the ones it has not yet adopted. Recorded
 2026-11-05 on the Windows toolchain, and checked against the repository 2026-11-14. The project pins

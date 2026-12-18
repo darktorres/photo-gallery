@@ -1,6 +1,7 @@
 # Replace the command line with a headless driver
 
-> Record: content as of commit `3ee33730`, 2026-11-28. Later changes: the Part C plan was deleted (`89bd8f23`), and `--perf`, the `perf` subcommand and `PG_PERF_LOG` were removed (`094bc085`, 2026-11-30); `pg-driver` gained `log` and `sample`.
+> Record: content as of commit `3ee33730`, 2026-11-28.
+> Later changes: the Part C plan was deleted (`89bd8f23`), and `--perf`, the `perf` subcommand and `PG_PERF_LOG` were removed (`094bc085`, 2026-11-30); `pg-driver` gained `log` and `sample`.
 
 Part A of one plan that was split in phase 0. The combined text is in commit `a8efee20`. The other parts are `STORAGE_AND_CLEANUPS_PLAN.md` (Part B) and `ADAPTIVE_READERS_PLAN.md` (Part C; deleted in `89bd8f23`, its last revision is `0268efdd:docs/plans/ADAPTIVE_READERS_PLAN.md`).
 

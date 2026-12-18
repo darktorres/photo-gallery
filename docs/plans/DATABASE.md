@@ -1,6 +1,7 @@
 # Database
 
-> Record: content as of commit `eed7b881`, 2026-12-09. The items below were re-checked against `52a5d9b0`, 2026-12-18.
+> Record: content as of commit `eed7b881`, 2026-12-09.
+> The items below were re-checked against `52a5d9b0`, 2026-12-18.
 
 Whether the catalog should move off SQLite before the 70M library, and what should hold text search, vectors and
 the duplicate graph (2026-11-01; code and live-catalog figures refreshed 2026-11-13).

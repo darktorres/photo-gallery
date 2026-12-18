@@ -1,6 +1,7 @@
 # Languages and translation support
 
-> Record: content as of commit `3ee33730`, 2026-11-28. (2026-12-18: the code cited here has changed since: the desktop split (`1aa9ab10`, 2026-12-05) moved most desktop paths, and the CLI's removal (`dce78ba0`) took out the CLI cites. Each stale cite below carries a dated note.)
+> Record: content as of commit `3ee33730`, 2026-11-28.
+> (2026-12-18: the code cited here has changed since: the desktop split (`1aa9ab10`, 2026-12-05) moved most desktop paths, and the CLI's removal (`dce78ba0`) took out the CLI cites. Each stale cite below carries a dated note.)
 
 <!-- markdownlint-disable-file MD060 -->
 

@@ -1,6 +1,7 @@
 # Bounded-memory catalog at 1B files: plan
 
-> Record: content as of commit `4f6db808`, 2026-12-07. Later edits: 2d4cdcc0 (2026-12-08; rows 2.2.11, 2.2.12), e052e396 (2026-12-08; rows 1.6.11, 3.1.2, 3.1.4, 3.1.4a, 3.1.6) and 856bea70 (2026-12-10; rows 1.4.6, 3.1.4b, 3.1.4c). Since the record, 42 commits have moved most line citations; the citations were corrected to HEAD where the 2026-12-18 review checked them.
+> Record: content as of commit `4f6db808`, 2026-12-07.
+> Later edits: 2d4cdcc0 (2026-12-08; rows 2.2.11, 2.2.12), e052e396 (2026-12-08; rows 1.6.11, 3.1.2, 3.1.4, 3.1.4a, 3.1.6) and 856bea70 (2026-12-10; rows 1.4.6, 3.1.4b, 3.1.4c). Since the record, 42 commits have moved most line citations; the citations were corrected to HEAD where the 2026-12-18 review checked them.
 
 This plan makes every library-wide pass, the grid and the Qt edge run in RAM that does not grow with the library. Results
 stay identical (pairs, grid order, filters, counts) except where a deviation is stated. It covers SQLite and the schema,

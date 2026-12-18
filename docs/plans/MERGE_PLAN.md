@@ -1,6 +1,7 @@
 # Merge split images into one file, with stacking
 
-> Record: content as of commit `d4908be4`, 2026-11-23. (Status, 2026-12-18: the code cited here has changed since: the catalog schema is at version 7, files and links were split (`ae11be8c`), and `Entry` is 80 bytes. Each stale statement carries a dated note below.)
+> Record: content as of commit `d4908be4`, 2026-11-23.
+> (Status, 2026-12-18: the code cited here has changed since: the catalog schema is at version 7, files and links were split (`ae11be8c`), and `Entry` is 80 bytes. Each stale statement carries a dated note below.)
 
 Status: **design, not built.** The decisions below are made. The few choices left to the user are in §13 (2026-12-18: §12 is "Risks, and what is still open"; the choices are in §13, "Choices still for you").
 Earlier drafts (with the full measurement log) are not in the repo.

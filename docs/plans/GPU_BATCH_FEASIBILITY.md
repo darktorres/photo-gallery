@@ -1,6 +1,7 @@
 # GPU batch decode: feasibility of the four decoder options
 
-> Record: content as of commit `94c4dec0`, 2026-11-26. Where the code it cites has changed since, the text says so.
+> Record: content as of commit `94c4dec0`, 2026-11-26.
+> Where the code it cites has changed since, the text says so.
 
 Status: evaluation, 2026-11-17. None of the four decoder options is implemented. The encoder is a separate harness, in
 `eval/jpeg-encoder/` (see `GPU_BATCHED_ENCODER_PLAN.md`). Reads with the batched encoder plan

@@ -1,6 +1,7 @@
 # Plan: shrink the catalog (495 MiB -> about 200 MiB on this library)
 
-> Record: content as of commit `3ee33730`, 2026-11-28. Later edits: ae81cd80 (2026-12-07). `pending_for` was deleted in 3ee33730 itself, so where a line below describes it as present, that line is out of date; check each line against the tree.
+> Record: content as of commit `3ee33730`, 2026-11-28.
+> Later edits: ae81cd80 (2026-12-07). `pending_for` was deleted in 3ee33730 itself, so where a line below describes it as present, that line is out of date; check each line against the tree.
 
 ## Status (2026-11-26)
 

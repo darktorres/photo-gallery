@@ -1,6 +1,7 @@
 # Plan: import-failure persistence (item 5)
 
-> Record: content as of commit `3ee33730`, 2026-11-28. Later edits: `Budget` removed (14856c5f), `PG_PERF_LOG` removed (094bc085), the AUDIT plan rewritten, BM 4.6 built, schema at version 7 (migrations v2 to v7). The notes below mark each change.
+> Record: content as of commit `3ee33730`, 2026-11-28.
+> Later edits: `Budget` removed (14856c5f), `PG_PERF_LOG` removed (094bc085), the AUDIT plan rewritten, BM 4.6 built, schema at version 7 (migrations v2 to v7). The notes below mark each change.
 > Superseded in part by `VOLUME_OFFLINE_PLAN.md`: the 15 s place TTL (`PLACE_TTL`) and the writer's 30 s offline recheck described here are gone (steps 12 and 13).
 
 <!-- markdownlint-disable-file MD060 -->

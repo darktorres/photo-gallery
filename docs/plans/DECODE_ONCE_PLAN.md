@@ -1,6 +1,7 @@
 # Decode each new file once, feature toggles, incremental grid fill: phased plan
 
-> Record: content as of commit `7bdfde57`, 2026-11-28, and edited after it (most recently `8da3ca44`, 2026-12-02).
+> Record: content as of commit `7bdfde57`, 2026-11-28.
+> Edited after it, most recently in `8da3ca44`, 2026-12-02.
 > **Record, superseded by the pairing pass (`pg_import::pairs`, `pg_dedup::join`) from section 3.6 onward.** Recorded
 > 2026-11-28 against commit `0b01afaf`. Section 3.6 and everything after it describe a design that is not built: `Pairer`, `dups_state`, `DecodeBudget` and `FilePass::Duplicates` are absent from the tree, and `PdqIndex` appears only here.
 > They are kept as written, not renamed.

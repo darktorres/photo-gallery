@@ -1,6 +1,7 @@
 # Plan: live scan view, the tree and grid fill in as a folder is scanned
 
-> Record: content as of commit `e052e396`, 2026-12-08. (2026-12-18: 83 commits have landed since then (`git rev-list --count e052e396..HEAD`; the review's count of 16 was wrong), including `77b557b0`, `34674adb`, `1f962907` and `856bea70`. The code cited below has moved, and the notes say where.)
+> Record: content as of commit `e052e396`, 2026-12-08.
+> (2026-12-18: 83 commits have landed since then (`git rev-list --count e052e396..HEAD`; the review's count of 16 was wrong), including `77b557b0`, `34674adb`, `1f962907` and `856bea70`. The code cited below has moved, and the notes say where.)
 
 Line citations were checked against `main` at `e052e396` (2026-12-08; 2026-12-18: re-checked in this pass, e.g. `write_batch` is at `crates/scan/src/walk.rs:838`, `ScanWriter::enter` at `crates/catalog/src/writers.rs:677`, and `SeenCount::add` at `crates/catalog/src/seen_count.rs:177`). "User decision" marks the user's own decisions. Step numbers are build steps, in build order (Steps, below).
 

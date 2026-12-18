@@ -1,6 +1,7 @@
 # Plan: detect low-quality images (fake resolution, bad resampling, similar)
 
-> Record: content as of commit `ae108879`, 2026-11-26. Later change: `2d4cdcc0` (2026-12-08) froze the catalog baseline at version 1 and made each layout change a migration; the Status notes below mark the other claims that were stale.
+> Record: content as of commit `ae108879`, 2026-11-26.
+> Later change: `2d4cdcc0` (2026-12-08) froze the catalog baseline at version 1 and made each layout change a migration; the Status notes below mark the other claims that were stale.
 
 ## Status
 

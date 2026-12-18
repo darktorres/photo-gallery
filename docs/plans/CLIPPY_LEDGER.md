@@ -1,6 +1,7 @@
 # Clippy ledger: rules to enable
 
-> Record: content as of commit `94c4dec0`, 2026-11-26. Later commits changed `tools/lint.py` (a655a828, 601fbbf4, 863b3550), split the desktop crate into area crates (1aa9ab10, 2026-12-05) and added `pg-sqlite`; where a line below describes the configuration, check it against the tree.
+> Record: content as of commit `94c4dec0`, 2026-11-26.
+> Later commits changed `tools/lint.py` (a655a828, 601fbbf4, 863b3550), split the desktop crate into area crates (1aa9ab10, 2026-12-05) and added `pg-sqlite`; where a line below describes the configuration, check it against the tree.
 
 Tracks which clippy lints the workspace should enable, the code that each one would flag, and where each change stands.
 Baseline recorded 2026-11-05 at commit `c988b9c`.

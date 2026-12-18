@@ -1,6 +1,7 @@
 # Import tracing: audit and plan
 
-> Record: content as of commit `a0b17b53`, 2026-12-07. Later edits (through 856bea70, 2026-12-10) added the Status table's notes, §1's measurements and F18-F22; the audit references (§2-§4) still match `a0b17b53`.
+> Record: content as of commit `a0b17b53`, 2026-12-07.
+> Later edits (through 856bea70, 2026-12-10) added the Status table's notes, §1's measurements and F18-F22; the audit references (§2-§4) still match `a0b17b53`.
 >
 > The audit read the working tree at that commit, with the uncommitted mount-table changes in `crates/platform/src/mounts*` present.
 

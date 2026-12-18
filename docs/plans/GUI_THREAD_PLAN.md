@@ -1,6 +1,7 @@
 # GUI thread plan: the window's catalog work off the Qt thread
 
-> Record: content as of commit `3ee33730`, 2026-11-28. (Status: the code cited here has changed since: the desktop split into area crates (`1aa9ab10`), the FIFO write gate and `upgrade::begin_marks` (`8689275a`), and the prepare moved to `open.rs`. The doc was edited in `7df27365` and `856bea70`.)
+> Record: content as of commit `3ee33730`, 2026-11-28.
+> (Status: the code cited here has changed since: the desktop split into area crates (`1aa9ab10`), the FIFO write gate and `upgrade::begin_marks` (`8689275a`), and the prepare moved to `open.rs`. The doc was edited in `7df27365` and `856bea70`.)
 
 Status (2026-11-14): a plan, not started. It has changed no product code. (Status, later: the point lane, the start reads and the in-memory saved views were built in `3ee33730`; see the Parts below.)
 

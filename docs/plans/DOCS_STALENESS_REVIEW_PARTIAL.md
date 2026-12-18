@@ -2,6 +2,8 @@
 
 # docs-staleness-review wf_047952dc-15d (killed) — recovered results
 
+> Record: content as of commit `45f3beba`, 2026-12-18.
+
 Source: subagents/workflows/wf_047952dc-15d/journal.jsonl (40 completed agents). Run aborted after 134 agents; cross-doc phase never ran.
 
 ## TEST_SET.md 1-51

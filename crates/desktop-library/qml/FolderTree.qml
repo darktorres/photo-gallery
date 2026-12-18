@@ -178,6 +178,10 @@ WheelListView {
         // The listed folder's row is highlighted, as a chosen row of a list. The rows answer only the mouse: the keys are the
         // tree's (one Tab stop, D2), so a row takes no focus and no key.
         readonly property bool highlighted: node.index === tree.listedRow && !tree.folders.failed
+        // A reader names the row as the row shows it, and says whether it is the listed folder (plan 5.9).
+        Accessible.role: Accessible.TreeItem
+        Accessible.name: node.kind === 0 ? words.text("ui-all-folders") : node.kind === 1 ? words.text("ui-drive-roots") : node.name
+        Accessible.selected: node.highlighted
         Rectangle {
             anchors.fill: parent
             color: node.highlighted ? Theme.chosenRow : rowMouse.containsMouse ? Theme.currentRow : "transparent"

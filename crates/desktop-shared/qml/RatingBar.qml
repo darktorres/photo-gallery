@@ -133,6 +133,7 @@ Rectangle {
             text: "≈"
             visible: bar.still
             ToolTip.text: words.text("ui-find-similar-tooltip")
+            Accessible.name: ToolTip.text
             onClicked: bar.findSimilarRequested()
         }
         // Borders found: marked as not a border while ringed. The ring is the query's state, not the button's own: a
@@ -144,12 +145,16 @@ Rectangle {
             font.family: Theme.symbolFamily
             font.strikeout: bar.borderMarked
             ToolTip.text: bar.borderMarked ? words.text("ui-unmark-not-border") : words.text("ui-not-a-border")
+            Accessible.name: ToolTip.text
+            Accessible.checkable: true
+            Accessible.checked: ringed
             onClicked: bar.borderMarkRequested()
         }
         BarButton {
             text: "⟲"
             font.family: Theme.symbolFamily
             ToolTip.text: words.text("ui-turn-left")
+            Accessible.name: ToolTip.text
             onClicked: bar.turnRequested(-1)
         }
         // The six icons, in their old order. ☆ and ⭐ set the rating (none, and the favorite); ❌ ❔ ✔️ set the verdict
@@ -159,6 +164,9 @@ Rectangle {
             font.family: Theme.symbolFamily
             ringed: bar.rating === 0
             ToolTip.text: words.phrase("ui-stars", 0, words.count(0), "")
+            Accessible.name: ToolTip.text
+            Accessible.checkable: true
+            Accessible.checked: ringed
             onClicked: bar.rateRequested(0)
         }
         BarButton {
@@ -212,12 +220,16 @@ Rectangle {
             font.family: Theme.emojiFamily
             ringed: bar.rating === 5
             ToolTip.text: words.phrase("ui-stars", 5, words.count(5), "")
+            Accessible.name: ToolTip.text
+            Accessible.checkable: true
+            Accessible.checked: ringed
             onClicked: bar.rateRequested(5)
         }
         BarButton {
             text: "⟳"
             font.family: Theme.symbolFamily
             ToolTip.text: words.text("ui-turn-right")
+            Accessible.name: ToolTip.text
             onClicked: bar.turnRequested(1)
         }
     }

@@ -899,6 +899,9 @@ Item {
             function show(text: string) {
                 message = text;
                 shown = true;
+                // A reader says what was refused, as the panel shows it (plan 5.9). The announcement is made from the panel's
+                // box: a Popup takes no attached Accessible.
+                featureBox.Accessible.announce(text);
             }
             Pane {
                 id: featureBox

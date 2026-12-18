@@ -149,6 +149,7 @@ Item {
         anchors.margins: 4
         text: "✕"
         font.family: Theme.symbolFamily
+        Accessible.name: words.text("ui-close")
         onClicked: hud.closeRequested()
     }
 

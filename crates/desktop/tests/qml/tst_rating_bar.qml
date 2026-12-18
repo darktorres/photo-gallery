@@ -83,4 +83,25 @@ TestCase {
         mouseClick(h.bar.pickButton);
         compare(h.picks.count, 1, "the second half of a double click is not a second verdict");
     }
+
+    // Every button of the bar has an accessible name (plan 5.9): the symbols (≈ ▭ ⟲ ☆ ❌ ❔ ✔️ 🔨 ⭐ ⟳) are read by their
+    // tooltip, which is what a reader says for them. The bar's buttons are the AbstractButtons it holds.
+    function test_every_button_of_the_bar_has_an_accessible_name() {
+        const h = host();
+        const unnamed = [];
+        let buttons = 0;
+        function walk(item) {
+            for (const child of item.children) {
+                if (child.checkable !== undefined && child.text !== undefined) {
+                    buttons += 1;
+                    if (child.Accessible.name === "" || child.Accessible.name === undefined)
+                        unnamed.push(String(child.text));
+                }
+                walk(child);
+            }
+        }
+        walk(h.bar);
+        verify(buttons >= 10, "the bar holds its ten buttons, found " + buttons);
+        compare(unnamed.length, 0, "buttons with no name: " + unnamed.join(" "));
+    }
 }

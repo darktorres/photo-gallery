@@ -25,6 +25,11 @@ ToolBar {
     // entries are unread.
     required property string toast
     required property int toastLevel
+    // A new notice is announced to a screen reader as it appears (plan 5.9); the toast shows it, and it is not read twice.
+    onToastChanged: {
+        if (toast !== "")
+            Accessible.announce(toast);
+    }
     required property int unread
     // The rows of the lanes (LaneModel, src/lane_model.rs).
     property var laneModel: null

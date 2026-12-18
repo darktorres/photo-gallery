@@ -69,6 +69,7 @@ Rectangle {
             onClicked: transport.playRequested()
             ToolTip.visible: hovered
             ToolTip.text: words.text("ui-play-pause")
+            Accessible.name: ToolTip.text
         }
         Label {
             textFormat: Text.PlainText
@@ -104,6 +105,7 @@ Rectangle {
             onClicked: transport.muteRequested()
             ToolTip.visible: hovered
             ToolTip.text: words.text("ui-mute")
+            Accessible.name: ToolTip.text
         }
         KeySlider {
             from: 0

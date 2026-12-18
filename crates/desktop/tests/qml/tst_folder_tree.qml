@@ -208,4 +208,15 @@ TestCase {
         const item = tree.itemAtIndex(17);
         verify(item.y - tree.contentY >= tree.rowHeight * tree.pinnedRows.length - 0.5, "the row is clear of the pinned rows");
     }
+
+    // A row is a tree item for a reader, named as it shows: the folder's name, and "All" and the drive roots by their words
+    // (plan 5.9).
+    function test_a_row_is_a_named_tree_item() {
+        reset();
+        const photos = tree.itemAtIndex(1);
+        verify(photos !== null, "the photos row is shown");
+        compare(photos.Accessible.role, Accessible.TreeItem);
+        compare(photos.Accessible.name, "photos");
+        verify(tree.itemAtIndex(0).Accessible.name !== "", "the All row has a name");
+    }
 }

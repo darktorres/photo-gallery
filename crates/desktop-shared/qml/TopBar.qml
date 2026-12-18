@@ -137,6 +137,7 @@ ToolBar {
             onClicked: bar.descendingToggled()
             ToolTip.visible: hovered
             ToolTip.text: bar.descending ? words.text("ui-sort-descending") : words.text("ui-sort-ascending")
+            Accessible.name: ToolTip.text
             Layout.preferredWidth: 32
         }
         // Saved views (a rating app's bookmarks): a folder with its subfolders, filters and sort, by name.

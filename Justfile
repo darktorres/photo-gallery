@@ -19,7 +19,7 @@ ffmpeg_sha256 := "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3d
 
 # rustup's installer for x86_64 Linux, from static.rust-lang.org, checked against this SHA-256 (the published .sha256 of the
 # same file) before it runs. The container (docker/Dockerfile) and CI's setup (tools/profiling/ci_setup.py) both use it.
-rustup_init_sha256 := "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+rustup_init_sha256 := "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
 
 # The Python every recipe runs under: the repository's uv environment (pyproject.toml, uv.lock), synced with its default
 # groups before each run. `uv run --group eval python ...` runs with the GPU groups too. There is no other: uv picks the

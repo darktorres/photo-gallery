@@ -13,6 +13,7 @@ QtObject {
     property var names: []
     property string here: ""
     property string listError: ""
+    property int focusRow: -1
 
     signal done(int purpose)
     signal openInApp(int purpose)

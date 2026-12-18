@@ -23,6 +23,9 @@ ModalPanel {
     // the picker says why and clears when a listing is shown, so the dialog shows it in itself, where the owner's status
     // line is under the dialog's dimmed scrim.
     property string failure: ""
+    // The row the keys go to when the listing is shown: the folder the dialog came from when it went up (the owner sets it
+    // before `names`, which the listing reacts to), else the first row.
+    property int focusRow: -1
 
     // The choices: the owner passes each on to its picker.
     signal goUp
@@ -40,10 +43,55 @@ ModalPanel {
         id: openSettle
         interval: Application.styleHints.mouseDoubleClickInterval
     }
-    // The listing is replaced when a folder is opened, which destroys the row that had the keys: they go to the list.
-    onNamesChanged: {
-        if (overlay.shown)
-            folderList.forceActiveFocus();
+    // The listing is replaced when a folder is opened, which destroys the row that had the keys: they go to the list, on its
+    // focus row. The list also takes them when the dialog opens.
+    // (The listing's model takes the new names after this handler, and resets the current row, so the placing waits for it.)
+    onNamesChanged: Qt.callLater(overlay.placeKeys)
+    onOpened: overlay.placeKeys()
+
+    function placeKeys() {
+        if (!overlay.shown)
+            return;
+        folderList.currentIndex = overlay.rowAt(overlay.focusRow);
+        folderList.forceActiveFocus();
+    }
+
+    // A row of the listing, clamped to it (-1 when it lists nothing).
+    function rowAt(row) {
+        return Math.min(folderList.count - 1, Math.max(0, row));
+    }
+
+    // The list's keys: Up and Down move the row, Home and End go to its ends, Enter opens the row (a held Enter opens one
+    // folder), Backspace goes up, and Tab goes to "Choose this folder": the rows' own buttons are out of the Tab order.
+    function listKey(event) {
+        switch (event.key) {
+        case Qt.Key_Up:
+            folderList.currentIndex = overlay.rowAt(folderList.currentIndex - 1);
+            break;
+        case Qt.Key_Down:
+            folderList.currentIndex = overlay.rowAt(folderList.currentIndex + 1);
+            break;
+        case Qt.Key_Home:
+            folderList.currentIndex = overlay.rowAt(0);
+            break;
+        case Qt.Key_End:
+            folderList.currentIndex = overlay.rowAt(folderList.count - 1);
+            break;
+        case Qt.Key_Return:
+        case Qt.Key_Enter:
+            if (!event.isAutoRepeat && folderList.currentIndex >= 0)
+                overlay.openRow(folderList.currentIndex);
+            break;
+        case Qt.Key_Backspace:
+            overlay.goUp();
+            break;
+        case Qt.Key_Tab:
+            chooseHereButton.forceActiveFocus();
+            break;
+        default:
+            return;
+        }
+        event.accepted = true;
     }
 
     Pane {
@@ -95,15 +143,19 @@ ModalPanel {
                 Layout.fillHeight: true
                 clip: true
                 model: overlay.names
+                // The list is the Tab stop for the rows; its keys are `listKey`'s.
+                activeFocusOnTab: true
+                Keys.onPressed: event => overlay.listKey(event)
                 ScrollBar.vertical: ScrollBar {}
                 delegate: RowLayout {
                     id: folderRow
                     required property string modelData
                     required property int index
                     width: ListView.view.width
-                    // A click opens the folder; Choose takes it.
+                    // A click opens the folder; Choose takes it. Neither is a Tab stop: the list has the keys.
                     KeyItemDelegate {
                         objectName: "open"
+                        focusPolicy: Qt.NoFocus
                         Layout.fillWidth: true
                         text: folderRow.modelData
                         onClicked: {
@@ -115,6 +167,7 @@ ModalPanel {
                     }
                     KeyButton {
                         objectName: "choose"
+                        focusPolicy: Qt.NoFocus
                         text: words.text("ui-choose")
                         flat: true
                         onClicked: overlay.chooseRow(folderRow.index)
@@ -127,6 +180,7 @@ ModalPanel {
                     Layout.fillWidth: true
                 }
                 KeyButton {
+                    id: chooseHereButton
                     objectName: "chooseHere"
                     text: words.text("ui-choose-here")
                     onClicked: overlay.chooseHere()

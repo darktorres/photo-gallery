@@ -82,11 +82,12 @@ ModalPanel {
         if (preview.item >= 0)
             preview.lastItem = preview.item;
     }
-    // Closed (by any way): says which result it showed last, so the keys go back to that tile.
-    signal closed(int item)
+    // Closed (by any way): says which result it showed last, so the keys go back to that tile. (Not `closed`: the popup's own
+    // signal, with no item, which an override of it would clash with.)
+    signal closedShowing(int item)
     onShownChanged: {
         if (!preview.shown)
-            preview.closed(preview.lastItem);
+            preview.closedShowing(preview.lastItem);
     }
 
     // The previous (-1) or next (1) result: the search wraps round its results, and says which one is shown now.

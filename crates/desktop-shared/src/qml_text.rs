@@ -161,9 +161,8 @@ const STILL_RAW: &[&str] = &[
     "ResultTile.qml",
     "ViewsMenu.qml",
     "YandexPreview.qml",
-    // Phase 5 (the tree, the log): the tree's rows (D2) and the log's run list, which is a drop-down's delegate.
+    // Phase 5 (the tree): the tree's rows (D2).
     "FolderTree.qml",
-    "LogPanel.qml",
 ];
 
 #[test]

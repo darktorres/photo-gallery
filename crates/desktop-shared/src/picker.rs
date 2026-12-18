@@ -56,6 +56,42 @@ fn names_of(folders: &[PathBuf]) -> QStringList {
     folders.iter().map(|p| QString::from(p.file_name().unwrap_or_default().to_string_lossy().as_ref())).collect()
 }
 
+/// The row of `came_from` in `folders` (the listing of the folder above it), or -1 when that folder is not listed. Folders
+/// in one folder have distinct names, so the name finds the row.
+fn row_of(folders: &[PathBuf], came_from: &Path) -> i32 {
+    let Some(name) = came_from.file_name() else { return -1 };
+    folders
+        .iter()
+        .position(|folder| folder.file_name() == Some(name))
+        .and_then(|row| i32::try_from(row).ok())
+        .unwrap_or(-1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::row_of;
+
+    /// The folder the dialog went up from is the row the keys go to: its name finds its row in the listing above.
+    #[test]
+    fn going_up_puts_the_keys_on_the_folder_it_came_from() {
+        let parent = Path::new("pics");
+        let folders = ["alpha", "beta", "gamma"].map(|name| parent.join(name));
+        assert_eq!(row_of(&folders, &parent.join("beta")), 1);
+        assert_eq!(row_of(&folders, &parent.join("alpha")), 0);
+    }
+
+    /// A folder the listing above does not have gives no row, so the keys go to the first row.
+    #[test]
+    fn a_folder_not_listed_above_gives_no_row() {
+        let parent = Path::new("pics");
+        let folders = ["alpha", "beta"].map(|name| parent.join(name));
+        assert_eq!(row_of(&folders, &parent.join("delta")), -1);
+        assert_eq!(row_of(&[], &parent.join("alpha")), -1);
+    }
+}
+
 /// The window the system's dialog belongs to: the app's (`main_window_handle`), None when no window is shown.
 fn owner() -> Option<usize> {
     Some(qobject::main_window_handle()).filter(|handle| *handle != 0)
@@ -68,6 +104,7 @@ impl Default for PickerRust {
             names: QStringList::default(),
             here: QString::default(),
             list_error: QString::default(),
+            focus_row: -1,
             listing: None,
         }
     }
@@ -110,6 +147,7 @@ impl qobject::FolderPicker {
         };
         let names = names_of(&folders);
         self.as_mut().set_here(QString::from(here.to_string_lossy().as_ref()));
+        self.as_mut().set_focus_row(-1);
         self.as_mut().set_names(names);
         self.as_mut().set_list_error(QString::default());
         self.as_mut().rust_mut().listing = Some(Listing { purpose, here, folders });
@@ -134,14 +172,14 @@ impl qobject::FolderPicker {
         let Some(next) = self.listing.as_ref().and_then(|l| l.folders.get(usize::try_from(row).ok()?).cloned()) else {
             return;
         };
-        self.as_mut().show_folder(next);
+        self.as_mut().show_folder(next, None);
     }
 
-    /// The app's dialog: opens the folder above the one it is in.
+    /// The app's dialog: opens the folder above the one it is in, with the keys on the folder it came from.
     pub fn up(mut self: Pin<&mut Self>) {
-        let parent = self.listing.as_ref().and_then(|l| l.here.parent().map(Path::to_path_buf));
-        if let Some(parent) = parent {
-            self.as_mut().show_folder(parent);
+        let listing = self.listing.as_ref().map(|l| (l.here.parent().map(Path::to_path_buf), l.here.clone()));
+        if let Some((Some(parent), came_from)) = listing {
+            self.as_mut().show_folder(parent, Some(came_from));
         }
     }
 
@@ -192,14 +230,17 @@ impl qobject::FolderPicker {
         self.as_mut().set_list_error(message);
     }
 
-    /// The app's dialog now shows `folder` (and its folders).
-    fn show_folder(mut self: Pin<&mut Self>, folder: PathBuf) {
+    /// The app's dialog now shows `folder` (and its folders). `came_from` is the folder it went up from, which the keys go
+    /// to in the listing (`focusRow`); none when it went into a folder, whose keys go to the first row.
+    fn show_folder(mut self: Pin<&mut Self>, folder: PathBuf, came_from: Option<PathBuf>) {
         let folders = match pg_platform::dir::folders_in(&folder) {
             Ok(folders) => folders,
             Err(e) => return self.report_unlisted(&folder, &e),
         };
         let names = names_of(&folders);
+        let row = came_from.as_deref().map_or(-1, |from| row_of(&folders, from));
         self.as_mut().set_here(QString::from(folder.to_string_lossy().as_ref()));
+        self.as_mut().set_focus_row(row);
         self.as_mut().set_names(names);
         self.as_mut().set_list_error(QString::default());
         if let Some(listing) = self.as_mut().rust_mut().listing.as_mut() {

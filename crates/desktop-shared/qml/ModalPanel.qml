@@ -69,4 +69,15 @@ Popup {
         Keys.onPressed: event => panel.contentKey(event)
         Keys.onEscapePressed: panel.dismissed()
     }
+
+    // The press rule for this panel's text entries (2.2, F19): a press outside the entry that has the keys gives them to the
+    // panel's home, as the page's rule does for the grid. The page's is off while a panel is open.
+    FieldPress {
+        home: QtObject {
+            function takeFocus() {
+                panel.layerHome.forceActiveFocus();
+            }
+        }
+        active: panel.shown
+    }
 }

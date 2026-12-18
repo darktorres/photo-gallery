@@ -471,7 +471,7 @@ ModalPanel {
         onPickRequested: chosen => yandex.togglePick(chosen)
         onMarkRequested: chosen => panel.markTile(chosen)
         // Closed, the keys go back to the result it showed last.
-        onClosed: item => panel.closedPreview(item)
+        onClosedShowing: item => panel.closedPreview(item)
     }
     // The first results that arrive may take the keys (`firstResults`).
     Connections {

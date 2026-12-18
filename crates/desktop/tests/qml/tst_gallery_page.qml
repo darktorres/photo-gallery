@@ -165,4 +165,35 @@ TestCase {
     function test_the_library_takes_the_keys_and_escape_gives_them_back() {
         checkPanelTakesAndReturnsKeys("library", v => page.libraryOpen = v, () => page.libraryOpen);
     }
+
+    // The viewer, opened on the first item: it closes on Escape, and the keys go back to the grid.
+    function test_the_viewer_takes_the_keys_and_escape_gives_them_back() {
+        const viewer = findChild(page, "viewer");
+        verify(viewer !== null, "the page has its viewer");
+        tryVerify(() => gridView().activeFocus, 5000, "the grid owns the keys before the viewer opens");
+        viewer.show(0);
+        tryVerify(() => page.layerOpen, 5000, "the viewer is a layer while it is open");
+        verify(!gridView().activeFocus, "the open viewer has the keys, not the grid");
+        keyClick(Qt.Key_Escape);
+        tryVerify(() => !page.layerOpen, 5000, "Escape closes the viewer");
+        tryVerify(() => gridView().activeFocus, 5000, "closing the viewer gives the keys back to the grid");
+    }
+
+    // Two layers: the log, then the viewer over it. Escape closes the viewer only, and the log keeps the keys; a second
+    // Escape closes the log, and the keys go back to the grid.
+    function test_escape_closes_the_top_layer_first() {
+        const viewer = findChild(page, "viewer");
+        tryVerify(() => gridView().activeFocus, 5000, "the grid owns the keys before the layers open");
+        page.logOpen = true;
+        tryVerify(() => page.logOpen, 5000, "the log is open");
+        viewer.show(0);
+        tryVerify(() => page.layerOpen, 5000, "the viewer is open over the log");
+        keyClick(Qt.Key_Escape);
+        tryVerify(() => !viewer.visible, 5000, "Escape closes the viewer");
+        verify(page.logOpen, "the log stays open under the viewer");
+        verify(!gridView().activeFocus, "the log has the keys after the viewer closes");
+        keyClick(Qt.Key_Escape);
+        tryVerify(() => !page.logOpen, 5000, "a second Escape closes the log");
+        tryVerify(() => gridView().activeFocus, 5000, "closing the log gives the keys back to the grid");
+    }
 }

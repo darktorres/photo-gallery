@@ -61,6 +61,9 @@ pub mod qobject {
         #[qproperty(QStringList, names, READ, WRITE, NOTIFY, FINAL)]
         /// The app's dialog: the folder it is in (display text).
         #[qproperty(QString, here, READ, WRITE, NOTIFY, FINAL)]
+        /// The app's dialog: the row that takes the keys when its listing is shown (set before `names`, which the listing
+        /// reacts to): the folder it came from when it went up, else -1.
+        #[qproperty(i32, focus_row, cxx_name = "focusRow", READ, WRITE, NOTIFY, FINAL)]
         /// The app's dialog could not list the folder it was asked to show: why, inside the dialog (it keeps the folder it
         /// showed). Empty when it lists.
         #[qproperty(QString, list_error, cxx_name = "listError", READ, WRITE, NOTIFY, FINAL)]

@@ -129,4 +129,83 @@ TestCase {
         compare(cancelled.count, 1);
         compare(d.shown, true, "the owner closes it");
     }
+
+    // The list has the keys when the window's focus is inside it (its current row's delegate holds them, under the list).
+    function onList(d) {
+        const list = find(d, "folders");
+        let f = tc.Window.window.activeFocusItem;
+        while (f) {
+            if (f === list)
+                return true;
+            f = f.parent;
+        }
+        return false;
+    }
+
+    // The list takes the keys when the dialog opens, on its first row; Down and Up move the row (clamped to the listing),
+    // and Enter opens the row, once.
+    function test_the_keys_move_the_row_and_enter_opens_it() {
+        const d = shown();
+        const list = find(d, "folders");
+        tryVerify(() => onList(d), 2000, "the list has the keys when the dialog opens");
+        compare(list.currentIndex, 0);
+        const opened = createTemporaryObject(spyC, tc, {
+            target: d,
+            signalName: "openRow"
+        });
+        keyClick(Qt.Key_Down);
+        compare(list.currentIndex, 1);
+        keyClick(Qt.Key_Down);
+        compare(list.currentIndex, 1, "Down stops at the last row");
+        keyClick(Qt.Key_Up);
+        compare(list.currentIndex, 0);
+        keyClick(Qt.Key_Down);
+        keyClick(Qt.Key_Return);
+        compare(opened.count, 1);
+        compare(opened.signalArguments[0][0], 1, "the row that had the keys");
+        compare(d.shown, true, "opening a folder does not close the dialog");
+    }
+
+    // Tab goes from the list to "Choose this folder"; the rows' own buttons are not Tab stops.
+    function test_tab_goes_to_choose_here_and_the_rows_buttons_are_not_tab_stops() {
+        const d = shown();
+        tryVerify(() => onList(d), 2000);
+        const row = find(d, "folders").itemAtIndex(0);
+        compare(find(row, "choose").focusPolicy, Qt.NoFocus);
+        compare(find(row, "open").focusPolicy, Qt.NoFocus);
+        keyClick(Qt.Key_Tab);
+        tryVerify(() => find(d, "chooseHere").activeFocus, 2000, "Tab goes to Choose this folder");
+    }
+
+    function test_backspace_goes_up() {
+        const d = shown();
+        tryVerify(() => onList(d), 2000);
+        const up = createTemporaryObject(spyC, tc, {
+            target: d,
+            signalName: "goUp"
+        });
+        keyClick(Qt.Key_Backspace);
+        compare(up.count, 1);
+        compare(d.shown, true, "going up does not close the dialog");
+    }
+
+    // Going up puts the keys on the folder it came from: the owner sets the focus row before the listing, and the list shows
+    // that row as current, with the keys.
+    function test_going_up_puts_the_keys_on_the_folder_it_came_from() {
+        const d = shown();
+        d.focusRow = 1;
+        d.names = ["Gamma", "Delta", "Epsilon"];
+        const list = find(d, "folders");
+        compare(list.count, 3);
+        tryCompare(list, "currentIndex", 1);
+        tryVerify(() => onList(d), 2000);
+    }
+
+    // A listing with no focus row (a folder entered) puts the keys on its first row.
+    function test_a_listing_without_a_focus_row_puts_the_keys_on_the_first() {
+        const d = shown();
+        d.focusRow = -1;
+        d.names = ["Gamma"];
+        tryCompare(find(d, "folders"), "currentIndex", 0);
+    }
 }

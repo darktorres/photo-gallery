@@ -253,7 +253,7 @@ ModalPanel {
                     objectName: "logRun"
                     Layout.preferredWidth: 360
                     model: panel.log.runNames
-                    delegate: ItemDelegate {
+                    delegate: KeyItemDelegate {
                         required property string modelData
                         required property int index
                         width: ListView.view ? ListView.view.width : implicitWidth

@@ -38,6 +38,9 @@ pub struct PickerRust {
     /// Why the app's dialog could not list the folder it was asked to show (`listError`), shown inside it; empty when it
     /// lists.
     pub list_error: QString,
+    /// The app's dialog's row that takes the keys when its listing is shown (`focusRow`, read by QML, set before `names`):
+    /// the folder the dialog came from when it went up, else -1 (the first row).
+    pub focus_row: i32,
     /// The app's dialog while it is open: this picker's own (each `FolderPicker` lists apart).
     pub listing: Option<Listing>,
 }

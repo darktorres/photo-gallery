@@ -45,6 +45,7 @@ Item {
         names: picker.names
         here: picker.here
         failure: picker.listError
+        focusRow: picker.focusRow
         onGoUp: picker.up()
         onOpenRow: row => picker.enter(row)
         onChooseRow: row => {

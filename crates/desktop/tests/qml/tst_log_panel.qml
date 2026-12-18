@@ -371,6 +371,20 @@ TestCase {
         compare(logRecords.openedRun, 1);
     }
 
+    // A run clicked in the open selector opens that run: its rows are the set's rows (KeyItemDelegate), and a click picks one.
+    function test_a_run_clicked_in_the_open_selector_opens_it() {
+        const p = panel();
+        logRecords.runCount = 2;
+        logRecords.runNames = ["run-0", "run-1"];
+        logRecords.currentRun = 0;
+        const selector = findChild(p.contentItem, "logRun");
+        selector.popup.open();
+        tryVerify(() => selector.popup.visible, 2000, "the selector opens");
+        tryVerify(() => selector.popup.contentItem.itemAtIndex(1) !== null, 2000, "its second run is drawn");
+        mouseClick(selector.popup.contentItem.itemAtIndex(1));
+        tryCompare(logRecords, "openedRun", 1, 2000, "the click opens the second run");
+    }
+
     // The verbosity is the session's: a choice sends its directives, and an error the model gives is shown.
     function test_the_verbosity_sends_its_directives_and_shows_an_error() {
         const p = panel();

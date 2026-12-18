@@ -62,9 +62,10 @@ Rectangle {
             text: transport.playing ? "⏸️" : "▶"
             font.family: transport.playing ? Theme.emojiFamily : Theme.symbolFamily
             font.pixelSize: 18
-            // Not in the focus chain: the transport hides (zen, a still picture), and a control that keeps the focus then
-            // takes the arrow keys and Space from the viewer. K plays and pauses from the keys.
-            focusPolicy: Qt.NoFocus
+            // A Tab stop. The transport hides (zen), and the focus guard gives the keys back when the button that has them
+            // hides. K plays and pauses from the keys, and the sliders stay out of the chain: a focused slider takes the
+            // arrows, which step the viewer.
+            focusPolicy: Qt.TabFocus
             onClicked: transport.playRequested()
             ToolTip.visible: hovered
             ToolTip.text: words.text("ui-play-pause")
@@ -99,7 +100,7 @@ Rectangle {
             text: transport.muted ? "🔇" : transport.volume === 0 ? "🔈" : "🔊"
             font.family: Theme.emojiFamily
             font.pixelSize: 16
-            focusPolicy: Qt.NoFocus
+            focusPolicy: Qt.TabFocus
             onClicked: transport.muteRequested()
             ToolTip.visible: hovered
             ToolTip.text: words.text("ui-mute")

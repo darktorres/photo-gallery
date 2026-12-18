@@ -1333,7 +1333,7 @@ mod tests {
         );
         assert_eq!(
             hint(&keys::viewer_hint(Media::Video, still)),
-            "← → step · K play/pause · M mute · 0, 5 rate · ↑ pick · ↓ reject · R ⟲ · Shift+R ⟳ · H hide · Esc close"
+            "← → step · K play/pause · M mute · J · L seek 5 s · + − volume · 0, 5 rate · ↑ pick · ↓ reject · R ⟲ · Shift+R ⟳ · H hide · Esc close"
         );
     }
 

@@ -28,6 +28,17 @@ Item {
     // Each change asks for a play or pause (Viewer.playRequests counts them).
     required property int playRequests
     onPlayRequestsChanged: togglePlay()
+    // Each change seeks the video by `seekBy` ms (Viewer.seekRequests counts them, Viewer.seek sets the step).
+    required property int seekRequests
+    required property real seekBy
+    onSeekRequestsChanged: seekRelative(seekBy)
+
+    // Seeks the video shown by `ms`, within it: a video only, as the keys say (J and L). A player that cannot seek does nothing.
+    function seekRelative(ms: real) {
+        if (!media.playsVideo || !player.seekable)
+            return;
+        player.position = Math.max(0, Math.min(player.duration, player.position + ms));
+    }
     // Each change makes the picture be read again, when its drive came back (Viewer.recoveries counts them).
     property int recoveries: 0
     onRecoveriesChanged: recover()

@@ -170,6 +170,35 @@ TestCase {
         compare(movedSpy.signalArguments[movedSpy.count - 1][0], 0);
     }
 
+    // J and L seek a video by five seconds, and + and - change its volume by five percent, stopping at silent and full. The
+    // video is the viewed kind (GalleryModel.Video), so the keys are the video's.
+    function test_j_and_l_seek_a_video_and_the_signs_change_its_volume() {
+        galleryStub.viewedKind = GalleryModel.Video;
+        const v = viewer(0, 2);
+        v.forceActiveFocus();
+        const start = v.seekRequests;
+        keyClick(Qt.Key_L);
+        compare(v.seekRequests, start + 1, "L asks for a seek");
+        compare(v.seekBy, 5000, "L seeks five seconds on");
+        keyClick(Qt.Key_J);
+        keyClick(Qt.Key_J);
+        compare(v.seekRequests, start + 3, "each J asks for a seek");
+        compare(v.seekBy, -5000, "J seeks five seconds back");
+        v.volume = 0.5;
+        keyClick(Qt.Key_Plus);
+        compare(v.volume, 0.55, "+ raises the volume by five percent");
+        keyClick(Qt.Key_Minus);
+        keyClick(Qt.Key_Minus);
+        compare(v.volume, 0.45, "- lowers it by five percent");
+        v.volume = 1;
+        keyClick(Qt.Key_Plus);
+        compare(v.volume, 1, "the volume stops at full");
+        v.volume = 0;
+        keyClick(Qt.Key_Minus);
+        compare(v.volume, 0, "the volume stops at silent");
+        galleryStub.viewedKind = GalleryModel.Image;
+    }
+
     // The players and the Yandex search go by the file's id, which the gallery gives the viewer (no path text).
     function test_the_viewer_takes_its_file_id_from_the_gallery() {
         galleryStub.viewedFileId = 42;

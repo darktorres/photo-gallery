@@ -155,6 +155,9 @@ ModalPanel {
     signal viewReset
     // Play or pause asked: each change makes MediaView toggle its player (its togglePlay).
     property int playRequests: 0
+    // Seeks asked by the keys (J and L on a video): each change makes MediaView seek its player by `seekBy` ms.
+    property int seekRequests: 0
+    property real seekBy: 0
 
     // Show another item (-1: close), rate the shown one, turn it by quarter turns (1 = clockwise): the window does it.
     signal moved(int index)
@@ -268,6 +271,18 @@ ModalPanel {
         playRequests++;
     }
 
+    // Seeks the video by `ms`, five seconds for a key press. The player keeps it within the video.
+    function seek(ms: real) {
+        seekBy = ms;
+        seekRequests++;
+    }
+
+    // The volume moves in steps of 5%, from silent to full, and stops at its ends.
+    function changeVolume(up: bool) {
+        const v = Math.max(0, Math.min(1, volume + (up ? 0.05 : -0.05)));
+        volume = Math.round(v * 20) / 20;
+    }
+
     // Zoom to `z` keeping the image point under (px, py) where it is (the view limits it).
     function setZoom(z: real, px: real, py: real) {
         if (!zoomable)
@@ -354,7 +369,11 @@ ModalPanel {
         Mute,
         FindSimilar,
         SetVerdict,
-        ToggleFix
+        ToggleFix,
+        SeekBack,
+        SeekForward,
+        VolumeDown,
+        VolumeUp
     }
 
     onContentKey: e => {
@@ -426,6 +445,18 @@ ModalPanel {
             break;
         case Viewer.ViewerAction.ToggleFix:
             toggleFix();
+            break;
+        case Viewer.ViewerAction.SeekBack:
+            seek(-5000);
+            break;
+        case Viewer.ViewerAction.SeekForward:
+            seek(5000);
+            break;
+        case Viewer.ViewerAction.VolumeDown:
+            changeVolume(false);
+            break;
+        case Viewer.ViewerAction.VolumeUp:
+            changeVolume(true);
             break;
         }
         e.accepted = true;
@@ -548,6 +579,8 @@ ModalPanel {
                     sourceComponent: MediaView {
                         swapsAxes: viewportItem.swapsAxes(viewer.playerTurns)
                         playRequests: viewer.playRequests
+                        seekRequests: viewer.seekRequests
+                        seekBy: viewer.seekBy
                         recoveries: viewer.recoveries
                         kind: viewer.kind
                         still: viewer.still

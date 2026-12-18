@@ -30,6 +30,8 @@ TestCase {
             playerTurns: 0
             playerMirrored: false
             playRequests: 0
+            seekRequests: 0
+            seekBy: 0
             fileId: 7
             muted: false
             volume: 1

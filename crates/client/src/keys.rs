@@ -162,6 +162,16 @@ pub enum Viewer {
     Mute,
     /// S: search for pictures similar to the shown still image (the viewer's find-similar button's key).
     FindSimilar,
+    /// J (back) or L (on) on a video: seek 5 seconds. On a still, L is the loupe.
+    Seek {
+        /// Whether the seek is forward.
+        forward: bool,
+    },
+    /// `+` (up) or `-` (down) on a video: the volume, in steps of 5%. On a still they zoom.
+    Volume {
+        /// Whether the volume goes up.
+        up: bool,
+    },
 }
 
 /// The hint that names the arrow key that sets `verdict`: Up picks, Down rejects. A verdict no arrow sets (maybe, or the
@@ -211,11 +221,13 @@ impl GridKey {
 }
 
 impl Viewer {
-    /// Whether a key held down repeats this action: a step to the neighbour and the zoom. (Seeking and the volume repeat
-    /// when they have keys, task 5.7.) The others act once per press.
+    /// Whether a key held down repeats this action: a step to the neighbour, the zoom, a seek and a volume step. The others
+    /// act once per press.
     pub fn repeats(self) -> bool {
         match self {
-            Viewer::Step { .. } | Viewer::ZoomIn | Viewer::ZoomOut => true,
+            Viewer::Step { .. } | Viewer::ZoomIn | Viewer::ZoomOut | Viewer::Seek { .. } | Viewer::Volume { .. } => {
+                true
+            }
             Viewer::Close
             | Viewer::Rate(_)
             | Viewer::SetVerdict(_)
@@ -252,6 +264,8 @@ impl Viewer {
             Viewer::PlayPause => Hint::Play,
             Viewer::Mute => Hint::Mute,
             Viewer::FindSimilar => Hint::FindSimilar,
+            Viewer::Seek { .. } => Hint::Seek,
+            Viewer::Volume { .. } => Hint::Volume,
         })
     }
 }
@@ -303,9 +317,15 @@ pub fn viewer(key: Key, mods: Mods, shown: Shown) -> Option<Viewer> {
         Key::Letter('Z') if mods.plain() => Viewer::RealSize,
         // Ctrl and Shift are allowed (Ctrl sizes the grid's rows with them, and Shift is part of many keyboards' +). Alt and
         // the Windows key are not.
-        Key::Plus if !mods.alt && !mods.meta => Viewer::ZoomIn,
-        Key::Minus if !mods.alt && !mods.meta => Viewer::ZoomOut,
-        Key::Letter('L') if mods.plain() => Viewer::Loupe,
+        // On a still, + and - zoom and L is the loupe. On a video, + and - change the volume and J and L seek. An animation has
+        // none of these.
+        Key::Plus if !mods.alt && !mods.meta && shown.still => Viewer::ZoomIn,
+        Key::Minus if !mods.alt && !mods.meta && shown.still => Viewer::ZoomOut,
+        Key::Plus if !mods.alt && !mods.meta && shown.video => Viewer::Volume { up: true },
+        Key::Minus if !mods.alt && !mods.meta && shown.video => Viewer::Volume { up: false },
+        Key::Letter('J') if shown.video && mods.plain() => Viewer::Seek { forward: false },
+        Key::Letter('L') if shown.video && mods.plain() => Viewer::Seek { forward: true },
+        Key::Letter('L') if shown.still && mods.plain() => Viewer::Loupe,
         Key::Letter('B') if mods.plain() => Viewer::Borders,
         Key::Letter('N') if shown.has_borders && mods.plain() => Viewer::MarkBorder,
         Key::Letter('H') if mods.plain() => Viewer::Hide,
@@ -445,11 +465,15 @@ pub enum Hint {
     Hide,
     /// Close.
     Close,
+    /// Seek 5 seconds back or on (J and L, on a video).
+    Seek,
+    /// Volume up or down (+ and -, on a video).
+    Volume,
 }
 
 impl Hint {
     /// Every label.
-    pub const ALL: [Hint; 23] = [
+    pub const ALL: [Hint; 25] = [
         Hint::Select,
         Hint::View,
         Hint::Rate,
@@ -473,6 +497,8 @@ impl Hint {
         Hint::FindSimilar,
         Hint::Hide,
         Hint::Close,
+        Hint::Seek,
+        Hint::Volume,
     ];
 
     /// The entry of `locales/en/ui.ftl` that words this label's key. Up and Down are the only arrows a hint names by
@@ -502,6 +528,8 @@ impl Hint {
             Hint::FindSimilar => "ui-hint-find-similar-key",
             Hint::Hide => "ui-hint-hide-key",
             Hint::Close => "ui-hint-close-key",
+            Hint::Seek => "ui-hint-seek-key",
+            Hint::Volume => "ui-hint-volume-key",
         }
     }
 
@@ -529,6 +557,8 @@ impl Hint {
             Hint::Close => "ui-hint-close-label",
             Hint::Pick => "ui-hint-pick-label",
             Hint::Reject => "ui-hint-reject-label",
+            Hint::Seek => "ui-hint-seek-label",
+            Hint::Volume => "ui-hint-volume-label",
             Hint::TurnBack | Hint::TurnOn => return None,
         })
     }
@@ -551,7 +581,7 @@ pub fn viewer_hint(media: Media, shown: Shown) -> Vec<Hint> {
     use Hint::*;
     let mut parts = vec![Step];
     match media {
-        Media::Video => parts.extend([Play, Mute]),
+        Media::Video => parts.extend([Play, Mute, Seek, Volume]),
         Media::Animated => parts.push(Play),
         Media::Still => {}
     }
@@ -614,6 +644,24 @@ mod tests {
             assert_eq!(viewer(Key::Letter('M'), mods, video), None, "M with {mods:?} in the viewer");
             assert_eq!(panel(Key::Letter('Z'), mods), None, "Z with {mods:?} in a panel");
         }
+    }
+
+    #[test]
+    fn j_l_and_the_signs_seek_and_change_the_volume_on_a_video_and_zoom_or_loupe_on_a_still() {
+        let video = Shown { has_borders: false, still: false, video: true };
+        let animated = Shown { has_borders: false, still: false, video: false };
+        assert_eq!(viewer(Key::Letter('J'), NONE, video), Some(Viewer::Seek { forward: false }));
+        assert_eq!(viewer(Key::Letter('L'), NONE, video), Some(Viewer::Seek { forward: true }));
+        assert_eq!(viewer(Key::Plus, NONE, video), Some(Viewer::Volume { up: true }));
+        assert_eq!(viewer(Key::Minus, SHIFT, video), Some(Viewer::Volume { up: false }));
+        assert_eq!(viewer(Key::Letter('L'), NONE, STILL), Some(Viewer::Loupe));
+        assert_eq!(viewer(Key::Plus, NONE, STILL), Some(Viewer::ZoomIn));
+        assert_eq!(viewer(Key::Letter('J'), NONE, STILL), None, "J seeks a video only");
+        assert_eq!(viewer(Key::Letter('J'), NONE, animated), None, "an animation has no seek");
+        assert_eq!(viewer(Key::Plus, NONE, animated), None, "an animation has no zoom or volume");
+        assert_eq!(viewer(Key::Letter('L'), CTRL, video), None, "a Ctrl chord on L is not the seek");
+        assert!(Viewer::Seek { forward: true }.repeats());
+        assert!(Viewer::Volume { up: false }.repeats());
     }
 
     #[test]
@@ -738,7 +786,7 @@ mod tests {
         assert!(viewer_hint(Media::Still, bordered).windows(2).any(|w| w == [NotBorder, Hide]));
         assert_eq!(
             viewer_hint(Media::Video, STILL),
-            [Step, Play, Mute, Rate, Pick, Reject, TurnBack, TurnOn, Hide, Close]
+            [Step, Play, Mute, Seek, Volume, Rate, Pick, Reject, TurnBack, TurnOn, Hide, Close]
         );
         assert_eq!(
             viewer_hint(Media::Animated, STILL),

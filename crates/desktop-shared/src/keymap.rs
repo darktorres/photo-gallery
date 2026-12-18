@@ -134,6 +134,10 @@ fn viewer_code(action: Viewer) -> (i32, i32) {
         Viewer::FindSimilar => (15, 0),
         Viewer::SetVerdict(verdict) => (16, verdict.map_or(0, |v| i32::from(v.code()))),
         Viewer::ToggleFix => (17, 0),
+        Viewer::Seek { forward: false } => (18, 0),
+        Viewer::Seek { forward: true } => (19, 0),
+        Viewer::Volume { up: false } => (20, 0),
+        Viewer::Volume { up: true } => (21, 0),
     }
 }
 
@@ -160,7 +164,7 @@ pub fn grid_key(key: i32, modifiers: i32, has_current: bool) -> Option<GridKey> 
 /// Whether a held key repeats the viewer action with this code: the codes of `Viewer::repeats` (the steps and the zoom), as
 /// the test `the_repeating_codes_are_the_repeating_actions` checks against each action.
 fn viewer_code_repeats(code: i32) -> bool {
-    matches!(code, 1 | 2 | 7 | 8)
+    matches!(code, 1 | 2 | 7 | 8 | 18 | 19 | 20 | 21)
 }
 
 /// Whether a held key repeats the panel action with this code: the codes of `Panel::repeats` (the steps).
@@ -273,6 +277,10 @@ mod tests {
             ("FindSimilar", Viewer::FindSimilar),
             ("SetVerdict", Viewer::SetVerdict(None)),
             ("ToggleFix", Viewer::ToggleFix),
+            ("SeekBack", Viewer::Seek { forward: false }),
+            ("SeekForward", Viewer::Seek { forward: true }),
+            ("VolumeDown", Viewer::Volume { up: false }),
+            ("VolumeUp", Viewer::Volume { up: true }),
         ];
         let names = qml_enum(include_str!("../../desktop-gallery/qml/Viewer.qml"), "ViewerAction");
         assert_eq!(names, expected.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>());
@@ -365,6 +373,10 @@ mod tests {
             Viewer::FindSimilar,
             Viewer::SetVerdict(None),
             Viewer::ToggleFix,
+            Viewer::Seek { forward: false },
+            Viewer::Seek { forward: true },
+            Viewer::Volume { up: false },
+            Viewer::Volume { up: true },
         ];
         for action in viewer_actions {
             let code = viewer_code(action).0;

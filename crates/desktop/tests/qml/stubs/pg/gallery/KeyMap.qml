@@ -1,5 +1,5 @@
 // A stub of the KeyMap facade (pg_client's keys): the viewer's action codes, in the order of Viewer.ViewerAction
-// (Close 0, StepBack 1, StepForward 2, Rate 3, SetVerdict 16, ToggleFix 17). The real map is pg_client's keys, read
+// (Close 0, StepBack 1, StepForward 2, Rate 3, SetVerdict 16, ToggleFix 17, SeekBack 18 to VolumeUp 21). The real map is pg_client's keys, read
 // through keymap.rs.
 import QtQuick
 
@@ -17,9 +17,21 @@ QtObject {
             return 1;
         if ((key === Qt.Key_Right || key === Qt.Key_Space) && noModifiers(modifiers))
             return 2;
-        // + and - zoom, with Alt and the Windows key refused.
-        if ((key === Qt.Key_Plus || key === Qt.Key_Equal || key === Qt.Key_Minus) && !(modifiers & (Qt.AltModifier | Qt.MetaModifier)))
-            return key === Qt.Key_Minus ? 8 : 7;
+        // By the media kind (GalleryModel: Image 0, Animated 1, Video 2): J and L seek a video, + and - change its volume; on a
+        // still, L is the loupe and + and - zoom; an animation has none of these. Alt and the Windows key are refused.
+        const video = kind === 2;
+        const still = kind === 0;
+        if (key === Qt.Key_J && video && noModifiers(modifiers))
+            return 18;
+        if (key === Qt.Key_L && noModifiers(modifiers))
+            return video ? 19 : still ? 9 : -1;
+        if ((key === Qt.Key_Plus || key === Qt.Key_Equal || key === Qt.Key_Minus) && !(modifiers & (Qt.AltModifier | Qt.MetaModifier))) {
+            if (video)
+                return key === Qt.Key_Minus ? 20 : 21;
+            if (still)
+                return key === Qt.Key_Minus ? 8 : 7;
+            return -1;
+        }
         if (key === Qt.Key_0 || key === Qt.Key_5)
             return 3;
         // Up picks and Down rejects; the digits 1, 2 and 4 set reject, maybe and pick, and 3 toggles the fix mark.
@@ -65,9 +77,10 @@ QtObject {
             return 3;
         return -1;
     }
-    // Whether a held key repeats the action: the steps only (ViewerAction 1, 2, 7 and 8; PanelAction 1 and 2).
+    // Whether a held key repeats the action: the steps, the zoom, the seeks and the volume (ViewerAction 1, 2, 7, 8, 18 to 21;
+    // PanelAction 1 and 2).
     function viewerRepeats(code) {
-        return code === 1 || code === 2 || code === 7 || code === 8;
+        return code === 1 || code === 2 || code === 7 || code === 8 || (code >= 18 && code <= 21);
     }
     function panelRepeats(code) {
         return code === 1 || code === 2;

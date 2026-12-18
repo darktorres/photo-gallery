@@ -17,6 +17,7 @@ import pg.gallery
 import pg.gallery.library
 
 ModalPanel {
+    objectName: "logPanel"
     // The keys go to the list when the panel opens; the popup keeps Tab inside the panel.
     home: list
 

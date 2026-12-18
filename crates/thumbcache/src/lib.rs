@@ -1189,7 +1189,10 @@ mod tests {
     fn a_row_that_doesnt_read_is_a_miss_and_its_height_is_looked_at_again() {
         let (low, high) = (ThumbHeight::of::<100>(), ThumbHeight::of::<300>());
         for (name, spoil) in [
-            ("jpeg", "UPDATE data SET jpeg = 'text' WHERE id = (SELECT id FROM entries WHERE file_id = 1 AND height = 100)"),
+            (
+                "jpeg",
+                "UPDATE data SET jpeg = 'text' WHERE id = (SELECT id FROM entries WHERE file_id = 1 AND height = 100)",
+            ),
             ("last-used", "UPDATE entries SET last_used = 'text' WHERE file_id = 1 AND height = 100"),
         ] {
             let dir = run_folder(SCRATCH, &format!("bad-row-{name}")).unwrap();
@@ -1221,7 +1224,9 @@ mod tests {
         type Reads = fn(&ThumbCache) -> bool;
         let readers: [(&str, Reads); 2] = [
             ("get", |cache| cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some()),
-            ("height", |cache| cache.nearest_height(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some()),
+            ("height", |cache| {
+                cache.nearest_height(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some()
+            }),
         ];
         for (name, reads) in readers {
             let dir = run_folder(SCRATCH, &format!("bad-height-{name}")).unwrap();
@@ -1233,8 +1238,7 @@ mod tests {
             )
             .unwrap();
             assert!(!reads(&cache), "{name}: a miss");
-            let left: i64 =
-                c.query_row("SELECT count(*) FROM entries WHERE file_id = 1", [], |r| r.get(0)).unwrap();
+            let left: i64 = c.query_row("SELECT count(*) FROM entries WHERE file_id = 1", [], |r| r.get(0)).unwrap();
             assert_eq!(left, 0, "{name}: the row is dropped");
             assert!(
                 cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().is_some(),

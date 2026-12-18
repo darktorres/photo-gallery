@@ -999,6 +999,10 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::fs::FileTimesExt;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test's file needs a creation time of its own, which the clock module doesn't return"
+            )]
             let created = std::time::SystemTime::now() + Duration::from_secs(3600);
             let times = std::fs::FileTimes::new().set_created(created);
             std::fs::File::options().write(true).open(path).unwrap().set_times(times).unwrap();
@@ -1150,8 +1154,7 @@ mod tests {
         let inner = job(&catalog_path, cache.clone(), sink.clone());
         let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let mut said = false;
-        let mut cx =
-            Cx { inner: &inner, catalog: &mut catalog, said: &mut said, import_reads: None, demoted: false };
+        let mut cx = Cx { inner: &inner, catalog: &mut catalog, said: &mut said, import_reads: None, demoted: false };
         let error = pg_thumbs::Error::Render(pg_render::Error::Invalid("no maker here"));
         let failed = cache_failure(&mut cx, error).unwrap_err();
         assert!(failed.text().contains("no maker here"), "{failed}");

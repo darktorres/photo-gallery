@@ -55,8 +55,7 @@ pub fn spoil_jpegs(cache_file: &Path, file_id: i64) -> rusqlite::Result<usize> {
 /// The time every entry of file `file_id` in `cache_file` was made from is a value its column doesn't hold (a text).
 /// Returns how many.
 pub fn spoil_times(cache_file: &Path, file_id: i64) -> rusqlite::Result<usize> {
-    rusqlite::Connection::open(cache_file)?
-        .execute("UPDATE entries SET mtime = 'text' WHERE file_id = ?1", [file_id])
+    rusqlite::Connection::open(cache_file)?.execute("UPDATE entries SET mtime = 'text' WHERE file_id = ?1", [file_id])
 }
 
 /// Undoes [`refuse_stores`] on `cache_file`.

@@ -3471,7 +3471,11 @@ mod tests {
             .expect("the view is mended");
         assert!(lanes.startup_sweep(&mut conn));
         assert_eq!(job.sink.take(), [swept]);
-        assert_eq!(lanes.shared.thumbs.entries_at(height, &[gone]).expect("the entry"), [None], "the orphan is dropped");
+        assert_eq!(
+            lanes.shared.thumbs.entries_at(height, &[gone]).expect("the entry"),
+            [None],
+            "the orphan is dropped"
+        );
         job.stop();
     }
 

@@ -1572,7 +1572,7 @@ mod tests {
         assert_eq!(pass_at(&cache, &catalog_path, height).unwrap().made, 1);
 
         pg_thumbcache::fault::break_reads(&file).unwrap();
-        let stopped = placeholders_of(&cache, &mut c, &catalog_path).err().expect("the pass can't look");
+        let stopped = placeholders_of(&cache, &mut c, &catalog_path).expect_err("the pass can't look");
         assert!(matches!(stopped.error, Error::CacheRead(_)), "{stopped:?}");
         assert_eq!(c.owed_placeholders().unwrap(), 1, "the placeholder stays owed");
     }

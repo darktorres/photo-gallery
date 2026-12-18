@@ -397,10 +397,12 @@ Item {
         shell.treeLoaded(failed);
     }
 
-    // The tree's highlight for the listed folder: its row, or none (-1) when the tree doesn't have it. Not row 0: that is
-    // All folders, which would say the grid lists every folder.
+    // The listing moved to a row: the keys go there (when it has one), and the listed folder is highlighted again (the
+    // model's listedRow: its row, or the nearest folder above it when a collapsed one holds it).
     function highlightTree(row: int) {
-        tree.currentIndex = row >= 0 ? row : -1;
+        if (row >= 0)
+            tree.setKey(row);
+        tree.refreshListed();
     }
 
     // The subfolders were switched: for the empty folder that moves the listing between "All" (with them) and "Drive
@@ -710,9 +712,12 @@ Item {
                     pinnedRows: folderModel.pinnedRows(tree.topRow)
                     pinnedNames: folderModel.pinnedNames(tree.topRow)
                     onToggleRequested: row => folderModel.toggle(row)
-                    onFolderOpened: row => {
+                    // A click gives the keys to the grid; Enter and Space keep them in the tree.
+                    onFolderOpened: (row, keepKeys) => {
                         shell.openFolderRow(row);
-                        grid.takeFocus();
+                        tree.refreshListed();
+                        if (!keepKeys)
+                            grid.takeFocus();
                     }
                 }
 

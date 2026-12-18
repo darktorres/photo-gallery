@@ -366,13 +366,50 @@ impl qobject::FolderModel {
                 .collect()
         })
     }
+
+    /// The row the listed folder is highlighted on: its own row, or the nearest folder above it that shows, when it is
+    /// under a collapsed one (`Tree::listed_row`). -1 for none.
+    pub fn listed_row(&self) -> i32 {
+        let listing = controller::listing();
+        with(|tree| to_row(tree.listed_row(&listing.folder, listing.recursive)))
+    }
+
+    /// Whether toggling the row would open its folder (it is shown closed, with folders in it).
+    pub fn toggle_opens(&self, row: i32) -> bool {
+        with(|tree| row_of_index(row).and_then(|r| tree.plan_toggle(r)).is_some_and(|plan| plan.expand))
+    }
+
+    /// Whether toggling the row would close its folder (it is shown open).
+    pub fn toggle_closes(&self, row: i32) -> bool {
+        with(|tree| row_of_index(row).and_then(|r| tree.plan_toggle(r)).is_some_and(|plan| !plan.expand))
+    }
+
+    /// The key of a row, as text (`Tree::key_of_row`): it finds the row again through `rowOfKey` after the rows change.
+    /// Empty for no row.
+    pub fn key_of_row(&self, row: i32) -> QString {
+        with(|tree| {
+            let key = row_of_index(row).and_then(|r| tree.key_of_row(r));
+            QString::from(key.map(|key| hex(&key)).unwrap_or_default().as_str())
+        })
+    }
+
+    /// The row a key (`keyOfRow`) is shown on, -1 when it is not shown (or the text is no key).
+    pub fn row_of_key(&self, key: &QString) -> i32 {
+        let Some(bytes) = unhex(&key.to_string()) else { return -1 };
+        with(|tree| to_row(tree.row_of_key(&bytes)))
+    }
+}
+
+/// The row a model row number is, as the tree counts them (`None` for a negative number).
+fn row_of_index(row: i32) -> Option<usize> {
+    pg_desktop_core::rows::row_of(row)
 }
 
 /// The rows `row` sits in, outermost first (see `FolderModel::pinned_rows`).
 fn pinned(tree: &Tree, row: i32) -> Vec<usize> {
     let mut rows = Vec::new();
     let Some(mut at) = pg_desktop_core::rows::row_of(row) else { return rows };
-    while let Some(parent) = parent_of(tree, at) {
+    while let Some(parent) = tree.parent_row(at) {
         rows.push(parent);
         at = parent;
     }
@@ -380,18 +417,17 @@ fn pinned(tree: &Tree, row: i32) -> Vec<usize> {
     rows
 }
 
-/// The row `at` sits in: the nearest row above it that is shallower. `None` for a top-level row.
-fn parent_of(tree: &Tree, at: usize) -> Option<usize> {
-    let depth = depth_of(tree, at)?;
-    (0..at).rev().find(|&r| depth_of(tree, r).is_some_and(|d| d < depth))
+/// A row's key as text, for QML to hold (`keyOfRow`): the key's bytes in hex, so any folder's name survives.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The depth of a row as the tree shows it: a folder's depth, 0 for the first two rows. `None` for no row.
-fn depth_of(tree: &Tree, row: usize) -> Option<u32> {
-    match tree.row(row)? {
-        Visible::Folder(n) => tree.folders().node(n).map(|node| node.depth),
-        Visible::All | Visible::DriveRoots => Some(0),
+/// The bytes of a key's text (see [`hex`]); `None` for text that is not hex.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
     }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 
 /// The drives of a folder's row: the names of its volumes in the table, joined. The table gives each name (a drive letter
@@ -407,7 +443,20 @@ mod tests {
 
     use pg_platform::mounts::MountTable;
 
-    use super::drives;
+    use super::{drives, hex, unhex};
+
+    #[test]
+    fn a_key_is_its_hex_text_and_the_text_is_a_key_again() {
+        assert_eq!(hex(b"f"), "66");
+        assert_eq!(unhex("66"), Some(b"f".to_vec()));
+        // Any bytes, a folder's key among them, survive; text that is not hex, or of an odd length, is no key.
+        let key = [0xffu8, 0x00, b'A', 0x80];
+        assert_eq!(unhex(&hex(&key)), Some(key.to_vec()));
+        assert_eq!(unhex(""), Some(Vec::new()));
+        assert_eq!(unhex("6"), None);
+        assert_eq!(unhex("zz"), None);
+        assert_eq!(unhex("é6"), None);
+    }
 
     #[test]
     fn a_rows_drives_are_its_volumes_names_in_order() {

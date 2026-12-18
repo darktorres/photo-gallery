@@ -1,5 +1,9 @@
 // The merged folder tree on the left of the window: a folder on several drives is one node. A click shows the folder (the
 // page opens it), the arrow or a double click expands or collapses it (the page calls the FolderModel).
+// The keys: one Tab stop. Up, Down, Home and End move the keys' row (`currentIndex`); Right opens a closed folder or goes
+// to the first folder inside an open one; Left closes an open folder or goes to the folder it is in; Enter and Space list
+// the row's folder and the keys stay here. The listed folder (`listedRow`) is the highlighted row, or the nearest shown
+// folder above it when a collapsed folder holds it.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -13,8 +17,9 @@ WheelListView {
     // The folders: the tree's rows.
     required property FolderModel folders
 
-    // Row `row` was clicked: it is the current row here; the page opens its folder.
-    signal folderOpened(int row)
+    // Row `row` was listed: a click lists it (`keepKeys` false: the grid takes the keys); Enter and Space list the keys' row
+    // and keep the keys here (`keepKeys` true).
+    signal folderOpened(int row, bool keepKeys)
     // Row `row` was asked to expand or collapse.
     signal toggleRequested(int row)
 
@@ -23,9 +28,19 @@ WheelListView {
         id: words
     }
 
+    // A row's height; the pinned rows are as tall, so their count is the height they cover at the top.
+    readonly property int rowHeight: 26
+    // The listed folder's row (`FolderModel.listedRow`), -1 for none. Read again when the rows or the listing change.
+    property int listedRow: -1
+    // The keys' folder: the keys' row (`currentIndex`) is held by it, so the keys stay on their folder when the rows change
+    // (a folder above opens, a scan makes the tree again). Set with `setKey`, which every move of the keys goes through.
+    property string keyFolder: ""
+
     clip: true
     model: folders
     currentIndex: 0
+    activeFocusOnTab: true
+    focusPolicy: Qt.ClickFocus
     ScrollBar.vertical: ScrollBar {}
     // The first read of the tree failed (`folders.failed`): the failure is said above the rows, and no row is highlighted.
     header: Label {
@@ -38,6 +53,114 @@ WheelListView {
         visible: tree.folders.failed
         height: visible ? implicitHeight : 0
     }
+
+    // Moves the keys to a row, and holds it by its folder.
+    function setKey(row) {
+        currentIndex = row;
+        keyFolder = folders.keyOfRow(row);
+    }
+
+    // The rows changed (a toggle, a scan): the keys stay on their folder's row, the listed folder is highlighted again.
+    function keepKey() {
+        const row = folders.rowOfKey(keyFolder);
+        if (row >= 0) {
+            if (row !== currentIndex)
+                currentIndex = row;
+        } else {
+            keyFolder = folders.keyOfRow(currentIndex);
+        }
+    }
+
+    function refreshListed() {
+        listedRow = folders.listedRow();
+    }
+
+    // Opens or closes a row's folder (its arrow, a double click, Right or Left). Closing a folder that holds the keys moves
+    // them to the folder, so they are not left on a row that is going away.
+    function requestToggle(row) {
+        if (folders.toggleCloses(row) && folders.pinnedRows(currentIndex).indexOf(row) >= 0)
+            setKey(row);
+        toggleRequested(row);
+    }
+
+    // Moves the keys to a row and shows it. Up goes to a row under the pinned rows at the top: it is shown below them.
+    function moveTo(row) {
+        if (row < 0 || row >= count || row === currentIndex)
+            return;
+        const up = row < currentIndex;
+        setKey(row);
+        if (up) {
+            positionViewAtIndex(row, ListView.Beginning);
+            contentY = Math.max(0, contentY - pinnedRows.length * rowHeight);
+        } else {
+            positionViewAtIndex(row, ListView.Contain);
+        }
+    }
+
+    Keys.onPressed: event => {
+        if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+            return;
+        const row = tree.currentIndex;
+        switch (event.key) {
+        case Qt.Key_Up:
+            tree.moveTo(Math.max(0, row - 1));
+            break;
+        case Qt.Key_Down:
+            tree.moveTo(row < 0 ? 0 : Math.min(tree.count - 1, row + 1));
+            break;
+        case Qt.Key_Home:
+            tree.moveTo(0);
+            break;
+        case Qt.Key_End:
+            tree.moveTo(tree.count - 1);
+            break;
+        case Qt.Key_Right:
+            if (folders.toggleOpens(row))
+                tree.requestToggle(row);
+            else if (folders.toggleCloses(row) && row + 1 < tree.count)
+                tree.moveTo(row + 1);
+            break;
+        case Qt.Key_Left:
+            if (folders.toggleCloses(row)) {
+                tree.requestToggle(row);
+            } else {
+                const holders = folders.pinnedRows(row);
+                if (holders.length > 0)
+                    tree.moveTo(holders[holders.length - 1]);
+            }
+            break;
+        case Qt.Key_Return:
+        case Qt.Key_Enter:
+        case Qt.Key_Space:
+            if (row >= 0)
+                tree.folderOpened(row, true);
+            break;
+        default:
+            return;
+        }
+        event.accepted = true;
+    }
+
+    // The rows changed under the keys and the listing: the view's top row, the listed row, and the keys' row.
+    Connections {
+        target: tree.folders
+        function onRowsInserted() {
+            tree.refreshTop();
+            tree.refreshListed();
+            tree.keepKey();
+        }
+        function onRowsRemoved() {
+            tree.refreshTop();
+            tree.refreshListed();
+            tree.keepKey();
+        }
+        function onModelReset() {
+            tree.refreshTop();
+            tree.refreshListed();
+            tree.keepKey();
+        }
+    }
+
     delegate: ItemDelegate {
         id: node
         required property int index
@@ -51,9 +174,13 @@ WheelListView {
         // 0: "All" (every folder, with subfolders), 1: "Drive roots" (their own files only), 2: a folder.
         required property int kind
         width: ListView.view.width
-        height: 26
+        height: tree.rowHeight
         rightPadding: 18  // clear of the scrollbar
-        highlighted: ListView.isCurrentItem && !tree.folders.failed
+        // The rows answer the tree's keys, not their own: the view gives its current row the active focus, and Space would
+        // press a button there.
+        focusPolicy: Qt.NoFocus
+        Keys.forwardTo: [tree]
+        highlighted: node.index === tree.listedRow && !tree.folders.failed
         contentItem: RowLayout {
             spacing: 4
             Item {
@@ -72,7 +199,7 @@ WheelListView {
                 TapHandler {
                     onTapped: {
                         if (tapCount === 1)
-                            tree.toggleRequested(node.index);
+                            tree.requestToggle(node.index);
                     }
                 }
             }
@@ -97,16 +224,24 @@ WheelListView {
                 font.pixelSize: 11
             }
         }
+        // The keys' row, when the tree has the keys.
+        Rectangle {
+            anchors.fill: parent
+            color: "transparent"
+            border.color: Theme.selectionOutline
+            border.width: 1
+            visible: tree.activeFocus && node.ListView.isCurrentItem
+        }
         // The arrow's own press is answered by the arrow (above): the row only takes presses on its name.
         onClicked: {
             if (arrowHover.hovered)
                 return;
-            tree.currentIndex = node.index;
-            tree.folderOpened(node.index);
+            tree.setKey(node.index);
+            tree.folderOpened(node.index, false);
         }
         onDoubleClicked: {
             if (!arrowHover.hovered)
-                tree.toggleRequested(node.index);
+                tree.requestToggle(node.index);
         }
     }
 
@@ -123,18 +258,6 @@ WheelListView {
     }
 
     onContentYChanged: refreshTop()
-    Connections {
-        target: tree.folders
-        function onRowsInserted() {
-            tree.refreshTop();
-        }
-        function onRowsRemoved() {
-            tree.refreshTop();
-        }
-        function onModelReset() {
-            tree.refreshTop();
-        }
-    }
 
     // A child of the view itself, not of its content, so y 0 is the top of the view: the rows scroll under it.
     Column {
@@ -151,9 +274,11 @@ WheelListView {
                 required property int index
                 required property int modelData
                 width: pinned.width
-                height: 26
+                height: tree.rowHeight
                 rightPadding: 18  // clear of the scrollbar
-                highlighted: tree.currentIndex === pin.modelData
+                focusPolicy: Qt.NoFocus
+                Keys.forwardTo: [tree]
+                highlighted: pin.modelData === tree.listedRow && !tree.folders.failed
                 contentItem: RowLayout {
                     spacing: 4
                     Item {
@@ -168,21 +293,29 @@ WheelListView {
                         TapHandler {
                             onTapped: {
                                 if (tapCount === 1)
-                                    tree.toggleRequested(pin.modelData);
+                                    tree.requestToggle(pin.modelData);
                             }
                         }
                     }
                     Label {
                         textFormat: Text.PlainText
-                        text: tree.pinnedNames[pin.index]
+                        // Empty for the moment a pinned row is made before the names are read again.
+                        text: tree.pinnedNames[pin.index] ?? ""
                         elide: Text.ElideRight
                         Layout.fillWidth: true
                     }
                 }
+                Rectangle {
+                    anchors.fill: parent
+                    color: "transparent"
+                    border.color: Theme.selectionOutline
+                    border.width: 1
+                    visible: tree.activeFocus && pin.modelData === tree.currentIndex
+                }
                 // A click shows the folder, as a click on its row does.
                 onClicked: {
-                    tree.currentIndex = pin.modelData;
-                    tree.folderOpened(pin.modelData);
+                    tree.setKey(pin.modelData);
+                    tree.folderOpened(pin.modelData, false);
                 }
             }
         }

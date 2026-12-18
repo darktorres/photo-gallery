@@ -148,6 +148,63 @@ impl Tree {
         self.visible.iter().position(|v| *v == row)
     }
 
+    /// The row a row's folder sits in: the nearest row above it that is shallower. `None` for a top-level row, and for
+    /// "All" and "Drive roots", which have none. The tree pins these above its top row while that row is scrolled past.
+    pub fn parent_row(&self, row: usize) -> Option<usize> {
+        let depth = self.depth_of_row(row)?;
+        (0..row).rev().find(|&r| self.depth_of_row(r).is_some_and(|d| d < depth))
+    }
+
+    /// The depth of a row: a folder's depth; 0 for "All" and "Drive roots". `None` for no row.
+    fn depth_of_row(&self, row: usize) -> Option<u32> {
+        match *self.visible.get(row)? {
+            Visible::Folder(n) => self.tree.node(n).map(|node| node.depth),
+            Visible::All | Visible::DriveRoots => Some(0),
+        }
+    }
+
+    /// The row the listed folder is highlighted on: its own row ([`Tree::row_of`]), or, under a collapsed folder, the
+    /// nearest folder above it that shows. `None` when the tree doesn't have the folder at all.
+    pub fn listed_row(&self, folder: &Merged, recursive: bool) -> Option<usize> {
+        if let Some(row) = self.row_of(folder, recursive) {
+            return Some(row);
+        }
+        let mut n = self.find(folder)?;
+        loop {
+            n = self.tree.parent(n)?;
+            if let Some(row) = self.visible.iter().position(|v| *v == Visible::Folder(n)) {
+                return Some(row);
+            }
+        }
+    }
+
+    /// A row's key: its kind, then (for a folder) its folder's key. The same for a row while its folder is in the tree, so
+    /// the row can be found again after the rows change (the tree is shown again, or a folder above it opens). `None` for
+    /// no row.
+    pub fn key_of_row(&self, row: usize) -> Option<Vec<u8>> {
+        Some(match *self.visible.get(row)? {
+            Visible::All => vec![b'a'],
+            Visible::DriveRoots => vec![b'r'],
+            Visible::Folder(n) => {
+                let mut key = vec![b'f'];
+                key.extend_from_slice(self.tree.key(n));
+                key
+            }
+        })
+    }
+
+    /// The row a key (see [`Tree::key_of_row`]) is shown on, if it is shown.
+    pub fn row_of_key(&self, key: &[u8]) -> Option<usize> {
+        let (kind, folder) = key.split_first()?;
+        let row = match kind {
+            b'a' => Visible::All,
+            b'r' => Visible::DriveRoots,
+            b'f' => Visible::Folder(self.tree.find_key(folder)?),
+            _ => return None,
+        };
+        self.visible.iter().position(|v| *v == row)
+    }
+
     /// What toggling the folder on `row` would do, without doing it: `None` for "All", for "Drive roots" and for a
     /// folder with no children.
     pub fn plan_toggle(&self, row: usize) -> Option<Toggle> {
@@ -382,6 +439,68 @@ mod tests {
         assert_eq!(t.plan_toggle(99), None);
         t.toggle(99);
         assert_eq!(shown(&t).len(), 6);
+    }
+
+    #[test]
+    fn a_rows_parent_is_the_shallower_row_above_it() {
+        let mut t = Tree::new(PathRules::Windows);
+        t.replace(tree());
+        t.toggle(1);
+        t.toggle(2);
+        // All, a, a\b, a\b\c, a\d, e: `c`'s parent is `b`, `b`'s is `a`, `d`'s is `a`; a top-level folder and "All" have none.
+        assert_eq!(shown(&t), ["", "a", r"a\b", r"a\b\c", r"a\d", "e"]);
+        assert_eq!(t.parent_row(3), Some(2));
+        assert_eq!(t.parent_row(2), Some(1));
+        assert_eq!(t.parent_row(4), Some(1));
+        assert_eq!(t.parent_row(1), None);
+        assert_eq!(t.parent_row(5), None);
+        assert_eq!(t.parent_row(0), None);
+        assert_eq!(t.parent_row(99), None);
+    }
+
+    #[test]
+    fn the_listed_folder_highlights_its_nearest_shown_folder_above_when_it_is_hidden() {
+        let mut t = Tree::new(PathRules::Windows);
+        t.replace(tree());
+        // `a\b\c` is hidden under the closed `a`: the highlight is on `a`, its nearest shown folder above.
+        assert_eq!(t.listed_row(&folder(r"a\b\c"), false), Some(1));
+        t.toggle(1);
+        // Open `a`, `b` is shown and closed: the highlight moves to `b`.
+        assert_eq!(t.listed_row(&folder(r"a\b\c"), false), Some(2));
+        t.toggle(2);
+        // Open `b`: the folder has its own row now.
+        assert_eq!(t.listed_row(&folder(r"a\b\c"), false), Some(3));
+        assert_eq!(t.listed_row(&folder(r"a\b\c"), false), t.row_of(&folder(r"a\b\c"), false));
+        // A folder the tree doesn't have has no highlight; "All" and "Drive roots" are their own rows.
+        assert_eq!(t.listed_row(&folder("nope"), false), None);
+        assert_eq!(t.listed_row(&Merged::default(), true), Some(0));
+    }
+
+    #[test]
+    fn a_rows_key_finds_the_row_again_after_the_rows_change() {
+        let mut t = Tree::new(PathRules::Windows);
+        t.replace(tree());
+        t.toggle(1);
+        // All, a, a\b, a\d, e: `e` is row 4, and its key finds it.
+        let e = t.key_of_row(4).unwrap();
+        assert_eq!(t.row_of_key(&e), Some(4));
+        // Closing `a` moves `e` up to row 2: the same key finds it there.
+        t.toggle(1);
+        assert_eq!(t.row_of_key(&e), Some(2));
+        // `a\b` has no row while `a` is closed, and its key finds it again once `a` opens.
+        t.toggle(1);
+        let b = t.key_of_row(2).unwrap();
+        t.toggle(1);
+        assert_eq!(t.row_of_key(&b), None);
+        t.toggle(1);
+        assert_eq!(t.row_of_key(&b), Some(2));
+        // A key of no kind, and an empty key, have no row; "All" keeps its kind; a row past the end has no key.
+        assert_eq!(t.row_of_key(b"zz"), None);
+        assert_eq!(t.row_of_key(b""), None);
+        assert_eq!(t.row_of_key(&t.key_of_row(0).unwrap()), Some(0));
+        assert_eq!(t.key_of_row(99), None);
+        // "Drive roots" has no row here (no files in the drive roots), so its key has none either.
+        assert_eq!(t.row_of_key(&[b'r']), None);
     }
 
     #[test]

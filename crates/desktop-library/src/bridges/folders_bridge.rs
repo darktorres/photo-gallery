@@ -154,5 +154,32 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "pinnedNames"]
         fn pinned_names(self: &FolderModel, row: i32) -> QStringList;
+
+        /// The row the listed folder is highlighted on: its own row, or the nearest folder above it when a collapsed folder
+        /// holds it (-1: none).
+        #[qinvokable]
+        #[cxx_name = "listedRow"]
+        fn listed_row(self: &FolderModel) -> i32;
+
+        /// Whether toggling a row would open its folder (it is shown closed, with folders in it): FolderTree's Right.
+        #[qinvokable]
+        #[cxx_name = "toggleOpens"]
+        fn toggle_opens(self: &FolderModel, row: i32) -> bool;
+
+        /// Whether toggling a row would close its folder (it is shown open): FolderTree's Left.
+        #[qinvokable]
+        #[cxx_name = "toggleCloses"]
+        fn toggle_closes(self: &FolderModel, row: i32) -> bool;
+
+        /// A row's key, as text: the same for a row while its folder is in the tree, so the tree holds the row by its folder
+        /// and not its number (`rowOfKey`). Empty for no row.
+        #[qinvokable]
+        #[cxx_name = "keyOfRow"]
+        fn key_of_row(self: &FolderModel, row: i32) -> QString;
+
+        /// The row a key (`keyOfRow`) is shown on, -1 when it is not shown.
+        #[qinvokable]
+        #[cxx_name = "rowOfKey"]
+        fn row_of_key(self: &FolderModel, key: &QString) -> i32;
     }
 }

@@ -2,7 +2,8 @@
 // A row is one line (the time, the level, the target, the message, elided); a click shows the row's whole message and its
 // detail below. The window pages: scrolling to its top or bottom reads the records before or after it, and the list keeps its
 // place as they join (the rows are the same height, so the model says by how many rows the list moved: `rowsShifted`).
-// Home and End show the file's first and newest records; PageUp and PageDown move a page. The scroll bar's thumb is the byte
+// Home and End show the file's first and newest records; Up, Down, PageUp and PageDown move the current row (a page for the
+// last two), and the view follows it. The scroll bar's thumb is the byte
 // offset of the top row over the file's length, so its position is approximate, and a drag reads the records at its fraction.
 // The view follows the newest record while it is at the end, and stops when the user scrolls away. Above the list: the run
 // selector, delete older runs (confirmed in the page's dialog), the session's verbosity, the level filter and the snapshot toggle. Escape or
@@ -71,23 +72,60 @@ ModalPanel {
         list.positionViewAtEnd();
     }
 
-    // A key that moves the current row (Up and Down: the list's own keyboard navigation) is the user scrolling, as a wheel or a
-    // scroll bar is. The view moves with the row, but a keyboard move from rest ends with no movementEnded, so the flag is read
-    // from the row: following only while it is the newest one.
-    function keyMoved() {
-        following = list.currentIndex === list.count - 1;
+    // The current row, and the view with it: a key that moves the row is the user scrolling, as a wheel or a scroll bar is, so
+    // the view follows only while the row is the newest one (no movementEnded comes from a key).
+    function setRow(row: int) {
+        list.currentIndex = row;
+        list.positionViewAtIndex(row, ListView.Contain);
+        panel.following = row === list.count - 1;
     }
 
-    // The keys that move the row, read a turn later: the view has moved to the row by then.
-    function keyPressed(key: int) {
-        if (key === Qt.Key_Up || key === Qt.Key_Down)
-            keyMovedLater.restart();
+    // The rows a page holds (PageUp and PageDown move the row by this many).
+    function pageRows(): int {
+        return Math.max(1, Math.floor(list.height / panel.rowHeight) - 1);
     }
 
-    Timer {
-        id: keyMovedLater
-        interval: 0
-        onTriggered: panel.keyMoved()
+    // The current row moves by `step` rows (Up and Down: 1; PageUp and PageDown: a page). A row past the loaded records is
+    // read first: the adjacent window is asked for, and the row is set when its records arrive (`joined`). Up and Down at the
+    // file's head or end ask for nothing, and the row stays at the edge (F47, F48).
+    function moveRow(step: int) {
+        if (list.count === 0)
+            return;
+        const target = Math.max(0, list.currentIndex) + step;
+        if (target >= 0 && target < list.count) {
+            panel.setRow(target);
+        } else if (target >= list.count && panel.log.windowEnd < panel.log.fileLength) {
+            panel.setRow(list.count - 1);
+            panel.rowPending = true;
+            panel.pendingRow = target;
+            panel.pendingBackward = false;
+            panel.pageDown(list.contentY);
+        } else if (target < 0 && panel.log.windowStart > 0) {
+            panel.setRow(0);
+            panel.rowPending = true;
+            panel.pendingRow = target;
+            panel.pendingBackward = true;
+            panel.pageUp(list.contentY);
+        } else {
+            panel.setRow(Math.max(0, Math.min(list.count - 1, target)));
+        }
+    }
+
+    // The rows a page held at the window's edge: the row is the one the move asked for, once the records are in the list. The
+    // rows joined above move the rows below them, so the target moves by the rows joined when they came in above.
+    property bool rowPending: false
+    property int pendingRow: 0
+    property bool pendingBackward: false
+    property int countSeen: 0
+    function joined() {
+        const delta = list.count - panel.countSeen;
+        panel.countSeen = list.count;
+        // The view says its count again when it lays out, too: only rows that came in are the records the move waits for.
+        if (!panel.rowPending || delta === 0)
+            return;
+        panel.rowPending = false;
+        const at = panel.pendingRow + (panel.pendingBackward ? delta : 0);
+        panel.setRow(Math.max(0, Math.min(list.count - 1, at)));
     }
 
     // The wheel's scroll settles a moment after the last notch: then the view is checked for an edge of the window.
@@ -99,11 +137,13 @@ ModalPanel {
 
     // Home: the file's first records. End: the newest, which the view follows.
     function goHome() {
+        panel.rowPending = false;
         panel.following = false;
         panel.homeRequested();
     }
 
     function goEnd() {
+        panel.rowPending = false;
         panel.following = true;
         panel.endRequested();
     }
@@ -124,21 +164,6 @@ ModalPanel {
             panel.pageUp(list.contentY);
         else if (list.atYEnd && panel.log.windowEnd < panel.log.fileLength)
             panel.pageDown(list.contentY);
-    }
-
-    // PageUp (-1) or PageDown (1): the view moves by its height; past an edge of the window, the adjacent window is read.
-    function pageBy(direction: int) {
-        const target = list.contentY + direction * list.height;
-        if (direction < 0 && target < 0 && panel.log.windowStart > 0) {
-            panel.pageUp(target);
-            return;
-        }
-        if (direction > 0 && list.atYEnd && panel.log.windowEnd < panel.log.fileLength) {
-            panel.pageDown(list.contentY);
-            return;
-        }
-        list.contentY = Math.max(0, Math.min(target, Math.max(0, list.contentHeight - list.height)));
-        panel.following = list.atYEnd;
     }
 
     // The byte offset of the list's top row (the window's start where no row is at the top). The list asks the model for it
@@ -317,6 +342,7 @@ ModalPanel {
                     // The newest record is at the bottom, and the view stays there as records come while it follows them.
                     onCountChanged: {
                         panel.refreshTopRow();
+                        panel.joined();
                         if (panel.following)
                             positionViewAtEnd();
                     }
@@ -336,18 +362,21 @@ ModalPanel {
                             edgeTimer.restart();
                         }
                     }
-                    // The keys: Home and End show the file's first and newest records, PageUp and PageDown move a page, and Enter or
-                    // Space select the current row. Up and Down move the row (read a turn later, see `keyPressed`).
+                    // The keys: Home and End show the file's first and newest records; Up and Down move the current row, and PageUp
+                    // and PageDown move it a page (the view follows it); Enter or Space select the current row.
                     Keys.onPressed: event => {
-                        panel.keyPressed(event.key);
+                        const plain = (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier;
                         if (event.key === Qt.Key_Home) {
                             panel.goHome();
                             event.accepted = true;
                         } else if (event.key === Qt.Key_End) {
                             panel.goEnd();
                             event.accepted = true;
-                        } else if (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown) {
-                            panel.pageBy(event.key === Qt.Key_PageUp ? -1 : 1);
+                        } else if (plain && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
+                            panel.moveRow(event.key === Qt.Key_Up ? -1 : 1);
+                            event.accepted = true;
+                        } else if (plain && (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown)) {
+                            panel.moveRow((event.key === Qt.Key_PageUp ? -1 : 1) * panel.pageRows());
                             event.accepted = true;
                         } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && list.currentIndex >= 0) {
                             panel.selectRowRequested(list.currentIndex);
@@ -402,8 +431,13 @@ ModalPanel {
                                 Layout.fillWidth: true
                             }
                         }
+                        // A click makes the row current and gives the list the keys (F20); the detail text keeps them when clicked.
                         TapHandler {
-                            onTapped: panel.selectRecord(row.offset)
+                            onTapped: {
+                                list.currentIndex = row.index;
+                                list.forceActiveFocus();
+                                panel.selectRecord(row.offset);
+                            }
                         }
                     }
                     // Said only once the window has been read: until then the list is empty but not empty of records.

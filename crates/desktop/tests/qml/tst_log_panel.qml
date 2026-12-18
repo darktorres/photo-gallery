@@ -268,6 +268,77 @@ TestCase {
         verify(!p.following);
     }
 
+    // F47: PageDown moves the current row a page, and the next arrow goes on from it (the view moved with the row, so the arrow does
+    // not jump back to the old row).
+    function test_page_down_moves_the_current_row_a_page_and_down_goes_on_from_it() {
+        const p = panel(200);
+        const list = findChild(p.contentItem, "logList");
+        tryVerify(() => list.activeFocus);
+        list.currentIndex = 10;
+        const page = p.pageRows();
+        keyClick(Qt.Key_PageDown);
+        compare(list.currentIndex, 10 + page, "a page down moves the row a page");
+        keyClick(Qt.Key_Down);
+        compare(list.currentIndex, 11 + page, "the next arrow goes on from that row");
+        keyClick(Qt.Key_PageUp);
+        compare(list.currentIndex, 11, "a page up moves it back a page");
+    }
+
+    // F48: Down at the loaded end asks for the next window and goes on to its first record when it arrives; nothing is asked for
+    // at the file's end.
+    function test_down_at_the_loaded_end_reads_the_next_window_and_goes_on_when_it_arrives() {
+        const p = panel(20);
+        const list = findChild(p.contentItem, "logList");
+        tryVerify(() => list.activeFocus);
+        logRecords.windowEnd = 100;
+        logRecords.fileLength = 500;
+        list.currentIndex = 19;
+        keyClick(Qt.Key_Down);
+        compare(logRecords.nextRequests, 1, "the next window is asked for");
+        compare(list.currentIndex, 19, "the row stays at the loaded end until the records come");
+        record("next 1", "");
+        record("next 2", "");
+        tryCompare(list, "currentIndex", 20, 2000, "the row goes on to the first record that came");
+        logRecords.windowEnd = 500;
+        keyClick(Qt.Key_Down);
+        keyClick(Qt.Key_Down);
+        keyClick(Qt.Key_Down);
+        compare(logRecords.nextRequests, 1, "at the file's end, nothing more is asked for");
+    }
+
+    // F48: Up at the loaded start asks for the window before it; the row goes to the record above the old first one when the
+    // records come in above (the rows joined above move the row with them).
+    function test_up_at_the_loaded_start_reads_the_window_before_and_goes_on_when_it_arrives() {
+        const p = panel(20);
+        const list = findChild(p.contentItem, "logList");
+        tryVerify(() => list.activeFocus);
+        logRecords.windowStart = 500;
+        list.currentIndex = 0;
+        keyClick(Qt.Key_Up);
+        compare(logRecords.previousRequests, 1, "the window before is asked for");
+        compare(list.currentIndex, 0, "the row stays at the loaded start until the records come");
+        for (let i = 0; i < 2; i++)
+            logRecords.insert(0, {
+                offset: 50 + i,
+                time: "2026-11-10 11:59:59.000",
+                level: 2,
+                target: "session",
+                message: "before " + i,
+                detail: ""
+            });
+        tryCompare(list, "currentIndex", 1, 2000, "the row is the record above the old first one, which moved down by the two joined above");
+    }
+
+    // A click on a row makes it the current row and gives the list the keys.
+    function test_a_click_makes_the_row_current_and_takes_the_keys() {
+        const p = panel(20);
+        const list = findChild(p.contentItem, "logList");
+        tryVerify(() => list.itemAtIndex(3) !== null);
+        mouseClick(list.itemAtIndex(3));
+        compare(list.currentIndex, 3);
+        verify(list.activeFocus, "the list has the keys after the click");
+    }
+
     // The level check boxes: a click on one clears its bit (debug is bit 3), and the snapshot toggle asks for the snapshots.
     function test_the_level_check_boxes_and_the_snapshot_toggle_answer_the_model() {
         const p = panel();

@@ -197,6 +197,7 @@ Rectangle {
         }
         BarButton {
             id: pickButton
+            objectName: "pick"
             text: Ratings.verdictSymbol(3)
             font.family: Theme.emojiFamily
             ringed: bar.verdict === 3

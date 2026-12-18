@@ -97,7 +97,7 @@ Item {
                 root.turnTo = -1;
             const item = grid.itemAtIndex(row) as GridRow;
             if (item !== null)
-                item.aboveWaiting = root.waitsForAbove(row);
+                item.aboveWaiting = !item.placed || item.pooled || root.waitsForAbove(row);
         }
         root.turning = false;
     }
@@ -181,13 +181,13 @@ Item {
             aboveWaiting: true
             onPendingLoadChanged: root.passTurns(index + 1, index + 1)
             onIndexChanged: root.passTurns(index, index + 1)
-            onPlacedChanged: aboveWaiting = root.waitsForAbove(index)
+            onPlacedChanged: aboveWaiting = !placed || pooled || root.waitsForAbove(index)
             onPooledChanged: {
-                aboveWaiting = pooled || root.waitsForAbove(index);
+                aboveWaiting = pooled || !placed || root.waitsForAbove(index);
                 root.passTurns(index + 1, index + 1);
             }
             Component.onCompleted: {
-                aboveWaiting = root.waitsForAbove(index);
+                aboveWaiting = !placed || pooled || root.waitsForAbove(index);
                 root.passTurns(index + 1, index + 1);
             }
             // The drives' legend: each cell reads its own by its file's volume id.

@@ -385,9 +385,10 @@ pub(crate) fn set_key_version(conn: &Connection, rules: PathRules) -> Result<()>
 /// commit, before a `VACUUM`).
 const MIGRATION_ROOM: u64 = 2;
 /// The free bytes a migration that keeps no copy needs (`schema::Migration::keeps_copy`), whatever the catalog's size: the
-/// pages of its new, empty objects and of the schema's own table, in the WAL and then in the file. A round number with
-/// plenty to spare over those few pages, not a measurement.
-const ADDITIVE_ROOM: u64 = 16 * u64::MIB;
+/// pages of its new objects and of the schema's own table, in the WAL and then in the file. The objects are empty but for
+/// version 7's `folder_roots`, one row of two ids for each folder (about 12 bytes): the room is a round number that holds it
+/// twice over for 10 million folders.
+pub(crate) const ADDITIVE_ROOM: u64 = 256 * u64::MIB;
 /// The free space a `VACUUM` needs on the catalog's volume, in multiples of the file's size: it writes the whole new file
 /// through the WAL.
 const VACUUM_ROOM: u64 = 1;

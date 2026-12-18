@@ -19,7 +19,9 @@
 //!
 //! A row goes only when nothing names it: its children, its links, and the rows of the library, the removals, the parked
 //! writes, the scans and the failure ledger that name a folder. The foreign keys say so too (no cascade on them), and
-//! [`prune_chain`] checks it first, so the rows that are left are the ones something needs.
+//! [`prune_chain`] checks it first, so the rows that are left are the ones something needs. The row a folder has in
+//! `folder_roots` is no such thing: it says which root the folder is under, its triggers keep it through a move or a merge,
+//! and it goes with the folder.
 //!
 //! A move is within one volume: a directory listed at a place on another volume is a second listing, not a move.
 

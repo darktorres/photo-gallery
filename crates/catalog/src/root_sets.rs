@@ -1,6 +1,8 @@
 //! The lane totals' counts per set of roots (`root_sets`, LANE_TOTALS_PLAN D17): one row per distinct set of roots that
-//! files' present links reach. The triggers (`migrations/v5_scope_counts.sql`, gated by `migrations/v6_root_sets_gate.sql`)
-//! keep the rows as links and files change; this module holds what is not a trigger:
+//! files' present links reach. The triggers (`migrations/v5_scope_counts.sql`, gated by `migrations/v6_root_sets_gate.sql`,
+//! a new link's made again by `migrations/v7_folder_roots.sql`) keep the rows as links and files change. They find a link's
+//! root in `folder_roots`, a row for each folder under a root, which version 7's own triggers keep as the tree and the roots
+//! change. This module holds what is not a trigger:
 //!
 //! - the count of the files the triggers have not met ([`fill`]): the Upgrade's last step runs it in batches
 //!   (`upgrade::Step::RootSets`), and a rebuild's derive over every file at once ([`backfill`]);
@@ -40,7 +42,7 @@ macro_rules! merge_into_the_row {
 
 /// The count of the files with an id in `[?1, ?2)`, merged into the rows there are.
 ///
-/// Each folder the files are in is walked up to its root once (`rooted`), however many of the files it holds. A file's set is
+/// Each folder the files are in has its root read once (`rooted`), however many of the files it holds. A file's set is
 /// its present links' roots, ascending and comma-separated: `group_concat` follows the subquery's `ORDER BY`, which SQLite
 /// keeps for an aggregate over an ordered subquery. The files are then counted by set and state (`tallied`), a few rows
 /// whatever the files, and the marks of a set are those of the latest run among its files, as the triggers keep them.
@@ -93,9 +95,27 @@ pub(crate) fn fill(conn: &Connection, lo: i64, hi: i64) -> rusqlite::Result<()> 
     Ok(())
 }
 
-/// Makes `root_sets` from the rows of `files`, `links` and `roots` in one statement (a rebuild's derive). The rows there are
-/// go first, so it is repeatable, and every file is counted after it.
+/// Makes `folder_roots` from the rows of `folders` and `roots`: each root's folder and the folders under it, down to the next
+/// root (`migrations/v7_folder_roots.sql` made them so, and its triggers keep them). The rows there are go first.
+fn derive_folder_roots(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM folder_roots", [])?;
+    conn.execute(
+        "INSERT INTO folder_roots(folder_id, root)
+         WITH RECURSIVE sub(id, root) AS (
+             SELECT folder_id, id FROM roots
+             UNION
+             SELECT c.id, sub.root FROM sub JOIN folders c ON c.parent_id = sub.id
+             WHERE NOT EXISTS (SELECT 1 FROM roots r WHERE r.folder_id = c.id))
+         SELECT id, root FROM sub",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Makes `folder_roots`, then `root_sets`, from the rows of `files`, `links`, `folders` and `roots`, the counts in one
+/// statement (a rebuild's derive). The rows there are go first, so it is repeatable, and every file is counted after it.
 pub(crate) fn backfill(conn: &Connection) -> Result<()> {
+    derive_folder_roots(conn)?;
     conn.execute("DELETE FROM root_sets", [])?;
     fill(conn, 0, IDLE)?;
     set_counted_below(conn, IDLE)?;

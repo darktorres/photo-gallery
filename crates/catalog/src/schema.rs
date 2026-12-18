@@ -118,6 +118,9 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     // 6: the gate that lets the Upgrade count the lane totals while the catalog is in use (STARTUP_PLAN 2.1): a `meta` key,
     // two views, and version 5's ten triggers made again. The counts are emptied, to be made again (derived rows).
     additive(&[Step::Sql(include_str!("migrations/v6_root_sets_gate.sql"))]),
+    // 7: each folder's library root, stored (`folder_roots`, a view before: one row of two ids a folder, with the triggers
+    // that keep it), and the trigger of a new link split, so a file's first link costs an import two reads by key.
+    additive(&[Step::Sql(include_str!("migrations/v7_folder_roots.sql"))]),
 ];
 
 /// A migration that rewrites no row of the user's: no table rebuilt, and no copy of the catalog kept.
@@ -583,6 +586,12 @@ mod tests {
         ("hash_runs_file_missing", "schema::hash_runs_count_the_present_files_of_each_hash"),
         ("hash_runs_status_up", "schema::a_duplicate_run_crossing_one_stamps_its_present_files"),
         ("hash_runs_status_down", "schema::a_duplicate_run_crossing_one_stamps_its_present_files"),
+        ("folder_roots_folder_added", "schema::folder_roots_is_the_walk_up_after_every_change"),
+        ("folder_roots_folder_moved", "schema::folder_roots_is_the_walk_up_after_every_change"),
+        ("folder_roots_root_added", "schema::folder_roots_is_the_walk_up_after_every_change"),
+        ("folder_roots_root_removed", "schema::folder_roots_is_the_walk_up_after_every_change"),
+        ("folder_roots_root_moved", "schema::folder_roots_is_the_walk_up_after_every_change"),
+        ("scope_links_first", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
         ("scope_links_inserted", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
         ("scope_links_deleted", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
         ("scope_links_moved", "cursors::root_sets_is_the_recount_after_every_write_of_a_random_sequence"),
@@ -869,6 +878,124 @@ mod tests {
         assert_eq!(file(), (1, 9, 99), "its last present link deleted: missing");
         conn.execute("UPDATE links SET missing = 0 WHERE id = 1", []).unwrap();
         assert_eq!(file(), (0, 1, 1), "present again, at its first link's values");
+    }
+
+    /// Each folder under a root with that root, found by a walk up the tree from each folder: what `folder_roots` must hold.
+    /// The nearest root is the folder's, as roots can nest here (the app refuses it, and a merge may pass through it).
+    fn roots_by_the_walk_up(conn: &Connection) -> Vec<(i64, i64)> {
+        conn.prepare(
+            "SELECT folder, root FROM (
+                 SELECT f.id AS folder, (WITH RECURSIVE up(id, depth) AS (
+                         SELECT f.id, 0
+                         UNION ALL
+                         SELECT p.parent_id, up.depth + 1 FROM up JOIN folders p ON p.id = up.id
+                         WHERE p.parent_id IS NOT NULL)
+                     SELECT r.id FROM up JOIN roots r ON r.folder_id = up.id ORDER BY up.depth LIMIT 1) AS root
+                 FROM folders f)
+             WHERE root IS NOT NULL ORDER BY folder",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    fn stored_roots(conn: &Connection) -> Vec<(i64, i64)> {
+        conn.prepare("SELECT folder_id, root FROM folder_roots ORDER BY folder_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// `folder_roots` is the walk up the tree after every change of the tree or the roots, whatever makes it: a folder made,
+    /// moved with its subtree, given another id or deleted, and a root added, removed, moved to another folder or given
+    /// another id, above and below other roots.
+    #[test]
+    fn folder_roots_is_the_walk_up_after_every_change() {
+        for seed in 0..40u64 {
+            let conn = fresh_with_two_files();
+            let mut rng = pg_testrng::Rng::new(seed);
+            let mut next = 2i64;
+            let mut made = [0u32; 8];
+            for step in 0..120 {
+                let ids = |sql: &str| -> Vec<i64> {
+                    let mut st = conn.prepare(sql).unwrap();
+                    st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+                };
+                let pick =
+                    |rng: &mut pg_testrng::Rng, from: &[i64]| (!from.is_empty()).then(|| from[rng.below(from.len())]);
+                let folders = ids("SELECT id FROM folders ORDER BY id");
+                let free = ids("SELECT id FROM folders WHERE id NOT IN (SELECT folder_id FROM roots) ORDER BY id");
+                let roots = ids("SELECT id FROM roots ORDER BY id");
+                // The folders nothing else names: what can be deleted, or given another id.
+                let bare = ids("SELECT id FROM folders f WHERE id <> 1 AND id NOT IN (SELECT folder_id FROM roots)
+                                AND NOT EXISTS (SELECT 1 FROM folders c WHERE c.parent_id = f.id) ORDER BY id");
+                let roll = rng.below(10);
+                let changed = match roll {
+                    0..=2 => {
+                        let parent = pick(&mut rng, &folders).unwrap();
+                        let name = next.to_be_bytes().to_vec();
+                        conn.execute(
+                            "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+                             VALUES (?1, ?2, ?3, ?3, 1, ?3, ?3, 1)",
+                            rusqlite::params![next, parent, name],
+                        )
+                        .unwrap();
+                        next += 1;
+                        Some(0)
+                    }
+                    3 | 4 => pick(&mut rng, &folders).filter(|&folder| folder != 1).map(|folder| {
+                        let outside = ids(&format!(
+                            "SELECT id FROM folders WHERE id NOT IN (WITH RECURSIVE sub(id) AS (
+                                 SELECT {folder} UNION ALL SELECT c.id FROM sub JOIN folders c ON c.parent_id = sub.id)
+                                 SELECT id FROM sub) ORDER BY id"
+                        ));
+                        let parent = pick(&mut rng, &outside).unwrap();
+                        conn.execute("UPDATE folders SET parent_id = ?1 WHERE id = ?2", [parent, folder]).unwrap();
+                        1
+                    }),
+                    5 => pick(&mut rng, &free).map(|folder| {
+                        conn.execute("INSERT INTO roots(folder_id, added) VALUES (?1, 0)", [folder]).unwrap();
+                        2
+                    }),
+                    6 => pick(&mut rng, &roots).map(|root| {
+                        conn.execute("DELETE FROM roots WHERE id = ?1", [root]).unwrap();
+                        3
+                    }),
+                    7 => pick(&mut rng, &roots).zip(pick(&mut rng, &free)).map(|(root, folder)| {
+                        conn.execute("UPDATE roots SET folder_id = ?1 WHERE id = ?2", [folder, root]).unwrap();
+                        4
+                    }),
+                    8 => pick(&mut rng, &bare).map(|folder| {
+                        if rng.below(2) == 0 {
+                            conn.execute("DELETE FROM folders WHERE id = ?1", [folder]).unwrap();
+                            5
+                        } else {
+                            conn.execute("UPDATE folders SET id = ?1 WHERE id = ?2", [next, folder]).unwrap();
+                            next += 1;
+                            6
+                        }
+                    }),
+                    _ => pick(&mut rng, &roots).map(|root| {
+                        let id = 1_000 + i64::from(step);
+                        conn.execute("UPDATE roots SET id = ?1 WHERE id = ?2", [id, root]).unwrap();
+                        7
+                    }),
+                };
+                if let Some(change) = changed {
+                    made[change] += 1;
+                }
+                assert_eq!(stored_roots(&conn), roots_by_the_walk_up(&conn), "seed {seed}, step {step}, roll {roll}");
+            }
+            assert!(made.iter().all(|&n| n > 0), "seed {seed}: every change was made: {made:?}");
+            // The whole table made again from the rows (a rebuild's derive) is the same.
+            let live = stored_roots(&conn);
+            crate::root_sets::backfill(&conn).unwrap();
+            assert_eq!(stored_roots(&conn), live, "seed {seed}: the derive agrees");
+        }
     }
 
     /// The two-file catalog of [`fresh_with_two_files`] at `version` of this build's schema, with a second folder and a

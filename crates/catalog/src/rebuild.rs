@@ -1152,11 +1152,12 @@ pub(crate) const CARRIED: &[&str] = &[
 pub(crate) const TRANSIENT: &[&str] = &["scan_leases", "deferred_ddl"];
 
 /// The derived tables: a rebuild copies none of their rows, and recomputes them from the carried rows in the Derive phase
-/// (`folders.present`, `counts` and `hash_runs`, D27). `hash_runs` and `counts` are kept by their triggers afterwards.
+/// (`folders.present`, `counts` and `hash_runs`, D27). `hash_runs` and `counts` are kept by their triggers afterwards, and
+/// so are `root_sets` and the `folder_roots` it is counted by, which one step makes (`root_sets::backfill`).
 /// `placeholder_marks` is derived from the placeholders pass, not from rows: the rebuilt catalog starts without marks, and
 /// the next pass walks each volume once more and marks it again (D-6).
 #[cfg(test)]
-pub(crate) const NOT_CARRIED: &[&str] = &["hash_runs", "counts", "placeholder_marks", "root_sets"];
+pub(crate) const NOT_CARRIED: &[&str] = &["hash_runs", "counts", "placeholder_marks", "root_sets", "folder_roots"];
 
 /// The state of one rebuild: the catalog at `path` and what it is brought to, the batch size of the copy, the injected
 /// failure of a test, and the points the rebuild has reached.
@@ -3235,7 +3236,8 @@ mod tests {
 
     /// Every column of the schema that names a folder is one the copy reads through the folders it made
     /// (`folders::FOLDER_NAMERS`), and its table is copied after them (`DEFERRED`): a column left off the list would be
-    /// copied as it was, and name a folder the copy merged away.
+    /// copied as it was, and name a folder the copy merged away. A derived table (`folder_roots`) is not copied: it is made
+    /// from the folders there are.
     #[test]
     fn every_column_that_names_a_folder_is_listed() {
         let conn = Connection::open_in_memory().unwrap();
@@ -3247,7 +3249,7 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        for table in &tables {
+        for table in tables.iter().filter(|table| !NOT_CARRIED.contains(&table.as_str())) {
             for fk in foreign_keys(&conn, table).unwrap() {
                 if fk.parent != "folders" || table == "folders" {
                     continue;

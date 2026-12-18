@@ -1472,6 +1472,34 @@ mod tests {
             .unwrap()
     }
 
+    /// `folder_roots` as it is stored: each folder under a root, and the root.
+    fn folder_roots(c: &Catalog) -> Vec<(i64, i64)> {
+        c.conn
+            .prepare("SELECT folder_id, root FROM folder_roots ORDER BY folder_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The rows [`folder_roots`] should read, by a walk up the tree from each folder (roots never nest, so there is one).
+    fn folder_roots_by_hand(c: &Catalog) -> Vec<(i64, i64)> {
+        c.conn
+            .prepare(
+                "WITH RECURSIVE up(folder, at) AS (
+                     SELECT id, id FROM folders
+                     UNION ALL
+                     SELECT up.folder, p.parent_id FROM up JOIN folders p ON p.id = up.at WHERE p.parent_id IS NOT NULL)
+                 SELECT up.folder, r.id FROM up JOIN roots r ON r.folder_id = up.at ORDER BY up.folder",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
     /// The invariant (LANE_TOTALS_PLAN, Phase 1; STARTUP_PLAN 2.1): after each write of a deterministic random sequence,
     /// `root_sets` is the count of the files the Upgrade has reached, as a reader at the current run takes it. The writes
     /// change a file's state (pending, borders, both marks, size, its thumbnail's failure), its links (missing, removed, added
@@ -1614,6 +1642,8 @@ mod tests {
                 "after write {op} (roll {roll}, file {file}, run {run}, batches of {batch}, counted below {})",
                 counted_below(&c)
             );
+            // The recount above reads each folder's root from `folder_roots`, so that is checked against the tree itself.
+            assert_eq!(folder_roots(&c), folder_roots_by_hand(&c), "after write {op} (roll {roll})");
         }
         assert!(merged > 20, "{merged} merges in the sequence");
         assert!(batch > 1_000 || interrupted > 300, "{interrupted} writes met a count under way");
@@ -1624,7 +1654,7 @@ mod tests {
         assert_eq!(live, root_sets_at(&c, run), "the whole recount agrees, batches of {batch}");
     }
 
-    /// The count reads its files' links by the file, and walks each folder up by key: no scan of `files`, `links` or `folders`,
+    /// The count reads its files' links by the file, and each folder's root by key: no scan of `files`, `links` or `folder_roots`,
     /// with no statistics and with those of a library of a billion files. It runs thousands of times over such a library.
     #[test]
     fn the_counts_batch_reads_only_its_files() {
@@ -1634,7 +1664,7 @@ mod tests {
             let by_file =
                 plan.steps.iter().filter(|s| s.detail.contains("links_file (file_id>? AND file_id<?)")).count();
             assert_eq!(by_file, 2, "the folders' read and the sets': {:?}", steps_of(&plan));
-            for table in ["f", "l", "links", "files", "folders", "p"] {
+            for table in ["f", "l", "links", "files", "folder_roots", "fr"] {
                 assert!(
                     !plan.steps.iter().any(|s| s.detail.split(' ').take(2).eq(["SCAN", table])),
                     "{table} is scanned: {:?}",
@@ -2093,8 +2123,12 @@ mod tests {
     }
 
     /// The planner's statistics of a library of a billion files, each with a link, in a million folders.
-    const LIBRARY_STATS: &[crate::fixture::plan::Stat<'_>] =
-        &[("files", None, "1000000000"), ("links", None, "1000000000"), ("folders", None, "1000000")];
+    const LIBRARY_STATS: &[crate::fixture::plan::Stat<'_>] = &[
+        ("files", None, "1000000000"),
+        ("links", None, "1000000000"),
+        ("folders", None, "1000000"),
+        ("folder_roots", None, "1000000"),
+    ];
 
     /// `sql` with each `old.column` and `new.column` as a parameter: a trigger's statement as one that can be planned alone.
     fn unbound(sql: &str) -> String {
@@ -2121,19 +2155,23 @@ mod tests {
 
     /// Every statement of the lane totals' triggers finds its file, its links and its `root_sets` row by key (LANE_TOTALS_PLAN,
     /// Phase 2): they run once a written row, so a scan of the library would cost it per row. Only `roots` is scanned (the
-    /// key is built in its id order, see `v5_scope_counts.sql`), and the walk up the folders.
+    /// key is built in its id order, see `v5_scope_counts.sql`). So do the triggers that keep `folder_roots`
+    /// (`v7_folder_roots.sql`), which scan only the subtree they go down (`sub`).
     #[test]
     fn the_scope_triggers_find_their_rows_by_key() {
         let (c, _dir) = catalog();
         let triggers: Vec<(String, String)> = c
             .conn
-            .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'scope\\_%' ESCAPE '\\'")
+            .prepare(
+                "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'
+                 AND (name LIKE 'scope\\_%' ESCAPE '\\' OR name LIKE 'folder\\_roots\\_%' ESCAPE '\\')",
+            )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert!(triggers.len() >= 9, "the scope triggers are in the schema: {triggers:?}");
+        assert!(triggers.len() >= 16, "the triggers are in the schema: {triggers:?}");
         let check = |conn: &Connection| {
             for (name, sql) in &triggers {
                 let body = sql.split_once("BEGIN").unwrap().1.trim_end().strip_suffix("END").unwrap();
@@ -2143,7 +2181,8 @@ mod tests {
                 for statement in body.split(';').filter(|s| !s.trim().is_empty()) {
                     let plan = Plan::of(conn, &unbound(statement)).unwrap();
                     assert!(!plan.steps.is_empty(), "{name}: nothing was planned");
-                    assert_bounded(&plan, &["r", "up"]);
+                    let scanned: &[&str] = if name.starts_with("scope_") { &["r"] } else { &["sub"] };
+                    assert_bounded(&plan, scanned);
                     // A scan of an index of `roots` is in that index's order, and makes another key of the same set.
                     assert!(
                         !plan.steps.iter().any(|s| s.detail.starts_with("SCAN r USING")),

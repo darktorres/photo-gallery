@@ -1,3 +1,5 @@
+<!-- markdownlint-disable MD038 -->
+
 # docs-staleness-review wf_047952dc-15d (killed) — recovered results
 
 Source: subagents/workflows/wf_047952dc-15d/journal.jsonl (40 completed agents). Run aborted after 134 agents; cross-doc phase never ran.

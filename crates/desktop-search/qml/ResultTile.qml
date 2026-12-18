@@ -199,9 +199,9 @@ Item {
     }
     // The menu with the one action, so a stray click cannot mark a picture: Qt's ContextMenu opens it for the right button
     // and the menu key (and Shift+F10, which no key handler sees on Windows).
-    Menu {
+    KeyMenu {
         id: tileMenu
-        MenuItem {
+        KeyMenuItem {
             text: words.text("ui-mark-unavailable")
             onTriggered: tile.markRequested(tile.index)
         }

@@ -7,6 +7,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Fusion
+import QtQuick.Layouts
 import QtQuick.Window
 import pg.gallery
 import pg.gallery.app
@@ -882,32 +883,40 @@ Item {
             }
         }
 
-        // Border detection is off and a control that needs it was used: the text says why. Not modal: a press outside closes
-        // it, and reaches the control under it.
-        Popup {
+        // A refused action says why (a control that needs borders, nothing to crop, a shortcut the open panel blocks): the text,
+        // over the page, in a panel that Close, Escape and a click on the scrim close (plan 2.5, D6). It is a panel, so it takes
+        // the keys while it shows and gives them back when it closes, as the other panels do.
+        ModalPanel {
             id: featurePopup
+            objectName: "featurePopup"
             property string message: ""
-            modal: false
-            focus: false
-            padding: 12
-            closePolicy: Popup.CloseOnPressOutside
-            x: Math.round((page.width - width) / 2)
-            y: page.height - height - 64
-            Label {
-                text: featurePopup.message
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                width: Math.min(360, page.width - 48)
-            }
-            Timer {
-                id: featurePopupTimer
-                interval: 4000
-                onTriggered: featurePopup.close()
-            }
+            home: featureClose
+            onDismissed: featurePopup.shown = false
             function show(text: string) {
                 message = text;
-                open();
-                featurePopupTimer.restart();
+                shown = true;
+            }
+            Pane {
+                id: featureBox
+                anchors.centerIn: parent
+                width: Math.min(400, page.width - 48)
+                padding: 16
+                ColumnLayout {
+                    width: featureBox.availableWidth
+                    spacing: 12
+                    Label {
+                        text: featurePopup.message
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    KeyButton {
+                        id: featureClose
+                        Layout.alignment: Qt.AlignRight
+                        text: words.text("ui-close")
+                        onClicked: featurePopup.shown = false
+                    }
+                }
             }
         }
         Connections {

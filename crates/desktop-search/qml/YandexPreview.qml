@@ -326,10 +326,10 @@ ModalPanel {
         acceptedButtons: Qt.RightButton
         ContextMenu.menu: markMenu
     }
-    Menu {
+    KeyMenu {
         id: markMenu
         objectName: "previewMarkMenu"
-        MenuItem {
+        KeyMenuItem {
             text: words.text("ui-mark-unavailable")
             onTriggered: preview.markRequested(preview.item)
         }

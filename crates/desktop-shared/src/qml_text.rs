@@ -18,7 +18,6 @@
 //! The QML is read by its syntax tree (`crate::qml_source`), so a comment that names a colour or a `text:` binding is not
 //! a literal or a binding.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -145,6 +144,8 @@ const CONTROL_SET: &[&str] = &[
     "KeyField.qml",
     "KeyGroup.qml",
     "KeyItemDelegate.qml",
+    "KeyMenu.qml",
+    "KeyMenuItem.qml",
     "KeyNumberBox.qml",
     "KeySlider.qml",
     "KeyTextArea.qml",
@@ -153,22 +154,11 @@ const CONTROL_SET: &[&str] = &[
     "ModalPanel.qml",
 ];
 
-/// The files that still use a raw control (plan 2.5): the list of what still has to move. It only gets shorter, and a file
-/// is taken off it once its last raw control is gone (the test says so).
-const STILL_RAW: &[&str] = &[
-    // Phase 3: the feature popup (GalleryPage), and the menus (the views menu, a result's and the preview's right-click one).
-    "GalleryPage.qml",
-    "ResultTile.qml",
-    "ViewsMenu.qml",
-    "YandexPreview.qml",
-    // Phase 5 (the tree): the tree's rows (D2).
-    "FolderTree.qml",
-];
-
+/// No file outside the set uses a raw control (plan 2.5, 6.1). The list of exceptions that stood here is empty now, so it is
+/// gone: a file that needs a control wraps it in the set, as the rows, menus and panels do.
 #[test]
-fn raw_qt_controls_only_in_the_control_set_and_the_listed_files() {
+fn raw_qt_controls_only_in_the_control_set() {
     let mut raw = Vec::new();
-    let mut files = BTreeSet::new();
     for (name, src) in qml_files() {
         if CONTROL_SET.contains(&name.as_str()) {
             continue;
@@ -176,21 +166,13 @@ fn raw_qt_controls_only_in_the_control_set_and_the_listed_files() {
         for (line, kind) in Qml::parse(&src).object_types() {
             if RAW_CONTROLS.contains(&kind) {
                 raw.push(format!("{name}:{line}: {kind}"));
-                files.insert(name.clone());
             }
         }
     }
-    let unlisted: Vec<String> = raw
-        .iter()
-        .filter(|hit| !STILL_RAW.contains(&hit.split(':').next().unwrap_or_default()))
-        .cloned()
-        .collect();
     assert!(
-        unlisted.is_empty(),
-        "a raw Qt control outside the set (KeyButton, KeyDropDown, KeyField, KeyNumberBox): use the set's one, or list the file in STILL_RAW: {unlisted:#?}"
+        raw.is_empty(),
+        "a raw Qt control outside the set (KeyButton, KeyMenu, KeyDropDown, KeyField, KeyNumberBox...): use the set's one: {raw:#?}"
     );
-    let stale: Vec<&&str> = STILL_RAW.iter().filter(|name| !files.contains(**name)).collect();
-    assert!(stale.is_empty(), "these no longer use a raw control; take them off STILL_RAW: {stale:#?}");
 }
 
 #[test]

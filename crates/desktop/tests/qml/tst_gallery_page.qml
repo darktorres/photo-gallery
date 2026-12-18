@@ -179,6 +179,20 @@ TestCase {
         tryVerify(() => gridView().activeFocus, 5000, "closing the viewer gives the keys back to the grid");
     }
 
+    // A refused action says why in a panel (D6): it takes the keys while it shows, and Escape closes it and gives them back.
+    function test_a_refused_action_says_why_and_escape_closes_it() {
+        const popup = findChild(page, "featurePopup");
+        verify(popup !== null, "the page has its feature panel");
+        tryVerify(() => gridView().activeFocus, 5000, "the grid owns the keys before the notice");
+        popup.show("Border detection is off.");
+        tryVerify(() => popup.shown, 5000, "the refusal opens its panel");
+        compare(popup.message, "Border detection is off.", "the panel says why");
+        verify(!gridView().activeFocus, "the open panel has the keys, not the grid");
+        keyClick(Qt.Key_Escape);
+        tryVerify(() => !popup.shown, 5000, "Escape closes the panel");
+        tryVerify(() => gridView().activeFocus, 5000, "closing the panel gives the keys back to the grid");
+    }
+
     // Two layers: the log, then the viewer over it. Escape closes the viewer only, and the log keeps the keys; a second
     // Escape closes the log, and the keys go back to the grid.
     function test_escape_closes_the_top_layer_first() {

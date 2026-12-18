@@ -46,6 +46,8 @@ fn main() -> Result<(), String> {
                 "qml/KeyCheckBox.qml",
                 "qml/KeyToolButton.qml",
                 "qml/KeyItemDelegate.qml",
+                "qml/KeyMenu.qml",
+                "qml/KeyMenuItem.qml",
                 "qml/KeySlider.qml",
                 "qml/KeyTextArea.qml",
                 "qml/KeyTextEdit.qml",

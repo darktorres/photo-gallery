@@ -33,11 +33,11 @@ KeyButton {
     font.family: Theme.symbolFamily
     onClicked: viewsMenu.popup(views, 0, views.height)
 
-    Menu {
+    KeyMenu {
         id: viewsMenu
         Instantiator {
             model: views.savedViews
-            delegate: MenuItem {
+            delegate: KeyMenuItem {
                 required property string modelData
                 text: modelData
                 onTriggered: views.viewChosen(modelData)
@@ -46,17 +46,17 @@ KeyButton {
             onObjectRemoved: (i, o) => viewsMenu.removeItem(o as MenuItem)
         }
         MenuSeparator {}
-        MenuItem {
+        KeyMenuItem {
             text: words.text("ui-save-current-view")
             onTriggered: views.saveViewRequested()
         }
-        Menu {
+        KeyMenu {
             id: deleteMenu
             title: words.text("ui-delete-view")
             enabled: views.hasSavedViews
             Instantiator {
                 model: views.savedViews
-                delegate: MenuItem {
+                delegate: KeyMenuItem {
                     required property string modelData
                     text: modelData
                     // The delete removes this item while it is triggered, which can stop the menu closing by itself: it is closed here.

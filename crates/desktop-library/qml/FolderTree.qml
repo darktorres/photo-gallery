@@ -161,7 +161,7 @@ WheelListView {
         }
     }
 
-    delegate: ItemDelegate {
+    delegate: Item {
         id: node
         required property int index
         required property string name
@@ -175,13 +175,34 @@ WheelListView {
         required property int kind
         width: ListView.view.width
         height: tree.rowHeight
-        rightPadding: 18  // clear of the scrollbar
-        // The rows answer the tree's keys, not their own: the view gives its current row the active focus, and Space would
-        // press a button there.
-        focusPolicy: Qt.NoFocus
-        Keys.forwardTo: [tree]
-        highlighted: node.index === tree.listedRow && !tree.folders.failed
-        contentItem: RowLayout {
+        // The listed folder's row is highlighted, as a chosen row of a list. The rows answer only the mouse: the keys are the
+        // tree's (one Tab stop, D2), so a row takes no focus and no key.
+        readonly property bool highlighted: node.index === tree.listedRow && !tree.folders.failed
+        Rectangle {
+            anchors.fill: parent
+            color: node.highlighted ? Theme.chosenRow : rowMouse.containsMouse ? Theme.currentRow : "transparent"
+        }
+        // Under the content, so the arrow's own handlers get their presses (see the arrow).
+        MouseArea {
+            id: rowMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.LeftButton
+            onClicked: {
+                if (arrowHover.hovered)
+                    return;
+                tree.setKey(node.index);
+                tree.folderOpened(node.index, false);
+            }
+            onDoubleClicked: {
+                if (!arrowHover.hovered)
+                    tree.requestToggle(node.index);
+            }
+        }
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 8
+            anchors.rightMargin: 18  // clear of the scrollbar
             spacing: 4
             Item {
                 Layout.preferredWidth: node.depth * 14
@@ -232,17 +253,6 @@ WheelListView {
             border.width: 1
             visible: tree.activeFocus && node.ListView.isCurrentItem
         }
-        // The arrow's own press is answered by the arrow (above): the row only takes presses on its name.
-        onClicked: {
-            if (arrowHover.hovered)
-                return;
-            tree.setKey(node.index);
-            tree.folderOpened(node.index, false);
-        }
-        onDoubleClicked: {
-            if (!arrowHover.hovered)
-                tree.requestToggle(node.index);
-        }
     }
 
     // The folders the top row sits in, outermost first, pinned over the top of the view while the rows under them scroll
@@ -268,18 +278,35 @@ WheelListView {
 
         Repeater {
             model: tree.pinnedRows
-            delegate: ItemDelegate {
+            delegate: Item {
                 id: pin
                 // The row's depth: the pinned rows run from the outermost, at depth 0.
                 required property int index
                 required property int modelData
                 width: pinned.width
                 height: tree.rowHeight
-                rightPadding: 18  // clear of the scrollbar
-                focusPolicy: Qt.NoFocus
-                Keys.forwardTo: [tree]
-                highlighted: pin.modelData === tree.listedRow && !tree.folders.failed
-                contentItem: RowLayout {
+                // Highlighted and keyed as the rows are; the pinned rows take no focus and no key (D2).
+                readonly property bool highlighted: pin.modelData === tree.listedRow && !tree.folders.failed
+                Rectangle {
+                    anchors.fill: parent
+                    color: pin.highlighted ? Theme.chosenRow : pinMouse.containsMouse ? Theme.currentRow : "transparent"
+                }
+                // Under the content, so the arrow's own tap handler gets its presses.
+                MouseArea {
+                    id: pinMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton
+                    // A click shows the folder, as a click on its row does.
+                    onClicked: {
+                        tree.setKey(pin.modelData);
+                        tree.folderOpened(pin.modelData, false);
+                    }
+                }
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 18  // clear of the scrollbar
                     spacing: 4
                     Item {
                         Layout.preferredWidth: pin.index * 14
@@ -311,11 +338,6 @@ WheelListView {
                     border.color: Theme.selectionOutline
                     border.width: 1
                     visible: tree.activeFocus && pin.modelData === tree.currentIndex
-                }
-                // A click shows the folder, as a click on its row does.
-                onClicked: {
-                    tree.setKey(pin.modelData);
-                    tree.folderOpened(pin.modelData, false);
                 }
             }
         }

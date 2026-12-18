@@ -147,7 +147,7 @@ needs a stage that aligns the two images and looks at *where* they differ (see
 
 ## Accelerators and a second model
 
-#### Why So400m loses precision on TensorRT: fp16 accumulation (2026-10-31)
+### Why So400m loses precision on TensorRT: fp16 accumulation (2026-10-31)
 
 - **Not one layer.** An engine with every encoder layer's output as an extra output (32 images, valid tokens only)
   has ~5× torch fp16's relative error from layer 0 on, and 1.9× already after the patch-embedding matmul. The error

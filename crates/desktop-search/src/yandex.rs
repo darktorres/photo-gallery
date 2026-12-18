@@ -127,14 +127,14 @@ pub fn neighbour(frames: &[layout::Frame], split: usize, second_top: f64, item: 
 fn vertical(frames: &[layout::Frame], split: usize, second_top: f64, item: usize, step: Step) -> Option<usize> {
     /// Frames whose tops differ by less than this are one row.
     const SAME_ROW: f64 = 0.5;
-    let top = |i: usize| frames[i].y + if i < split { 0.0 } else { second_top };
-    let centre = |i: usize| frames[i].x + frames[i].width / 2.0;
-    frames.get(item)?;
-    let (y, x) = (top(item), centre(item));
+    let top = |i: usize, frame: &layout::Frame| frame.y + if i < split { 0.0 } else { second_top };
+    let centre = |frame: &layout::Frame| frame.x + frame.width / 2.0;
+    let here = frames.get(item)?;
+    let (y, x) = (top(item, here), centre(here));
     // The best candidate so far: its row's distance from `item`, then its distance in x.
     let mut best: Option<(f64, f64, usize)> = None;
-    for i in (0..frames.len()).filter(|&i| i != item) {
-        let dy = top(i) - y;
+    for (i, frame) in frames.iter().enumerate().filter(|&(i, _)| i != item) {
+        let dy = top(i, frame) - y;
         let ahead = match step {
             Step::Up => dy < -SAME_ROW,
             Step::Down => dy > SAME_ROW,
@@ -143,7 +143,7 @@ fn vertical(frames: &[layout::Frame], split: usize, second_top: f64, item: usize
         if !ahead {
             continue;
         }
-        let (row, across) = (dy.abs(), (centre(i) - x).abs());
+        let (row, across) = (dy.abs(), (centre(frame) - x).abs());
         let better = match best {
             None => true,
             Some((best_row, best_across, _)) => {

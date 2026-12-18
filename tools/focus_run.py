@@ -19,7 +19,6 @@ from pathlib import Path
 import compare_shots
 from pgtools import REPO, fail, load_env_file, qt_kit, run
 
-
 PLUGIN_SOURCE = REPO / "crates" / "desktop" / "tests" / "focus_input_plugin"
 PLUGIN_BUILD = REPO / "target" / "focus_input_plugin"
 EVENTS_DEFAULT = REPO / "target" / "focus-events.json"

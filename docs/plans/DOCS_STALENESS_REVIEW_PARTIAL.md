@@ -10,7 +10,7 @@ agent ac50cfabf623713c7
 
 **Summary:** The file is mostly current: the paths, the make_subset/viewer behaviour, the label counts (which add up to about 9.3k) and the venv's torch 2.15 + CUDA 13.4 (pyproject cu134) all check out. The stale or conflicting parts are the "full set, not run yet" status, the drive size (22 TB against a 24 TB drive), the image-format and video counts that differ from the 2026-11-17 snapshot in IMPORT_READS_PLAN, and the "(bug)" heading on a fix that has landed.
 
-  - evidence: eval/viewer.py:381-391: class Server sets allow_reuse_address = False and SO_EXCLUSIVEADDRUSE in server_bind. eval/viewer.py:396-407: --port defaults to 8765 and the viewer tries the next 20 ports on OSError.
+- evidence: eval/viewer.py:381-391: class Server sets allow_reuse_address = False and SO_EXCLUSIVEADDRUSE in server_bind. eval/viewer.py:396-407: --port defaults to 8765 and the viewer tries the next 20 ports on OSError.
 
 **Owner decisions:**
 
@@ -22,7 +22,6 @@ agent ac50cfabf623713c7
 agent a478886ca33fd677f
 
 **Summary:** docker/README.md is mostly current, but parts of tools/linux.py have moved on. The checks now run with seccomp unconfined, the HEAD export is a shallow clone rather than a `git archive`, and the image is rebuilt on every command. The doc also misses the Node pins, the test volumes (pg-test-volume and pg-ram-volume), PG_LINUX_CACHE and the linux-driver OUT mount, and it wrongly says the repository's `target` folder is not touched.
-
 
 **Owner decisions:**
 
@@ -61,7 +60,6 @@ agent a1ee1d9f038c35056
 
 **Summary:** Moderately stale. As a record of the 1bb0390 profile it still holds, but many current-code pointers were already stale at its 3ee33730 header or became stale after it. pending_in and its ATTACH were deleted, the job round moved to lane.rs, ThumbHash and PDQ left Analyzer::analyze, the vendored fast_image_resize path is gone, matches_reference_crate was renamed, the 81-folder comment was fixed, and facets became one statement. Two of the five candidate changes no longer apply.
 
-
 **Owner decisions:**
 
 - {"line":300,"question":"Should the 'Candidate code changes' table be pruned to the candidates that still apply to current code (the PDQ row pass in pdq.rs's box_1d, the border guard, list_grid prepare_cached), with the removed-code rows (pending_in cache, Analyzer ThumbHash Resizer) dropped or marked moot?","context":"The doc is a 1bb0390 snapshot, but this table presents current file locations. Two rows point at code removed before the record date (3ee33730 deleted pending_in; 5fcff8bb moved ThumbHash out of the Analyzer). box_1d still uses take/skip iterator adapters (pdq.rs:148-164), so the PDQ candidate is still open."}
@@ -73,7 +71,6 @@ agent a1ee1d9f038c35056
 agent aff40856ea387a888
 
 **Summary:** The open items are still mostly open in the code: crop's index lookups and Class::Other, D8, the driver's discarded sweep outcome, the typed-error test, and the partial-pairing, malformed-row and two-halves tests. But almost every line cite has drifted and several test paths have moved. Some claims are now wrong: the cache-store test does assert RoundFailed is absent, the 15 s drive probe and the single removals job are gone, a placeholders pass test and a merge differential test exist, and the Schema section's claim that leases, roots and scans are unchanged is false.
-
 
 **Owner decisions:**
 
@@ -158,7 +155,6 @@ agent a55ab0a98e7ffe0fb
 
 **Summary:** Lines 1760-2359 are moderately stale. The Phase 7 text predates the 2026-12-05 desktop crate split, so its desktop paths are wrong. It still lists as future work things that are already built: files_log with its triggers, log_horizon, prune_files_log and the duplicate-status stamps (7.1), and moving the saved views and add_folder off the GUI thread (D33). Several code facts have drifted: Entry is 80 B, `pending` is keyed by LinkId, to_i32 and folders.match_key are gone, FOLDER_COUNTS now reads links, and the walk loop moved to walk.rs/frames.rs. Sections 5-8 are mostly accurate.
 
-
 **Owner decisions:**
 
 - {"line":2220,"question":"Q-W1 and Q-W2 are already built with the recommended values: WAL_CEILING 512 MiB and PROBE_WAIT 5 s. Should they be closed as decided and moved out of the open questions?","context":"crates/catalog/src/batch.rs:39 `pub(crate) const WAL_CEILING: u64 = 512 * 1024 * 1024;` crates/writeback/src/prober.rs:34 `PROBE_WAIT: Duration = Duration::from_secs(5)`. §7 still lists both as open."}
@@ -189,7 +185,6 @@ agent acc468c8ed9d35157
 
 **Summary:** The doc is substantially stale. Most of its code citations have moved since its 9d167729 record header: the desktop crate split, the CLI's removal, the move of eval to uv, and the codebase-review fixes. Several open items have landed or become moot: P-004's pin move, TL-007's push, DOC-072's figures, the Phase 5 comment, the ExifTool timeout and respawn tests, and a later cargo-deny pass. The open items that remain still need most of their line numbers and paths corrected.
 
-
 **Owner decisions:**
 
 - {"line":22,"question":"Is D-061 still waiting on an owner decision, or did MOUNT_POINTS_PLAN's owner decisions 3, 6 and 9 settle it, leaving only the mapping-versus-refusal choice for volume paths in shell_form?","context":"docs/plans/MOUNT_POINTS_PLAN.md:22-33 records owner decisions on D-061 (6: the verbatim volume path is its own anchor; 9: form_of stays). Its work package 6 (:108) recommends refusing a volume form in shell_form and dropping the GetVolumePathNamesForVolumeNameW mapping, but \"the mapping stays in the plan, as the owner decided, until they say so\". Since 2026-12-03 the plan also says NTFS_MFT_SCAN_PLAN builds part of it differently. shell_form is still not in the code (git grep shell_form crates -> none). Lines 22 and 56 should name exactly which decision is still open."}
@@ -201,7 +196,6 @@ agent acc468c8ed9d35157
 agent a32376e1a4be39d28
 
 **Summary:** The vendor and benchmark research is intact, but much of the catalog description is stale. It predates the size plan (order_key and files_order dropped, 79 GB estimate obsolete), the CLI's removal (`gallery` is the app), the removal of the in-memory PDQ index, and the first-import work built after the record commit (FAST_FIRST_IMPORT_PLAN is built, not planned). Several counts and one section reference are also wrong.
-
 
 **Owner decisions:**
 
@@ -215,7 +209,6 @@ agent a4db053f7a5f35911
 
 **Summary:** Mostly current. The dumped and counted figures match meta.json, census.txt and ExifTool 13.64's source, and the Record header and status still hold. Six issues are stale or wrong: exiftool-rs has since moved to ExifTool 13.66 upstream; the System-group line range is short; the module sizes are non-blank lines, not lines; the name counts disagree by 2; \"six fields\" does not match pg-metadata's four-field result; and the consumer note leaves out photo-gallery's other writers (pg-metadata's orientation patch and Perl ExifTool through pg-exiftool).
 
-
 **Owner decisions:**
 
 - {"line":10,"question":"Should the reference stay at Perl ExifTool 13.64, or move to 13.66? Upstream exiftool-rs now follows 13.66.","context":"The design, the committed dump (eval/exiftool-dump, meta.json exiftool_version 13.64) and the Justfile pin (exiftool_version := \"13.64\") all use 13.64. Upstream exiftool-rs ported 13.64 on 2026-12-06 and released v1.1.0 following 13.66 on 2026-12-07 (75097e3). Its stand-in role (line 406) depends on both sides matching. Either the reference and the dump are bumped to 13.66, or the stand-in is pinned to an exiftool-rs commit that ports 13.64 (for example 23687c9 or nearby). The local ExifTool clone (D:/GitHub/exiftool) has no 13.65 or 13.66 tags fetched."}
@@ -226,7 +219,6 @@ agent a4db053f7a5f35911
 agent a57d18bf876df9aeb
 
 **Summary:** The plan's text and its record header are current with the harness: eval/jpeg-encoder has not changed since 7bdfde57. Several sections are still stale. The status says nothing is committed, the status date is old, and the doc names a cpu_reference.cpp that does not exist. The Interface and Pipeline sections differ from the code as built: there is no stride field, chroma is set per context, coefficients are stored in natural order, and stuffing positions come from per-word counts. The code reference for the thumbnail chroma points at the wrong file.
-
 
 **Owner decisions:**
 
@@ -399,7 +391,6 @@ agent a31835b1ddb409894
 
 **Summary:** Lines 1-517 are largely current. Almost every code citation checks out at HEAD, because the only code changed since 856bea70 is the three V5 driver files. The stale items: the \"Nothing here is started\" status and V5's missing commit (V5 was committed in 96717839), wrong or inconsistent line numbers into crates/log/src/pipeline/trace.rs (O6, O12, O13) and \"V5's working tree\" in O2, V3's incomplete list of the crates 856bea70 changed, and a few small wording or value errors (W2's WHEN and 5.3 s, C13's error.rs path, L10, G1, R2).
 
-
 **Owner decisions:**
 
 - {"line":18,"question":"From here on, should the citations into the driver's V5 files (crates/log/src/pipeline/trace.rs and reports.rs) be at 856bea70 or at 96717839?","context":"The intro says those files are cited after 856bea70. O2 gives both commits, O13 uses 856bea70's lines, O6 and O12 cite lines that match neither commit, and reports.rs:153 (O2's Next) is HEAD's. One convention makes all the fixes consistent."}
@@ -409,7 +400,6 @@ agent a31835b1ddb409894
 agent ac6e4b4c6b7c202eb
 
 **Summary:** Lines 1-431 are heavily stale. The status and record header predate the point lane, StartReads and in-memory views (3ee33730), the FIFO write gate and begin_marks (8689275a), and the desktop split into area crates (1aa9ab10). Most code cites in Design, Opening and Startup point at moved files or removed behaviour: the thumbcache attach, anyhow errors, the set_mark pre-read, process::exit, Runner::folder_removed, the statement cache that is already raised, and the bounded thumbcache lock.
-
 
 **Owner decisions:**
 
@@ -424,7 +414,6 @@ agent ac6e4b4c6b7c202eb
 agent a7a3d4c9fcc664245
 
 **Summary:** The plan is badly stale. Step 1's tooling is gone: the gallery CLI with --catalog-dir, --readers, --slots and --buffer-mb, plus pg-perf and PG_PERF_LOG. Step 2's premises have been overtaken: the byte budget and serialized read_the_rest are gone, and per-drive adaptive readers and drive-kind detection exist. About 20 line references have moved or point to deleted files, including crates/edit/src/rewrite, the proptest pin removed in 22940ebc, and video's Unopened, now Error::Unreadable. The core open items have not landed: gather_check error counting, probe_check, the WebP/BMP gathers and the HDD read rule.
-
 
 **Owner decisions:**
 
@@ -454,7 +443,6 @@ agent ace009c6245e2bbe1
 
 **Summary:** The doc is substantially stale. The 'Already in just lint' table is out of date: it omits about ten lint.py steps, still lists cargo deny (moved out 2026-11-19), and says missing_docs is off when it is on. It also gives the wrong ruff pin location and pins the toolchain to nightly-2026-11-06 instead of 11-26. The cargo-hack rationale is outdated, and the record header predates later edits. The installed-tool and decision sections are mostly still accurate.
 
-
 **Owner decisions:**
 
 - {"line":61,"question":"Is open decision 2 (enable clippy's pedantic or nursery groups, and which lints to allow) still open, or has CLIPPY_LEDGER.md replaced it by choosing lints one by one?","context":"The workspace already enables several pedantic lints individually (cast_lossless, cast_possible_truncation, cast_sign_loss, cast_possible_wrap, cast_precision_loss; Cargo.toml:113-121). docs/plans/CLIPPY_LEDGER.md Phases 5-14 decide lints one at a time, several marked 'decided'. Lines 53-54 and decision 2 could point to that ledger, or be dropped as superseded."}
@@ -467,7 +455,6 @@ agent a23316e8c57e5e5c3
 
 **Summary:** Lines 1-532 are mostly current as design text, with a few problems. §3.5 (culling flags) was built on 2026-12-05 as the verdict and fix mark, so the 'nothing is in the code' status and §3.5's decisions and storage are out of date. The note in §4.5 that there are 'no migrations yet / TO_2' is out of date: the catalog is at schema version 4. Several open checks (FTS5 in the fork, how the scanner treats sidecars) can now be answered from the tree. Five cross-references point to §12 where §16 is meant.
 
-
 **Owner decisions:**
 
 - {"line":101,"question":"Now that §3.5 is built as the verdict and fix mark, should it be cut to a pointer to VERDICT_FIX_PLAN.md (and moved to §2, 'Already planned elsewhere'), and should 'culling flags (§3.5)' come out of the §15 order of work?","context":"VERDICT_FIX_PLAN.md says it 'Supersedes the none/pick/reject proposal in LIBRARY_FEATURES_PLAN.md §3.5', and OPEN_ITEMS marks it Resolved (2026-12-05). §15 (line 1033) still lists culling flags as work to do. One open point from the build affects this plan's §9.2 and §13.2 per-user data: `replace` drops verdicts and fixes on a same-name reuse (OPEN_ITEMS).","line_end_hint":""}
@@ -479,7 +466,6 @@ agent a23316e8c57e5e5c3
 agent a0fca1559a400a67b
 
 **Summary:** Lines 432-1076 are heavily stale. The 2026-12-05 split moved most desktop paths into area crates. The CLI is gone. The point lane, the R10 type moves, the begin_scan root check and the lease check are already built. Off-GUI window writes, the staged batched removal, per-volume job lanes and constant-cost preparation marks have overturned many "today" statements the design rests on.
-
 
 **Owner decisions:**
 
@@ -532,7 +518,6 @@ agent a0e4761e4ff4b49e3
 
 **Summary:** Heavily stale. Item 5 itself (io_attempts, the retry policy, the cap, the observer) is still unbuilt, so its open status holds. But much of what the plan builds on has changed, some of it before the 3ee33730 record date. AUDIT and BM 4.6 have landed, and the AUDIT plan has been rewritten. Already in the code: the typed read class (ReadFailed / Class::Read), video's Unopened replaced, Import leaving unreadable files pending with unreadable/complete counts, and cursor worklists. The thumbcache pending_sql/pending_in is deleted, and so are Budget, PG_PERF_LOG, the CLI, retry_errors and serial_drives. The schema is at v4 (migration files v2-v4). Nearly every line cite has drifted.
 
-
 **Owner decisions:**
 
 - {"line":73,"question":"D-A has to be redesigned now that the thumbcache `pending_sql` is gone. Should due files enter `pg_thumbs::pending::work`'s merge or walk (e.g. via `thumb_failures_among` or a new catalog read beside `thumb_candidates`), or should `first_failed`/`fold` stay as the retry mechanism?","context":"BM 4.6 built the paged walk and id-order merge. BOUNDED_MEMORY_PLAN.md:1662-1665 still says IMPORT_FAILURES D-A replaces `fold` with a `thumb_due` union branch that 4.6 pages, but the union target no longer exists."}
@@ -549,7 +534,6 @@ agent a97872db92313d780
 
 **Summary:** Lines 1077-1650 are substantially stale. The desktop crate split (1aa9ab10) broke most of the crate-less paths. The point lane, the window-writes worker, the log writer thread and the lock-free preferences store have done many Inventory targets. The shutdown section misdescribes today's lib.rs, app::stop/shutdown, the screenshot harness's exits (now exit(), not quit()) and the catalog close. The Open section's status lines ('Nothing in this plan is built', 'removal not designed', begin_scan refusal as future work) predate that code.
 
-
 **Owner decisions:**
 
 - {"line":1311,"question":"When the job outlived its stop, should the plan's writer still run TRUNCATE at close? Today's code drops the connections without merging in that case.","context":"Since 856bea70, Catalogs::close(job_running=true) skips the merge, so it no longer waits out the busy timeout on the job's readers (crates/app/src/catalogs.rs:76-101, app.rs:394-396). The plan's step 6 and the bound table still say the writer runs wal_checkpoint(TRUNCATE) and gives up after 5 s."}
@@ -563,7 +547,6 @@ agent a97872db92313d780
 agent ac8c647d4009a5aa2
 
 **Summary:** The design itself is still unbuilt, as the doc says: there is no pg-merge, stacks table or MergeDialog. But the code it leans on has moved. The schema is at v4 with three migrations, readers list links instead of files, Entry is 80 bytes rather than 56, the words live in pg-wording, the scan entry point is mis-named, and the Linux check now covers the desktop. The status line also points at the wrong section, so roughly a dozen concrete statements are stale.
-
 
 **Owner decisions:**
 
@@ -599,7 +582,6 @@ agent a7b660a9d3ea07e37
 agent a465f85d67ce08186
 
 **Summary:** The plan is still accurate in substance: none of its 15 steps has landed, and the desktop, client, QML and browse citations still match HEAD. Its catalog and scan side is out of date, though. About 20 line citations in walk.rs, writers.rs, pair.rs, seen_count.rs, run.rs, tx.rs, scan/tests.rs and BOUNDED_MEMORY_PLAN.md moved after e052e396. The plan also never mentions the settled-at-write first-import mechanism (77b557b0, 856bea70), which changes its Context claim and the design of step 2.
-
 
 **Owner decisions:**
 

@@ -67,31 +67,6 @@ fn row_of(folders: &[PathBuf], came_from: &Path) -> i32 {
         .unwrap_or(-1)
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::row_of;
-
-    /// The folder the dialog went up from is the row the keys go to: its name finds its row in the listing above.
-    #[test]
-    fn going_up_puts_the_keys_on_the_folder_it_came_from() {
-        let parent = Path::new("pics");
-        let folders = ["alpha", "beta", "gamma"].map(|name| parent.join(name));
-        assert_eq!(row_of(&folders, &parent.join("beta")), 1);
-        assert_eq!(row_of(&folders, &parent.join("alpha")), 0);
-    }
-
-    /// A folder the listing above does not have gives no row, so the keys go to the first row.
-    #[test]
-    fn a_folder_not_listed_above_gives_no_row() {
-        let parent = Path::new("pics");
-        let folders = ["alpha", "beta"].map(|name| parent.join(name));
-        assert_eq!(row_of(&folders, &parent.join("delta")), -1);
-        assert_eq!(row_of(&[], &parent.join("alpha")), -1);
-    }
-}
-
 /// The window the system's dialog belongs to: the app's (`main_window_handle`), None when no window is shown.
 fn owner() -> Option<usize> {
     Some(qobject::main_window_handle()).filter(|handle| *handle != 0)
@@ -256,5 +231,30 @@ impl qobject::FolderPicker {
         self.as_mut().rust_mut().listing = None;
         self.as_mut().set_names(QStringList::default());
         self.done(purpose.to_qml().repr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::row_of;
+
+    /// The folder the dialog went up from is the row the keys go to: its name finds its row in the listing above.
+    #[test]
+    fn going_up_puts_the_keys_on_the_folder_it_came_from() {
+        let parent = Path::new("pics");
+        let folders = ["alpha", "beta", "gamma"].map(|name| parent.join(name));
+        assert_eq!(row_of(&folders, &parent.join("beta")), 1);
+        assert_eq!(row_of(&folders, &parent.join("alpha")), 0);
+    }
+
+    /// A folder the listing above does not have gives no row, so the keys go to the first row.
+    #[test]
+    fn a_folder_not_listed_above_gives_no_row() {
+        let parent = Path::new("pics");
+        let folders = ["alpha", "beta"].map(|name| parent.join(name));
+        assert_eq!(row_of(&folders, &parent.join("delta")), -1);
+        assert_eq!(row_of(&[], &parent.join("alpha")), -1);
     }
 }

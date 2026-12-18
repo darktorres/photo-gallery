@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(t.row_of_key(&t.key_of_row(0).unwrap()), Some(0));
         assert_eq!(t.key_of_row(99), None);
         // "Drive roots" has no row here (no files in the drive roots), so its key has none either.
-        assert_eq!(t.row_of_key(&[b'r']), None);
+        assert_eq!(t.row_of_key(b"r"), None);
     }
 
     #[test]

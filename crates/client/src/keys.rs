@@ -816,7 +816,8 @@ mod tests {
 
     #[test]
     fn an_arrow_space_enter_or_backspace_with_any_modifier_is_not_the_plain_key() {
-        let arrows = [Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::Enter, Key::Space, Key::Backspace];
+        let arrows =
+            [Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::Enter, Key::Space, Key::Backspace];
         let bordered = Shown { has_borders: true, ..STILL };
         for mods in every_mods().into_iter().filter(|m| *m != NONE) {
             for key in arrows {
@@ -851,11 +852,8 @@ mod tests {
 
     #[test]
     fn only_steps_and_row_size_repeat_in_the_grid() {
-        let repeating = [
-            GridKey::Step { dx: 1, dy: 0 },
-            GridKey::Resize { grow: true },
-            GridKey::Resize { grow: false },
-        ];
+        let repeating =
+            [GridKey::Step { dx: 1, dy: 0 }, GridKey::Resize { grow: true }, GridKey::Resize { grow: false }];
         for action in repeating {
             assert!(action.repeats(), "{action:?} repeats");
         }
@@ -878,12 +876,8 @@ mod tests {
 
     #[test]
     fn only_steps_and_zoom_repeat_in_the_viewer_and_panels() {
-        let repeating = [
-            Viewer::Step { forward: true },
-            Viewer::Step { forward: false },
-            Viewer::ZoomIn,
-            Viewer::ZoomOut,
-        ];
+        let repeating =
+            [Viewer::Step { forward: true }, Viewer::Step { forward: false }, Viewer::ZoomIn, Viewer::ZoomOut];
         for action in repeating {
             assert!(action.repeats(), "{action:?} repeats");
         }

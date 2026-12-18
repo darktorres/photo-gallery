@@ -382,7 +382,9 @@ mod tests {
             let code = viewer_code(action).0;
             assert_eq!(viewer_code_repeats(code), action.repeats(), "{action:?} (code {code})");
         }
-        for action in [Panel::Close, Panel::Step { forward: false }, Panel::Step { forward: true }, Panel::Pick, Panel::OneToOne] {
+        for action in
+            [Panel::Close, Panel::Step { forward: false }, Panel::Step { forward: true }, Panel::Pick, Panel::OneToOne]
+        {
             assert_eq!(panel_code_repeats(panel_code(action)), action.repeats(), "{action:?}");
         }
     }

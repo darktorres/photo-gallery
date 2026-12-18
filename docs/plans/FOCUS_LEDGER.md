@@ -31,7 +31,7 @@ that names it is done.
 | **Phase 0. The start, and the tests** | | | | | |
 | 0.1 | A hidden overlay no longer takes the keys | F01, for now | Implemented; harness checked | `tst_modal_overlay.qml` passes with the guard and fails without it | Check in a running app |
 | 0.2 | The page test | | In progress | `tst_gallery_page.qml` loads the real page, checks startup focus, and checks that the log, the inbox and the library take the keys and give them back on Escape; the name field's Escape and Enter; a press outside it (2.2); the viewer takes the keys on `show` and Escape gives them back (`test_the_viewer_takes_the_keys_and_escape_gives_them_back`); Escape across the log and the viewer closes the viewer first, then the log (`test_escape_closes_the_top_layer_first`); QML 361 pass | The grid's controls, and the viewer's own controls (steps, rating, verdict, zoom keys) on the page |
-| 0.3 | The run of the real app | | In progress | `tools/focus_run.py` runs `gallery.exe` live on a scratch copy and logs the focus after each event. Run offscreen (`QT_QPA_PLATFORM=offscreen`, the tool's setting) on a copy of the screenshot fixture. The sweep is `crates/desktop/tests/focus_input_plugin/layers_sweep.json`, and its result is in the focus log after each event: the grid (Right moves the current item), Enter opens the viewer on release, Right steps in it, Escape returns to the grid; a held Enter (three repeats) opens the viewer once and the repeats do not close it; Ctrl+Shift+D turns dev mode on; Ctrl+Shift+L opens the log on its list, Tab stays in it (on `logClose`), Escape returns to the grid; Ctrl+Shift+N opens the inbox on its list, Escape returns to the grid. Not reached: the library. It opens from a top-bar button only (no key), and Tab from the grid reaches the divider and then unnamed items, not the top bar. Shift+Tab from the grid also goes to an unnamed item (the same Backtab gap as 5.3, now seen on the page) | The library layer (a mouse click on its top-bar button, with a layout probe for its position); the Shift+Tab gap on the page; the sweep's held keys beyond Enter (Right in the viewer, F12, F37, F42) |
+| 0.3 | The run of the real app | | In progress | `tools/focus_run.py` runs `gallery.exe` live on a scratch copy and logs the focus after each event. Run offscreen (`QT_QPA_PLATFORM=offscreen`, the tool's setting) on a copy of the screenshot fixture. The sweep is `crates/desktop/tests/focus_input_plugin/layers_sweep.json`, and its result is in the focus log after each event: the grid (Right moves the current item), Enter opens the viewer on release, Right steps in it, Escape returns to the grid; a held Enter (three repeats) opens the viewer once and the repeats do not close it; Ctrl+Shift+D turns dev mode on; Ctrl+Shift+L opens the log on its list, Tab stays in it (on `logClose`), Escape returns to the grid; Ctrl+Shift+N opens the inbox on its list, Escape returns to the grid. The library is swept too (`library_sweep.json`, `library_tab_sweep.json`). The library button had no name, so the log could not identify it; `TopBar.qml` now names it `library`. Shift+Tab reaches it from the grid in four presses, Enter opens the library and gives the keys to its list, and Escape gives them back to the button. Backtab works on the page: Shift+Tab walks the whole page in reverse. The "unnamed" items of the first probe were top-bar controls, so the Backtab gap recorded earlier on the page was wrong | The held keys beyond Enter (Right in the viewer, F12, F37, F42); Tab into a library row's buttons, which needs a folder row in the fixture (the fixture's library seems to have none; not confirmed from the log) |
 | **Phase 1. Held keys** | | | | | |
 | 1.1 | The key map: what repeats, and no stray modifiers | F13, F41 | Implemented | `keys.rs` 24 tests and `keymap.rs` 8 tests pass; the three repeat lists are gone; QML 268 pass | Checked in the app with 0.3 |
 | 1.2 | The window's key filter | F12, F37, F42 | Implemented; app checked for Enter | `cpp/held_keys.cpp` on the application, told of each layer by the shell. A second Enter press with Enter held leaves the viewer open | F37 and F42 in the app, with 0.3's sweep |
@@ -52,7 +52,7 @@ that names it is done.
 | **Phase 5. Area by area** | | | | | |
 | 5.1 | The inbox, and the status bar's message | F09, F31, F44, F50 | Implemented; harness checked, app not run | `notices.rs` `dismiss_selected` selects the notice that takes the place (`row_after_dismiss`, a test); Dismiss stays on, and a second click within the double-click time is not taken (`dismissClicked`). The failed files are one Tab stop (`inboxFiles`): Up and Down move its current row, Enter or Space reveals it; the Reveal buttons are not stops (`focusPolicy` NoFocus). Ctrl+C copies the details' selected part, else the notice. The status bar's message is a Tab stop while it shows, and Enter, Space or a click opens the inbox (`toastRow`). Tests in `tst_inbox_panel.qml` (3), `tst_status_bar.qml` (1); `pg-desktop-library` 37 pass. F09's inbox case (Retry and Clear turning off) and the lane's Pause are guard rescues, not tried one by one. The Ctrl+C test selects text by code, not by the mouse | The app: Dismiss by mouse and keys, the failed files by Tab, and a mouse selection in the details |
 | 5.2 | The log | F20, F47, F48 | Implemented; harness checked, app not run | `LogPanel.qml` `moveRow`: Up and Down move the current row, PageUp and PageDown a page (`pageRows`), and the view follows the row (F47). A row past the loaded records asks for the adjacent window and is set when its records come in: `joined` applies it on a real change of the count, shifted by the rows joined above (F48). A click makes its row current and gives the list the keys (F20, the row part). `tst_log_panel.qml` 4 new tests (page down then down, the next window going down, the window before going up, a click) | The app: the log's Page Down and Up/Down after two pages, and the edge with a real file read |
-| 5.3 | The library | F38, F43 | Partly implemented; harness checked, app not run | `shared/LibraryPanel.qml`: the folders' list is a Tab stop and the panel's `home`; Up and Down move its current row and the view follows; Tab goes from the list to the current row's Rescan, then Remove, then leaves the row (the row buttons are `NoFocus`, and the list takes Tab to them, so no other row is reached: F43); a click makes the row current and takes the keys. `tst_library_panel.qml` 5 tests. F38's rebuild: the folders are a `ListModel` that `syncRoots` keeps in step with `roots` by moving, inserting and removing rows, so a folder that stays keeps its delegate (`test_a_change_of_folders_keeps_the_rows_that_stay`). The F38 keys part is the guard's rescue (4.2). Not done: (1) Shift+Tab inside a row does not move the focus (Qt does not deliver Backtab to the buttons or the list here); (2) the Rust roles of the mount plan (`rootNotes`, `rootKinds`) are not in this repo, so the rows have only `path`; the kept and removing lists are not converted | Shift+Tab in the app; the kept and removing lists, with the mount plan's roles when they land |
+| 5.3 | The library | F38, F43 | Partly implemented; harness checked, app not run | `shared/LibraryPanel.qml`: the folders' list is a Tab stop and the panel's `home`; Up and Down move its current row and the view follows; Tab goes from the list to the current row's Rescan, then Remove, then leaves the row (the row buttons are `NoFocus`, and the list takes Tab to them, so no other row is reached: F43); a click makes the row current and takes the keys. `tst_library_panel.qml` 5 tests. F38's rebuild: the folders are a `ListModel` that `syncRoots` keeps in step with `roots` by moving, inserting and removing rows, so a folder that stays keeps its delegate (`test_a_change_of_folders_keeps_the_rows_that_stay`). The F38 keys part is the guard's rescue (4.2). Not done: (1) Shift+Tab from the list works in the app (it leaves the panel backwards, checked with the library's sweep); Shift+Tab from a row's button is not run in the app, as the fixture has no folder row to reach; (2) the Rust roles of the mount plan (`rootNotes`, `rootKinds`) are not in this repo, so the rows have only `path`; the kept and removing lists are not converted | Tab and Shift+Tab into a folder row's buttons in the app (needs a folder row in the fixture); the kept and removing lists, with the mount plan's roles when they land |
 | 5.4 | The folder tree | F15, F49 | Implemented; harness checked, app not run | `FolderTree.qml`: one Tab stop (`activeFocusOnTab`); Up, Down, Home and End move the keys' row (`setKey`, `moveTo`); Right opens a closed folder or goes to its first child, Left closes an open one or goes to the folder it is in (`toggleOpens`, `toggleCloses`, `pinnedRows` for the parent); Enter and Space list the row and keep the keys (`folderOpened(row, true)`), a click lists it and gives them to the grid. The rows and the pinned rows `Keys.forwardTo: [tree]`, since the view gives its current row the active focus and Space would press it. The highlight is `tree.listedRow` from `FolderModel.listedRow()`: the listed folder's row, or the nearest shown folder above it when a collapsed folder holds it (F49). `requestToggle` moves the keys onto a folder that closes over them. The keys' row is held by its folder (`keyFolder`, `keepKey` when the rows change). Moving up under the pinned rows shows the row below them. Rust: `pg_client` `Tree::parent_row`, `listed_row`, `key_of_row`, `row_of_key` (3 tests), with `parent_of` moved from `folders.rs`; the key's text is hex (1 test). `tst_folder_tree.qml` 7 tests, with a `FolderModel` stub that opens and closes rows as the desktop does. Deviation: the listed folder is an invokable, not a role, so one number serves the rows and the pinned rows. Not tried: a scan or reveal with the keys in the tree (the `modelReset` path runs the same `keepKey`, which the stub does not emit) | App run: the arrows and Tab in the tree, a scan with the keys in it; 5.5 |
 | 5.5 | The similar search | F21, F30, F39 | Implemented; harness checked, app not run | `ResultTile.qml` has no keys or focus of its own; each group in `YandexPanel.qml` is one Tab stop (`activeFocusOnTab`) after its "Select all", and holds the keys on `panel.current`; the arrows step with `YandexSearch.neighbor` (`yandex.rs` `neighbour`, pure, with a test over a two-group layout: 2 tests), into the other group too; `reveal` scrolls the result's frame on screen; a click makes the result current and gives it the keys. `home` is the group holding the current result, the panel while there is none; `firstResults` gives the keys to the first result that arrives while the panel has them (`holdsKeys`: nothing, or the popup). The preview's `closedShowing(item)` gives the keys back to the result it last showed (`lastItem`, kept while it shows, since `item` is cleared first). `markTile` gives the keys to the result taking the place, or the group's last, or the panel. The menus are `ContextMenu.menu` on the tile and on the preview's right-button area (Basic's type; the popup itself cannot carry it). `tst_yandex_panel.qml` 8 tests; the stub `YandexSearch` lays out and neighbours as the desktop does. Deviations: the preview keeps a right-button `MouseArea` that accepts the press and opens nothing (without it a right press reaches the grid under the preview); the preview's `closed` carries the last shown result, not a value read before clearing. Not tried: the right button and the menu key on a tile in the app (Qt's ContextMenu on Windows; the test checks the wiring, and a test cannot send the event) | App run: Tab, the arrows across the groups, Space, the right button and the menu key on a tile and the preview; 5.7 for the seeking and volume part of F30 |
 | 5.6 | The app's own folder dialog | F22 | Implemented; harness checked, app not run | `shared/FolderPickerDialog.qml`: the list is the Tab stop (`activeFocusOnTab`) and takes its keys in `listKey`: Up and Down move the row (clamped), Home and End go to its ends, Enter opens the row, Backspace goes up, and Tab goes to "Choose this folder" (`chooseHereButton`). The rows' `open` and `choose` buttons are `Qt.NoFocus`, so they are out of the Tab order. Going up: `picker_state.rs` `focus_row` is set before `names` (`picker.rs` `show_folder(folder, came_from)`, `row_of` finds the folder it came from by name, -1 when it is not listed; 2 tests in `pg-desktop-shared`, now 58 pass). The dialog's `placeKeys` runs by `Qt.callLater` after `names` changes, because the list's model reset clears the current row when the handler runs first (found by `test_going_up_puts_the_keys_on_the_folder_it_came_from`); it also runs on `opened`. `FolderPicking.qml` binds `focusRow`. `tst_folder_picker_dialog.qml` 5 new tests; QML suite 359 pass. Not tested: a held Enter opens one folder (`isAutoRepeat` is checked in code, but the harness does not send auto-repeat); Shift+Tab from the list | App run: the keys on the list, Enter, Backspace, Tab to Choose this folder, going up to the folder it came from, and a held Enter |
@@ -214,7 +214,7 @@ A small set in `desktop-shared`, used everywhere instead of Qt's own:
 | Text field, number box | By a click and by Tab | Enter and Escape leave it (D1) |
 | Slider | By Tab | The arrows move it. Escape leaves it |
 | Text that can be selected | By a click, never by Tab | Ctrl+C. A press anywhere else leaves it |
-| Menu | While open | As Qt's |
+| Menu | While open, and a layer while it is open (F46) | As Qt's, and Escape closes it before anything under it (D3). Its items are `KeyMenuItem`s, which press once |
 | Group (chips, results) | One Tab stop | The arrows move inside it |
 
 - **The layer gives the keys back, not the control.** A field, a slider or a button leaves Escape alone, and a field leaves
@@ -251,9 +251,10 @@ Otherwise the guard gives the keys to the top layer's home.
 
 - **It looks after the event is over** (`Qt.callLater`). A popup drops the keys a moment before it gives them back.
 - **It acts only while the window is active.** An inactive window has no such item.
-- **It rests while a menu is open.** A field's own menu comes from Qt and opens in a window of its own.
-- **An open drop-down is not a layer.** It keeps the keys on its box, outside its list. `featurePopup` and the tooltips are
-  popups that never have them.
+- **A menu is a layer.** `KeyMenu` registers as the panel base does, so the guard and the shell see it while it is open. Qt's
+  `Menu` opens in a window of its own, and that is why nothing knew of it before (F46).
+- **An open drop-down is not a layer.** It keeps the keys on its box, outside its list. `featurePopup` is a `ModalPanel`, so it is a
+  layer while it shows. The tooltips are popups that never have keys.
 - **Layers register themselves** when they open, and leave when they close or are destroyed. The base types do it. In the
   trials a list kept by hand missed the log's question and the results' menu, and the guard took the keys out of both.
 - **The page registers when it is made,** not when the library is ready, so it is always the lowest.
@@ -306,11 +307,19 @@ checks that Escape closes one layer at a time down to the grid.
   step with the Rust.
 - The `KeyMap` stub has to grow: its `panelAction` always answers -1, and it has no Enter, Space or letters.
 - The test shows and activates the window itself. The app does that from C++.
+- The keys it sends come from the same tables the app's hints come from (`keys.rs`), so a key added to a table without a test
+  is noticed. Not done.
 
 **0.3 The run of the real app.** Offscreen, on a made-up library in a scratch `PG_HOME`, with real key and mouse events. A
 small Qt plugin loaded through `QT_QPA_GENERIC_PLUGINS` sends them, so the app needs no change. It lives in
 `crates/desktop/tests`. Its sweep uses every control of a layer by click, Space and Enter, and checks where the keys are
 after each.
+
+**Status.** The tool copies the screenshot fixture under `target/focus_live`. This section asks for a made-up library in a
+scratch `PG_HOME`, and the tool does not do that yet. The sweeps in `crates/desktop/tests/focus_input_plugin`
+(`layers_sweep.json`, `library_sweep.json`, `library_tab_sweep.json`) cover the grid, the viewer with a held Enter, the log,
+the inbox and the library. They do not cover every control, Space, F, Delete, a digit, or the arrows in each layer, which
+"Done when" below asks for.
 
 It alone can hold a key. Qt Test can't send a repeat from QML (`qtestkeyboard.h` fixes the flag to false), and the QML tests
 don't have the window's filter. It sends held keys as Windows does, as release and press pairs: presses alone hide F35.
@@ -399,7 +408,7 @@ with a ring, and Left and Right change the tree column's preferred width. Tried 
 **2.5 The check for raw controls.** A source test beside `no_colour_literal_outside_theme` (`crates/desktop-shared/src/qml_text.rs`).
 It refuses Qt's own `Button`, `ToolButton`, `CheckBox`, `ComboBox`, `TextField`, `TextArea`, `TextEdit`, `SpinBox`, `Slider`,
 `ItemDelegate`, `Menu`, `MenuItem`, `Dialog` and `Popup` outside the new files, in an inline component
-(`component BarButton: ToolButton`) too. It starts with a list of the files still to change. The list only gets shorter.
+(`component BarButton: ToolButton`) too. It starts with a list of the files still to change. The list only gets shorter, and at 6.1 it is empty and the constant goes.
 
 **Done when** 0.3's sweep of the page and the panels finds no item without the keys it should have, and 0.2 reaches every
 control of the page by Tab, in the order it is seen.
@@ -463,7 +472,7 @@ Not tried.
 
 A field's right-click menu is Qt's own, and nothing reports it, so Ctrl+Shift+N opens the inbox under it. The field registers
 its menu while it is open, and the page reports it to the shell from the register, in one place. It needs a new member at the
-end of `PanelKind`, which recorded sessions don't notice. Reporting it this way is not tried.
+end of `PanelKind`, which recorded sessions don't notice. With `KeyMenu` (2.1) the menu is a layer, so the register reports it as it reports a panel, with no separate report. Not tried.
 
 **4.2 The guard (F05, F09, F23, F38).** As in [The guard](#the-guard). It closes:
 
@@ -515,6 +524,9 @@ Dismiss as written here and the message are not tried.
   order. Tried in the harness.
 - The rows come from a model that changes them in place, as the inbox's does, instead of a list of strings (`:74` and `:117`).
   `MOUNT_POINTS_PLAN.md` adds `rootNotes` and `rootKinds` beside that list: here they are roles. Not tried.
+- **The kept and removing lists** (`keptRemovals`, `removingRemovals`) are plain models with buttons in them today. They take
+  the same pattern: a `ListModel` kept in step with the change, one Tab stop, Up and Down moving, and each row's Discard a
+  button that is not a Tab stop of its own, as the folder rows' buttons are. Not done.
 
 **5.4 The folder tree (F15, F49).** Tab never stops at it, and its rows answer only the mouse. And with `m01/s2` listed,
 collapsing `m01` highlights `m02`.
@@ -526,7 +538,9 @@ collapsing `m01` highlights `m02`.
   parent. Enter and Space list the folder, and the keys stay in the tree. A click lists it and gives them to the grid, as today.
 - **Parent and first child** are answered by `crates/client/src/tree.rs`, with tests. `parent_of` in
   `crates/desktop-library/src/folders.rs` moves there.
-- **The rows pass their keys to the tree first** (`Keys.forwardTo`). They are buttons, and Space would click them.
+- **The rows are plain items with a `MouseArea`, not buttons.** They take no focus and no key, so the tree gets every key
+  itself. A click lists the folder, as it does, and nothing else reaches the row. (`Keys.forwardTo` was a workaround for
+  buttons and is not used.)
 - **The pinned rows** lie over the view (`library/FolderTree.qml:140`). Moving up scrolls the row clear of them, by their count
   (`pinnedRows.length`). Their column's height is a step late.
 - **A folder collapsed by mouse** takes the keys if the row that had them was inside it.
@@ -570,6 +584,8 @@ Tried in the harness, but for the row it came from.
   `keys::viewer` those ask `shown.still` and the new ones `shown.video`. All four repeat.
 - The viewer can ask `MediaView` to play or pause (`playRequests`). It needs the same for seeking and the volume.
 - `Hint::ALL`, the viewer's enum shared with QML, and the tests of the exact hint lines grow with them.
+- The actions are `Viewer::Seek { forward }` and `Viewer::Volume { up }`, on `seekRequests` and `volumeRequests` beside
+  `playRequests`. If a session records the viewer's actions, they fall under the same `REPLAY_FORMAT_VERSION` bump as 5.10, once.
 - Play and mute become Tab stops, as the guard takes the keys when they hide. The two sliders stay out: a focused slider takes the
   arrows, which step the viewer. So do the preview's buttons.
 
@@ -577,7 +593,8 @@ Not tried.
 
 **5.8 The frame (F26).** The selected photo's frame (`gallery/GridCell.qml:297`) gets a second colour in `Theme.qml` while the grid
 doesn't have the keys, as in file managers. That includes an open panel or menu and an inactive window, so the screenshot
-references change. Not tried.
+references change. The source is one property on the page, `keysOnGrid`, true only when the grid holds the keys with no layer
+open and the window active. The frame reads it, and nothing else decides the colour. Not tried.
 
 **5.9 Screen readers (F28).** Not tried.
 
@@ -607,13 +624,14 @@ holds: `REPLAY_FORMAT_VERSION` goes up once for all three. Not tried.
 
 ## Phase 6. Close
 
-**6.1** 2.5's list of exceptions is empty and goes. The plans below point here where they overlap.
+**6.1** 2.5's list of exceptions is empty and goes. `STILL_RAW` and its list in `qml_text.rs` are deleted, not kept empty, so no
+exception list remains to maintain. The plans below point here where they overlap.
 
 ## Other plans
 
 | Plan | What to agree |
 |---|---|
-| `PAGED_GRID_PLAN.md`, 5.4 | It changes how the keys move in the grid, and names neither the page keys nor the first arrow. If it comes first, they belong there. A photo is named by its link, never by its number |
+| `PAGED_GRID_PLAN.md`, 5.4 | It changes how the keys move in the grid, and names neither the page keys nor the first arrow. Agree now, in its text: `GridKey::Page` carries the view's height and place; the controller answers with `Step`, `First` and `Last`; and `Last` must not need the whole list, so the paged reads supply it. The controller side is built now and the paged reads land later. (The first arrow is already decided in 5.10.) A photo is named by its link, never by its number |
 | `LIVE_SCAN_VIEW_PLAN.md`, steps 7 and 9 | Step 7 raises `REPLAY_FORMAT_VERSION` too: the second to land takes the next number. Step 9 updates the tree in place, and then only a reveal makes it again |
 | `GUI_THREAD_PLAN.md` | Its "saving" state blocks input like a panel, so it is a `ModalPanel`, with two differences: it refuses Escape and a click outside, and its buttons show only after 200 ms. Its home is its inner item until they do. 5.6 needs the row with the listing |
 | `MOUNT_POINTS_PLAN.md` | Its `rootNotes` and `rootKinds` are roles of 5.3's model |

@@ -152,6 +152,7 @@ ToolBar {
             Layout.fillWidth: true
         }
         KeyButton {
+            objectName: "library"
             text: words.text("ui-library")
             onClicked: bar.libraryRequested()
         }

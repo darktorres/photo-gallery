@@ -1,5 +1,6 @@
 // Names the current view (its folder, subfolders, filters and sort) and saves it under that name. Made the first time it
 // is asked for (the page's saveViewLoader), then kept: each rise of `requests` opens it. Saving is a signal; the page saves.
+// A ModalPanel: the name field takes the keys when it opens; Escape and a click on the scrim close it without a save.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -7,13 +8,11 @@ import QtQuick.Controls.Fusion
 import QtQuick.Layouts
 import pg.gallery
 
-Dialog {
+ModalPanel {
     id: dialog
     Words {
         id: words
     }
-    // The item the dialog is centred over (the page's content): a Loader doesn't parent a popup to an item.
-    required property Item host
     // Opens the dialog each time it rises (the page counts the asks).
     required property int requests
     // The view being saved, as the dialog's line describes it.
@@ -28,53 +27,82 @@ Dialog {
     // shot would have it or not.
     property bool caret: true
 
-    // The name typed, when the dialog is accepted.
+    // The name typed, when the dialog is saved.
     signal saved(string name)
 
-    parent: host
-    anchors.centerIn: parent
-    title: words.text("ui-save-view-title")
-    modal: true
-    footer: DialogButtonBox {
-        KeyButton {
-            text: words.text("ui-save")
-            // A view needs a name: with none the dialog stays open. (Spaces alone are not checked here.)
-            enabled: viewName.text.length > 0
-            DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
-        }
-        KeyButton {
-            text: words.text("ui-cancel")
-            DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-        }
-    }
-    onRequestsChanged: dialog.open()
-    onAboutToShow: {
-        viewName.text = "";
-        viewName.forceActiveFocus();
-    }
-    onAccepted: dialog.saved(viewName.text)
+    // The name field and the Save button, for the tests.
+    property alias nameField: viewName
+    property alias saveButton: saveBtn
 
-    ColumnLayout {
-        Label {
-            textFormat: Text.PlainText
-            text: (dialog.folder.length ? dialog.folder : dialog.folderKind === 1 ? words.text("ui-drive-roots") : words.text("ui-all-folders")) + (dialog.recursive ? " " + words.text("ui-and-subfolders") : "") + " · " + dialog.filters + " · " + dialog.sortName + (dialog.descending ? " ↓" : " ↑")
-            color: Theme.captionText
-        }
-        KeyField {
-            id: viewName
-            // Without a caret, a photographed window has nothing that blinks. (cursorVisible can't carry this: the field
-            // sets it itself when it gains focus.) Null is the default caret.
-            cursorDelegate: dialog.caret ? null : noCaret
-            Component {
-                id: noCaret
-                Item {}
+    home: viewName
+    onDismissed: dialog.shown = false
+    onRequestsChanged: {
+        viewName.text = "";
+        dialog.shown = true;
+    }
+
+    // A view needs a name: with none the dialog stays open. (Spaces alone are not checked here.)
+    function save() {
+        if (viewName.text.length === 0)
+            return;
+        dialog.shown = false;
+        dialog.saved(viewName.text);
+    }
+
+    Pane {
+        anchors.centerIn: parent
+        width: 440
+        padding: 16
+
+        ColumnLayout {
+            width: parent.width - parent.padding * 2
+            spacing: 8
+
+            Label {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                font.bold: true
+                text: words.text("ui-save-view-title")
             }
-            placeholderText: words.text("ui-view-name")
-            Layout.preferredWidth: 400
-            // Enter saves only with a name, as the Save button does.
-            onAccepted: {
-                if (viewName.text.length > 0)
-                    dialog.accept();
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: (dialog.folder.length ? dialog.folder : dialog.folderKind === 1 ? words.text("ui-drive-roots") : words.text("ui-all-folders")) + (dialog.recursive ? " " + words.text("ui-and-subfolders") : "") + " · " + dialog.filters + " · " + dialog.sortName + (dialog.descending ? " ↓" : " ↑")
+                color: Theme.captionText
+            }
+            KeyField {
+                id: viewName
+                // Without a caret, a photographed window has nothing that blinks. (cursorVisible can't carry this: the field
+                // sets it itself when it gains focus.) Null is the default caret.
+                cursorDelegate: dialog.caret ? null : noCaret
+                Component {
+                    id: noCaret
+                    Item {}
+                }
+                placeholderText: words.text("ui-view-name")
+                Layout.fillWidth: true
+                // Enter saves only with a name, as the Save button does.
+                onAccepted: dialog.save()
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Item {
+                    Layout.fillWidth: true
+                }
+                KeyButton {
+                    text: words.text("ui-cancel")
+                    onClicked: dialog.shown = false
+                }
+                KeyButton {
+                    id: saveBtn
+                    text: words.text("ui-save")
+                    // A view needs a name: with none the dialog stays open.
+                    enabled: viewName.text.length > 0
+                    onClicked: dialog.save()
+                }
             }
         }
     }

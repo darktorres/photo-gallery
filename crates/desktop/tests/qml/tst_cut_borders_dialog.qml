@@ -31,7 +31,7 @@ TestCase {
         const d = createTemporaryObject(dialogC, tc);
         verify(d !== null);
         d.count = count;
-        d.open();
+        d.shown = true;
         tryVerify(() => d.opened);
         return d;
     }

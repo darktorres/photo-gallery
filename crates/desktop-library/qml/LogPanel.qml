@@ -5,7 +5,7 @@
 // Home and End show the file's first and newest records; PageUp and PageDown move a page. The scroll bar's thumb is the byte
 // offset of the top row over the file's length, so its position is approximate, and a drag reads the records at its fraction.
 // The view follows the newest record while it is at the end, and stops when the user scrolls away. Above the list: the run
-// selector, delete older runs (asked twice), the session's verbosity, the level filter and the snapshot toggle. Escape or
+// selector, delete older runs (confirmed in the page's dialog), the session's verbosity, the level filter and the snapshot toggle. Escape or
 // Close dismisses it; Tab stays within it. Made the first time it is opened (the page's logLoader), then kept.
 pragma ComponentBehavior: Bound
 
@@ -33,8 +33,6 @@ ModalPanel {
     property real pageBase: 0
     // The level mask, one bit per level code (error, warn, info, debug, trace): all shown at first.
     property int levelMask: 31
-    // Deleting older runs is asked for in two steps: the first shows what it would delete, the second deletes.
-    property bool confirmingDelete: false
     // The verbosity choices, as the directives they set (none is the file's own: the floor alone).
     readonly property list<string> verbosityDirectives: ["", "debug", "trace"]
     // The level letters, by level code.
@@ -51,6 +49,8 @@ ModalPanel {
     signal fractionRequested(fraction: real)
     signal levelsRequested(mask: int)
     signal runRequested(index: int)
+    // Delete older runs: asked for (the page confirms it), then the model deletes.
+    signal deleteOlderAskRequested()
     signal deleteOlderRunsRequested()
     signal verbosityRequested(directive: string)
     signal snapshotsRequested(shown: bool)
@@ -238,34 +238,12 @@ ModalPanel {
                     currentIndex: panel.log.viewedRun
                     onActivated: index => panel.chooseRun(index)
                 }
+                // Asks the page, which shows the question in its own confirmation dialog (DeleteRunsDialog).
                 KeyButton {
                     objectName: "logDelete"
-                    visible: !panel.confirmingDelete
                     enabled: panel.log.deletableCount > 0
                     text: words.text("ui-log-delete-older")
-                    onClicked: panel.confirmingDelete = true
-                }
-                Label {
-                    objectName: "logDeleteQuestion"
-                    visible: panel.confirmingDelete
-                    text: words.phrase("ui-log-delete-confirm", 0, words.count(panel.log.deletableCount), "")
-                    textFormat: Text.PlainText
-                    color: Theme.statusWarning
-                }
-                KeyButton {
-                    objectName: "logDeleteConfirm"
-                    visible: panel.confirmingDelete
-                    text: words.text("ui-delete")
-                    onClicked: {
-                        panel.confirmingDelete = false;
-                        panel.deleteOlderRunsRequested();
-                    }
-                }
-                KeyButton {
-                    objectName: "logDeleteCancel"
-                    visible: panel.confirmingDelete
-                    text: words.text("ui-cancel")
-                    onClicked: panel.confirmingDelete = false
+                    onClicked: panel.deleteOlderAskRequested()
                 }
                 Item {
                     Layout.fillWidth: true

@@ -22,6 +22,11 @@ Rectangle {
     // The shown item's verdict (1 reject, 2 maybe, 3 pick, 0 none) and whether it needs work: the buttons show them.
     required property int verdict
     required property bool fix
+    // The shown photo (its index in the viewer's list): a press by key ends its double-click guard when it changes.
+    required property int photo
+
+    // The pick button, for the tests.
+    property alias pickButton: pickButton
 
     signal rateRequested(int r)
     // A verdict button's click: its verdict (1 reject, 2 maybe, 3 pick), or 0 to clear the verdict that is lit.
@@ -42,33 +47,43 @@ Rectangle {
     radius: height / 2
     color: Theme.scrimBacking
 
-    // A second click on the same advancing or clearing button within the double-click time is the second half of a double
-    // click: it is not a second verdict (the viewer has moved on to the next picture by then). `lastClick` names the button
-    // by its verdict's code, 4 for the fix toggle.
+    // A second press on the same advancing or clearing button within the double-click time is not a second verdict: a click
+    // is the second half of a double click, and a key press may be the first Space on the next picture (D7). `lastClick` names
+    // the button by its verdict's code, 4 for the fix toggle. A press by key ends the guard when the photo changes, so Space
+    // picks photo after photo; a click keeps it the whole interval, so the second half of a double click does not land on the
+    // next photo as a second verdict.
     property int lastClick: 0
+    property bool lastByKey: false
     Timer {
         id: clickGuard
         interval: Application.styleHints.mouseDoubleClickInterval
     }
 
-    // Whether a click on the button `key` is taken: a second one on the same button within the interval is not.
-    function takeClick(key: int): bool {
+    onPhotoChanged: {
+        if (bar.lastByKey)
+            clickGuard.stop();
+    }
+
+    // Whether a press on the button `key` is taken: a second one on the same button within the interval is not. `byKey` says
+    // the press came by the keyboard (the button had the keys).
+    function takeClick(key: int, byKey: bool): bool {
         if (clickGuard.running && bar.lastClick === key)
             return false;
         clickGuard.restart();
         bar.lastClick = key;
+        bar.lastByKey = byKey;
         return true;
     }
 
-    // A verdict button's click: a lit one clears (and stays on the picture), an unlit one sets its verdict (and moves on).
-    function verdictClicked(v: int) {
-        if (!bar.takeClick(v))
+    // A verdict button's press: a lit one clears (and stays on the picture), an unlit one sets its verdict (and moves on).
+    function verdictClicked(v: int, byKey: bool) {
+        if (!bar.takeClick(v, byKey))
             return;
         bar.verdictRequested(bar.verdict === v ? 0 : v);
     }
 
-    function fixClicked() {
-        if (bar.takeClick(4))
+    function fixClicked(byKey: bool) {
+        if (bar.takeClick(4, byKey))
             bar.fixRequested();
     }
 
@@ -155,7 +170,7 @@ Rectangle {
             Accessible.name: ToolTip.text
             Accessible.checkable: true
             Accessible.checked: ringed
-            onClicked: bar.verdictClicked(1)
+            onClicked: bar.verdictClicked(1, rejectButton.activeFocus)
         }
         BarButton {
             id: maybeButton
@@ -166,7 +181,7 @@ Rectangle {
             Accessible.name: ToolTip.text
             Accessible.checkable: true
             Accessible.checked: ringed
-            onClicked: bar.verdictClicked(2)
+            onClicked: bar.verdictClicked(2, maybeButton.activeFocus)
         }
         // The fix mark: ringed while the item needs work. It moves on, lit or not.
         BarButton {
@@ -178,7 +193,7 @@ Rectangle {
             Accessible.name: ToolTip.text
             Accessible.checkable: true
             Accessible.checked: ringed
-            onClicked: bar.fixClicked()
+            onClicked: bar.fixClicked(fixButton.activeFocus)
         }
         BarButton {
             id: pickButton
@@ -189,7 +204,7 @@ Rectangle {
             Accessible.name: ToolTip.text
             Accessible.checkable: true
             Accessible.checked: ringed
-            onClicked: bar.verdictClicked(3)
+            onClicked: bar.verdictClicked(3, pickButton.activeFocus)
         }
         BarButton {
             text: Ratings.symbol(5)

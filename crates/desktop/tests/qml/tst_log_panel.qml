@@ -89,6 +89,11 @@ TestCase {
         signalName: "dismissed"
     }
 
+    SignalSpy {
+        id: deleteAskSpy
+        signalName: "deleteOlderAskRequested"
+    }
+
     // The panel's requests answered as the page answers them (crates/desktop/qml/GalleryPage.qml): each call goes to the model, and a
     // call's result goes back on the panel. The model is the stub, which keeps what it was asked for.
     function answer(p) {
@@ -272,18 +277,15 @@ TestCase {
         compare(logRecords.showSnapshots, true);
     }
 
-    // Delete older runs asks twice: the first click shows what it would delete, and only the second deletes.
-    function test_delete_older_runs_asks_twice() {
+    // Delete older runs is confirmed by the page's dialog (DeleteRunsDialog): the panel's click only asks for it, and deletes nothing.
+    function test_delete_older_runs_asks_the_page_and_deletes_nothing() {
         const p = panel();
         logRecords.deletableCount = 2;
+        deleteAskSpy.target = p;
+        deleteAskSpy.clear();
         mouseClick(findChild(p.contentItem, "logDelete"));
-        verify(findChild(p.contentItem, "logDeleteQuestion").visible);
-        compare(logRecords.deleteRequests, 0, "the first click deletes nothing");
-        // The confirm button is laid out beside Cancel once the row is polished; a click before that lands on Cancel.
-        const confirm = findChild(p.contentItem, "logDeleteConfirm");
-        tryVerify(() => confirm.x < findChild(p.contentItem, "logDeleteCancel").x, 2000, "the confirm button is laid out before Cancel");
-        mouseClick(confirm);
-        compare(logRecords.deleteRequests, 1);
+        compare(deleteAskSpy.count, 1, "the click asks the page");
+        compare(logRecords.deleteRequests, 0, "the panel deletes nothing");
     }
 
     // The run selector lists the runs, this run marked, and a choice opens that run.

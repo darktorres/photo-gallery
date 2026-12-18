@@ -264,6 +264,7 @@ Item {
         rating: hud.rating
         verdict: hud.verdict
         fix: hud.fix
+        photo: hud.index
         onRateRequested: r => hud.rateRequested(r)
         onVerdictRequested: v => hud.verdictRequested(v)
         onFixRequested: hud.fixRequested()

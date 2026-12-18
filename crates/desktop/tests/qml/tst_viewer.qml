@@ -53,7 +53,7 @@ TestCase {
     }
     SignalSpy {
         id: closedSpy
-        signalName: "closed"
+        signalName: "closedAt"
     }
     SignalSpy {
         id: similarSpy
@@ -130,6 +130,35 @@ TestCase {
         compare(closedSpy.signalArguments[0][0], 1);
         compare(movedSpy.count, 1);
         compare(movedSpy.signalArguments[0][0], -1);
+    }
+
+    // Whether `item` is `root` or one of its descendants.
+    function within(item, root) {
+        for (let i = item; i; i = i.parent) {
+            if (i === root)
+                return true;
+        }
+        return false;
+    }
+
+    // The viewer is a popup (ModalPanel): once it opens, Tab moves between its controls and never out to the page behind it (F02).
+    function test_tab_stays_inside_the_viewer() {
+        const v = viewer(1, 3);
+        tryVerify(() => within(tc.Window.window.activeFocusItem, v.contentItem), 2000, "the keys are the viewer's when it opens");
+        for (let i = 0; i < 12; i++) {
+            keyClick(Qt.Key_Tab);
+            verify(within(tc.Window.window.activeFocusItem, v.contentItem), "Tab left the viewer");
+        }
+    }
+
+    // Escape closes the viewer from its content: the item it was on is signalled, then the list is moved off it.
+    function test_escape_closes_it_from_its_content() {
+        const v = viewer(1, 3);
+        tryVerify(() => within(tc.Window.window.activeFocusItem, v.contentItem), 2000, "the keys are the viewer's when it opens");
+        keyClick(Qt.Key_Escape);
+        compare(closedSpy.count, 1);
+        compare(closedSpy.signalArguments[0][0], 1);
+        compare(movedSpy.signalArguments[movedSpy.count - 1][0], -1);
     }
 
     function test_keys_reach_the_viewer_actions() {

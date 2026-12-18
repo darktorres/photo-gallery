@@ -62,6 +62,7 @@ fn main() -> Result<(), String> {
                 "qml/TurnedVideoOutput.qml",
                 "qml/ConfirmDialog.qml",
                 "qml/DeleteViewDialog.qml",
+                "qml/DeleteRunsDialog.qml",
                 "qml/CutBordersDialog.qml",
                 "qml/PanelKind.qml",
                 "qml/RemoveFolderDialog.qml",

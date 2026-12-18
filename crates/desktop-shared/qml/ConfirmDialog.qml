@@ -1,22 +1,23 @@
 // The base of the confirmation dialogs: the cut, remove, discard and delete-view ones are instances that set only their words
 // (`title`, `subject`, `question`, `confirmText`). Each asks before something is lost for good. Cancel has the focus when the
-// dialog opens, so Enter does not confirm; Escape, a click outside and Cancel close it without a choice. Only the confirm
-// button accepts, and `confirmed()` follows that accept, once. The dialog centres on the window, wherever the page declares
-// it (its parent is the window's overlay), and the page reports it as `PanelKind.Confirm` to the shell.
+// dialog opens, so Enter does not confirm; Escape, a click on the scrim and Cancel close it without a choice. Only the confirm
+// button accepts, and `confirmed()` follows that press, once. The dialog is a ModalPanel (a popup over the window, centred on
+// it), so its owner opens it by setting `shown`, and the dialog clears `shown` itself on any choice.
 pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Fusion
+import QtQuick.Layouts
 import pg.gallery
 
-Dialog {
+ModalPanel {
     id: dialog
     Words {
         id: words
     }
-    parent: Overlay.overlay
-    anchors.centerIn: parent
 
+    // The dialog's heading, in bold; empty for none.
+    property string title: ""
     // What the dialog is about, in bold above the question (the folder or the view's name); empty for none.
     property string subject: ""
     // The question, as the instance words it.
@@ -27,55 +28,82 @@ Dialog {
     // The user chose the confirm button: the owner acts on it (the page connects it).
     signal confirmed
 
-    // The texts and the buttons, for the tests.
+    // The texts and the buttons, for the tests; the box is what is centred on the window.
+    property alias titleText: titleItem.text
     property alias subjectText: subjectItem.text
     property alias subjectLabelItem: subjectItem
     property alias questionText: questionItem.text
     property alias questionLabel: questionItem
     property alias cancelButton: cancelBtn
     property alias confirmButton: confirmBtn
+    property alias dialogBox: box
 
-    modal: true
-    width: 420
-    // Qt gives the focus to the first enabled button when the dialog shows; Cancel takes it once the dialog is open.
-    onOpened: cancelBtn.forceActiveFocus()
-    onAccepted: dialog.confirmed()
+    // Cancel takes the keys when the dialog opens, so Enter cancels rather than confirms.
+    home: cancelBtn
+    // Escape and a click on the scrim: no choice.
+    onDismissed: dialog.shown = false
 
-    // A column, so the question sits under the subject: the dialog sizes to its content, and labels laid over each other at
-    // the top would leave the question's lines outside it. An empty subject takes no room (a Column skips what is hidden).
-    Column {
-        width: dialog.availableWidth
-        spacing: 8
+    Pane {
+        id: box
+        anchors.centerIn: parent
+        width: 420
+        padding: 16
 
-        Label {
-            id: subjectItem
-            visible: dialog.subject !== ""
-            width: parent.width
-            elide: Text.ElideMiddle
-            textFormat: Text.PlainText
-            font.bold: true
-            text: dialog.subject
-        }
+        ColumnLayout {
+            width: box.availableWidth
+            spacing: 8
 
-        Label {
-            id: questionItem
-            width: parent.width
-            wrapMode: Text.WordWrap
-            textFormat: Text.PlainText
-            text: dialog.question
-        }
-    }
+            Label {
+                id: titleItem
+                visible: dialog.title !== ""
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                font.bold: true
+                text: dialog.title
+            }
 
-    footer: DialogButtonBox {
-        KeyButton {
-            id: cancelBtn
-            text: words.text("ui-cancel")
-            DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-        }
-        KeyButton {
-            id: confirmBtn
-            text: dialog.confirmText
-            DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            // A column, so the question sits under the subject: the dialog sizes to its content, and labels laid over each other at
+            // the top would leave the question's lines outside it. An empty subject takes no room (a layout skips what is hidden).
+            Label {
+                id: subjectItem
+                visible: dialog.subject !== ""
+                Layout.fillWidth: true
+                elide: Text.ElideMiddle
+                textFormat: Text.PlainText
+                font.bold: true
+                text: dialog.subject
+            }
+
+            Label {
+                id: questionItem
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: dialog.question
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Item {
+                    Layout.fillWidth: true
+                }
+                KeyButton {
+                    id: cancelBtn
+                    text: words.text("ui-cancel")
+                    onClicked: dialog.shown = false
+                }
+                KeyButton {
+                    id: confirmBtn
+                    text: dialog.confirmText
+                    onClicked: {
+                        dialog.shown = false;
+                        dialog.confirmed();
+                    }
+                }
+            }
         }
     }
 }

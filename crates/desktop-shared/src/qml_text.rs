@@ -156,11 +156,9 @@ const CONTROL_SET: &[&str] = &[
 /// The files that still use a raw control (plan 2.5): the list of what still has to move. It only gets shorter, and a file
 /// is taken off it once its last raw control is gone (the test says so).
 const STILL_RAW: &[&str] = &[
-    // Phase 3 (the panels' popups): dialogs, the viewer's popup, and the menus.
-    "ConfirmDialog.qml",
+    // Phase 3: the feature popup (GalleryPage), and the menus (the views menu, a result's and the preview's right-click one).
     "GalleryPage.qml",
     "ResultTile.qml",
-    "SaveViewDialog.qml",
     "ViewsMenu.qml",
     "YandexPreview.qml",
     // Phase 5 (the tree, the log): the tree's rows (D2) and the log's run list, which is a drop-down's delegate.

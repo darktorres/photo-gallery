@@ -15,6 +15,9 @@
 // properties below and does the ratings, turns and border marks asked for (rated(), turned(), borderMarkToggled()).
 // The root keeps the state and the API; the parts report through signals, and the root reads what the media made
 // through its properties (videoStarted, playerError).
+//
+// The root is a ModalPanel (plan 3.1): shown while an item is, so Tab stays in the viewer and the keys come back to what had
+// them when it closes. Its keys are its content's (onContentKey).
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -22,7 +25,7 @@ import QtQuick.Window
 import pg.gallery
 import pg.gallery.view
 
-Rectangle {
+ModalPanel {
     id: viewer
 
     // The item shown (-1: none, and the viewer is closed), of `count`: the gallery's (it follows the file when the
@@ -89,13 +92,14 @@ Rectangle {
     // Sound, for the session.
     property bool muted: false
     property real volume: 1
-    // Made once needed, then kept: the content at the first show, the players at the first video or animation.
-    property bool opened: false
+    // Made once needed, then kept: the content at the first show, the players at the first video or animation. (Not
+    // `opened`, which the popup has.)
+    property bool everShown: false
     property bool mediaOpened: false
     // Opening the viewer, or another item, renders the fit at the window's size at once (settleFit).
     onVisibleChanged: {
         if (visible) {
-            opened = true;
+            everShown = true;
             settleFit();
         }
     }
@@ -204,21 +208,24 @@ Rectangle {
         onTriggered: viewer.settleFit()
     }
 
-    signal closed(int index)
+    // Closed, from the item it was on (the list it showed is still the one it had): closing may show a list that waited.
+    signal closedAt(int index)
 
-    color: Theme.viewerFill
-    visible: index >= 0
-    focus: visible
+    // Shown while an item is (-1: closed). Its fill is the scrim, and a click on it does nothing: only Close leaves.
+    shown: viewer.index >= 0
+    scrim: Theme.viewerFill
+    scrimDismisses: false
+    onDismissed: viewer.close()
 
+    // The popup gives the keys to the viewer when it opens (ModalPanel's onOpened), not each time an item is shown.
     function show(i: int) {
         moved(i);
         resetView();
-        forceActiveFocus();
     }
 
     // The item it was on first, while the list is still the one it showed: closing may show a list that waited.
     function close() {
-        closed(index);
+        closedAt(index);
         moved(-1);
     }
 
@@ -350,7 +357,7 @@ Rectangle {
         ToggleFix
     }
 
-    Keys.onPressed: e => {
+    onContentKey: e => {
         const action = keymap.viewerAction(e.key, e.modifiers, kind, hasBorders);
         if (action < 0)
             return;
@@ -424,10 +431,10 @@ Rectangle {
         e.accepted = true;
     }
 
-    // What it shows: made at the first show (`opened`), then kept.
+    // What it shows: made at the first show (`everShown`), then kept.
     Loader {
         anchors.fill: parent
-        active: viewer.opened
+        active: viewer.everShown
         sourceComponent: Component {
             Item {
                 id: content

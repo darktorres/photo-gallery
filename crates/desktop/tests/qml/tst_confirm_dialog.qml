@@ -33,7 +33,7 @@ TestCase {
     function shown(props) {
         const d = createTemporaryObject(dialogC, tc, props);
         verify(d !== null);
-        d.open();
+        d.shown = true;
         tryVerify(() => d.opened);
         return d;
     }

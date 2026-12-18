@@ -267,7 +267,7 @@ Item {
     // Where the filter bar's "Cut borders from originals" starts: the count is asked for, then the dialog confirms.
     function askCutBorders() {
         cutDialog.count = galleryModel.cutBordersCount();
-        cutDialog.open();
+        cutDialog.shown = true;
     }
 
     // The cut dialog's confirmation is the only way the originals are rewritten. The confirmation dialogs report as
@@ -286,7 +286,7 @@ Item {
     // for good (its images and their ratings), so nothing is removed before the user's confirmation.
     function askRemoveFolder(row: int) {
         removeDialog.folder = library.askRemove(row);
-        removeDialog.open();
+        removeDialog.shown = true;
     }
 
     RemoveFolderDialog {
@@ -300,7 +300,7 @@ Item {
     // so nothing is deleted before the user's confirmation.
     function askDeleteView(name: string) {
         deleteViewDialog.view = name;
-        deleteViewDialog.open();
+        deleteViewDialog.shown = true;
     }
 
     DeleteViewDialog {
@@ -309,11 +309,24 @@ Item {
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
+    // Where the log's Delete older runs starts: the count is asked for, then the dialog confirms. The run files are dead ones,
+    // and the question says how many go; nothing is deleted before the user's confirmation.
+    function askDeleteRuns() {
+        deleteRunsDialog.count = logModel.deletableCount;
+        deleteRunsDialog.shown = true;
+    }
+
+    DeleteRunsDialog {
+        id: deleteRunsDialog
+        onConfirmed: logModel.deleteOlderRuns()
+        onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
+    }
+
     // Where the library panel's Discard starts: the removal is named (its row of the kept removals, and that row's folder),
     // then the dialog confirms. Its changes are given up for good, so nothing is dropped before the user's confirmation.
     function askDiscardRemoval(row: int) {
         discardDialog.folder = library.askDiscard(row);
-        discardDialog.open();
+        discardDialog.shown = true;
     }
 
     DiscardRemovalDialog {
@@ -517,18 +530,6 @@ Item {
             page.logOpen = false;
         else if (kind === PanelKind.Inbox)
             page.inboxOpen = false;
-    }
-
-    // Back to where the keys were before a panel or dialog: the library panel while it is open (it is over the rest), else
-    // the viewer when it is open, else the grid.
-    function refocus() {
-        const library = libraryLoader.item as LibraryPanel;
-        if (page.libraryOpen && library)
-            library.focus = true;
-        else if (viewerItem.visible)
-            viewerItem.forceActiveFocus();
-        else
-            grid.takeFocus();
     }
 
     // The status bar's selection: the item's info and rating, or the key hints with none selected.
@@ -767,7 +768,6 @@ Item {
         Viewer {
             id: viewerItem
             objectName: "viewer"
-            anchors.fill: parent
             dpr: page.pixelRatio
             gallery: galleryModel
             fullUrl: galleryModel.viewedFullUrl
@@ -806,10 +806,10 @@ Item {
             onIndexChanged: if (index >= 0)
                 shell.currentChanged(index)
             onFindSimilar: fileId => shell.findSimilar(fileId)
-            onClosed: i => shell.select(i)
+            onClosedAt: i => shell.select(i)
         }
 
-        // The library folders, over a dimmed window (an item in the page, like the viewer, so window grabs include it).
+        // The library folders, over a dimmed window (a ModalPanel).
         // Made the first time it is opened (libraryOpen), with its folder dialog, then kept.
         Loader {
             id: libraryLoader
@@ -932,7 +932,6 @@ Item {
             active: false
             sourceComponent: Component {
                 SaveViewDialog {
-                    host: content
                     requests: page.saveViewRequests
                     folder: shell.folder
                     recursive: shell.recursive
@@ -942,7 +941,6 @@ Item {
                     sortName: topBar.sortText
                     caret: !testHooks.screenshot
                     onSaved: name => shell.saveView(name)
-                    onClosed: page.refocus()
                     onVisibleChanged: shell.setPanelShown(PanelKind.SaveViewDialog, visible)
                 }
             }
@@ -967,7 +965,7 @@ Item {
                     onFractionRequested: fraction => logModel.showFraction(fraction)
                     onLevelsRequested: mask => logModel.setLevels(mask)
                     onRunRequested: index => logModel.openRun(index)
-                    onDeleteOlderRunsRequested: logModel.deleteOlderRuns()
+                    onDeleteOlderAskRequested: page.askDeleteRuns()
                     onVerbosityRequested: directive => verbosityError = logModel.setVerbosity(directive)
                     onSnapshotsRequested: shown => logModel.setShowSnapshots(shown)
                     onSelectRequested: offset => logModel.select(offset)

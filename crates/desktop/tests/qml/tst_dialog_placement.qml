@@ -55,18 +55,19 @@ TestCase {
         verify(pageLoader.item !== null);
     }
 
-    // The dialog's position is the centre of the window's content, to within a pixel.
+    // The dialog is a popup over the window, the size of the window's content; its box is centred in it, to within a pixel.
     function verifyCentred(d) {
-        const host = win.contentItem;
-        verify(Math.abs(d.x - (host.width - d.width) / 2) < 1, "x is " + d.x + ", the window's centre is " + (host.width - d.width) / 2);
-        verify(Math.abs(d.y - (host.height - d.height) / 2) < 1, "y is " + d.y + ", the window's centre is " + (host.height - d.height) / 2);
+        compare(d.width, win.contentItem.width, "the popup covers the window's content");
+        const box = d.dialogBox;
+        verify(Math.abs(box.x - (d.width - box.width) / 2) < 1, "x is " + box.x + ", the window's centre is " + (d.width - box.width) / 2);
+        verify(Math.abs(box.y - (d.height - box.height) / 2) < 1, "y is " + box.y + ", the window's centre is " + (d.height - box.height) / 2);
     }
 
     function verifyOpensCentred(d) {
-        d.open();
+        d.shown = true;
         tryVerify(() => d.opened);
         verifyCentred(d);
-        d.close();
+        d.shown = false;
     }
 
     function test_remove_folder_dialog_opens_centred() {

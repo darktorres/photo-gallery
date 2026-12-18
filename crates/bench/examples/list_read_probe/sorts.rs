@@ -107,20 +107,20 @@ pub(super) fn build(probe: &Probe, scratch: &str, workers: usize) -> Result<()> 
 
 /// A folder with all below it: its places in the name order of the folders, first and last.
 #[derive(Clone, Copy)]
-struct Scope {
-    first: usize,
-    last: usize,
-    rows: usize,
+pub(super) struct Scope {
+    pub(super) first: usize,
+    pub(super) last: usize,
+    pub(super) rows: usize,
 }
 
 /// The library's folders as scopes.
-struct Folders {
-    scopes: BTreeMap<i64, Scope>,
+pub(super) struct Folders {
+    pub(super) scopes: BTreeMap<i64, Scope>,
     parent: BTreeMap<i64, i64>,
 }
 
 impl Folders {
-    fn read(probe: &Probe, plan: &Plan) -> Result<Folders> {
+    pub(super) fn read(probe: &Probe, plan: &Plan) -> Result<Folders> {
         let conn = probe.open(8 * u64::MIB)?;
         let parent: BTreeMap<i64, i64> = conn
             .prepare("SELECT f.mid, p.mid FROM folders f JOIN folders p ON p.id = f.parent_id")?
@@ -144,7 +144,7 @@ impl Folders {
     }
 
     /// A folder above a random photo (or its own), at a random height, with at least `least` photos.
-    fn some(&self, plan: &Plan, starts: &[usize], least: usize, rng: &mut Rng) -> Scope {
+    pub(super) fn some(&self, plan: &Plan, starts: &[usize], least: usize, rng: &mut Rng) -> Scope {
         loop {
             let photo = rng.below(plan.rows);
             let at = starts.partition_point(|s| *s <= photo) - 1;
@@ -290,7 +290,7 @@ fn details(conns: &mut [Connection], page: &[(i64, i64)]) -> Result<f64> {
     Ok(start.elapsed().as_secs_f64() * 1e3)
 }
 
-fn spread(what: &str, mut v: Vec<f64>) -> Result<()> {
+pub(super) fn spread(what: &str, mut v: Vec<f64>) -> Result<()> {
     if v.is_empty() {
         return Ok(());
     }

@@ -11,6 +11,7 @@ eval/catalog-ceiling/src/gen.rs | x >> 30 | splitmix64
 
 # Ids: values past 32 bits, chosen to be far apart.
 crates/bench/examples/first_import_probe.rs | (volume - 1) << 40 | the volume's part of a made-up file id
+crates/bench/examples/list_read_probe/full.rs | let mut link = 1_i64 << 40 | the first id of the links the probe adds
 crates/bench/examples/list_read_probe/sorts.rs | let mut link = 1_i64 << 40 | the first id of the links the probe adds
 crates/catalog/src/writers.rs | ids.extend([1 << 40 | a large file id
 crates/desktop-core/src/rows.rs | 1 << 40, 1 << 53 | large ids a QML number holds

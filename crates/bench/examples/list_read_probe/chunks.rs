@@ -8,7 +8,10 @@ use std::os::windows::fs::OpenOptionsExt;
 
 use super::*;
 
-const ROWS: usize = 100_000;
+/// The rows of a chunk: the environment's `RANGE_ROWS`, or 100,000.
+pub(super) fn range_rows() -> Result<usize> {
+    Ok(std::env::var("RANGE_ROWS").map_or(Ok(100_000), |s| s.replace('_', "").parse())?)
+}
 /// `FILE_FLAG_NO_BUFFERING`: the read goes to the drive, past Windows' file cache.
 const NO_BUFFERING: u32 = 0x2000_0000;
 /// The pages of one read at most (1 MB), and how far apart two pages may be to go in one read (64 KB).
@@ -60,6 +63,29 @@ impl Chunk {
         drop(rows);
         if stmt.get_status(StatementStatus::Sort) != 0 {
             return Err("the statement sorted: it is not the list's plan".into());
+        }
+        Ok(())
+    }
+
+    /// The links of one merged folder of the chunk, in name order and from the name index alone, until `more` says no.
+    pub(super) fn names_in(&self, conn: &Connection, mid: i64, mut more: impl FnMut(i64) -> bool) -> Result<()> {
+        const NAMES: &str = "SELECT l.id FROM links l INDEXED BY links_mn WHERE l.mid = ?1 AND l.missing = 0";
+        const ORDER: &str = " ORDER BY path_name_key(l.name), l.id";
+        let (from, to) = match &self.span {
+            Span::Folders { .. } => (None, None),
+            Span::Names { from, to, .. } => (Some(from), to.as_ref()),
+        };
+        let test = match (from, to) {
+            (Some(_), Some(_)) => " AND path_name_key(l.name) >= ?2 AND path_name_key(l.name) < ?3",
+            (Some(_), None) => " AND path_name_key(l.name) >= ?2 AND ?3 IS NULL",
+            _ => " AND ?2 IS NULL AND ?3 IS NULL",
+        };
+        let mut stmt = conn.prepare_cached(&format!("{NAMES}{test}{ORDER}"))?;
+        let mut rows = stmt.query((mid, from, to))?;
+        while let Some(r) = rows.next()? {
+            if !more(r.get(0)?) {
+                break;
+            }
         }
         Ok(())
     }
@@ -124,6 +150,7 @@ fn index_leaves(file: &std::fs::File, conn: &Connection) -> Result<Vec<(i64, u32
 
 impl Plan {
     pub(super) fn new(probe: &Probe) -> Result<Plan> {
+        let each = range_rows()?;
         let start = Instant::now();
         let conn = probe.open(64 * u64::MIB)?;
         let file = std::fs::File::open(&probe.file)?;
@@ -147,8 +174,8 @@ impl Plan {
         for (place, (mid, key, present)) in folders.iter().enumerate() {
             let lo = index.partition_point(|(upper, _)| upper < mid);
             let hi = index.partition_point(|(upper, _)| upper <= mid).min(index.len() - 1);
-            let full = open.as_ref().is_some_and(|(_, _, rows, _)| *rows >= ROWS);
-            if (full || *present > ROWS * 3 / 2)
+            let full = open.as_ref().is_some_and(|(_, _, rows, _)| *rows >= each);
+            if (full || *present > each * 3 / 2)
                 && let Some((from, leaves, _, first)) = open.take()
             {
                 chunks.push(Chunk {
@@ -157,8 +184,8 @@ impl Plan {
                     folders: (first, place - 1),
                 });
             }
-            if *present > ROWS * 3 / 2 {
-                let step = (ROWS * (hi - lo + 1) / present).max(1);
+            if *present > each * 3 / 2 {
+                let step = (each * (hi - lo + 1) / present).max(1);
                 let (mut from, mut first) = (Vec::new(), lo);
                 for at in (lo + step..hi).step_by(step) {
                     page_at(&file, index[at].1, &mut page)?;

@@ -27,6 +27,14 @@
 //! - `sort-build`: writes the modified time of every link in it, by range, over `places` workers.
 //! - `sort-open`: pages by that time for the library and for `places` folders.
 //! - `sort-upkeep`: adds photos to it and changes some.
+//! - `full-made-up`: gives a made-up library pixel sizes, dates and types. It writes to the catalog it is given, and refuses
+//!   one with any analysis.
+//! - `full-fill`: the plan's own tables for the whole library, in turns of `rows` photos. The other `full-` modes read them.
+//!   The environment's `RANGE_ROWS` is the photos of a range (100,000 when it is not set), the same for each `full-` mode.
+//! - `full-ties`, `full-filter`: pages of values many photos share, and of filters.
+//! - `full-file`: photos filed, changed and moved to another range, in turns of `rows`. Run it last: it changes the file.
+//! - `full-apart`: the same photos with a table for each sort, filed one sort after another in turns of `rows` entries. It
+//!   reads the scratch file and writes one beside it (`.apart`).
 
 #![expect(unsafe_code, reason = "SQLite's count of cache misses, which rusqlite does not wrap")]
 #![expect(
@@ -56,6 +64,8 @@ macro_rules! say {
 // After `say!`, which it uses.
 #[path = "chunks.rs"]
 mod chunks;
+#[path = "full.rs"]
+mod full;
 #[path = "paging.rs"]
 mod paging;
 #[path = "sorts.rs"]
@@ -265,6 +275,12 @@ pub(super) fn run() -> Result<()> {
         Some("sort-build") => sorts::build(&probe, args.get(6).ok_or(usage)?, places),
         Some("sort-open") => sorts::open(&probe, args.get(6).ok_or(usage)?, places, &mut rng),
         Some("sort-upkeep") => sorts::upkeep(args.get(6).ok_or(usage)?, &mut rng),
+        Some("full-made-up") => full::made_up(&probe, &mut rng),
+        Some("full-fill") => full::fill(&probe, args.get(6).ok_or(usage)?, rows),
+        Some("full-ties") => full::ties(&probe, args.get(6).ok_or(usage)?, places, &mut rng),
+        Some("full-filter") => full::filter(&probe, args.get(6).ok_or(usage)?, &mut rng),
+        Some("full-file") => full::file(args.get(6).ok_or(usage)?, rows, &mut rng),
+        Some("full-apart") => full::apart(args.get(6).ok_or(usage)?, rows, &mut rng),
         _ => Err(usage.into()),
     }
 }

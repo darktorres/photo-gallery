@@ -97,7 +97,7 @@ Item {
                 root.turnTo = -1;
             const item = grid.itemAtIndex(row) as GridRow;
             if (item !== null)
-                item.aboveWaiting = !item.placed || item.pooled || root.waitsForAbove(row);
+                item.aboveWaiting = !item.placed || root.waitsForAbove(row);
         }
         root.turning = false;
     }
@@ -177,7 +177,6 @@ Item {
             mayPlay: root.animate && root.gallery.viewing < 0 && !root.settling && !grid.moving
             // The row's turn to load (see passTurns). It waits until it has looked at the row above: when it is made, when the view
             // places it (the row above may have got its pictures while this one was made), and when it is used again.
-            readonly property bool placed: y > -1e14
             aboveWaiting: true
             onPendingLoadChanged: root.passTurns(index + 1, index + 1)
             onIndexChanged: root.passTurns(index, index + 1)

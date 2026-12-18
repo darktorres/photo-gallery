@@ -60,6 +60,8 @@ Item {
     final readonly property int firstItem: rowItem.shownFirst
     width: ListView.view.width
     height: rowHeight
+    // The view made this row ahead of its scroll but has not placed it yet (see GalleryGrid's loading turn).
+    final readonly property bool placed: rowItem.y > -1e14
     // Far above any view until the view places the row. A row made ahead of the scroll is built over several frames before it
     // is placed, and the view hides it meanwhile, but not its cells, which are in cellLayer: at 0 they would show over the first row.
     y: -1e15

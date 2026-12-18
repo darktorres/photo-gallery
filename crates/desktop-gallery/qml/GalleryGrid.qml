@@ -124,6 +124,9 @@ Item {
         grid.positionViewAtBeginning();
     }
 
+    // The item that takes the keys (the list): the page's layer home (LayerStack) and the focus guard give them here.
+    readonly property Item keyHome: grid
+
     function takeFocus() {
         grid.forceActiveFocus();
     }

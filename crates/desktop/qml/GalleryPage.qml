@@ -24,6 +24,23 @@ Item {
     readonly property bool layerOpen: libraryOpen || logOpen || inboxOpen || viewerItem.visible
         || (yandexLoader.item !== null && yandexLoader.item.visible)
 
+    // The page is the window's lowest layer (plan 4.1, LayerStack): made, it is on the stack, with the grid as its home. The
+    // focus guard keeps the keys in the top layer, so a layer that closes or hides under them gives them to its own home.
+    readonly property Item layerRoot: page
+    readonly property Item layerHome: grid.keyHome
+    Component.onDestruction: LayerStack.remove(page)
+    FocusGuard {
+        id: focusGuard
+        window: page.window
+    }
+    // A layer opened or closed: the window's key filter is told once, here (the keys held now are spent).
+    Connections {
+        target: LayerStack
+        function onStackChanged() {
+            shell.layersChanged();
+        }
+    }
+
     // Escape and Enter that no control took (a field, a button, the tree, the divider) go to the grid, from anywhere on the page
     // (D3, 2.3). With a layer open, that layer's keys come first and this one is not reached.
     function keysToGrid(event) {
@@ -652,8 +669,6 @@ Item {
             onNothingToCrop: featurePopup.show(words.text("ui-nothing-to-crop"))
             onSaveCropsRequested: page.askSaveCrops()
             onCutBordersRequested: page.askCutBorders()
-            // A control that the query changed under (Clear) hands the keys back to the grid, until 4.2.
-            onFocusGridRequested: grid.takeFocus()
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: topBar.bottom
@@ -1054,6 +1069,7 @@ Item {
     // the tree and the files arrive later, in either order (treeLoaded, gridLoaded), and the second of them
     // finishes the start (started).
     Component.onCompleted: {
+        LayerStack.push(page);
         grid.takeFocus();
         // The folder, subfolders, sort and query are the listing's and the filter bar's as they start (the controller's
         // start: the session's, then the test hooks' --sort, --query and --apply-view).

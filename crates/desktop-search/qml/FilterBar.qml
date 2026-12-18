@@ -48,9 +48,6 @@ Pane {
     signal duplicatesBlocked
     // A cut is under way (the library is busy): the cut button is off until it is done.
     property bool busy: false
-    // The keys go back to the grid: a control that the query changed under (Clear) hands them over (until 4.2).
-    signal focusGridRequested
-
     // The bar opened or closed (the window reports it). The model counts the choices while the bar is open.
     function setBarOpen(open: bool) {
         filters.setBarOpen(open);
@@ -553,12 +550,8 @@ Pane {
                         text: words.text("ui-clear")
                         enabled: filters.active > 0
                         font.pixelSize: 12
-                        // Clearing turns this button off, which takes the focus it has: the keys go back to the grid.
-                        // Kept until 4.2 (F23): the filter bar's own Clear is the one jump the plan keeps for now.
-                        onClicked: {
-                            filters.clear();
-                            bar.focusGridRequested();
-                        }
+                        // Clearing turns this button off, which takes the focus it has: the focus guard gives the keys to the grid.
+                        onClicked: filters.clear()
                         ToolTip.visible: hovered
                         ToolTip.delay: 500
                         ToolTip.text: words.text("ui-clear-filters-tooltip")

@@ -189,6 +189,11 @@ pub mod qobject {
         #[cxx_name = "setPanelShown"]
         fn set_panel_shown(self: Pin<&mut Shell>, kind: i32, shown: bool);
 
+        /// The window's layers changed (LayerStack): the keys held now are spent (the window's key filter).
+        #[qinvokable]
+        #[cxx_name = "layersChanged"]
+        fn layers_changed(self: Pin<&mut Shell>);
+
         /// Open this modal panel (a `PanelKind.Kind` code): a shortcut asked for it. `expandPass` is the inbox's ledger pass
         /// to expand with the open (-1: none); it is sent only when the controller accepted the open.
         #[qsignal]

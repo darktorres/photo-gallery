@@ -38,6 +38,17 @@ Popup {
     closePolicy: Popup.NoAutoClose
     visible: panel.shown
 
+    // The layer the focus guard reads (LayerStack): the content, and the item that takes the keys. It is on the stack while it shows.
+    readonly property Item layerRoot: panel.contentItem
+    readonly property Item layerHome: panel.home ?? panel.contentItem
+    onVisibleChanged: {
+        if (visible)
+            LayerStack.push(panel);
+        else
+            LayerStack.remove(panel);
+    }
+    Component.onDestruction: LayerStack.remove(panel)
+
     onOpened: (panel.home ?? panel.contentItem).forceActiveFocus()
 
     background: Rectangle {

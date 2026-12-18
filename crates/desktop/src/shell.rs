@@ -328,8 +328,6 @@ impl qobject::Shell {
     }
 
     pub(crate) fn set_viewer_open(self: Pin<&mut Self>, on: bool) {
-        // A layer opened or closed: the keys held now are spent (the window's key filter, cpp/held_keys.cpp).
-        pg_desktop_shared::bridges::held_keys::ffi::held_keys_layer_changed();
         self.dispatch(Event::Panel(panels::Event::SetViewerOpen(on)));
     }
 
@@ -372,9 +370,13 @@ impl qobject::Shell {
 
     /// A modal panel opened or closed (the window reports each one): the shell mirrors which are open, for the shortcuts'
     /// rule.
-    pub(crate) fn set_panel_shown(mut self: Pin<&mut Self>, kind: i32, shown: bool) {
-        // A layer opened or closed: the keys held now are spent (the window's key filter, cpp/held_keys.cpp).
+    /// The window's layers changed (LayerStack, which the page reports): the keys held now are spent (the window's key filter,
+    /// cpp/held_keys.cpp). Each layer's open and close comes here once, from the register.
+    pub(crate) fn layers_changed(self: Pin<&mut Self>) {
         pg_desktop_shared::bridges::held_keys::ffi::held_keys_layer_changed();
+    }
+
+    pub(crate) fn set_panel_shown(mut self: Pin<&mut Self>, kind: i32, shown: bool) {
         if shown {
             self.as_mut().panel_opened(kind);
         } else {

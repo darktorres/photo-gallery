@@ -79,7 +79,9 @@ fn main() -> Result<(), String> {
                 "qml/VideoTransport.qml",
                 "qml/StatusBar.qml",
                 "qml/BorderOverlay.qml",
+                "qml/FocusGuard.qml",
             ])
+            .qml_file(QmlFile::from("qml/LayerStack.qml").singleton(true))
             .qml_file(QmlFile::from("qml/Ratings.qml").singleton(true))
             .qml_file(QmlFile::from("qml/Theme.qml").singleton(true))
             .qml_file(QmlFile::from("qml/Wheel.qml").singleton(true)),

@@ -52,4 +52,5 @@ QtObject {
     function runLibraryHooks() {}
     function setPanelShown(kind, shown) {}
     function setViewerOpen(open) {}
+    function layersChanged() {}
 }

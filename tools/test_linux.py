@@ -13,7 +13,7 @@ import linux
 from pgtools import load_env_file
 
 load_env_file()
-PG_HOME = os.environ.get("PG_HOME", "")
+PG_ROOT = os.environ.get("PG_ROOT", "")
 
 
 class MountSources(unittest.TestCase):
@@ -23,15 +23,15 @@ class MountSources(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "win32", "Docker Desktop's shared folders are a Windows host's")
-@unittest.skipUnless(PG_HOME, "PG_HOME is not set: in the environment, or in the repository's .env")
+@unittest.skipUnless(PG_ROOT, "PG_ROOT is not set: in the environment, or in the repository's .env")
 class Unshared(unittest.TestCase):
-    shared = (r"D:\GitHub\photo-gallery", str(Path(PG_HOME) / "bench-data"))
+    shared = (r"D:\GitHub\photo-gallery", str(Path(PG_ROOT) / "bench-data"))
 
     def test_a_folder_under_a_shared_one_is_shared_whatever_the_case_or_separator(self):
         self.assertEqual(linux.unshared(["d:/github/photo-gallery/target/x", "D:/GitHub/photo-gallery"], self.shared), [])
 
     def test_a_folder_outside_them_or_with_a_shared_prefix_only_is_not(self):
-        sources = [f"{PG_HOME}/cache/ann", "D:/GitHub/photo-gallery-old"]
+        sources = [f"{PG_ROOT}/cache/ann", "D:/GitHub/photo-gallery-old"]
         self.assertEqual(linux.unshared(sources, self.shared), sources)
 
     def test_the_settings_file_gives_the_list_and_its_absence_checks_nothing(self):
@@ -42,7 +42,7 @@ class Unshared(unittest.TestCase):
             settings.write_text(json.dumps({"FilesharingDirectories": list(self.shared)}), encoding="utf-8")
             self.assertEqual(linux.docker_desktop_shared(), list(self.shared))
             with self.assertRaises(SystemExit):
-                linux.shared_or_fail(["-v", f"{PG_HOME}/cache/ann:/ann/0"])
+                linux.shared_or_fail(["-v", f"{PG_ROOT}/cache/ann:/ann/0"])
             linux.shared_or_fail(["-v", "D:/GitHub/photo-gallery:/work"])
 
 

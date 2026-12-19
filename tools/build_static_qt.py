@@ -8,7 +8,7 @@ backend). The source is Qt's single-archive zip, checked by SHA-256 before it is
     python tools/build_static_qt.py --jpeg <jpeg>\\prefix --ffmpeg <ffmpeg>\\prefix          # the whole build, about an hour
     python tools/build_static_qt.py --jpeg ... --ffmpeg ... --configure-only              # stop after configure
 
-The work folder (default: PG_HOME's static\\qt, or --work) holds downloads\\, the source, build\\ (CMake's build tree),
+The work folder (default: PG_ROOT's static\\qt, or --work) holds downloads\\, the source, build\\ (CMake's build tree),
 prefix\\ (the install: the app's PG_QT_DIR), logs\\ and manifest.json. Put it on a short path: the source's paths are long.
 """
 
@@ -156,12 +156,12 @@ def check_install(prefix: Path) -> dict[str, object]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--work", type=Path, default=None, help="the work folder (default: PG_HOME's static\\qt)")
+    parser.add_argument("--work", type=Path, default=None, help="the work folder (default: PG_ROOT's static\\qt)")
     parser.add_argument(
-        "--jpeg", type=Path, default=None, help="the libjpeg-turbo prefix (default: PG_HOME's static\\jpeg-turbo\\prefix)"
+        "--jpeg", type=Path, default=None, help="the libjpeg-turbo prefix (default: PG_ROOT's static\\jpeg-turbo\\prefix)"
     )
     parser.add_argument(
-        "--ffmpeg", type=Path, default=None, help="the static FFmpeg prefix (default: PG_HOME's static\\ffmpeg\\prefix)"
+        "--ffmpeg", type=Path, default=None, help="the static FFmpeg prefix (default: PG_ROOT's static\\ffmpeg\\prefix)"
     )
     parser.add_argument("--build-tools", type=Path, default=DEFAULT_BUILD_TOOLS, help="the Visual Studio Build Tools folder")
     parser.add_argument("--msys", type=Path, default=DEFAULT_MSYS, help="the MSYS2 root (its usr\\bin has Perl)")

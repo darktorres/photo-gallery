@@ -51,7 +51,7 @@ target/dhat/gallery.exe import --workers 1        # writes dhat-heap.json in the
   `realloc` as a new block of the new size, charged to the site that first allocated it. Identical code folding can
   name the wrong type in a frame (`RawVec<Unrelated>::grow_one`): go by the calling frame. Charge an allocation to
   the innermost frame of ours that isn't a container or conversion helper: that is the code that decides to allocate.
-- **Checked** on `gallery import` of 305 small JPEGs (`D:\PhotoGallery\borders_sample\_preview`, 5.3 MB), 1.3 s:
+- **Checked** on `gallery import` of 305 small JPEGs (its folder was removed 2026-12-18; 5.3 MB), 1.3 s:
   425.6 MB in 167,454 blocks, 33.2 MB at the peak, 1 kB at exit. Trimmed and untrimmed give the same totals.
   Untrimmed, the stacks are up to 55 frames deep and reach the thread's start. The largest site was `pdq::dct16`'s
   zeroed buffer (105.7 MB in 305 blocks, in `dihedral` at the time); `crates/analysis/src/pdq.rs` now keeps the
@@ -82,7 +82,7 @@ python tools/profiling/cgtab.py table D:\…\profiles\ready.<pid>-<thread> --sor
   DIA's registry path. Where it has one (our exe, Qt with `just deploy release pdb`) a function is Pin's routine.
   Elsewhere Pin's routines are the exports, each spanning to the next (SDE's wrong names), so the tool names a
   function by the address it was entered at, `ntdll.dll+0x1fa14`. `tools/profiling/callgraph/symbolize.py` (run by
-  `profile.py`) then names those with dbghelp from Microsoft's symbol server, cached in `D:\symbols`, turns the
+  `profile.py`) then names those with dbghelp from Microsoft's symbol server, cached in `D:\PhotoGallery\symbols`, turns the
   positions (instruction addresses) into source lines, and demangles Rust's v0 names with `llvm-cxxfilt`. It needs the
   Windows SDK's x64 debugging tools. Windows' public PDBs have no lines (`???`), and NVIDIA's driver has no symbols
   (nearest export).

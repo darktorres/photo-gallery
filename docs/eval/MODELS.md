@@ -225,6 +225,7 @@ The int8 row's 0.7334 / 0.9293 is that sample; the calibration sweep below is a 
   the first variant (whose sweep minimum is 0.90); at fp16 speed the GPU is no longer the
   bottleneck: the 70M pass is CPU-bound (decode ~550 img/s, thumbnails), so int8 would save nothing.
   (ONNX Runtime's TensorRT provider also rejects the int8 Q/DQ graph's input profile; not pursued.)
+  The ModelOpt quantization code (`accel.py`'s int8 build, its calibration batch and its venv) was removed afterwards; the figures above are the record.
 - **Consequence:** the GPU has ~2/3 of the ingest pass free (with embeddings in the import; PLAN §9 decision 6 moved them out). A second model in a pass after the import (PLAN §9
   decision 2, e.g. CLIP/SigLIP for keywords) costs little GPU time if it also runs on TensorRT.
 - Setup notes: ONNX Runtime's TensorRT provider is built against TensorRT 10, while the `tensorrt`

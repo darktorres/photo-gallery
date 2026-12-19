@@ -18,7 +18,7 @@ scripts load `.env` themselves; a variable already set in the environment wins o
   of `pyproject.toml`, locked in `uv.lock`: `just eval-env` syncs them into that folder.
 
 Each of these can be overridden by its own variable: `PG_DATA_ROOT`, `PG_WORK_DIR`, `PG_CACHE_DIR`, `PG_TOOLS_DIR`,
-`PG_QUANT_PYTHON`, `PG_TRT10_DIR` (see `.env.example`).
+`PG_TRT10_DIR` (see `.env.example`).
 `--trim` runs the gallery's border detector (`crates/analysis/src/borders.rs`) through `pg-driver borders`: it
 needs `target\release\pg-driver.exe` built (`cargo build --release -p pg-driver`), or `PG_DRIVER` pointing at one.
 
@@ -58,10 +58,10 @@ $py = "$env:PG_ROOT\venv-eval\Scripts\python.exe"
 & $py bench_decode.py                 # JPEG decode pipelines: speed and embedding drift (idle machine)
 & $py bench_hdd.py                    # HDD read order on the data's drive (path / MFT / physical), unbuffered, read-only
 & $py bench_thumbs.py                 # grid thumbnails: resize pipelines, formats x quality (bytes, SSIMULACRA2, ms)
-& $py bench_models.py --models sscd_fp16 sscd_trt_fp16 sscd_trt_int8   # TensorRT / ONNX Runtime (accel.py)
+& $py bench_models.py --models sscd_fp16 sscd_trt_fp16   # TensorRT / ONNX Runtime (accel.py)
 & $py bench_semantic.py               # CLIP / SigLIP 2 image encoders: torch fp16 vs TensorRT fp16 (a second model)
 & $py viewer.py                       # browse all results visually (local web page)
-& $py compare_embeddings.py WORK\emb_sscd_fp16.npy WORK\emb_sscd_trt_int8.npy   # cosine min / p1 / n of two runtimes (MODELS.md's method)
+& $py compare_embeddings.py WORK\emb_sscd_fp16.npy WORK\emb_sscd_trt_fp16.npy   # cosine min / p1 / n of two runtimes (MODELS.md's method)
 ```
 
 Every run prints its worker count (the CPU pools use `common.CPU_WORKERS`, the GPU loaders `imgload.LOADER_WORKERS`, the
@@ -77,22 +77,15 @@ The SSCD weights (`sscd_disc_mixup`, `sscd_disc_large`) are Meta's, released und
 [facebookresearch/sscd-copy-detection](https://github.com/facebookresearch/sscd-copy-detection). `models.py` checks
 each TorchScript file against a pinned SHA-256 before loading it.
 
-The same SSCD weights also run outside PyTorch (`accel.py`): `sscd_trt_fp16` / `sscd_trt_int8` (TensorRT 11
-engines), `sscd_ort_cuda_fp32` / `_fp16` (ONNX Runtime's CUDA provider) and `sscd_ort_trt10_fp16` / `_int8`
-(ONNX Runtime's TensorRT provider). They plug into every script above like the torch models. The int8 variants are
-runnable for comparison only: the decision (`docs/eval/MODELS.md`) is fp16, and the gallery does not use int8. The ONNX graphs,
-calibration batch and engines are built on first use under `$PG_ROOT\cache\onnx` and `$PG_ROOT\cache\trt` (also the
-verifier's DISK U-Net, `disk_fp16`, and `bench_semantic.py`'s encoders); build the
-int8 graph with `PG_WORK_DIR` on the subset, so the calibration images come from outside it. Requirements beyond
+The same SSCD weights also run outside PyTorch (`accel.py`): `sscd_trt_fp16` (TensorRT 11 engines), `sscd_ort_cuda_fp32` /
+`_fp16` (ONNX Runtime's CUDA provider) and `sscd_ort_trt10_fp16` (ONNX Runtime's TensorRT provider). They plug into every
+script above like the torch models. The ONNX graphs and engines are built on first use under `$PG_ROOT\cache\onnx` and
+`$PG_ROOT\cache\trt` (also the verifier's DISK U-Net, `disk_fp16`, and `bench_semantic.py`'s encoders). Requirements beyond
 this venv:
 
-- Only to rebuild the int8 graph (for the comparison runs; the built graph and engine stay in the cache):
-  `$PG_ROOT\venv-quant` (its python is `PG_QUANT_PYTHON`): `just quant-env` syncs the `quant` group of `pyproject.toml`
-  (NVIDIA ModelOpt 0.48.0). ModelOpt pins onnxruntime-gpu 1.22.0 on Windows, which the eval group's 1.31.1 cannot share,
-  hence its own environment. Removed after the int8 evaluation.
 - `$PG_ROOT\tools\tensorrt-10.16.1.11-cu13` (`PG_TRT10_DIR`): TensorRT 10 DLLs (the `tensorrt-cu13-libs` wheel from
   pypi.nvidia.com, unpacked) for ONNX Runtime's TensorRT provider, which is built against TensorRT 10.
-- The venv is on CUDA 13 (torch 2.15 cu134, onnxruntime-gpu 1.31.1, `tensorrt-cu13`), which needs NVIDIA
+- The venv is on CUDA 13 (torch 2.15 cu134, onnxruntime-gpu 1.32.0, `tensorrt-cu13`), which needs NVIDIA
   driver ≥ 580.
 
 `bench_thumbs.py` uses libjxl's `ssimulacra2.exe` and `cjpegli.exe` from `$PG_ROOT\tools\libjxl-0.11.1` (`PG_TOOLS_DIR`)

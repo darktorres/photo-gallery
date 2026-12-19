@@ -1,9 +1,8 @@
 """nvImageCodec (NVIDIA's codec library over nvJPEG): one image at a time per backend, and
 batches, each with the pixels copied to host memory; CPU time per image; output against libjpeg-turbo.
 
-Run with its own venv (`just jpeg-env` syncs the jpeg-decoders group of pyproject.toml into it; bin/python on
-Linux), not the shared eval venv:
-    $PG_JPEG_EVAL/venv/Scripts/python.exe eval/jpeg-decoders/nvimgcodec_bench.py \
+Run from the eval venv (`just eval-env` syncs the jpeg-decoders group with eval into it; bin/python on Linux):
+    $PG_ROOT/venv-eval/Scripts/python.exe eval/jpeg-decoders/nvimgcodec_bench.py \
         --ref-dir DIR FILE...
 DIR holds the harness's libjpeg-turbo decodes (`harness dump turbo FILE DIR/NAME.ppm`), one per FILE.
 Timing as the harness: warm-up, then samples until 5 and the budget; the median, and process CPU time per image.

@@ -1,7 +1,7 @@
 """The package versions that produced a number, printed at the top of each script's output.
 A script run from its venv imports this module beside it (the scripts run without `python -I`, so the
-script's folder is on `sys.path`). Versions are read from the installed metadata, so nothing heavy is imported here:
-the nvImageCodec venv has no torch, and it prints what it has.
+script's folder is on `sys.path`). Versions are read from the installed metadata, so nothing heavy is imported here,
+and a venv without torch prints what it has.
 """
 
 import contextlib

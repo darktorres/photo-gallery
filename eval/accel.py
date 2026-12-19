@@ -1,29 +1,22 @@
-"""SSCD (and the verifier's DISK) on ONNX Runtime and TensorRT: ONNX export, int8 quantization, engine builds, and
-runners that plug in like torch modules. SSCD's go into models.SPECS (CUDA tensors in, L2-normalized fp32
-embeddings out); DISK's U-Net replaces the torch one inside kornia's DISK (verify.py --disk-runtime trt).
+"""SSCD (and the verifier's DISK) on ONNX Runtime and TensorRT: ONNX export, engine builds, and runners that plug in
+like torch modules. SSCD's go into models.SPECS (CUDA tensors in, L2-normalized fp32 embeddings out); DISK's U-Net
+replaces the torch one inside kornia's DISK (verify.py --disk-runtime trt). The int8 graphs of the comparison runs
+(NVIDIA ModelOpt PTQ) were removed with their rebuild code: docs/eval/MODELS.md keeps their history.
 
 Files (built on first use, under CACHE_DIR):
   onnx/sscd_<size>_fp32.onnx, _fp16.onnx   exported from models.SSCD (see SSCDExport)
-  onnx/sscd_<size>_int8.onnx               int8 Q/DQ on the convolutions, fp16 elsewhere (NVIDIA ModelOpt PTQ)
-  onnx/calib_<size>.npy                    the calibration batch: CALIB_IMAGES unlabeled images not in files.txt
   trt/sscd_<size>_<precision>_trt<N>.plan  TensorRT engines (batch 1..MAX_BATCH; N is the TensorRT major version)
   onnx/disk_<precision>.onnx, trt/disk_<precision>_trt<N>.plan   DISK's U-Net (one image, any size up to
                                            WORK_SIDE, multiples of 16)
 
 TensorRT 11 only builds strongly typed networks: the precision is the ONNX graph's own (fp16 weights and
-activations, or int8 Q/DQ), there is no fp16/int8 builder switch. ModelOpt pins older onnx / onnxruntime
-versions, so it runs from its own venv (PG_QUANT_PYTHON, default PG_ROOT/venv-quant). ONNX Runtime's
-TensorRT provider is built against TensorRT 10, whose DLLs live in TRT10_DIR (outside this venv's TensorRT 11).
+activations), there is no fp16 builder switch. ONNX Runtime's TensorRT provider is built against TensorRT 10, whose
+DLLs live in TRT10_DIR (outside this venv's TensorRT 11).
 """
 
 import copy
-import json
 import os
-import random
-import shutil
-import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -31,27 +24,13 @@ import torch
 from torch import nn
 from torch.nn.utils.fusion import fuse_conv_bn_eval
 
-from atomic import atomic_bytes, atomic_path, atomic_write
-from common import (
-    CACHE_DIR,
-    DATA_ROOT,
-    GIB,
-    GROUPS_DIR,
-    IMAGE_EXTS,
-    NEGATIVES_DIR,
-    VENV_PYTHON,
-    WORK_SIDE,
-    image_list,
-    load_rgb,
-    pg_path,
-)
-from models import SPECS, SSCD, build_transform
+from atomic import atomic_bytes, atomic_path
+from common import CACHE_DIR, GIB, WORK_SIDE, pg_path
+from models import SPECS, SSCD
 
 ONNX_DIR = CACHE_DIR / "onnx"
 TRT_DIR = CACHE_DIR / "trt"
-QUANT_PYTHON = pg_path("PG_QUANT_PYTHON", "venv-quant", *VENV_PYTHON)
 TRT10_DIR = pg_path("PG_TRT10_DIR", "tools", "tensorrt-10.16.1.11-cu13")
-CALIB_IMAGES = 512
 MAX_BATCH = 128
 OPT_BATCH = 64
 FP16_TINY = 2.0**-14  # smallest normal fp16 number
@@ -103,9 +82,6 @@ def onnx_path(size: int, precision: str) -> Path:
     if path.exists():
         return path
     ONNX_DIR.mkdir(parents=True, exist_ok=True)
-    if precision == "int8":
-        _quantize_int8(onnx_path(size, "fp32"), calibration_batch(size), path)
-        return path
     dtype = {"fp32": torch.float32, "fp16": torch.float16}[precision]
     sscd = SPECS["sscd"].load()
     assert isinstance(sscd, SSCD)
@@ -123,61 +99,6 @@ def onnx_path(size: int, precision: str) -> Path:
             dynamo=False,
         )
     return path
-
-
-def calibration_batch(size: int) -> Path:
-    """CALIB_IMAGES random unlabeled images that are not in the evaluated files.txt, preprocessed like SSCD's
-    input (float32 NCHW)."""
-    path = ONNX_DIR / f"calib_{size}.npy"
-    if path.exists():
-        return path
-    evaluated = set(image_list())
-    pool = sorted(
-        p.relative_to(DATA_ROOT).as_posix() for p in DATA_ROOT.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS
-    )
-    pool = [p for p in pool if p.split("/")[0] not in (GROUPS_DIR, NEGATIVES_DIR) and p not in evaluated]
-    random.Random(0).shuffle(pool)
-    transform = build_transform(replace(SPECS["sscd"], size=size))
-    batch = []
-    for rel in pool:
-        try:
-            batch.append(transform(load_rgb(DATA_ROOT / rel)).numpy())
-        except Exception as e:  # noqa: BLE001 (an image that will not load is skipped for calibration)
-            print(f"calibration: skipping {rel}: {e}", flush=True)
-            continue
-        if len(batch) == CALIB_IMAGES:
-            break
-    if len(batch) < CALIB_IMAGES:
-        sys.exit(f"accel: only {len(batch)} calibration images outside files.txt: run on a subset work dir")
-    atomic_write(path, lambda f: np.save(f, np.stack(batch).astype(np.float32)))
-    return path
-
-
-QUANTIZE_SCRIPT = """
-import json, sys
-import numpy as np
-from modelopt.onnx.quantization import quantize
-src, calib, dst, options = sys.argv[1:]
-quantize(src, quantize_mode="int8", calibration_data={"x": np.load(calib)}, calibration_eps=["cuda:0", "cpu"],
-         high_precision_dtype="fp16", output_path=dst, **json.loads(options))
-"""
-
-
-def _quantize_int8(src: Path, calib: Path, dst: Path, method: str = "entropy", exclude: tuple[str, ...] = ()) -> None:
-    """Post-training int8 quantization by ModelOpt, in its own venv (calibrating on the GPU with torch's CUDA
-    DLLs). method: "entropy" or "max" activation ranges; exclude: node-name regexes kept in fp16. ModelOpt gets a
-    copy of the source graph: it rewrites its input file in place."""
-    work = dst.with_suffix(".src.onnx")
-    shutil.copyfile(src, work)
-    options = json.dumps({"calibration_method": method, "nodes_to_exclude": list(exclude) or None})
-    env = {**os.environ, "PATH": str(Path(torch.__file__).parent / "lib") + os.pathsep + os.environ["PATH"]}
-    try:
-        with atomic_path(dst) as out:  # ModelOpt writes the temporary name; it replaces dst only when it exits cleanly
-            subprocess.run(
-                [str(QUANT_PYTHON), "-c", QUANTIZE_SCRIPT, str(work), str(calib), str(out), options], check=True, env=env
-            )
-    finally:
-        work.unlink(missing_ok=True)
 
 
 # --- TensorRT (this venv's TensorRT 11) ---
@@ -326,7 +247,6 @@ def _ort_session(path: Path, provider: str, precision: str, size: int):
             "trt_engine_cache_path": str(cache),
             "trt_timing_cache_enable": True,
             "trt_fp16_enable": precision != "fp32",
-            "trt_int8_enable": precision == "int8",
             "trt_max_workspace_size": 2 * GIB,
             "trt_profile_min_shapes": shape(1),
             "trt_profile_opt_shapes": shape(OPT_BATCH),

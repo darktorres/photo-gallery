@@ -17,11 +17,6 @@ environments = [
     "sys_platform == 'win32' and platform_machine == 'AMD64'",
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
-# The eval stack and the ModelOpt quantization pin onnxruntime-gpu differently (1.31.1 for eval, 1.22.0 for ModelOpt 0.48.0
-# on Windows), so they are locked as separate resolutions. Each is installed into its own environment.
-conflicts = [
-    [{ group = "eval" }, { group = "quant" }],
-]
 
 # The PyTorch CUDA wheels and the NVIDIA TensorRT wheels come from their own indexes. Each is `explicit`, so only the
 # packages assigned to it below are looked up there; everything else resolves from PyPI.
@@ -75,12 +70,7 @@ eval-linux = [
     {include-group = "images"},
     {include-group = "ann"},
 ]
-# The ONNX quantization of eval/accel.py (NVIDIA ModelOpt, int8 Q/DQ). Its own environment: see `conflicts` above.
-quant = [
-    "nvidia-modelopt[onnx]==0.48.0",
-    "torch==2.15.0+cu134",
-]
-# The JPEG decoder harness (nvImageCodec and its nvJPEG wheel): its own environment, `just jpeg-env`.
+# The JPEG decoder harness (nvImageCodec and its nvJPEG wheel). Installed with eval by `just eval-env`.
 jpeg-decoders = [
     {include-group = "images"},
     "nvidia-libnvcomp-cu13==6.1.0.15",
@@ -89,7 +79,7 @@ jpeg-decoders = [
     "nvidia-nvjpeg2k-cu13==0.12.0.58",
     "nvidia-nvtiff-cu13==0.9.0.86",
 ]
-# The GPU eval stack: torch, TensorRT, and the rest of the model and image libraries. Its environment: `just eval-env`.
+# The GPU eval stack: torch, TensorRT, and the rest of the model and image libraries. Installed with jpeg-decoders by `just eval-env`.
 eval = [
     {include-group = "images"},
     {include-group = "ann"},

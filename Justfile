@@ -214,23 +214,14 @@ modgraph-report: _qt
 shots *args: _qt
     {{ py }} tools/compare_shots.py {{ args }}
 
-# The GPU environments of the eval scripts, each synced from uv.lock into the folder its scripts read (eval/README.md,
-# eval/accel.py, eval/jpeg-decoders). Windows only, as the GPU stack is. PG_ROOT comes from .env; PG_JPEG_EVAL defaults to
-# PG_ROOT\tools\jpeg-eval (eval/jpeg-decoders/win_env.py).
+# The GPU environment of the eval scripts, synced from uv.lock into the folder its scripts read (eval/README.md,
+# eval/accel.py, eval/jpeg-decoders). One environment holds the eval and jpeg-decoders groups. Windows only, as the GPU stack
+# is. PG_ROOT comes from .env.
 pg_root := env('PG_ROOT', '')
-jpeg_eval := env('PG_JPEG_EVAL', pg_root / 'tools' / 'jpeg-eval')
 
 [windows]
 eval-env:
-    set "UV_PROJECT_ENVIRONMENT={{ pg_root }}/venv-eval" && uv sync --frozen --only-group eval
-
-[windows]
-quant-env:
-    set "UV_PROJECT_ENVIRONMENT={{ pg_root }}/venv-quant" && uv sync --frozen --only-group quant
-
-[windows]
-jpeg-env:
-    set "UV_PROJECT_ENVIRONMENT={{ jpeg_eval }}/venv" && uv sync --frozen --only-group jpeg-decoders
+    set "UV_PROJECT_ENVIRONMENT={{ pg_root }}/venv-eval" && uv sync --frozen --only-group eval --only-group jpeg-decoders
 
 # The QML tests: Qt Quick Test on the QML that stays in QML (crates/desktop/tests/qml), offscreen, against the
 # components staged as the pg.gallery module (tools/qmltest.py). The stubs stand in for the Rust types, so the tests

@@ -16,13 +16,13 @@ the counts are exact, and the few that move between runs are marked.
 - **Tool:** the Pin call graph (`tools/profiling/callgraph`, docs/reference/PROFILING.md), from process start until the first
   thread enters `pg_stage_ready`; then `symbolize.py` for Windows' and the driver's functions. One run: 297 s under
   Pin.
-- **Data:** the scratch catalog rebuilt for tracked work, `D:\PhotoGallery\scratch_tracked\catalog`: the pinterest
+- **Data:** the scratch catalog rebuilt for tracked work (removed 2026-12-18; the figures are in this document): the pinterest
   dataset, 189,518 files in 690 folders, all imported, every 220 px thumbnail made. The session folder is "All
   folders", so the grid lists every file. Prefs: row height 220, write-back off.
-- **Files:** `D:\PhotoGallery\profiles\loaders\B-1.38332-*` (one per thread, callgrind format) and `.threads`.
+- **Files:** the profiles `B-1.38332-*` (one per thread, callgrind format) and `.threads` were removed 2026-12-18; the tables are in this document.
   Read them with `python tools/profiling/cgtab.py table|calls FILE...`.
 - **Compared with:** the profile in PROFILING "The start, to `ready`" (2026-10-31,
-  `D:\PhotoGallery\scratch_startup\profiles\ready.30980-*`), the same dataset in the catalog of the time, without
+  its profile, removed 2026-12-18), the same dataset in the catalog of the time, without
   thumbnails.
 
 Three of the old profile's thread files (`-29`, `-30`, `-37`, 4.6 M instructions together) can't be read: they

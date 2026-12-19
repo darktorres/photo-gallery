@@ -81,7 +81,7 @@ def build_args():
 
 
 def posix(path):
-    # Docker takes Windows paths with forward slashes: `D:/GitHub/photo-gallery:/work`.
+    # Docker takes Windows paths with forward slashes: `D:/PhotoGallery/repo:/work`.
     return Path(path).as_posix()
 
 

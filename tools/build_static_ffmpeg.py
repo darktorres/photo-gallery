@@ -7,8 +7,8 @@ one is checked before it is used. The source is fetched by commit hash. Every st
 <work>\\manifest.json. The MSYS2 packages are installed one by one from their pinned files, never by syncing or upgrading
 MSYS2 (see MSYS_PACKAGES).
 
-    python tools/build_static_ffmpeg.py                           # into <PG_HOME>\\static\\ffmpeg
-    python tools/build_static_ffmpeg.py --work D:\\scratch\\run2    # a clean run, into another folder
+    python tools/build_static_ffmpeg.py                           # into <PG_ROOT>\\static\\ffmpeg
+    python tools/build_static_ffmpeg.py --work D:\\PhotoGallery\\scratch\\run2    # a clean run, into another folder
 
 The build needs MSVC and MSYS2 (for FFmpeg's configure and make), both on this machine.
 """
@@ -241,7 +241,7 @@ def write_script(path: Path, text: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--work", type=Path, default=None, help="the work folder (default: PG_HOME's static\\ffmpeg)")
+    parser.add_argument("--work", type=Path, default=None, help="the work folder (default: PG_ROOT's static\\ffmpeg)")
     parser.add_argument("--build-tools", type=Path, default=DEFAULT_BUILD_TOOLS, help="the Visual Studio Build Tools folder")
     parser.add_argument("--msys", type=Path, default=DEFAULT_MSYS, help="the MSYS2 root")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)

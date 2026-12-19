@@ -8,7 +8,7 @@ The helpers, one line each:
 - checked(what, command): runs a command; a failure ends the program.
 - just_value(name): a Justfile pin, read from its literal line.
 - load_env_file(): the `.env` file's keys, as `just` reads them (a strict subset; see env_pairs).
-- static_dir(name, option): a static build's default folder, PG_HOME/static/<name>.
+- static_dir(name, option): a static build's default folder, PG_ROOT/static/<name>.
 - static_build_environment(build_tools, msys): MSVC, then MSYS2's usr/bin, on PATH for a static build; returns cl.exe.
 - import_msvc_environment(build_tools, toolset): MSVC's vcvars64 environment; returns cl.exe.
 - ffmpeg_link(): the FFmpeg link list (crates/video/ffmpeg-link.txt): its `ffmpeg` and `system` names.
@@ -276,12 +276,13 @@ def not_set(name: str, how: str) -> NoReturn:
 
 
 def static_dir(name: str, option: str) -> Path:
-    """A static build's default folder, PG_HOME's `static/<name>` (static builds go under the data folder). Ends the program
-    with the one message when PG_HOME is not set: `option` is the flag that gives the folder instead (`--work`, ...)."""
-    home = os.environ.get("PG_HOME")
-    if not home:
-        not_set("PG_HOME", f"pass {option}, or set it in .env to the data folder (static/ goes under it)")
-    return Path(home) / "static" / name
+    """A static build's default folder, PG_ROOT's `static/<name>` (static builds go under the tools' root folder, not the
+    app's data folder). Ends the program with the one message when PG_ROOT is not set: `option` is the flag that gives the
+    folder instead (`--work`, ...)."""
+    root = os.environ.get("PG_ROOT")
+    if not root:
+        not_set("PG_ROOT", f"pass {option}, or set it in .env to the tools' root folder (static/ goes under it)")
+    return Path(root) / "static" / name
 
 
 # What PG_QT_DIR is set to, for `not_set`: the words every tool that needs the Qt kit gives.

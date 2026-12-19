@@ -40,7 +40,7 @@ in the row.
 | N | The deferred set narrowed to `files_to_import` and `files_present_order` | Built 2026-12-09; measured with T–L | `deferred_ddl::DEFERRABLE`; the gates unchanged (they name what each read needs); the builds' sorts on 4 helper threads (`PRAGMA threads`, `BUILD_THREADS`), set back after | — |
 | 6 | Tracing and docs | Tracing built; docs not started (2026-12-18: `scan.defer`, `scan.index`, `scan.flush_staged` exist at `deferred.rs:46`, `deferred_ddl.rs:159`, `tx.rs:23`; `docs/reference/LOGGING.md` names none of them) | — | — |
 | 7 | Verification | Not started | — | — |
-| M6 | Real E: run with the chosen variant | Measured 2026-12-09 (partial: paused, then stopped by closing the app at 12,654,803 of E:'s ~97.6M files) | Run log `D:\PhotoGallery\logs\20261210-004640-694-92672.log` (not in the repo); Results: M6 | A complete run, the user's to start |
+| M6 | Real E: run with the chosen variant | Measured 2026-12-09 (partial: paused, then stopped by closing the app at 12,654,803 of E:'s ~97.6M files) | Run log `D:\PhotoGallery\home\logs\20261210-004640-694-92672.log` (not in the repo); Results: M6 | A complete run, the user's to start |
 | R1 | A stopped first import continues on its fast path (user decision D7) | Built 2026-12-10; measured | `deferred_ddl::first_walk_continues`: the root has no finished walk, no folder outside it holds a link, and every file is on its volume. Then its next walk takes the stopped walk's owed indexes over (`adopt_orphaned`) and keeps them set aside, and writes settled the new files of the folders it makes (`seen_count::Settling::NewFolders`, chosen by `roots::settling`; `FLUSH_FILES` decides each row's `unpaired`), so its end pairing reads only the rest. L and R2 stay off on a continued walk: a row the stopped walk wrote needs its prior. Tests `pair::a_continued_first_import_ends_as_the_one_the_pairing_decides`, `writers::a_continued_first_import_settles_only_the_new_files_of_the_folders_it_makes`, the `deferred.rs` and `run.rs` tests; Results: the E: proposals | — |
 | R2 | A walk that began on an empty catalog skips the relist's per-entry probe | Built 2026-12-10; measured | `ScanLease::probe` answers `Changed { prior: None }` with no read when the walk began empty (as row L does for `prior_states`); tests `scan_lease.rs` (no row read), `run.rs` (a streamed folder with a hard-link pair across a batch commit and a write-back mid-listing, the same rows with and without probes); Results: the E: proposals | — |
 | R3 | Staging set-based, bounded by the batch | Built 2026-12-10; measured | The stage is held in memory by the transaction and written at the commit in multi-row inserts; `ScanWriter::classify` finds a batch's new identities in one statement per volume, so their records read nothing; a second name of a new file is found in memory; the flush's seen marks are one statement per set. Reopens `NTFS_MFT_SCAN_PLAN.md`'s "seen marks stay per row" for the new rows (recorded there). Test `the_batch_writer_writes_what_the_row_by_row_writer_did` (32 seeds, both path rules); Results: the E: proposals | — |
@@ -68,7 +68,7 @@ sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/
 **Measured.**
 
 - **The real import of E:** 2,000–6,500 files/s over the first 5.4M files of a run that did not finish, bound by
-  `scan.write_batch`, with link inserts at 12–28 µs/row. Run log `D:\PhotoGallery\logs\20261208-181433-720-59472.log`
+  `scan.write_batch`, with link inserts at 12–28 µs/row. Run log `D:\PhotoGallery\home\logs\20261208-181433-720-59472.log`
   (not in the repo). The 2026-12-09 run: Results, M6. A second, partial run on 2026-12-10, on `856bea70` (R2, R3, R6), paused at 2,534 s with 55.8M files and 112,790 folders (M8).
 - **Bench A** (DATABASE.md §9): one SQLite file loaded in rowid order without secondary indexes, then the 10 indexes,
   then the triggers. 25M in 179 s; 100M in 604 s (166k rec/s). Each CREATE INDEX runs on one core at about 440 ns/row,
@@ -430,7 +430,7 @@ would be about 820 s in the app's settings (inferred).
 ### M6, the E: import
 
 A first import of E: (a 24 TB SATA HDD, ST24000NM001H) into an empty catalog, 2026-12-09, paused at 592 s, then stopped
-by closing the app. Run log `D:\PhotoGallery\logs\20261210-004640-694-92672.log` (the name is UTC), with its `.trace`
+by closing the app. Run log `D:\PhotoGallery\home\logs\20261210-004640-694-92672.log` (the name is UTC), with its `.trace`
 and `.stacks` (not in the repo), read with `pg-driver log summary|steps|units|open` and `log trace --summary`. Citations
 in this section are at `41071774`, except that rows R1–R3 and R6 cite code added in `856bea70`. Times are the app's clock.
 
@@ -474,8 +474,8 @@ in this section are at `41071774`, except that rows R1–R3 and R6 cite code add
 
 ### The E: proposals, measured (2026-12-10, 1M, idle machine)
 
-`first_import_probe` at 1M, commit `41071774` (the HEAD of 2026-12-10) (`D:\pg-measure\fip\bin-41071774`) against the build with R1–R3, R6,
-`BOUNDED_MEMORY_PLAN.md` 3.1.4b–c and the tracing rows, alternating (`D:\pg-measure\fip\r10`, `r10b`, `r10c`).
+`first_import_probe` at 1M, commit `41071774` (the HEAD of 2026-12-10) (its binaries were removed 2026-12-18) against the build with R1–R3, R6,
+`BOUNDED_MEMORY_PLAN.md` 3.1.4b–c and the tracing rows, alternating (`r10`, `r10b`, `r10c`; their text outputs are in `D:\PhotoGallery\dev\fip-logs`, the binaries were removed 2026-12-18).
 
 | Run | Walk, s | Notes |
 |---|---|---|

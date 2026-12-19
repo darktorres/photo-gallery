@@ -158,7 +158,7 @@ These are the rules the crate layout is kept to. `tools/boundaries.py` and `just
 
 ### Gates
 
-- **Linux:** `docker run --rm --security-opt systempaths=unconfined -v "D:/GitHub/photo-gallery:/work" -v pg-cargo-target:/cargo-target -v pg-cargo-registry:/root/.cargo/registry pg-dev`. It runs `docker/check.py` in CI's order. The image has the Qt kit, so it covers the desktop crates too; `just check-linux` is the usual entry point (`tools/linux.py check`).
+- **Linux:** `docker run --rm --security-opt systempaths=unconfined -v "D:/PhotoGallery/repo:/work" -v pg-cargo-target:/cargo-target -v pg-cargo-registry:/root/.cargo/registry pg-dev`. It runs `docker/check.py` in CI's order. The image has the Qt kit, so it covers the desktop crates too; `just check-linux` is the usual entry point (`tools/linux.py check`).
 - **Windows:** `just lint` and `just test`. The desktop app builds here with `just build`, and in the Linux image too (the Qt kit is there).
 - **Desktop moves:** also `just shots`. A pure move must show no pixel change against `tools/shots/reference`.
 - **Cargo doc:** `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked` (`tools/lint.py`, which `just lint` runs). Run it on each change that moves or re-exports items.
@@ -358,7 +358,7 @@ folder of its own (a separate catalog, so it never touches the app's library):
 
 ```powershell
 $d = '.\target\release\pg-driver.exe'
-$devHome = 'D:\PhotoGallery\dev-home'
+$devHome = 'D:\PhotoGallery\dev\dev-home'
 & $d run --home $devHome --create --add 'D:\PhotoGallery\datasets\pinterest' | Out-Host   # add a folder, run the passes until quiet
 & $d run --home $devHome --height 256 --passes thumbs,placeholders | Out-Host     # thumbnails at one grid height
 & $d run --home $devHome --passes borders | Out-Host                              # the borders of what was imported

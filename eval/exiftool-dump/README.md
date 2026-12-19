@@ -20,7 +20,7 @@ which are under Perl's terms (GPL-1.0-or-later or Artistic-1.0).
 In the container (Perl 5.40.1, the version the dump is pinned to), with the ExifTool clone at tag 13.64:
 
 ```sh
-docker run --rm -v D:/GitHub/exiftool:/exiftool:ro -v D:/GitHub/photo-gallery:/work \
+docker run --rm -v D:/PhotoGallery/upstream/exiftool:/exiftool:ro -v D:/PhotoGallery/repo:/work \
   -w /work/eval/exiftool-dump pg-tools sh -c '
     rm -rf out && perl dump.pl /exiftool/lib out
     perl /exiftool/exiftool -config "" -list > /tmp/list.txt && python3 -I check.py out /tmp/list.txt

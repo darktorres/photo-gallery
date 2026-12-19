@@ -238,16 +238,16 @@ class StaticDir(unittest.TestCase):
         self.environ.start()
         self.addCleanup(self.environ.stop)
 
-    def test_the_default_is_under_pg_home(self):
-        os.environ["PG_HOME"] = str(Path("D:/data"))
-        self.assertEqual(pgtools.static_dir("ffmpeg", "--work"), Path("D:/data") / "static" / "ffmpeg")
+    def test_the_default_is_under_pg_root(self):
+        os.environ["PG_ROOT"] = str(Path("D:/tools"))
+        self.assertEqual(pgtools.static_dir("ffmpeg", "--work"), Path("D:/tools") / "static" / "ffmpeg")
 
     def test_unset_names_the_option_that_overrides_it(self):
-        os.environ.pop("PG_HOME", None)
+        os.environ.pop("PG_ROOT", None)
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
             pgtools.static_dir("qt", "--work, --jpeg and --ffmpeg")
-        self.assertIn("PG_HOME is not set: pass --work, --jpeg and --ffmpeg, or set it in .env", err.getvalue())
+        self.assertIn("PG_ROOT is not set: pass --work, --jpeg and --ffmpeg, or set it in .env", err.getvalue())
 
 
 class WindowsFolders(unittest.TestCase):

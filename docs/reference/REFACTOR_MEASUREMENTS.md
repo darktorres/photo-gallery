@@ -111,8 +111,8 @@ toolchain (rustc 1.99.1, valgrind 3.26.0). HEAD's counts are `docs/perf/baseline
 
 ## Refactor S-13.5: import and startup against S-00, measured again (2026-11-04)
 
-Same machine, same day. S-00 (`49d8f3b`) was exported with `git archive` to `D:\PhotoGallery\s00-src` and built in
-release (`D:\PhotoGallery\s00-target`, 7 min). Its Qt and FFmpeg DLLs were copied from HEAD's deployed folder, since the
+Same machine, same day. S-00 (`49d8f3b`) was exported with `git archive` to a source folder (removed 2026-12-18) and built in
+release (7 min; its folder was removed 2026-12-18). Its Qt and FFmpeg DLLs were copied from HEAD's deployed folder, since the
 S-00 build had not been deployed (without them it exits with `STATUS_DLL_NOT_FOUND`). HEAD is the working tree's
 release build (`target\release`, rebuilt 21:51); its uncommitted changes are tests, the CI file and an assert that only
 runs when a tool is missing. The harness was a local script, not in the repo; the copies are under

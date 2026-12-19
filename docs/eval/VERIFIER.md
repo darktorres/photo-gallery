@@ -10,7 +10,7 @@ Measured results moved here from the former `FINDINGS.md` log. Each entry says w
 
 The verifier fix (PIL LANCZOS resampling, and the blur scaled by `ref_scale` / `other_scale`) is in commit 262004b. Old
 and new figures from the same work dir: the pre-fix tree is 22ae0ff (`262004b^`), the post-fix tree is the work dir at the 2026-11-08 re-pick (HEAD at that time, not the current HEAD). The runs
-are in `D:\PhotoGallery\eval\archive-prefix-22ae0ff\` and `archive-postfix-262004b-HEAD\`. The pre-fix labeled run
+were removed 2026-12-18; the comparison table holds their figures. The pre-fix labeled run
 reproduces the recorded labeled baseline exactly. Sets: labeled (1043 pairs); cross-groups (4637 pairs, floor 0.3);
 k-NN (8,450 pairs on a 9,307-image subset, built by selecting rows of the full-set embeddings by path).
 

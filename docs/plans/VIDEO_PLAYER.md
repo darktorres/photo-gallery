@@ -484,7 +484,7 @@ Also: re-pin FFmpeg past BtbN's zvbi fix (the 9.0 `gpl-shared` builds from `auto
 ### Spike results (2026-11-26)
 
 Both decision tests pass. The spikes are throwaway C++ (Qt 6.12.0, MSVC, CMake) outside the repo, in
-`D:\scratch\player-spikes`: `a\` (2.2k lines; C++ rather than Rust, since what it tests is D3D11 and Qt),
+`D:\PhotoGallery\dev\spikes\player-spikes`: `a\` (2.2k lines; C++ rather than Rust, since what it tests is D3D11 and Qt),
 `b\` (1.0k lines), the test bed from `tools/gen_player_media.sh` in `media\`, and synthetic clips in `bench\`.
 Not run on either: the driver reset (`dxcap -forcetdr` resets the GPU for the whole desktop; both spikes have
 the recovery written and wait for it), the filmed A/V offset, a system default-device change and an unplug.

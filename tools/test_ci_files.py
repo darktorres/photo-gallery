@@ -74,14 +74,11 @@ def group_names(group: str, groups: dict) -> set[str]:
 
 
 class PinnedOnce(unittest.TestCase):
-    """Each package is written in one place in pyproject.toml's dependency groups, so a bump is one edit. The one
-    exception is a package in two groups that uv declares as conflicting (`[tool.uv] conflicts`): each environment writes
-    its own pin, and the two are separate environments by declaration (torch: eval and quant)."""
+    """Each package is written in one place in pyproject.toml's dependency groups, so a bump is one edit: a package written
+    in two groups would hold two pins that can drift apart."""
 
-    def test_a_package_written_twice_is_written_in_conflicting_groups_only(self):
-        project = project_groups()
-        conflicts = {frozenset(item["group"] for item in pair) for pair in project["tool"]["uv"]["conflicts"]}
-        groups = project["dependency-groups"]
+    def test_no_package_is_written_in_two_groups(self):
+        groups = project_groups()["dependency-groups"]
         where: dict[str, list[str]] = {}
         for name, entries in groups.items():
             for entry in entries:
@@ -89,13 +86,7 @@ class PinnedOnce(unittest.TestCase):
                     package = re.split(r"[=<>!~\[ ;@]", entry, maxsplit=1)[0].strip().lower().replace("_", "-")
                     where.setdefault(package, []).append(name)
         for package, names in where.items():
-            for i, first in enumerate(names):
-                for second in names[i + 1 :]:
-                    self.assertIn(
-                        frozenset({first, second}),
-                        conflicts,
-                        f"{package} is written in {first} and {second}, which uv does not declare as conflicting",
-                    )
+            self.assertEqual(len(names), 1, f"{package} is written in {' and '.join(names)}")
 
     def test_the_eval_and_tools_groups_take_the_image_pins_by_name(self):
         groups = project_groups()["dependency-groups"]

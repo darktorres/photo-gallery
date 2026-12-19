@@ -12,10 +12,11 @@ const SCRATCH: &str = "scratch_platform";
 /// The environment variable that tells the child process of the cross-process test which prefix to claim under.
 const CHILD_PREFIX: &str = "PG_PLATFORM_TESTING_CHILD_PREFIX";
 
-/// A fresh folder for one test, under the test base. The names are `fixture-…`, so no run folder prefix is one of them.
+/// A fresh folder for one test, inside a run folder of its own (`fixture-<process id>-<n>`, which [`run_in`] sweeps like any
+/// other run). The folder is `name` in that run folder, so a fixture is never left behind under the base.
 fn fixture(name: &str) -> PathBuf {
-    let dir = base(SCRATCH).join(format!("fixture-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let run = run_in(&base(SCRATCH), "fixture").unwrap();
+    let dir = run.join(name);
     fs::create_dir_all(&dir).unwrap();
     dir
 }

@@ -107,7 +107,7 @@ keys, so they still stand; G3 re-measures the result.
 
 ## Context
 
-The user's catalog (`D:\PhotoGallery\catalog\catalog.sqlite`, 495 MiB (519 MB), 715,051 files, 334 folders, 1 volume, schema v20
+The user's catalog (`D:\PhotoGallery\home\catalog\catalog.sqlite`, 495 MiB (519 MB), 715,051 files, 334 folders, 1 volume, schema v20
 when measured, `path_rules = windows`) was analysed with `dbstat` (file 495.1 MiB; 155 pages are pointer-map pages because
 `auto_vacuum = incremental`; `freelist_count` 0):
 

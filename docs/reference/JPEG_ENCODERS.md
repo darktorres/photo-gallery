@@ -193,6 +193,6 @@ just linux-eval eval/jpeg-decoders/encoders.py score     # scores (cached in PG_
 ```
 
 The GPU encoders run on Windows in between `encode` and `score`, writing into the same folder:
-`$PG_ROOT\tools\jpeg-eval\venv\Scripts\python.exe eval\jpeg-decoders\gpu_encoders.py
---gpujpeg $PG_ROOT\tools\jpeg-eval\build\GPUJPEG\gpujpegtool.exe` (the folder is `PG_JPEG_EVAL`, which defaults to `PG_ROOT\tools\jpeg-eval`). The inputs are library photos and stay
+`$PG_ROOT\venv-eval\Scripts\python.exe eval\jpeg-decoders\gpu_encoders.py
+--gpujpeg $PG_ROOT\tools\jpeg-eval\build\GPUJPEG\gpujpegtool.exe` (the build folder is `PG_JPEG_EVAL`, which defaults to `PG_ROOT\tools\jpeg-eval`). The inputs are library photos and stay
 in `PG_JPEG_ENC_DIR`, never in the repo. (The figures above were measured in WSL, before the container.)

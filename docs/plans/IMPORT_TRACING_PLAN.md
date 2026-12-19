@@ -105,7 +105,7 @@ What the validation found and fixed, beyond compile and lint fixes:
 
 ## 1. The run that prompted this
 
-Run file `D:\PhotoGallery\logs\20261208-002538-871-16304.log` (stopped by the user after about 53 minutes, still in the
+Run file `D:\PhotoGallery\home\logs\20261208-002538-871-16304.log` (stopped by the user after about 53 minutes, still in the
 scan of `E:\`).
 
 - The walk recorded 14.0M files. In most 30 s windows after about 550 s, no folder was listed and no entry consumed, yet

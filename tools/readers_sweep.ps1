@@ -9,7 +9,7 @@
 # CSV row per run is written to results.csv.
 #
 # The app must be closed (it runs on the live catalog). Run from PowerShell 7, for example:
-#   pwsh -NoProfile -File tools\readers_sweep.ps1 -Block E:\readers_bench\block -Work D:\PhotoGallery\scratch\adaptive_readers\exos -Driver target\release\pg-driver.exe -Cache warm
+#   pwsh -NoProfile -File tools\readers_sweep.ps1 -Block E:\readers_bench\block -Work D:\PhotoGallery\scratch\readers\exos -Driver target\release\pg-driver.exe -Cache warm
 
 param(
     [Parameter(Mandatory)] [string] $Block,

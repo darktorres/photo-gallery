@@ -99,4 +99,4 @@ No homepage was found, so these entries rely on the GitHub README.
 
 ## Screenshots
 
-Playwright may only save files under `D:\GitHub\photo-gallery\.playwright-mcp\`, which is git-ignored.
+Playwright may only save files under `D:\PhotoGallery\repo\.playwright-mcp\`, which is git-ignored.

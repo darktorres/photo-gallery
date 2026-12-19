@@ -25,7 +25,7 @@ How it was found:
 
 From the code (`crates/catalog/src/lib.rs`, `crates/catalog/src/browse/`, `crates/query/src/lib.rs`, `crates/thumbcache/src/lib.rs`):
 
-- **About 79 GB at 70M, at the pre-size-plan ratio.** 2026-12-18: the current figure is §9 bench A's 325 B per record (`eval/catalog-ceiling/src/sqlite.rs:16-17`), about 22.8 GB at 70M (21.2 GiB). The analysis table exists but holds no rows in that bench, so this is a floor (G3's analysis tables were about 73 B per file before the split). The live catalog (`D:\PhotoGallery\catalog\catalog.sqlite`, checked
+- **About 79 GB at 70M, at the pre-size-plan ratio.** 2026-12-18: the current figure is §9 bench A's 325 B per record (`eval/catalog-ceiling/src/sqlite.rs:16-17`), about 22.8 GB at 70M (21.2 GiB). The analysis table exists but holds no rows in that bench, so this is a floor (G3's analysis tables were about 73 B per file before the split). The live catalog (`D:\PhotoGallery\home\catalog\catalog.sqlite`, checked
   2026-11-13) is 261 MB for 230,812 files, ~1,130 B per file (2026-11-01: 154 MB for 189,518 files, ~810 B), about three
   times PLAN §6's 20–30 GB at that ratio. Since the size plan (d7c09621) and the files/links split (ae11be8c), (2026-12-18: superseded by the §9 figure above) the carried catalog was ~283 B per file (`CATALOG_SIZE_PLAN.md` G3: 192.7 MiB for 715,152 files), about 19 GB at 70M; the live catalog has not been measured on today's schema. The largest items were `analysis.pdq_dihedral` (128 B per analysed file: four 32-byte dihedral
   PDQ hashes, `crates/model/src/pdq.rs:120–121`) and `order_key` (117 B on average, `CATALOG_SIZE_PLAN.md`), stored in `files` and again in `files_order` before the size plan (d7c09621) dropped both: ~234 B per file,
@@ -395,7 +395,7 @@ E with 12 writers was stopped: 4 writers had already shown that live writers don
 - **Live writers are hopeless for a first import:** 33–36k records/s with the indexes in place, with one writer or
   four (multiwriter retried 295 commits).
 - **Parallel REINDEX through multiwriter can't work at this size.** Multiwriter holds a transaction's log in one
-  memory buffer that doubles as it grows (`multiwriter_lane.c` `wal_write`), and SQLite refuses any single
+  memory buffer that doubles as it grows (`multiwriter_lane.c` `wal_write` in sqlite-multiwriter at commit `2386edd`; its clone was removed 2026-12-18), and SQLite refuses any single
   allocation over 2,147,483,391 bytes (`SQLITE_MAX_ALLOCATION_SIZE`, a compile-time cap that can't be raised). So no
   multiwriter transaction can write more than about 1 GiB of pages. `links_name` alone is 1.07 GB at 25M; both runs
   failed on `links_mn` with "out of memory". The method itself (indexes created empty on a dummy table, repointed

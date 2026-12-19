@@ -49,7 +49,7 @@ decoders.
 **The fix:** one libjpeg-turbo, built once from the pinned fork, with `WITH_JPEG8=ON` (the API Qt expects),
 `WITH_CRT_DLL=ON` and static libraries.
 
-`python tools/build_jpeg_turbo.py [--work <dir>]` (default work folder `PG_HOME\static\jpeg-turbo`) produces:
+`python tools/build_jpeg_turbo.py [--work <dir>]` (default work folder `PG_ROOT\static\jpeg-turbo`) produces:
 
 - `<work>\prefix`: headers and `lib`, for Qt's `-system-libjpeg`.
 - `<work>\link\turbojpeg.lib`: a copy of `turbojpeg-static.lib` under the name `turbojpeg-sys` links.
@@ -66,7 +66,7 @@ COFF TimeDateStamp (see Reproducibility).
 
 ## FFmpeg
 
-`python tools/build_static_ffmpeg.py [--work <dir>]` (default work folder `PG_HOME\static\ffmpeg`). It needs MSVC and
+`python tools/build_static_ffmpeg.py [--work <dir>]` (default work folder `PG_ROOT\static\ffmpeg`). It needs MSVC and
 MSYS2 on the machine, and it writes `<work>\manifest.json` with the commit, the tool versions, the configure line, the
 library sizes and SHA-256s, the CRT references and the link-check output.
 
@@ -113,7 +113,7 @@ as the shipped DLLs, and no library references `LIBCMT`. The link check imports 
 Results, Python recipe (2026-11-23, with the exact-name `SYSTEM_DLLS` policy in place): all checks passed in 385 s. The
 link check's dependents are 15 DLLs: `KERNEL32`, `USER32`, `bcrypt`, twelve `api-ms-win-crt-*` API-set DLLs (system, by
 prefix) and `VCRUNTIME140.dll`, which is accepted only through `REDISTRIBUTED`. The unlisted set is empty, so the policy
-needed no name added. The manifest is `$PG_HOME\static\ffmpeg\manifest.json`.
+needed no name added. The manifest is `$PG_ROOT\static\ffmpeg\manifest.json`.
 
 Results, PowerShell recipe (run 1, 2026-11-08): all checks passed in 243 s. The link needs `user32.lib`
 (`GetDesktopWindow`, from the DXVA2 device code) and `bcrypt.lib` (`av_get_random_seed`). FFmpeg's `.pc` files list
@@ -123,8 +123,8 @@ neither, because their `Libs.private` is empty, so the recipe carries the list i
 ## Qt
 
 `python tools/build_static_qt.py --jpeg <jpeg>\prefix --ffmpeg <ffmpeg>\prefix [--work <dir>] [--configure-only]`.
-The defaults are `PG_HOME\static\qt` for the work folder and `PG_HOME\static\jpeg-turbo\prefix` and
-`PG_HOME\static\ffmpeg\prefix` for the inputs. The recipe:
+The defaults are `PG_ROOT\static\qt` for the work folder and `PG_ROOT\static\jpeg-turbo\prefix` and
+`PG_ROOT\static\ffmpeg\prefix` for the inputs. The recipe:
 
 1. downloads the pinned source from download.qt.io and checks its size and SHA-256 (a kept download is checked again);
 2. checks the two prefixes (the JPEG 8.0 headers and `turbojpeg-static.lib`; the FFmpeg headers and `avcodec.lib`);

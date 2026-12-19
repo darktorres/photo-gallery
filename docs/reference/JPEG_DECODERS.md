@@ -723,7 +723,7 @@ otherwise idle. Cosine = SSCD fp16 embedding vs the same image through `pil_full
   - Windows: `harness.exe time --secs 2 FILE...` and `harness.exe throughput --workers N DECODER FILE...`, with CUDA
     13.4's `bin\x64` on PATH; `harness.exe list` names the decoders.
   - Linux, in the container: `just linux-eval eval/jpeg-decoders/harness_linux.py compare ir time throughput`.
-  - nvImageCodec, in its own venv (`just jpeg-env`, the `jpeg-decoders` group, which pins
+  - nvImageCodec, in the eval venv (`just eval-env`, which adds the `jpeg-decoders` group to `eval`; the group pins
     nvImageCodec 0.10.1.12 and nvJPEG 13.3.2.43; the figures above were measured on 0.10.0.9, not 0.10.1.12; an unpinned `[all]` extra replaced the shared nvJPEG DLL):
     `nvimgcodec_bench.py --ref-dir DIR FILE...`, with references from `harness.exe dump turbo FILE DIR\NAME.ppm`.
     debesheedas: `debesheedas.py --exe DECODER.exe --ref-dir DIR FILE...`.
@@ -734,7 +734,9 @@ otherwise idle. Cosine = SSCD fp16 embedding vs the same image through `pil_full
   wheel ships another (6.14.11.1332). They are different files and do not overwrite each other. In one process, torchvision
   still decodes on the GPU with its own copy after the wheel is installed, and nvImageCodec loads the wheel's copy beside it.
   An earlier note said the install "replaced" the shared DLL; that was wrong. The `gpu.py` and `nvjpeg.py` figures used the
-  torchvision copy, so the nvImageCodec bench stays in its own environment (`just jpeg-env`) to keep that environment unchanged.
+  torchvision copy, so the nvImageCodec bench was kept in its own environment (`just jpeg-env`) to keep that environment
+  unchanged. The eval and jpeg-decoders groups now share one environment (`just eval-env`), and the figures above have not
+  been measured again in it.
   The GPU_ONLY backend returns no image on this RTX 2060 for any input tried, including a batch with restart markers; the
   hardware backend cannot be created. Only HYBRID_CPU_GPU and CPU_ONLY decode here.
 - **Pillow `draft()` column.** The 2026-11-14 `gpu.py` rerun covers the two odd-sided files only. The other rows of the

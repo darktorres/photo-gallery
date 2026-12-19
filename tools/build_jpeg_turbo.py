@@ -4,12 +4,12 @@ turbojpeg. One archive in the process: Qt's qjpeg and the app's turbojpeg must n
 differ in size, and the link resolves both to one of them).
 Windows only (MSVC). It was build-jpeg-turbo.ps1.
 
-    python tools/build_jpeg_turbo.py                            # into <PG_HOME>\\static\\jpeg-turbo
-    python tools/build_jpeg_turbo.py --work D:\\scratch\\jpeg     # a clean run, into another folder
+    python tools/build_jpeg_turbo.py                            # into <PG_ROOT>\\static\\jpeg-turbo
+    python tools/build_jpeg_turbo.py --work D:\\PhotoGallery\\scratch\\jpeg     # a clean run, into another folder
 
 Outputs: <work>\\prefix (headers and lib, for Qt's -system-libjpeg), and <work>\\link\\turbojpeg.lib, the same archive under
 the name turbojpeg-sys links for TURBOJPEG_SOURCE=explicit (TURBOJPEG_LIB_DIR, TURBOJPEG_INCLUDE_DIR). The default folder is
-PG_HOME's static folder (from the environment or .env): pass --work when PG_HOME is not set.
+PG_ROOT's static folder (from the environment or .env): pass --work when PG_ROOT is not set.
 """
 
 import argparse
@@ -67,7 +67,7 @@ def default_work() -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--work", type=Path, default=None, help="the work folder (default: PG_HOME's static\\jpeg-turbo)")
+    parser.add_argument("--work", type=Path, default=None, help="the work folder (default: PG_ROOT's static\\jpeg-turbo)")
     parser.add_argument("--build-tools", type=Path, default=DEFAULT_BUILD_TOOLS, help="the Visual Studio Build Tools folder")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     args = parser.parse_args()

@@ -206,7 +206,7 @@ SPECS: dict[str, ModelSpec] = {
     # or its TensorRT 10 provider. Their precision is the engine's own, hence "fp32" (no autocast) here.
     **{
         f"sscd_{runtime}_{precision}": ModelSpec(320, IMAGENET_MEAN, IMAGENET_STD, BILINEAR, "fp32", _accel(runtime, precision))
-        for runtime, precisions in (("trt", ("fp16", "int8")), ("ort_cuda", ("fp32", "fp16")), ("ort_trt10", ("fp16", "int8")))
+        for runtime, precisions in (("trt", ("fp16",)), ("ort_cuda", ("fp32", "fp16")), ("ort_trt10", ("fp16",)))
         for precision in precisions
     },
     # ResNeXt101 variant: kept as TorchScript fp32 (its trunk isn't remapped).

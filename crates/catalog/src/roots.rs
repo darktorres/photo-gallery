@@ -522,7 +522,9 @@ impl FolderRowReader {
     /// A reader of the catalog at `file` (its [`Catalog::file`]). It fails while another program is changing the file.
     pub fn open(file: &str, rules: PathRules) -> Result<FolderRowReader> {
         let hold = crate::lifecycle::take_shared(std::path::Path::new(file))?;
-        let conn = crate::core::read_only(file, rules, READER_CACHE)?;
+        // No catalog in hand here (the scan's workers open it by its file), so SQLite's temporary files take the system's
+        // folder for this reader: the gap D21 leaves for the walk's readers.
+        let conn = crate::core::read_only(file, rules, READER_CACHE, None)?;
         Ok(FolderRowReader { conn, rules, _hold: hold })
     }
 

@@ -1019,7 +1019,7 @@ impl Catalog {
                 "a work cursor reads the catalog's own file, and this catalog is in memory",
             )));
         };
-        let conn = read_only(file, self.rules(), CACHE)?;
+        let conn = read_only(file, self.rules(), CACHE, self.temp_folder())?;
         let tx = conn.unchecked_transaction()?;
         let s0: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?;
         let run: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'run'", [], |r| r.get(0))?;

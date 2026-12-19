@@ -2,14 +2,17 @@
 //! path, rebuilds or migrates it when it must, and makes the [`Catalog`] on it; [`Catalog::open`] opens a catalog that a
 //! preparation has brought to this build's schema, for every connection after the first.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, OpenFlags};
 
 use pg_dbfile::Schema;
 use pg_model::rules::PathRules;
+use pg_spill::SpillDir;
+use pg_spill::owner::Owner;
+use pg_spill::scratch::{Priority, ScratchRoot};
 use pg_platform::mounts::MountTable;
 
 use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
@@ -117,6 +120,8 @@ impl Catalog {
         #[cfg(not(test))]
         pg_dbfile::guard_writes(&mut conn)?;
         apply_settings(&conn)?;
+        let temp = if path == Path::new(":memory:") { None } else { Some(claim_temp(path)?) };
+        set_temp(&conn, temp.as_deref(), path)?;
         pg_dbfile::set_cache_size(&conn, role.cache_size())?;
         let current = current_version()?;
         let version = pg_dbfile::user_version(&conn)?;
@@ -143,10 +148,43 @@ impl Catalog {
             role,
             rebuilt: None,
             _live: live,
+            temp,
             passive: AtomicU64::new(0),
             seen: SeenCount::default(),
             indexes_built: std::cell::Cell::new(0),
         })
+    }
+}
+
+/// The temporary folders this process has claimed, one per catalog file (D21). SQLite's temporary directory is process-wide
+/// (`PRAGMA temp_store_directory` sets it for every connection), so a folder that was set stays claimed until the process
+/// ends: a catalog that opens later must not leave another's temporary files pointing at a folder that is gone. Each claim
+/// is `Owner::Sqlite` with no bytes reserved and interactive priority, so opening a catalog is never refused for room.
+static TEMP_CLAIMS: Mutex<Vec<(PathBuf, SpillDir)>> = Mutex::new(Vec::new());
+
+/// The scratch folder for SQLite's temporary files of the catalog at `path` (D21): claimed once per process and kept, made
+/// beside the catalog (`<catalog>.scratch/sqlite/…`), on the catalog's volume.
+fn claim_temp(path: &Path) -> Result<PathBuf> {
+    let mut claims = TEMP_CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, held)) = claims.iter().find(|(file, _)| file == path) {
+        return Ok(held.path().to_path_buf());
+    }
+    let scratch = ScratchRoot::open(path)
+        .map_err(|e| Error::step(format!("catalog {}: its scratch folder", path.display()), e))?;
+    let claim = scratch
+        .claim(Owner::Sqlite, 0, Priority::Interactive)
+        .map_err(|e| Error::step(format!("catalog {}: its temporary folder", path.display()), e))?;
+    let folder = claim.path().to_path_buf();
+    claims.push((path.to_path_buf(), claim));
+    Ok(folder)
+}
+
+/// Points `conn`'s temporary files at `temp`, the folder [`claim_temp`] gave the catalog (`None` in memory).
+fn set_temp(conn: &Connection, temp: Option<&Path>, path: &Path) -> Result<()> {
+    match temp {
+        Some(folder) => crate::schema::set_temp_directory(conn, folder)
+            .map_err(|e| Error::step(format!("catalog {}: its temporary folder", path.display()), e)),
+        None => Ok(()),
     }
 }
 
@@ -272,9 +310,12 @@ impl<'a> Prepare<'a> {
             rebuilt = resume(path, set, rules, free_space, watch, drives.clone(), &owed)?;
             drop(exclusive);
         }
+        // The scratch claim first, so the connections made below take its folder (D21); a file in memory has none.
+        let temp = if memory { None } else { Some(claim_temp(path)?) };
         pg_dbfile::configure_sqlite();
         let mut conn = Connection::open(db_file(path)?)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+        set_temp(&conn, temp.as_deref(), path)?;
         pg_dbfile::install_progress(&mut conn, None)?;
         // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
         #[cfg(not(test))]
@@ -356,6 +397,7 @@ impl<'a> Prepare<'a> {
             pg_span::note("reopening the rebuilt catalog");
             conn = Connection::open(db_file(path)?)
                 .map_err(|e| Error::step(format!("catalog {}: reopening it after its rebuild", path.display()), e))?;
+            set_temp(&conn, temp.as_deref(), path)?;
             pg_dbfile::install_progress(&mut conn, None)?;
             // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
             #[cfg(not(test))]
@@ -467,6 +509,7 @@ impl<'a> Prepare<'a> {
             role: Role::Keeper,
             rebuilt,
             _live: live,
+            temp,
             passive: AtomicU64::new(0),
             seen: SeenCount::default(),
             indexes_built: std::cell::Cell::new(0),
@@ -578,5 +621,17 @@ mod tests {
         assert_eq!(opened("test.open-caller.prepare"), Some(("prepare".to_string(), "prepare".to_string())));
         assert_eq!(opened("test.open-caller.named"), Some(("open".to_string(), "pool".to_string())));
         assert_eq!(opened("test.open-caller.span"), Some(("open".to_string(), "lane".to_string())));
+    }
+
+    /// D21: a catalog's temporary folder is claimed once per process, made beside the catalog, and given back on every
+    /// later call, so the folder SQLite's process-wide setting names stays there while the process runs.
+    #[test]
+    fn a_catalogs_temporary_folder_is_claimed_once_and_kept() {
+        let dir = pg_testkit::run_folder("scratch_catalog", "temp-claim").unwrap();
+        let file = dir.join("catalog.sqlite");
+        let first = claim_temp(&file).unwrap();
+        assert!(first.is_dir(), "the claim's folder is made");
+        assert!(first.starts_with(dir.join("catalog.sqlite.scratch")), "beside the catalog: {}", first.display());
+        assert_eq!(claim_temp(&file).unwrap(), first, "a second call gives the same folder");
     }
 }

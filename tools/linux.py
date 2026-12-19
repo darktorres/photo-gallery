@@ -12,7 +12,7 @@ job's steps in CI's order), the callgrind benches (`just perf`), the fuzzer (`ju
     linux.py eval SCRIPT [ARGS...] an eval script (a path under eval/), on the working tree, with the pg-eval volume
     linux.py ann-worker JOB        eval/ann/cpu_worker.py on one job file (eval/ann/methods.py runs it)
     linux.py driver OUT            a headless Linux `pg-driver` (release, the developer's driver: no Qt) of the working
-                                   tree, copied into OUT, to run elsewhere (WSL runs binaries, and builds nothing)
+                                   tree, copied into OUT, to run on any Linux host, WSL included (no build tools needed)
     linux.py shell                 a shell in the checks image, on the working tree
 
 Each command runs in a new container, removed when the command ends, so its output is in that run's logs and nothing is

@@ -18,6 +18,8 @@
 //! old shape by the columns it has and is idempotent. The rebuild's copy runs every Rust step of every migration on the
 //! copied rows (`crate::rebuild::carry_rows`).
 
+use std::path::Path;
+
 use pg_dbfile::{Damage, Expected, Schema};
 
 use pg_model::bytes::ByteUnits;
@@ -177,6 +179,15 @@ const SEEDS: &[(&str, &str)] = &[("meta", "key")];
 /// set (`SQLITE_TEMP_STORE=0`); this pragma makes every catalog connection take it regardless of that default.
 pub(crate) const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
      PRAGMA temp_store = FILE;";
+
+/// Points the temporary files of `conn` (`temp_store = FILE`, see [`SETTINGS`]) at `folder`: a claim in the catalog's
+/// scratch root (D21, `Owner::Sqlite`), on the catalog's volume rather than the system's temporary folder. SQLite keeps this
+/// setting for the whole process (the pragma sets the global `sqlite3_temp_directory`), not for one connection, so a
+/// folder set here must stay claimed for the life of the process (`open::claim_temp`). A path with no UTF-8 form is an error.
+pub(crate) fn set_temp_directory(conn: &Connection, folder: &Path) -> rusqlite::Result<()> {
+    let text = folder.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(folder.to_path_buf()))?;
+    conn.pragma_update(None, "temp_store_directory", text)
+}
 
 /// The bytes the WAL file keeps after a reset (`journal_size_limit`): it is truncated to at most this, instead of keeping
 /// its largest size for the life of the process (BOUNDED_MEMORY_PLAN D18).
@@ -1661,5 +1672,18 @@ mod tests {
         // The pairing version's seed is the baseline's literal, which the registry's value must equal (checked at compile
         // time, beside `BASELINE_SCHEMA`): the stored text carries it.
         assert!(stored.contains(&format!("'pairing_version', {})", pg_model::versions::PAIRING_VERSION)));
+    }
+
+    /// D21: the temporary folder is accepted by a connection and reads back non-empty. The setting is process-wide, and the
+    /// catalog tests open catalogs on parallel threads, so the value itself is not asserted here.
+    #[test]
+    fn the_temporary_folder_is_set_on_a_connection() {
+        let dir = pg_testkit::run_folder("scratch_catalog", "temp-directory").unwrap();
+        let folder = dir.join("sqlite");
+        std::fs::create_dir_all(&folder).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        set_temp_directory(&conn, &folder).unwrap();
+        let read: String = conn.query_row("PRAGMA temp_store_directory", [], |r| r.get(0)).unwrap();
+        assert!(!read.is_empty());
     }
 }

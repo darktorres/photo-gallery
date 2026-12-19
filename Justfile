@@ -276,7 +276,7 @@ linux-eval *args:
     {{ py }} tools/linux.py eval {{ args }}
 
 # A headless Linux `pg-driver` (release, the developer's driver: no Qt) of the working tree, built in the container and copied
-# into OUT: a binary to run elsewhere, e.g. in WSL, which only runs binaries.
+# into OUT: a Linux binary to run on any Linux host, WSL included (it needs no build tools there).
 linux-driver out:
     {{ py }} tools/linux.py driver {{ out }}
 

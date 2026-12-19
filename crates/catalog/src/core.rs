@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use std::path::{Path, PathBuf};
+
 use pg_dbfile::CheckpointMode;
 use rusqlite::{Connection, OpenFlags};
 
@@ -39,6 +41,9 @@ pub struct Catalog {
     /// The shared hold on the file (`pg_dbfile::Live`) for as long as the catalog is open: a rebuild elsewhere waits
     /// for it to go. `None` for `:memory:`. Declared after `conn`, so it is released after the connection closes.
     pub(crate) _live: Option<pg_dbfile::Live>,
+    /// The scratch folder of SQLite's temporary files (D21), claimed for the life of the process (`open::claim_temp`), so
+    /// it stays valid for every connection that took it. `None` for `:memory:`.
+    pub(crate) temp: Option<PathBuf>,
     /// How many PASSIVE checkpoints this catalog has run ([`Catalog::checkpoint_passive`]).
     pub(crate) passive: AtomicU64,
     /// The rows this connection's walk has marked in its set (`temp.scan_seen`), and the fresh ones: the pairing's total,
@@ -194,7 +199,13 @@ impl Catalog {
         let Some(file) = self.file() else {
             return Ok(Reader { catalog: self, own: None, cache });
         };
-        Ok(Reader { catalog: self, own: Some(read_only(file, self.rules, cache)?), cache })
+        Ok(Reader { catalog: self, own: Some(read_only(file, self.rules, cache, self.temp_folder())?), cache })
+    }
+
+    /// The scratch folder of the catalog's temporary files (D21), `None` in memory. Every connection the catalog opens for
+    /// its file takes it ([`crate::schema::set_temp_directory`]).
+    pub(crate) fn temp_folder(&self) -> Option<&Path> {
+        self.temp.as_deref()
     }
 
     /// The catalog's file, `None` in memory: what a [`crate::roots::FolderRowReader`] opens.
@@ -227,7 +238,8 @@ impl Catalog {
 
 /// A read-only connection to the catalog's `file` with a page cache of `cache` bytes: a [`Reader`]'s. It has the
 /// catalog's functions (its reads seek and order by the name key), under the catalog's `rules`.
-pub(crate) fn read_only(file: &str, rules: PathRules, cache: u64) -> Result<Connection> {
+/// `temp` is the catalog's scratch folder for its temporary files (D21), when it has one.
+pub(crate) fn read_only(file: &str, rules: PathRules, cache: u64, temp: Option<&Path>) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     pg_dbfile::configure_sqlite();
     let mut conn =
@@ -235,6 +247,10 @@ pub(crate) fn read_only(file: &str, rules: PathRules, cache: u64) -> Result<Conn
     pg_dbfile::install_progress(&mut conn, None)?;
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     pg_dbfile::set_cache_size(&conn, cache)?;
+    if let Some(folder) = temp {
+        crate::schema::set_temp_directory(&conn, folder)
+            .map_err(|e| Error::step(format!("catalog {file}: its temporary folder"), e))?;
+    }
     register(&conn, rules)?;
     Ok(conn)
 }
@@ -259,7 +275,12 @@ impl Reader<'_> {
     pub(crate) fn opener(&self, n: usize) -> Option<ReadOnly> {
         let file = self.own.as_ref().and(self.catalog.file())?;
         let share = self.cache / count_u64(n.max(1));
-        Some(ReadOnly { file: file.to_owned(), rules: self.catalog.rules, cache: share })
+        Some(ReadOnly {
+            file: file.to_owned(),
+            rules: self.catalog.rules,
+            cache: share,
+            temp: self.catalog.temp_folder().map(Path::to_path_buf),
+        })
     }
 }
 
@@ -269,11 +290,13 @@ pub(crate) struct ReadOnly {
     rules: PathRules,
     /// Each connection's page cache, in bytes.
     cache: u64,
+    /// The catalog's scratch folder for temporary files (D21), copied: the catalog's claim keeps it while the catalog lives.
+    temp: Option<PathBuf>,
 }
 
 impl ReadOnly {
     pub(crate) fn open(&self) -> Result<Connection> {
-        read_only(&self.file, self.rules, self.cache)
+        read_only(&self.file, self.rules, self.cache, self.temp.as_deref())
     }
 }
 

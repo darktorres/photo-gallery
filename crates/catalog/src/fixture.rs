@@ -297,5 +297,5 @@ pub fn open_raw(path: &Path, rules: PathRules) -> Result<Connection> {
 /// A read-only connection to the catalog file `file`, with a page cache of `cache` bytes, as the catalog's readers open
 /// it (`core::read_only`). A probe that measures a read opens through this.
 pub fn open_read_only(file: &str, rules: PathRules, cache: u64) -> Result<Connection> {
-    crate::core::read_only(file, rules, cache)
+    crate::core::read_only(file, rules, cache, None)
 }

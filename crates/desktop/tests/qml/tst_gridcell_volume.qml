@@ -10,10 +10,6 @@ import pg.gallery.view
 
 TestCase {
     id: tc
-    // The wording facade the cells read their names with (the test stub).
-    Words {
-        id: wordsFacade
-    }
     name: "GridCellVolume"
     // Items created under a non-visible TestCase are not visible (see tst_wheellistview).
     visible: true
@@ -48,6 +44,7 @@ TestCase {
             itemRating: 0
             itemVerdict: 0
             itemFix: false
+            itemSpokenName: ""
             itemBordersMarked: false
             itemImageAspect: 1
             itemAspect: 1
@@ -65,7 +62,6 @@ TestCase {
             itemThumbUrl: "image://thumb/volume/100"
             showBorders: false
             keysOn: true
-            words: wordsFacade
             current: -1
         }
     }

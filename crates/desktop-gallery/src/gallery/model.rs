@@ -18,8 +18,8 @@ use super::qobject;
 use super::roles::{
     ROLE_ANIMATED, ROLE_ASPECTS, ROLE_BADGES, ROLE_BORDERS_MARKED, ROLE_CONTENT_HEIGHT, ROLE_CONTENT_WIDTH,
     ROLE_CONTENT_X, ROLE_CONTENT_Y, ROLE_COUNT, ROLE_FIRST, ROLE_FIXES, ROLE_HEIGHT, ROLE_IDS, ROLE_IMAGE_ASPECTS,
-    ROLE_NAMES, ROLE_PLAYER_MIRRORED, ROLE_PLAYER_TURNS, ROLE_RATINGS, ROLE_THUMB_URLS, ROLE_THUMBHASH_URLS,
-    ROLE_VERDICTS, ROLE_VOLUME_IDS, row_change_roles,
+    ROLE_NAMES, ROLE_PLAYER_MIRRORED, ROLE_PLAYER_TURNS, ROLE_RATINGS, ROLE_SPOKEN_NAMES, ROLE_THUMB_URLS,
+    ROLE_THUMBHASH_URLS, ROLE_VERDICTS, ROLE_VOLUME_IDS, row_change_roles,
 };
 use crate::bridges::gallery_state::turned_entries;
 use pg_app::Legend;
@@ -66,6 +66,7 @@ impl qobject::GalleryModel {
             ROLE_VERDICTS => QVariant::from(&items.map(|i| self.verdict(i)).collect::<QList<i32>>()),
             ROLE_FIXES => QVariant::from(&items.map(|i| self.fix(i)).collect::<QList<bool>>()),
             ROLE_VOLUME_IDS => QVariant::from(&items.map(|i| self.volume_id(i)).collect::<QList<i32>>()),
+            ROLE_SPOKEN_NAMES => QVariant::from(&items.map(|i| self.spoken_name(i)).collect::<QStringList>()),
             ROLE_BORDERS_MARKED => QVariant::from(&items.map(|i| self.border_marked(i)).collect::<QList<bool>>()),
             ROLE_IMAGE_ASPECTS => QVariant::from(&items.map(|i| self.image_aspect(i)).collect::<QList<f64>>()),
             ROLE_ASPECTS => QVariant::from(&items.map(|i| self.aspect(i)).collect::<QList<f64>>()),

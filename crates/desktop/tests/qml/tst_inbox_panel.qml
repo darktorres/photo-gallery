@@ -419,6 +419,23 @@ TestCase {
         tryCompare(p, "selectedPass", 0);
     }
 
+    // The expansion is once per opening (B7): a panel closed while its row is still held is spent by the closing, and the row
+    // opens again when the panel is shown again.
+    function test_a_held_row_opens_again_when_the_panel_is_shown_again() {
+        const p = panel();
+        p.expandRow = 2;
+        compare(p.selected, 2);
+        tryVerify(() => p.expanded, 2000, "the held row is expanded in this opening");
+        p.shown = false;
+        tryVerify(() => !p.expanded, 2000, "closing the panel spends the expansion");
+        p.detailsOpen = false;
+        p.selected = -1;
+        p.shown = true;
+        compare(p.selected, 2, "the held row opens again when the panel is shown again");
+        verify(p.detailsOpen);
+        tryVerify(() => p.expanded, 2000);
+    }
+
     // The entry to expand is not listed yet: nothing opens; when it appears (the page finds its row then), it opens.
     function test_an_entry_to_expand_opens_when_it_appears() {
         const p = panel();

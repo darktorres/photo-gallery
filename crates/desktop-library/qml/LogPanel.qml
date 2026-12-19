@@ -18,8 +18,9 @@ import pg.gallery.library
 
 ModalPanel {
     objectName: "logPanel"
-    // The keys go to the list when the panel opens; the popup keeps Tab inside the panel.
+    // The keys go to the list when the panel opens, or when the focus guard asks for them; the popup keeps Tab inside the panel.
     home: list
+    onHomeNeeded: list.forceActiveFocus()
 
     id: panel
     Words {

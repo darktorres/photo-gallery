@@ -7,6 +7,8 @@ import pg.gallery.app
 
 TestCase {
     id: tc
+    // The window's focus for WindowFocus (the page's focus guard and drop-downs read it, as Main.qml gives it).
+    WindowFocusBinding {}
     name: "GalleryPage"
     visible: true
     when: windowShown

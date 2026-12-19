@@ -18,8 +18,9 @@ import QtQuick.Layouts
 import pg.gallery
 
 ModalPanel {
-    // The keys go to the list when the panel opens; the popup keeps Tab inside the panel.
+    // The keys go to the list when the panel opens, or when the focus guard asks; the popup keeps Tab inside the panel.
     home: list
+    onHomeNeeded: list.forceActiveFocus()
 
     id: panel
     Words {
@@ -118,11 +119,19 @@ ModalPanel {
             panel.retrySelectedRequested();
     }
 
+    // Reveal a failed file (or a scan's folder, by its row) in the file manager: the list's Enter and the row's button.
+    function revealRow(folder: bool, row: int, fileId: real): void {
+        if (folder)
+            panel.folderRevealRequested(row);
+        else
+            panel.revealRequested(fileId);
+    }
+
     // The entry to expand was opened: once per opening of the panel and per appearance of the entry, so its row moving
     // later (a notice coming in above it) doesn't take the user's selection back to it.
     property bool expanded: false
-    function expand() {
-        if (!open || expandRow < 0) {
+    function expand(): void {
+        if (!shown || expandRow < 0) {
             expanded = false;
             return;
         }
@@ -367,8 +376,9 @@ ModalPanel {
                         else if (event.key === Qt.Key_Down)
                             files.currentIndex = Math.min(files.count - 1, files.currentIndex + 1);
                         else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && !event.isAutoRepeat) {
-                            if (files.currentItem)
-                                files.currentItem.reveal();
+                            const current = files.currentItem as InboxFileRow;
+                            if (current !== null)
+                                panel.revealRow(current.isFolder, current.index, current.fileId);
                         } else
                             return;
                         files.positionViewAtIndex(files.currentIndex, ListView.Contain);
@@ -386,64 +396,11 @@ ModalPanel {
                         color: Theme.statusText
                         font.bold: true
                     }
-                    delegate: Item {
-                        id: file
-                        required property int index
-                        required property string path
-                        required property string error
-                        required property real fileId
-                        required property bool isNew
-                        required property bool isFolder
-                        required property string reason
+                    delegate: InboxFileRow {
                         width: files.width
-                        height: 40
-                        Accessible.role: Accessible.ListItem
-                        Accessible.name: file.path
-                        // Reveal: the file's folder (a scan's folder) or the file, asked of the window (the list's Enter and the button).
-                        function reveal() {
-                            if (file.isFolder)
-                                panel.folderRevealRequested(file.index);
-                            else
-                                panel.revealRequested(file.fileId);
-                        }
-                        // The current row, while the list has the keys.
-                        Rectangle {
-                            anchors.fill: parent
-                            visible: files.activeFocus && file.ListView.isCurrentItem
-                            color: Theme.currentRow
-                        }
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.rightMargin: 8
-                            spacing: 8
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 0
-                                Label {
-                                    text: file.path
-                                    textFormat: Text.PlainText
-                                    font.bold: file.isNew
-                                    elide: Text.ElideMiddle
-                                    Layout.fillWidth: true
-                                }
-                                Label {
-                                    text: file.isFolder ? file.reason + ": " + file.error : file.error
-                                    textFormat: Text.PlainText
-                                    color: Theme.statusText
-                                    elide: Text.ElideRight
-                                    Layout.fillWidth: true
-                                }
-                            }
-                            KeyButton {
-                                objectName: "inboxReveal" + file.index
-                                text: words.text("ui-inbox-reveal")
-                                flat: true
-                                busy: panel.revealing
-                                // A click only: the list's Tab stop and its Enter reveal the rows (F31).
-                                focusPolicy: Qt.NoFocus
-                                onClicked: file.reveal()
-                            }
-                        }
+                        listFocused: files.activeFocus
+                        revealing: panel.revealing
+                        onRevealRequested: (folder, row, fileId) => panel.revealRow(folder, row, fileId)
                     }
                 }
                 Label {

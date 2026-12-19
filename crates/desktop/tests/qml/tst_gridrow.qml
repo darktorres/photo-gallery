@@ -10,10 +10,6 @@ import pg.gallery.view
 
 TestCase {
     id: tc
-    // The wording facade the rows' cells read their names with (the test stub).
-    Words {
-        id: wordsFacade
-    }
     name: "GridRow"
     // Items created under a non-visible TestCase are not visible, so the row would make no cells (see tst_wheellistview).
     visible: true
@@ -76,6 +72,7 @@ TestCase {
                 ratings: tc.perCell(() => 0)
                 verdicts: tc.perCell(() => 0)
                 fixes: tc.perCell(() => false)
+                spokenNames: tc.perCell(() => "")
                 bordersMarked: tc.perCell(() => false)
                 animated: tc.perCell(() => false)
                 playerTurns: tc.perCell(() => 0)
@@ -95,7 +92,6 @@ TestCase {
                 gap: 4
                 showBorders: false
                 keysOn: true
-                words: wordsFacade
                 current: -1
                 settling: list.rowSettling
                 aboveWaiting: list.rowAboveWaiting
@@ -417,6 +413,7 @@ TestCase {
                 ratings: [0, 0]
                 verdicts: [0, 0]
                 fixes: [false, false]
+                spokenNames: ["", ""]
                 bordersMarked: [false, false]
                 animated: [false, false]
                 playerTurns: [0, 0]
@@ -436,7 +433,6 @@ TestCase {
                 gap: 4
                 showBorders: false
                 keysOn: true
-                words: wordsFacade
                 current: -1
                 settling: false
                 onCellClicked: itemIndex => longList.clicks.push(itemIndex)
@@ -684,6 +680,9 @@ TestCase {
                 fixes: Array.from({
                     length: st.count
                 }, () => false)
+                spokenNames: Array.from({
+                    length: st.count
+                }, () => "")
                 bordersMarked: Array.from({
                     length: st.count
                 }, () => false)
@@ -727,7 +726,6 @@ TestCase {
                 gap: 4
                 showBorders: false
                 keysOn: true
-                words: wordsFacade
                 current: -1
                 settling: fz.rowSettling
             }

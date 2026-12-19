@@ -34,7 +34,7 @@ Item {
     required property real frameX
     required property real frameY
     required property real frameWidth
-    required property real frameHeight
+    final required property real frameHeight
     // Whether it is one of the other sizes (the first group); the panel shows each group's tiles by it.
     required property bool isOther
 
@@ -50,18 +50,22 @@ Item {
     required property real viewTop
     required property real viewHeight
 
-    // The tile's top in the list's content, and whether it is on screen with a row's margin either side.
-    readonly property real contentTop: tile.blockY + tile.frameY
+    // The tile's top in the list's content, and whether it is on screen with a row's margin either side. The panel reads the top
+    // and the frame's height through its cast of the tile (`final`, as the frame's size is a role).
+    final readonly property real contentTop: tile.blockY + tile.frameY
     readonly property bool onScreen: tile.contentTop + tile.frameHeight >= tile.viewTop - tile.frameHeight && tile.contentTop <= tile.viewTop + tile.viewHeight + tile.frameHeight
     // The tile plays its animation: an animated result, shown, on screen, with the panel allowing it.
     readonly property bool playing: tile.visible && tile.animationUrl !== "" && tile.mayPlay && tile.onScreen
 
     // The result for a screen reader (plan 5.9): its size, once the file is in, and whether it is picked. Its picture is not
     // read; a click toggles the pick, which is what the state says.
-    readonly property string resultName: [
-        tile.imageWidth > 0 ? tile.imageWidth + "×" + tile.imageHeight : "",
-        tile.picked ? words.text("ui-picked") : ""
-    ].filter(part => part !== "").join(", ")
+    readonly property string resultName: tile.nameOf()
+    function nameOf(): string {
+        const size = tile.imageWidth > 0 ? tile.imageWidth + "×" + tile.imageHeight : "";
+        const picked = tile.picked ? words.text("ui-picked") : "";
+        // The size and the state, comma-separated where both are said.
+        return size !== "" && picked !== "" ? size + ", " + picked : size + picked;
+    }
     Accessible.role: Accessible.ListItem
     Accessible.name: tile.resultName
     Accessible.checkable: true

@@ -22,36 +22,48 @@ Item {
     }
 
     // A layer is open over the page: a panel, or the viewer. Its own Escape closes it; the page's keys wait for it.
+    // The Yandex search's panel, once made (the loader's item, typed here for its `visible`).
+    readonly property YandexPanel yandexPanelItem: yandexLoader.item as YandexPanel
     readonly property bool layerOpen: libraryOpen || logOpen || inboxOpen || viewerItem.visible
-        || (yandexLoader.item !== null && yandexLoader.item.visible)
+        || (yandexPanelItem !== null && yandexPanelItem.visible)
 
     // The page is the window's lowest layer (plan 4.1, LayerStack): made, it is on the stack, with the grid as its home. The
     // focus guard keeps the keys in the top layer, so a layer that closes or hides under them gives them to its own home.
-    readonly property Item layerRoot: page
-    readonly property Item layerHome: grid.keyHome
-    Component.onDestruction: LayerStack.remove(page)
+    Layer {
+        id: pageLayer
+        root: page
+        home: grid.keyHome
+    }
+    Component.onDestruction: LayerStack.remove(pageLayer)
     FocusGuard {
         id: focusGuard
-        window: page.window
+    }
+    // The guard asks for the keys while the page is the top layer: the grid takes them (the page's call, on its own id).
+    Connections {
+        target: LayerStack
+        function onKeysNeeded(): void {
+            if (LayerStack.top === pageLayer)
+                grid.takeFocus();
+        }
     }
     // A layer opened or closed: the window's key filter is told once, here (the keys held now are spent).
     Connections {
         target: LayerStack
-        function onStackChanged() {
+        function onStackChanged(): void {
             shell.layersChanged();
         }
     }
 
     // Escape and Enter that no control took (a field, a button, the tree, the divider) go to the grid, from anywhere on the page
     // (D3, 2.3). With a layer open, that layer's keys come first and this one is not reached.
-    function keysToGrid(event) {
+    function keysToGrid(event: KeyEvent): void {
         if (!event.isAutoRepeat && !page.layerOpen)
             grid.takeFocus();
         event.accepted = true;
     }
 
     // The tree column's width moves by `by` pixels, within the tree's minimum and the grid's (2.4).
-    function resizeTree(by: real, event) {
+    function resizeTree(by: real, event: KeyEvent): void {
         const wanted = treeColumn.SplitView.preferredWidth + by;
         treeColumn.SplitView.preferredWidth = Math.max(treeColumn.SplitView.minimumWidth, Math.min(wanted, split.width - 160));
         event.accepted = true;
@@ -85,7 +97,7 @@ Item {
     readonly property bool showBorders: shell.showBorders
     // The grid holds the keys (plan 5.8): no layer is open over the page, the window is active, and the grid has the focus.
     // (`grid.keyHome` is the list that takes the keys; the GalleryGrid around it never has the focus itself.)
-    readonly property bool keysOnGrid: LayerStack.top === page && grid.keyHome.activeFocus && page.Window.active
+    readonly property bool keysOnGrid: LayerStack.top === pageLayer && grid.keyHome.activeFocus && page.windowActive
     // Border detection is on (the Library panel's choice): the borders controls act only then.
     readonly property bool bordersOn: appSettings.detectBorders
     // The library panel is shown; made the first time (libraryLoader).
@@ -123,10 +135,13 @@ Item {
     // `loadedIndex` is its index, -1 for none).
     property bool loadPending: false
     property int loadedIndex: -1
+    // The folder the tree's keys are on: the keys stay on it when the rows change (treeRowsChanged).
+    property string treeKeyFolder: ""
 
     // Both read the catalog off the GUI thread: what they were asked for arrives later (onLoaded).
     FolderModel {
         id: folderModel
+        objectName: "folderModel"
         onLoaded: failed => page.treeLoaded(failed)
     }
     GalleryModel {
@@ -198,10 +213,10 @@ Item {
         property bool taken: false
         enabled: false
         target: page.window
-        function onAfterSynchronizing() {
+        function onAfterSynchronizing(): void {
             firstFrame.taken = true;
         }
-        function onFrameSwapped() {
+        function onFrameSwapped(): void {
             if (!firstFrame.taken)
                 return;
             firstFrame.enabled = false;
@@ -226,7 +241,7 @@ Item {
     // FolderModel.treePlaced).
     Connections {
         target: galleryModel
-        function onPlaceRequested(item: int, contain: bool) {
+        function onPlaceRequested(item: int, contain: bool): void {
             if (item >= 0)
                 grid.positionAt(galleryModel.rowOf(item), contain ? ListView.Contain : ListView.Beginning);
             else
@@ -235,10 +250,19 @@ Item {
     }
     Connections {
         target: folderModel
-        function onTreePlaced(row: int, reveal: bool) {
+        function onTreePlaced(row: int, reveal: bool): void {
             page.highlightTree(row);
             if (reveal)
                 tree.positionViewAtIndex(row, ListView.Contain);
+        }
+        function onRowsInserted(): void {
+            page.treeRowsChanged();
+        }
+        function onRowsRemoved(): void {
+            page.treeRowsChanged();
+        }
+        function onModelReset(): void {
+            page.treeRowsChanged();
         }
     }
 
@@ -248,7 +272,7 @@ Item {
     // The window is closing: what waits to be saved is saved now.
     Connections {
         target: page.window
-        function onClosing() {
+        function onClosing(): void {
             shell.flush();
         }
     }
@@ -281,12 +305,12 @@ Item {
     }
 
     // Where the filter bar's "Save cropped copies" puts them: the folder is asked for, then they are made.
-    function askSaveCrops() {
+    function askSaveCrops(): void {
         cropPicking.pick();
     }
 
     // Where the filter bar's "Cut borders from originals" starts: the count is asked for, then the dialog confirms.
-    function askCutBorders() {
+    function askCutBorders(): void {
         cutDialog.count = galleryModel.cutBordersCount();
         cutDialog.shown = true;
     }
@@ -305,7 +329,7 @@ Item {
 
     // Where the library panel's Remove starts: the folder is named, then the dialog confirms. The folder leaves the library
     // for good (its images and their ratings), so nothing is removed before the user's confirmation.
-    function askRemoveFolder(row: int) {
+    function askRemoveFolder(row: int): void {
         removeDialog.folder = library.askRemove(row);
         removeDialog.shown = true;
     }
@@ -319,7 +343,7 @@ Item {
 
     // Where the views menu's Delete view starts: the view is named, then the dialog confirms. A saved view leaves for good,
     // so nothing is deleted before the user's confirmation.
-    function askDeleteView(name: string) {
+    function askDeleteView(name: string): void {
         deleteViewDialog.view = name;
         deleteViewDialog.shown = true;
     }
@@ -332,7 +356,7 @@ Item {
 
     // Where the log's Delete older runs starts: the count is asked for, then the dialog confirms. The run files are dead ones,
     // and the question says how many go; nothing is deleted before the user's confirmation.
-    function askDeleteRuns() {
+    function askDeleteRuns(): void {
         deleteRunsDialog.count = logModel.deletableCount;
         deleteRunsDialog.shown = true;
     }
@@ -345,7 +369,7 @@ Item {
 
     // Where the library panel's Discard starts: the removal is named (its row of the kept removals, and that row's folder),
     // then the dialog confirms. Its changes are given up for good, so nothing is dropped before the user's confirmation.
-    function askDiscardRemoval(row: int) {
+    function askDiscardRemoval(row: int): void {
         discardDialog.folder = library.askDiscard(row);
         discardDialog.shown = true;
     }
@@ -358,7 +382,7 @@ Item {
     }
 
     // The item to keep in view is the model's choice (the current item, else the top of the view, read before the change).
-    function relayout() {
+    function relayout(): void {
         const top = grid.topItem();
         grid.settling = true;
         const anchor = galleryModel.relayout(grid.gridWidth, rowHeight, top);
@@ -374,7 +398,7 @@ Item {
     // A list asked for is shown: keep the selection in view, else the file that was at the top (`index`), else
     // start at the top. The gate hears of the list first (Shell.listShown: the file the last session left is selected
     // before the start), then of its placement (Shell.listPositioned, which can finish the start).
-    function gridLoaded(index: int) {
+    function gridLoaded(index: int): void {
         // Laid out only once the grid has a width (relayout() comes back here). The grid has no rows meanwhile.
         if (galleryModel.count > 0 && galleryModel.rowOf(0) < 0) {
             loadedIndex = index;
@@ -395,7 +419,7 @@ Item {
     // applied view's): when the tree doesn't have it, the controller lists all folders.
     // The folder model works out the listed folder's row (-1: under a folder the user collapsed, or not in the tree).
     // The shell keeps the folder as the tree spells it and works out whether the listed folder is known.
-    function treeLoaded(failed: bool) {
+    function treeLoaded(failed: bool): void {
         // The model places the tree (treePlaced), then the shell is told the tree is in, or that its first read failed.
         folderModel.treeLoaded();
         shell.treeLoaded(failed);
@@ -403,27 +427,73 @@ Item {
 
     // The listing moved to a row: the keys go there (when it has one), and the listed folder is highlighted again (the
     // model's listedRow: its row, or the nearest folder above it when a collapsed one holds it).
-    function highlightTree(row: int) {
+    function highlightTree(row: int): void {
         if (row >= 0)
-            tree.setKey(row);
-        tree.refreshListed();
+            tree.setKeyRow(row);
+        treeRefreshListed();
+    }
+
+    // The listed folder is highlighted again: the model's listedRow.
+    function treeRefreshListed(): void {
+        tree.listedRow = folderModel.listedRow();
+    }
+
+    // The rows changed (a toggle, a scan): the view's top row and the listed row are read again, and the keys stay on their
+    // folder's row, or, when the folder is gone, hold the row they are on.
+    function treeRowsChanged(): void {
+        tree.refreshTop();
+        treeRefreshListed();
+        const row = folderModel.rowOfKey(treeKeyFolder);
+        if (row >= 0) {
+            if (row !== tree.currentIndex)
+                tree.currentIndex = row;
+        } else {
+            treeKeyFolder = folderModel.keyOfRow(tree.currentIndex);
+        }
+    }
+
+    // Right opens a closed folder, or goes to the first folder inside an open one: the model says which the row is.
+    function treeExpand(row: int): void {
+        if (folderModel.toggleOpens(row))
+            treeToggle(row);
+        else if (folderModel.toggleCloses(row) && row + 1 < tree.count)
+            tree.moveTo(row + 1);
+    }
+
+    // Left closes an open folder, or goes to the folder the row is in.
+    function treeCollapse(row: int): void {
+        if (folderModel.toggleCloses(row)) {
+            treeToggle(row);
+        } else {
+            const holder = folderModel.parentRow(row);
+            if (holder >= 0)
+                tree.moveTo(holder);
+        }
+    }
+
+    // Opens or closes a row's folder. Closing a folder that holds the keys moves them to the folder first, so they are not
+    // left on a row that is going away.
+    function treeToggle(row: int): void {
+        if (folderModel.toggleCloses(row) && folderModel.isAncestorRow(row, tree.currentIndex))
+            tree.setKeyRow(row);
+        folderModel.toggle(row);
     }
 
     // The subfolders were switched: for the empty folder that moves the listing between "All" (with them) and "Drive
     // roots" (without), so the tree's current row follows the listing (currentRowOf).
-    function followListedRow() {
+    function followListedRow(): void {
         page.highlightTree(folderModel.currentRowOf(folderModel.revealListing(false)));
     }
 
     // The list the controller asked for is loading (the shell announces it: listingChanged). The facets and the sort box
     // follow it; the session is saved by the controller.
-    function showListing() {
+    function showListing(): void {
         filterBar.countIfNeeded();
         topBar.sortIndex = shell.sortIndex();
     }
 
     // A saved view's listing is the shell's (it has announced it); the filter bar shows its query, the tree its folder.
-    function applyView(name: string) {
+    function applyView(name: string): void {
         if (!shell.applyView(name)) {
             grid.takeFocus();
             return;
@@ -439,7 +509,7 @@ Item {
 
     // "Show rejected too" (or hide them again): the shell flips the hide and lists the same files with the selection
     // and the scroll kept; the filter bar shows the query it leaves.
-    function showRejected() {
+    function showRejected(): void {
         shell.showRejected();
         filterBar.reloadQuery();
     }
@@ -448,14 +518,14 @@ Item {
     // the inbox and the viewer close, the filter bar shows the query, the tree the folder.
     // The listing that shows a reveal or the failed files: the inbox and the viewer are closed by the controller
     // (ClosePanel, CloseViewer); here the filters, the tree and the focus follow the listing.
-    function showAsked() {
+    function showAsked(): void {
         filterBar.reloadQuery();
         folderModel.revealTree();
         grid.takeFocus();
     }
 
     // Show item i in the grid: its row, brought into view. The selection is the model's (the shell sets it).
-    function scrollTo(i: int) {
+    function scrollTo(i: int): void {
         const row = galleryModel.rowOf(i);
         if (row >= 0)
             grid.positionAt(row, ListView.Contain);
@@ -469,7 +539,7 @@ Item {
 
     // The save-view dialog (saveViewLoader) opens each time this rises: made at the first ask, then kept.
     property int saveViewRequests: 0
-    function askSaveView() {
+    function askSaveView(): void {
         saveViewLoader.active = true;
         saveViewRequests++;
     }
@@ -507,7 +577,7 @@ Item {
     // A ledger's entry is open: its failed files are to be read (-1: none), once per entry and newest failure (Notices).
     Connections {
         target: inboxModel
-        function onFilesRequested(pass: int) {
+        function onFilesRequested(pass: int): void {
             failedFilesModel.show(pass);
         }
     }
@@ -521,7 +591,7 @@ Item {
     // when the window's values first reach it.
     Connections {
         target: page
-        function onWindowActiveChanged() {
+        function onWindowActiveChanged(): void {
             if (page.windowActive) {
                 inboxModel.poke();
                 library.refreshDrives();
@@ -530,7 +600,7 @@ Item {
         }
         // A window moved to a screen with another pixel ratio: the thumbnails are made at the new size (the controller's
         // scale).
-        function onPixelRatioChanged() {
+        function onPixelRatioChanged(): void {
             shell.setScale(page.pixelRatio);
         }
     }
@@ -538,7 +608,7 @@ Item {
     // A shortcut asked for a panel (Shell.panelOpenRequested, panelCloseRequested). The inbox opens with the ledger to
     // expand given with the open (-1: none), which is applied only because the open was accepted.
     // The run selector's entries: each run's file name, with the current run marked by the window's word for it.
-    function openPanel(kind: int, expandPass: int) {
+    function openPanel(kind: int, expandPass: int): void {
         if (kind === PanelKind.Log) {
             logModel.start();
             page.logOpen = true;
@@ -548,7 +618,7 @@ Item {
             page.inboxOpen = true;
         }
     }
-    function closePanel(kind: int) {
+    function closePanel(kind: int): void {
         if (kind === PanelKind.Log)
             page.logOpen = false;
         else if (kind === PanelKind.Inbox)
@@ -714,13 +784,20 @@ Item {
                     anchors.top: parent.top
                     anchors.bottom: mascot.top
                     folders: folderModel
+                    failed: folderModel.failed
+                    listedRow: -1
                     pinnedRows: folderModel.pinnedRows(tree.topRow)
                     pinnedNames: folderModel.pinnedNames(tree.topRow)
-                    onToggleRequested: row => folderModel.toggle(row)
+                    onKeysMoved: row => {
+                        page.treeKeyFolder = folderModel.keyOfRow(row);
+                    }
+                    onToggleRequested: row => page.treeToggle(row)
+                    onExpandKey: row => page.treeExpand(row)
+                    onCollapseKey: row => page.treeCollapse(row)
                     // A click gives the keys to the grid; Enter and Space keep them in the tree.
                     onFolderOpened: (row, keepKeys) => {
                         shell.openFolderRow(row);
-                        tree.refreshListed();
+                        page.treeRefreshListed();
                         if (!keepKeys)
                             grid.takeFocus();
                     }
@@ -896,8 +973,9 @@ Item {
             objectName: "featurePopup"
             property string message: ""
             home: featureClose
+            onHomeNeeded: featureClose.forceActiveFocus()
             onDismissed: featurePopup.shown = false
-            function show(text: string) {
+            function show(text: string): void {
                 message = text;
                 shown = true;
                 // A reader says what was refused, as the panel shows it (plan 5.9). The announcement is made from the panel's
@@ -929,10 +1007,10 @@ Item {
         }
         Connections {
             target: shell
-            function onBordersRefused() {
+            function onBordersRefused(): void {
                 featurePopup.show(words.text("ui-borders-disabled"));
             }
-            function onOptionsRefused() {
+            function onOptionsRefused(): void {
                 featurePopup.show(words.text("ui-options-borders-disabled"));
             }
         }
@@ -952,10 +1030,10 @@ Item {
                     onPreviewOpenChanged: shell.setPanelShown(PanelKind.YandexPreview, previewOpen)
                     Connections {
                         target: page
-                        function onSimilarSearchRequested(fileId: real) {
+                        function onSimilarSearchRequested(fileId: real): void {
                             yandexPanel.show(fileId);
                         }
-                        function onSimilarCommandLineRequested() {
+                        function onSimilarCommandLineRequested(): void {
                             yandexPanel.showCommandLine();
                         }
                     }
@@ -1083,15 +1161,15 @@ Item {
     // A press outside a text entry that has the keys leaves it, and the grid has them (F19). It sits over the page and takes no
     // press. It is off while a panel or the viewer is open: each panel has its own from 3.1.
     FieldPress {
-        home: grid
         active: !page.layerOpen
+        onHomeNeeded: grid.takeFocus()
     }
 
     // The page is made: ask for where the user was. Nothing here waits for the catalog;
     // the tree and the files arrive later, in either order (treeLoaded, gridLoaded), and the second of them
     // finishes the start (started).
     Component.onCompleted: {
-        LayerStack.push(page);
+        LayerStack.push(pageLayer);
         grid.takeFocus();
         // The folder, subfolders, sort and query are the listing's and the filter bar's as they start (the controller's
         // start: the session's, then the test hooks' --sort, --query and --apply-view).
@@ -1108,7 +1186,7 @@ Item {
 
     // The gate let the start through (Shell.started): run the test hooks, then start the background job (after the
     // first reads, which it would compete with for the disk).
-    function startHooks() {
+    function startHooks(): void {
         stages.ready();
         shell.runTestHooks();
         library.start();

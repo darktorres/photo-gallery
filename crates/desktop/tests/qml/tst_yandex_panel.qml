@@ -12,6 +12,8 @@ import pg.gallery.search
 
 TestCase {
     id: tc
+    // The window's focus for WindowFocus (the panel asks whether the keys are its own).
+    WindowFocusBinding {}
     name: "YandexPanel"
     // Items created under a non-visible TestCase are not visible, so no key reaches them (see tst_wheellistview).
     visible: true

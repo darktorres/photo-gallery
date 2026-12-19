@@ -15,6 +15,11 @@ Button {
 
     focusPolicy: Qt.TabFocus
 
+    // A key group asks this button for the keys by a change of this count (KeyGroup.takeKeys): each change takes them, in the
+    // button's own scope, so the group calls nothing on the button.
+    final property int keysAsked: 0
+    onKeysAskedChanged: control.forceActiveFocus(Qt.TabFocusReason)
+
     opacity: control.busy ? 0.6 : 1
 
     Keys.onPressed: event => {

@@ -31,6 +31,29 @@ pub enum Visible {
     Folder(usize),
 }
 
+/// What a row of the tree shows (the folder pane's `kind`): "All", "Drive roots", or a folder by its merged folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    /// "All", and a row the tree doesn't have.
+    All,
+    /// "Drive roots".
+    DriveRoots,
+    /// A folder: its merged folder, as the tree has it.
+    Folder(Merged),
+}
+
+/// What a listing's folder is labelled as (the top bar, the save dialog): "All" or "Drive roots" for the empty folder, by the
+/// tree's rule, and a folder, named by its own name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListingKind {
+    /// The empty folder, with its subfolders.
+    All,
+    /// The empty folder, without them: the drive roots' own files.
+    DriveRoots,
+    /// Any other folder.
+    Folder,
+}
+
 /// A toggle of a folder, before it is made: whether it opens, and the rows below its row that it inserts (opening) or
 /// removes (closing).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +163,26 @@ impl Tree {
         Some(if recursive { Visible::All } else { Visible::DriveRoots })
     }
 
+    /// What a row shows: the folder of a node (merged, as the tree has it), "Drive roots", or "All" for a row the tree
+    /// doesn't have.
+    pub fn row_kind(&self, row: usize) -> RowKind {
+        match self.row(row) {
+            Some(Visible::Folder(n)) => RowKind::Folder(self.folders().merged(n)),
+            Some(Visible::DriveRoots) => RowKind::DriveRoots,
+            Some(Visible::All) | None => RowKind::All,
+        }
+    }
+
+    /// The label kind of a listing's folder, as the tree names it ([`Tree::shown_as`]): the empty folder is "Drive roots" or
+    /// "All" by the same rule, and any other folder is a folder, named by its own name.
+    pub fn listing_kind(&self, folder: &Merged, recursive: bool) -> ListingKind {
+        match (folder.is_empty(), self.shown_as(folder, recursive)) {
+            (false, _) => ListingKind::Folder,
+            (true, Some(Visible::DriveRoots)) => ListingKind::DriveRoots,
+            (true, _) => ListingKind::All,
+        }
+    }
+
     /// The row a listing's folder shows on, if it shows: [`Tree::shown_as`] found among the visible rows. The empty
     /// folder's row is "All" (always), or "Drive roots" (when the drive roots hold files: with none there is no row, and
     /// the listing shows none). Recursion makes no other folder's row.
@@ -153,6 +196,24 @@ impl Tree {
     pub fn parent_row(&self, row: usize) -> Option<usize> {
         let depth = self.depth_of_row(row)?;
         (0..row).rev().find(|&r| self.depth_of_row(r).is_some_and(|d| d < depth))
+    }
+
+    /// The rows a row sits in, outermost first: its parent row, that one's parent, down to a top-level folder (none for a
+    /// top-level row, "All" and "Drive roots"). The tree pins them above its top row while that row is scrolled past.
+    pub fn pinned_rows(&self, row: usize) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let mut at = row;
+        while let Some(parent) = self.parent_row(at) {
+            rows.push(parent);
+            at = parent;
+        }
+        rows.reverse();
+        rows
+    }
+
+    /// Whether `ancestor` is one of the rows `row` sits in (see [`Tree::pinned_rows`]).
+    pub fn is_ancestor_row(&self, ancestor: usize, row: usize) -> bool {
+        self.pinned_rows(row).contains(&ancestor)
     }
 
     /// The depth of a row: a folder's depth; 0 for "All" and "Drive roots". `None` for no row.
@@ -390,6 +451,36 @@ mod tests {
         assert_eq!(t.row_of(&all, false), None);
         assert_eq!(t.row_of(&all, true), Some(0));
         assert_eq!(t.folders().total(), 5);
+    }
+
+    /// A row sits in its folders, outermost first; "All", "Drive roots" and a row the tree lacks sit in none. A row's kind is
+    /// what it shows, and a listing's kind is its label.
+    #[test]
+    fn a_row_sits_in_its_folders_outermost_first_and_the_kinds_are_the_labels() {
+        let mut t = Tree::new(PathRules::Windows);
+        t.replace(tree_with_roots(2));
+        // Open a, then a\b: the rows are All, Drive roots, a, a\b, a\b\c, a\d, e.
+        t.toggle(2);
+        t.toggle(3);
+        assert_eq!(shown(&t), ["", "/", "a", r"a\b", r"a\b\c", r"a\d", "e"]);
+        assert_eq!(t.pinned_rows(4), [2, 3]);
+        assert_eq!(t.pinned_rows(5), [2]);
+        assert!(t.pinned_rows(2).is_empty());
+        assert!(t.pinned_rows(0).is_empty());
+        assert!(t.pinned_rows(99).is_empty());
+        assert!(t.is_ancestor_row(2, 4));
+        assert!(t.is_ancestor_row(3, 4));
+        assert!(!t.is_ancestor_row(4, 4));
+        assert!(!t.is_ancestor_row(3, 5));
+        assert_eq!(t.row_kind(0), RowKind::All);
+        assert_eq!(t.row_kind(1), RowKind::DriveRoots);
+        assert_eq!(t.row_kind(4), RowKind::Folder(folder(r"a\b\c")));
+        assert_eq!(t.row_kind(99), RowKind::All);
+        let all = Merged::default();
+        assert_eq!(t.listing_kind(&all, true), ListingKind::All);
+        assert_eq!(t.listing_kind(&all, false), ListingKind::DriveRoots);
+        assert_eq!(t.listing_kind(&folder("e"), false), ListingKind::Folder);
+        assert_eq!(t.listing_kind(&folder("nope"), false), ListingKind::Folder);
     }
 
     /// The label rule: the empty folder is "Drive roots" exactly without subfolders (the listing is the drive roots'

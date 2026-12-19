@@ -1239,7 +1239,7 @@ mod tests {
 
     /// The listing a click on `row` leaves, from a recursive listing of the folder `q`.
     fn clicked(tree: &Tree, row: i32) -> (ListingEvent, Listing) {
-        let event = row_event(RowKind::of(tree, row));
+        let event = row_event(folders::row_kind_of(tree, row));
         let folder = Merged::from(vec![pg_model::name::Name::from("q")]);
         let mut shown = Listing { folder, recursive: true, sort: Sort::default(), query: Query::default() };
         listing::update(&mut shown, event.clone());
@@ -1251,7 +1251,7 @@ mod tests {
     #[test]
     fn the_drive_roots_row_opens_the_roots_without_subfolders() {
         let tree = tree();
-        assert_eq!(RowKind::of(&tree, 1), RowKind::DriveRoots);
+        assert_eq!(folders::row_kind_of(&tree, 1), RowKind::DriveRoots);
         let (event, shown) = clicked(&tree, 1);
         assert_eq!(event, ListingEvent::OpenRoots);
         assert_ne!(event, ListingEvent::OpenFolder(Merged::default()));

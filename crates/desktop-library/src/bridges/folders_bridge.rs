@@ -155,6 +155,16 @@ pub mod qobject {
         #[cxx_name = "pinnedNames"]
         fn pinned_names(self: &FolderModel, row: i32) -> QStringList;
 
+        /// The row the folder at `row` sits in (its parent row), -1 for a top-level row: FolderTree's Left goes there.
+        #[qinvokable]
+        #[cxx_name = "parentRow"]
+        fn parent_row(self: &FolderModel, row: i32) -> i32;
+
+        /// Whether `ancestor` is a row the folder at `row` sits in: a toggle that closes `ancestor` moves the keys inside it.
+        #[qinvokable]
+        #[cxx_name = "isAncestorRow"]
+        fn is_ancestor_row(self: &FolderModel, ancestor: i32, row: i32) -> bool;
+
         /// The row the listed folder is highlighted on: its own row, or the nearest folder above it when a collapsed folder
         /// holds it (-1: none).
         #[qinvokable]

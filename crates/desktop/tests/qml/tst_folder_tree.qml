@@ -1,9 +1,9 @@
-// The folder tree (FolderTree.qml) with the keys: one Tab stop; Up, Down, Home and End move the keys' row; Right opens a
-// folder or goes to its first child, Left closes one or goes to the folder it is in; Enter and Space list the row and keep
-// the keys; a click lists it and gives them to the grid. The listed folder is highlighted, on its nearest shown folder when a
-// collapsed one holds it; a closing folder that holds the keys takes them; the keys stay on their folder when rows change above
-// them; moving up under the pinned rows shows the row below them. The model is the stub (tests/qml/stubs/pg/gallery/library/
-// FolderModel.qml), which opens and closes its folders as the desktop does. Run by `just qmltest`.
+// The folder tree (FolderTree.qml, the view) and its keys: one Tab stop; Up, Down, Home and End move the keys' row; Right and
+// Left are asked of the page (`expandKey`, `collapseKey`), which decides them (tst_folder_keys); Enter and Space list the row and
+// keep the keys; a click lists it and gives them to the grid. The listed folder is highlighted, on its nearest shown folder when
+// a collapsed one holds it; moving up under the pinned rows shows the row below them. The model is the stub
+// (tests/qml/stubs/pg/gallery/library/FolderModel.qml), which opens and closes its folders as the desktop does. Run by
+// `just qmltest`.
 import QtQuick
 import QtTest
 import pg.gallery
@@ -28,15 +28,31 @@ TestCase {
         width: 300
         height: 260
         folders: folders
+        failed: folders.failed
+        listedRow: -1
         pinnedRows: folders.pinnedRows(tree.topRow)
         pinnedNames: folders.pinnedNames(tree.topRow)
-        onToggleRequested: row => folders.toggle(row)
     }
 
     SignalSpy {
         id: openedSpy
         target: tree
         signalName: "folderOpened"
+    }
+    SignalSpy {
+        id: expandSpy
+        target: tree
+        signalName: "expandKey"
+    }
+    SignalSpy {
+        id: collapseSpy
+        target: tree
+        signalName: "collapseKey"
+    }
+    SignalSpy {
+        id: keysSpy
+        target: tree
+        signalName: "keysMoved"
     }
 
     // "All", then two folders with children (photos, archive) and a leaf under archive: photos' children are 2020 and 2021.
@@ -68,10 +84,12 @@ TestCase {
     function reset(nodes) {
         folders.setTree(nodes ?? sampleTree());
         folders.listed = "";
-        tree.keyFolder = "";
-        tree.setKey(0);
-        tree.refreshListed();
+        tree.setKeyRow(0);
+        tree.listedRow = folders.listedRow();
         openedSpy.clear();
+        expandSpy.clear();
+        collapseSpy.clear();
+        keysSpy.clear();
     }
 
     // The keys are the tree's: the active focus item is the tree or one of its rows (the view gives its current row the
@@ -102,29 +120,19 @@ TestCase {
         compare(tree.currentIndex, 0, "Up stops at the first row");
     }
 
-    function test_right_opens_a_folder_then_goes_to_its_first_child_and_left_goes_back() {
+    // Right and Left are the page's: the tree says which row they were pressed on, and keeps the keys where they are.
+    function test_right_and_left_are_asked_of_the_page_on_the_keys_row() {
         reset();
         tree.forceActiveFocus();
         keyClick(Qt.Key_Down);
-        // photos opens: its two children show, and the keys stay on photos.
         keyClick(Qt.Key_Right);
-        compare(folders.count, 5);
-        compare(tree.currentIndex, 1, "the keys stay on the folder they opened");
-        // Right again goes to its first child.
-        keyClick(Qt.Key_Right);
-        compare(tree.currentIndex, 2);
-        // Left on a leaf goes to the folder it is in.
+        compare(expandSpy.count, 1);
+        compare(expandSpy.signalArguments[0][0], 1, "Right is asked on the keys' row");
+        compare(tree.currentIndex, 1, "the tree itself does not move the keys for Right");
         keyClick(Qt.Key_Left);
-        compare(tree.currentIndex, 1);
-        // Left on an open folder closes it.
-        keyClick(Qt.Key_Left);
-        compare(folders.count, 3);
-        compare(tree.currentIndex, 1);
-        // Right on a closed folder with a child opens it, and Right on a leaf does nothing.
-        keyClick(Qt.Key_Down);
-        keyClick(Qt.Key_Right);
-        compare(folders.count, 4, "archive opens its one child");
-        compare(tree.currentIndex, 2);
+        compare(collapseSpy.count, 1);
+        compare(collapseSpy.signalArguments[0][0], 1, "Left is asked on the keys' row");
+        compare(folders.count, 3, "the tree does not open or close a folder itself");
     }
 
     function test_enter_lists_the_row_and_keeps_the_keys_and_a_click_gives_them_away() {
@@ -150,54 +158,38 @@ TestCase {
         reset();
         // 2021 is under photos, which is closed: the highlight is on photos.
         folders.listed = "p21";
-        tree.refreshListed();
+        tree.listedRow = folders.listedRow();
         compare(tree.listedRow, 1);
         tryVerify(() => tree.itemAtIndex(1) !== null);
         verify(tree.itemAtIndex(1).highlighted, "photos is highlighted");
         // Open photos: 2021 has its own row, and that row is highlighted.
-        tree.requestToggle(1);
+        folders.toggle(1);
+        tree.listedRow = folders.listedRow();
         compare(tree.listedRow, 3);
         tryVerify(() => tree.itemAtIndex(3) !== null);
         verify(tree.itemAtIndex(3).highlighted, "2021 is highlighted once shown");
         verify(!tree.itemAtIndex(1).highlighted, "photos is not highlighted any more");
     }
 
-    function test_closing_a_folder_that_holds_the_keys_moves_them_to_the_folder() {
-        reset();
-        tree.requestToggle(1);
-        tree.setKey(3);
-        // 2021 is the keys' row; closing photos takes them to photos.
-        tree.requestToggle(1);
-        compare(folders.count, 3);
-        compare(tree.currentIndex, 1);
-        // Closing a folder that does not hold the keys leaves them on their own folder, whichever row it is now.
-        tree.requestToggle(1);
-        compare(folders.count, 5);
-        tree.setKey(4);
-        tree.requestToggle(1);
-        compare(folders.count, 3);
-        compare(tree.currentIndex, 2, "archive is row 2 once photos is closed");
-        compare(folders.keyOfRow(tree.currentIndex), "ar");
-    }
-
-    function test_the_keys_stay_on_their_folder_when_a_folder_above_opens() {
+    // The tree's keys hold their row by the folder: the view says when the keys move, so the page can hold them.
+    function test_moving_the_keys_says_so() {
         reset();
         tree.forceActiveFocus();
-        keyClick(Qt.Key_End);
-        compare(tree.currentIndex, 2, "archive");
-        // photos opens above archive: archive is now row 4, and the keys go with it.
-        tree.requestToggle(1);
-        compare(folders.count, 5);
-        compare(tree.currentIndex, 4);
-        compare(folders.keyOfRow(tree.currentIndex), "ar");
+        keyClick(Qt.Key_Down);
+        compare(keysSpy.count, 1, "the key move is said");
+        compare(keysSpy.signalArguments[0][0], 1);
+        tree.setKeyRow(2);
+        compare(keysSpy.count, 2);
+        compare(keysSpy.signalArguments[1][0], 2);
     }
 
     function test_moving_up_under_the_pinned_rows_shows_the_row_below_them() {
         reset(longTree());
-        tree.requestToggle(1);
+        folders.toggle(1);
+        tree.listedRow = folders.listedRow();
         compare(folders.count, 33);
         tree.forceActiveFocus();
-        tree.setKey(20);
+        tree.setKeyRow(20);
         tree.positionViewAtIndex(20, ListView.Contain);
         tryVerify(() => tree.topRow >= 2, 2000, "the view's top row is one of photos' children");
         // Up three rows: each is shown below the pinned row (photos), not under it.
@@ -206,7 +198,7 @@ TestCase {
         compare(tree.currentIndex, 17);
         tryVerify(() => tree.itemAtIndex(17) !== null);
         const item = tree.itemAtIndex(17);
-        verify(item.y - tree.contentY >= tree.rowHeight * tree.pinnedRows.length - 0.5, "the row is clear of the pinned rows");
+        verify(item.y - tree.contentY >= tree.rowHeight * folders.pinnedRows(tree.topRow).length - 0.5, "the row is clear of the pinned rows");
     }
 
     // A row is a tree item for a reader, named as it shows: the folder's name, and "All" and the drive roots by their words

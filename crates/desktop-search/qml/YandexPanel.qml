@@ -29,6 +29,8 @@ ModalPanel {
     // the panel itself while there is none (the first results take the keys when they arrive, `firstResults`).
     property int current: -1
     home: panel.current < 0 ? null : (panel.current < yandex.otherCount ? otherBlock : similarBlock)
+    // The keys are asked for (the panel opened, or the focus guard asks): on the current result, or on the panel's content.
+    onHomeNeeded: panel.giveKeys()
 
     // The window's pixel ratio, for the preview (YandexPreview).
     required property real dpr
@@ -45,13 +47,22 @@ ModalPanel {
         yandex.searchCommandLine();
     }
 
-    function openPanel() {
+    function openPanel(): void {
         preview.shown = false;
         // A new search replaces the results: the keys start on the panel, not on a result of the last one.
         panel.current = -1;
         // The popup gives the keys to its content when it opens (Escape closes), not to the viewer's photo stepping behind.
         panel.shown = true;
         openGuard.restart();
+    }
+
+    // The keys go to the current result's group, or to the panel's content while there is no result.
+    // (Not `takeKeys`: that is ModalPanel's, the panel's content, which this calls when there is no result.)
+    function giveKeys(): void {
+        if (panel.current < 0)
+            panel.takeKeys();
+        else
+            panel.focusResult(panel.current);
     }
 
     // The second click of a double click on the button that opened the panel lands here: it is not a click on the
@@ -61,21 +72,25 @@ ModalPanel {
         interval: Application.styleHints.mouseDoubleClickInterval
     }
 
-    function close() {
+    function close(): void {
         panel.shown = false;
     }
 
-    // A result takes the keys: its group holds them (a click on it, a step, the preview's close), and the list shows it.
-    function focusResult(i: int) {
+    // A result takes the keys: its group holds them (a click on it, a step, the preview's close), and the list shows it. The
+    // group is the other sizes' first, then the similar images': each is focused on its own id.
+    function focusResult(i: int): void {
         if (i < 0 || i >= yandex.otherCount + yandex.similarCount)
             return;
         panel.current = i;
-        (i < yandex.otherCount ? otherBlock : similarBlock).forceActiveFocus();
+        if (i < yandex.otherCount)
+            otherBlock.forceActiveFocus();
+        else
+            similarBlock.forceActiveFocus();
         panel.reveal(i);
     }
 
     // A step of the keys (0 left, 1 right, 2 up, 3 down): the result it takes them to, in the layout (YandexSearch.neighbor).
-    function stepTo(step: int) {
+    function stepTo(step: int): void {
         const to = yandex.neighbor(panel.current, step, similarBlock.y - otherBlock.y);
         if (to >= 0)
             panel.focusResult(to);
@@ -83,7 +98,7 @@ ModalPanel {
 
     // The keys a group takes on its result: Space picks (Shift+Space picks the range), Enter shows it at full size, and the
     // arrows step to the neighbour. A key repeat does not pick or open again (F41).
-    function blockKey(e) {
+    function blockKey(e: KeyEvent): void {
         if (panel.current < 0)
             return;
         const mods = e.modifiers & ~Qt.KeypadModifier;
@@ -108,7 +123,7 @@ ModalPanel {
     }
 
     // A group took the keys (a Tab into it): its current result is kept when it is its own, else its first result is.
-    function groupTook(first: int, count: int) {
+    function groupTook(first: int, count: int): void {
         if (count <= 0)
             return;
         if (panel.current >= first && panel.current < first + count)
@@ -117,10 +132,17 @@ ModalPanel {
             panel.focusResult(first);
     }
 
+    // The tile of result `i`, or null while it has none (the Repeater of its group, cast to the tile).
+    function tileAt(i: int): ResultTile {
+        if (i < yandex.otherCount)
+            return otherRepeater.itemAt(i) as ResultTile;
+        return similarRepeater.itemAt(i) as ResultTile;
+    }
+
     // The list scrolls so the result's frame is on screen (its top, or its bottom, edge).
-    function reveal(i: int) {
-        const tile = (i < yandex.otherCount ? otherRepeater : similarRepeater).itemAt(i);
-        if (!tile)
+    function reveal(i: int): void {
+        const tile = panel.tileAt(i);
+        if (tile === null)
             return;
         const top = tile.contentTop;
         const bottom = top + tile.frameHeight;
@@ -132,7 +154,7 @@ ModalPanel {
 
     // A result is marked unavailable: it is gone, and the keys go to the result that takes its place in its group, or the last
     // of the group when it was the last; the panel when the group is empty.
-    function markTile(i: int) {
+    function markTile(i: int): void {
         const wasOther = i < yandex.otherCount;
         yandex.markUnavailable(i);
         const first = wasOther ? 0 : yandex.otherCount;
@@ -141,34 +163,36 @@ ModalPanel {
             panel.focusResult(Math.min(i, first + count - 1));
         } else {
             panel.current = -1;
-            panel.contentItem.forceActiveFocus();
+            panel.giveKeys();
         }
     }
 
     // The preview closed on a result: the keys go back to its tile.
-    function closedPreview(i: int) {
+    function closedPreview(i: int): void {
         if (panel.shown && i >= 0)
             panel.focusResult(i);
+    }
+
+    // Whether `item` is `root` or one of its children.
+    function within(item: Item, root: Item): bool {
+        for (let i = item; i; i = i.parent) {
+            if (i === root)
+                return true;
+        }
+        return false;
     }
 
     // Whether the panel has the keys, so that results arriving may take them: nothing has them, or they are on the popup or
     // something in it (the popup gets them when it opens, after its transition, so the first results may come before that).
     // The panel is a popup: its items hang from the popup's own item (the contentItem's parent), not from the popup object.
-    function holdsKeys() {
-        const popupItem = panel.contentItem.parent ?? panel.contentItem;
-        let f = panel.Window.window ? panel.Window.window.activeFocusItem : null;
-        if (!f)
+    function holdsKeys(): bool {
+        if (WindowFocus.item === null)
             return true;
-        while (f) {
-            if (f === popupItem)
-                return true;
-            f = f.parent;
-        }
-        return false;
+        return panel.within(WindowFocus.item, panel.contentItem.parent ?? panel.contentItem);
     }
 
     // The first results arrive while the panel holds the keys with no result: the first one takes them.
-    function firstResults() {
+    function firstResults(): void {
         if (panel.current >= 0 || !panel.shown || panel.previewOpen || !panel.holdsKeys())
             return;
         if (yandex.otherCount > 0)
@@ -181,7 +205,7 @@ ModalPanel {
     property int previewWhenFound: -1
     Connections {
         target: yandex
-        function onBusyChanged() {
+        function onBusyChanged(): void {
             if (!yandex.busy && panel.previewWhenFound >= 0) {
                 preview.open(panel.previewWhenFound);
                 panel.previewWhenFound = -1;
@@ -476,10 +500,10 @@ ModalPanel {
     // The first results that arrive may take the keys (`firstResults`).
     Connections {
         target: yandex
-        function onOtherCountChanged() {
+        function onOtherCountChanged(): void {
             panel.firstResults();
         }
-        function onSimilarCountChanged() {
+        function onSimilarCountChanged(): void {
             panel.firstResults();
         }
     }
@@ -493,7 +517,7 @@ ModalPanel {
     // the picture is now. One change, not one per removed row, so the preview follows the search's index.
     Connections {
         target: yandex
-        function onPreviewItemChanged() {
+        function onPreviewItemChanged(): void {
             if (yandex.previewItem < 0) {
                 if (preview.shown)
                     preview.close();

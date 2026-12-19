@@ -1,6 +1,7 @@
 // FocusGuard and LayerStack (plan 4.2): the keys go to the top layer's home when the focus item is hidden, disabled or hidden
-// above it (F05), or outside the top layer; a popup that is no layer rests the guard (a menu, a drop-down's list). Run by
-// `just qmltest`.
+// above it (F05), or outside the top layer; a popup that is no layer rests the guard (a menu, a drop-down's list). The window's
+// focus reaches the guard through WindowFocus, which Main.qml binds to the window; the test binds it to its own window the same
+// way. Run by `just qmltest`.
 import QtQuick
 import QtQuick.Controls.Fusion
 import QtTest
@@ -14,7 +15,10 @@ TestCase {
     width: 800
     height: 600
 
-    // A page-like base: a home, a box that holds a button (for hiding), and the guard, which watches this window.
+    // The window's focus, as Main.qml gives it (the guard reads WindowFocus, not the window).
+    WindowFocusBinding {}
+
+    // A page-like base: a home, a box that holds a button (for hiding), and the guard, which watches the window.
     Component {
         id: hostC
         Item {
@@ -58,7 +62,6 @@ TestCase {
             }
             FocusGuard {
                 id: focusGuard
-                window: tc.Window.window
             }
         }
     }
@@ -66,10 +69,28 @@ TestCase {
     // A layer for LayerStack: its content and its home.
     Component {
         id: layerC
-        QtObject {
-            required property Item layerRoot
-            required property Item layerHome
+        Layer {}
+    }
+
+    // The owner of a layer, as the real owners are (ModalPanel, KeyMenu, GalleryPage): when the guard asks and its layer is the
+    // top one, it gives the keys to the layer's home.
+    Component {
+        id: ownerC
+        Connections {
+            property Layer owned: null
+            target: LayerStack
+            function onKeysNeeded(): void {
+                if (LayerStack.top === owned)
+                    owned.home.forceActiveFocus();
+            }
         }
+    }
+
+    // A layer with its owner, made for the test (the owner lives as long as the test does).
+    function ownedLayer(props) {
+        const layer = createTemporaryObject(layerC, tc, props);
+        createTemporaryObject(ownerC, tc, {owned: layer});
+        return layer;
     }
 
     Component {
@@ -96,14 +117,22 @@ TestCase {
         tryVerify(() => tc.Window.window.active, 3000, "the window is active");
     }
 
+    // How many layers the stack holds, from its top down.
+    function depth() {
+        let n = 0;
+        for (let layer = LayerStack.top; layer; layer = layer.below)
+            n++;
+        return n;
+    }
+
     // The host, with its base layer on the stack and its home holding the keys.
     function setup() {
         activate();
         const h = createTemporaryObject(hostC, tc);
         verify(h !== null);
-        const base = createTemporaryObject(layerC, tc, {
-            layerRoot: h.baseRoot,
-            layerHome: h.homeButton
+        const base = ownedLayer({
+            root: h.baseRoot,
+            home: h.homeButton
         });
         LayerStack.push(base);
         h.homeButton.forceActiveFocus();
@@ -112,7 +141,8 @@ TestCase {
     }
 
     function cleanup() {
-        LayerStack.stack = [];
+        while (LayerStack.top)
+            LayerStack.remove(LayerStack.top);
     }
 
     function test_a_focus_item_that_is_hidden_gives_the_keys_to_the_layer_home() {
@@ -148,9 +178,9 @@ TestCase {
     // A layer above the base: the keys in the base are outside it, so they move to the top layer's home.
     function test_keys_outside_the_top_layer_go_to_its_home() {
         const h = setup();
-        const top = createTemporaryObject(layerC, tc, {
-            layerRoot: h.topRoot,
-            layerHome: h.topButton
+        const top = ownedLayer({
+            root: h.topRoot,
+            home: h.topButton
         });
         LayerStack.push(top);
         tryVerify(() => h.topButton.activeFocus, 2000, "the top layer's home has the keys");
@@ -160,8 +190,8 @@ TestCase {
     // The register (LayerStack): a layer is in it once, and each change of the stack is reported once.
     function test_the_register_keeps_each_layer_once_and_reports_each_change() {
         const layer = createTemporaryObject(layerC, tc, {
-            layerRoot: tc,
-            layerHome: tc
+            root: tc,
+            home: tc
         });
         const spy = createTemporaryObject(signalSpyC, tc, {
             target: LayerStack,
@@ -169,10 +199,10 @@ TestCase {
         });
         LayerStack.push(layer);
         LayerStack.push(layer);
-        compare(LayerStack.stack.length, 1, "a layer pushed twice is in the stack once");
+        compare(depth(), 1, "a layer pushed twice is in the stack once");
         compare(LayerStack.top, layer);
         LayerStack.remove(layer);
-        compare(LayerStack.stack.length, 0);
+        compare(depth(), 0);
         compare(spy.count, 2, "each change of the stack is reported once: the push, then the remove");
         LayerStack.remove(layer);
         compare(spy.count, 2, "a layer that is not in the stack changes nothing");

@@ -6,60 +6,37 @@ import QtQuick
 import QtQuick.Controls.Fusion
 import QtQuick.Layouts
 import pg.gallery
+import pg.gallery.library
 
 ModalPanel {
     id: panel
     // The folders' list has the keys when the panel opens (its Up and Down move the row; Tab goes on to the row's buttons).
     home: rootList
+    // The folders' list takes the keys when the panel opens or the focus guard asks for them (the list is its own).
+    onHomeNeeded: rootList.forceActiveFocus()
     Words {
         id: words
     }
-    // The folders' rows: kept in step with `roots` by `syncRoots`, which moves, inserts and removes rows (a row whose folder
-    // stays keeps its delegate, its focus and its place), instead of making every row again at each change (F38).
-    ListModel {
+    // The folders' rows, the paths of `roots`: the model brings its rows in step with each list it is given (`setPaths`), so a
+    // row whose folder stays keeps its delegate, its focus and its place, instead of making every row again at each change (F38).
+    PathRows {
         id: rootRows
     }
     // The removals' rows (plan 5.3.4): the same, for the folders being removed for good, kept or still going, so a removal that
     // stays keeps its delegate and its Discard button's focus.
-    ListModel {
+    PathRows {
         id: keptRows
     }
-    ListModel {
+    PathRows {
         id: removingRows
     }
-    // Brings the rows in step with the list `want` of paths: a row that stays is moved, not made again.
-    function syncRows(rows, want) {
-        for (let i = 0; i < want.length; i++) {
-            if (i < rows.count && rows.get(i).path === want[i])
-                continue;
-            let found = -1;
-            for (let j = i + 1; j < rows.count; j++) {
-                if (rows.get(j).path === want[i]) {
-                    found = j;
-                    break;
-                }
-            }
-            if (found >= 0)
-                rows.move(found, i, 1);
-            else
-                rows.insert(i, {path: want[i]});
-        }
-        while (rows.count > want.length)
-            rows.remove(rows.count - 1);
-    }
-    function syncRoots() {
-        syncRows(rootRows, panel.roots);
-    }
-    function syncRemovals() {
-        syncRows(keptRows, panel.keptRemovals);
-        syncRows(removingRows, panel.removingRemovals);
-    }
-    onRootsChanged: syncRoots()
-    onKeptRemovalsChanged: syncRemovals()
-    onRemovingRemovalsChanged: syncRemovals()
+    onRootsChanged: rootRows.setPaths(panel.roots)
+    onKeptRemovalsChanged: keptRows.setPaths(panel.keptRemovals)
+    onRemovingRemovalsChanged: removingRows.setPaths(panel.removingRemovals)
     Component.onCompleted: {
-        syncRoots();
-        syncRemovals();
+        rootRows.setPaths(panel.roots);
+        keptRows.setPaths(panel.keptRemovals);
+        removingRows.setPaths(panel.removingRemovals);
     }
     // The library's folders (library.roots), whether there are any, and whether the write-back setting is on.
     required property var roots
@@ -141,23 +118,12 @@ ModalPanel {
                         rootList.positionViewAtIndex(rootList.currentIndex, ListView.Contain);
                         event.accepted = true;
                     }
-                    // Tab goes on to the current row's Rescan (the Tab from its Remove leaves the row, see the buttons).
-                    Keys.onTabPressed: event => {
-                        const row = rootList.currentItem;
-                        if (row && row.rescanKey) {
-                            row.rescanKey.forceActiveFocus();
-                            event.accepted = true;
-                        }
-                    }
                     ScrollBar.vertical: ScrollBar {}
                     delegate: Item {
                         id: rootRow
                         required property string path
                         required property int index
                         readonly property bool current: rootRow.ListView.isCurrentItem
-                        // The row's buttons, for the list's Tab.
-                        readonly property Item rescanKey: rescanButton
-                        readonly property Item removeKey: removeButton
                         width: ListView.view.width
                         implicitHeight: rootLine.implicitHeight
                         // The current row, while the list has the keys.
@@ -182,33 +148,21 @@ ModalPanel {
                                 elide: Text.ElideMiddle
                                 Layout.fillWidth: true
                             }
-                            // Not Tab stops of their own: the list takes Tab to the current row's buttons (see its Keys), so no
-                            // other row's button is reached, and a click does not take the keys from the list.
+                            // Tab stops only in the current row: the list's Tab goes to them, in order, then on to the next control.
+                            // Other rows' buttons take no focus, and a click does not take the keys from the list.
                             KeyButton {
-                                id: rescanButton
                                 objectName: "rescanRoot"
                                 text: words.text("ui-rescan-folder")
                                 flat: true
-                                focusPolicy: Qt.NoFocus
+                                focusPolicy: rootList.currentIndex === rootRow.index ? Qt.TabFocus : Qt.NoFocus
                                 onClicked: panel.rescanRootRequested(rootRow.index)
-                                // Tab goes on to Remove; Shift+Tab goes back to the list.
-                                Keys.onTabPressed: event => {
-                                    rootRow.removeKey.forceActiveFocus();
-                                    event.accepted = true;
-                                }
                             }
                             KeyButton {
-                                id: removeButton
                                 objectName: "removeRoot"
                                 text: words.text("ui-remove")
                                 flat: true
-                                focusPolicy: Qt.NoFocus
+                                focusPolicy: rootList.currentIndex === rootRow.index ? Qt.TabFocus : Qt.NoFocus
                                 onClicked: panel.removeRequested(rootRow.index)
-                                // Tab leaves the row (the next control in the panel's order); Shift+Tab is the list's (below).
-                                Keys.onTabPressed: event => {
-                                    event.accepted = true;
-                                    removeButton.nextItemInFocusChain(true).forceActiveFocus();
-                                }
                             }
                         }
                     }

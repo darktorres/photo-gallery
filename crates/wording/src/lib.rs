@@ -146,14 +146,16 @@ fn rating_label(rating: RatingFilter) -> String {
 fn verdict_label(verdict: VerdictFilter) -> String {
     match verdict {
         VerdictFilter::Unjudged => ui("ui-verdict-unjudged", 0.0, "", ""),
-        VerdictFilter::Is(verdict) => {
-            let word = match verdict {
-                Verdict::Reject => ui("ui-verdict-reject", 0.0, "", ""),
-                Verdict::Maybe => ui("ui-verdict-maybe", 0.0, "", ""),
-                Verdict::Pick => ui("ui-verdict-pick", 0.0, "", ""),
-            };
-            format!("{} {word}", verdict_symbol(verdict.code()))
-        }
+        VerdictFilter::Is(verdict) => format!("{} {}", verdict_symbol(verdict.code()), verdict_word(verdict)),
+    }
+}
+
+/// A verdict's word: "Reject", "Maybe" or "Pick".
+fn verdict_word(verdict: Verdict) -> String {
+    match verdict {
+        Verdict::Reject => ui("ui-verdict-reject", 0.0, "", ""),
+        Verdict::Maybe => ui("ui-verdict-maybe", 0.0, "", ""),
+        Verdict::Pick => ui("ui-verdict-pick", 0.0, "", ""),
     }
 }
 
@@ -239,6 +241,19 @@ pub fn badge(media: MediaType, duration_ms: Option<u32>, ext: &str) -> String {
         MediaType::Animated => ext.to_uppercase(),
         MediaType::Image => String::new(),
     }
+}
+
+/// A grid cell's name for a screen reader (plan 5.9): its rating ("3 stars"), its verdict's word and its fix mark's word, in
+/// that order, joined with ", "; a cell with none of them is named "". The rating's count is the number its plural selector
+/// reads, and its digits are grouped as the wording shows them.
+pub fn cell_name(rating: i32, verdict: Option<Verdict>, fix: bool) -> String {
+    let stars = match u64::try_from(rating) {
+        Ok(stars) if stars > 0 => ui("ui-stars", f64::from(rating), &group_digits(stars), ""),
+        _ => String::new(),
+    };
+    let verdict = verdict.map_or_else(String::new, verdict_word);
+    let fix = if fix { ui("ui-fix", 0.0, "", "") } else { String::new() };
+    [stars, verdict, fix].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
 /// The borders of a file that a crop would cut: whether the user marked them not a border, the cut in stored pixels
@@ -776,6 +791,18 @@ mod tests {
         assert_eq!(verdict_symbol(2), "❔");
         assert_eq!(verdict_symbol(3), "✔️");
         assert_eq!(verdict_symbol(4), "");
+    }
+
+    #[test]
+    fn a_cell_name_says_its_rating_verdict_and_fix_mark_in_that_order() {
+        assert_eq!(cell_name(0, None, false), "", "no rating, verdict or fix mark: no words");
+        assert_eq!(cell_name(0, Some(Verdict::Reject), false), ui("ui-verdict-reject", 0.0, "", ""));
+        assert_eq!(cell_name(-1, None, true), ui("ui-fix", 0.0, "", ""), "a negative rating is none");
+        let stars = ui("ui-stars", 3.0, "3", "");
+        let pick = ui("ui-verdict-pick", 0.0, "", "");
+        let fix = ui("ui-fix", 0.0, "", "");
+        assert_eq!(cell_name(3, Some(Verdict::Pick), true), format!("{stars}, {pick}, {fix}"));
+        assert_eq!(cell_name(3, None, true), format!("{stars}, {fix}"), "a part that is not set is left out");
     }
 
     #[test]

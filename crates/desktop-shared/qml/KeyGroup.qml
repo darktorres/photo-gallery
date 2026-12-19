@@ -3,7 +3,8 @@
 // the keys go to the item in the place where they were last (its index, or the nearest). The arrows move between the items and
 // stop at the ends; Tab and Shift+Tab leave the group. The items keep `focusPolicy: Qt.NoFocus`, so a click takes no keys.
 //
-// Its items are its children, in a row: a Repeater of chips goes in it as it would in a row.
+// Its items are its children, in a row: a Repeater of chips goes in it as it would in a row. The live items (the ones that can
+// take the keys, shown) are counted and found by typed helpers over the row's children, not by a list of them (plan B5, B10).
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -18,33 +19,67 @@ FocusScope {
     // The index, among the items that can take the keys, where the keys were last.
     property int lastIndex: 0
 
-    // The items that can take the keys, in order (a Repeater is not one, and an item that is hidden is not).
-    function live() {
-        const out = [];
+    // The key button a child is, if it can take the keys now: a KeyButton that is shown. The group's items are key buttons
+    // (Chip is one); a Repeater or any other child is not, so it is not counted (null).
+    function liveButton(child: Item): KeyButton {
+        const button = child as KeyButton;
+        return button !== null && button.visible ? button : null;
+    }
+
+    // How many items can take the keys now.
+    function liveCount(): int {
+        let n = 0;
         for (let i = 0; i < row.children.length; i++) {
-            const item = row.children[i];
-            if (item.focusPolicy !== undefined && item.visible)
-                out.push(item);
+            if (group.liveButton(row.children[i]) !== null)
+                n++;
         }
-        return out;
+        return n;
     }
 
-    function takeKeys(index: int, reason: int) {
-        const list = group.live();
-        if (list.length === 0)
+    // The item at `n` among those that can take the keys (null when there is none).
+    function liveItem(n: int): KeyButton {
+        let seen = 0;
+        for (let i = 0; i < row.children.length; i++) {
+            const button = group.liveButton(row.children[i]);
+            if (button === null)
+                continue;
+            if (seen === n)
+                return button;
+            seen++;
+        }
+        return null;
+    }
+
+    // The index, among those that can take the keys, of the one that has the keys now (-1: none of them).
+    function focusedLive(): int {
+        let seen = 0;
+        for (let i = 0; i < row.children.length; i++) {
+            const button = group.liveButton(row.children[i]);
+            if (button === null)
+                continue;
+            if (button.activeFocus)
+                return seen;
+            seen++;
+        }
+        return -1;
+    }
+
+    // Gives the keys to the item at `index` (clamped to the live items), and remembers it for the next time they come in.
+    function takeKeys(index: int): void {
+        const count = group.liveCount();
+        if (count === 0)
             return;
-        const at = Math.max(0, Math.min(index, list.length - 1));
+        const at = Math.max(0, Math.min(index, count - 1));
         group.lastIndex = at;
-        list[at].forceActiveFocus(reason);
+        group.liveItem(at).keysAsked += 1;
     }
 
-    function step(by: int, event) {
-        const list = group.live();
-        const current = list.findIndex(item => item.activeFocus);
+    function step(by: int, event: KeyEvent): void {
+        const current = group.focusedLive();
         if (current < 0) {
-            group.takeKeys(group.lastIndex, Qt.TabFocusReason);
-        } else if (current + by >= 0 && current + by < list.length) {
-            group.takeKeys(current + by, Qt.TabFocusReason);
+            group.takeKeys(group.lastIndex);
+        } else if (current + by >= 0 && current + by < group.liveCount()) {
+            group.takeKeys(current + by);
         }
         // Accepted at the ends too: the arrows stay in the group and do not move the page.
         event.accepted = true;
@@ -54,8 +89,8 @@ FocusScope {
     onActiveFocusChanged: {
         if (!activeFocus)
             return;
-        if (!group.live().some(item => item.activeFocus))
-            group.takeKeys(group.lastIndex, Qt.TabFocusReason);
+        if (group.focusedLive() < 0)
+            group.takeKeys(group.lastIndex);
     }
 
     activeFocusOnTab: true

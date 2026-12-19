@@ -3,7 +3,8 @@
 // (F46), so a menu left open under a panel or a field was not seen. Escape closes it, as Qt's menu does, and the keys go back to
 // what had them before it opened.
 //
-// Its content (the list of items) is its home: a menu takes the keys when it opens, as a panel does.
+// Its content (the list of items) is its home: a menu takes the keys when it opens, as a panel does. The list is declared here
+// with an id, the same as the Fusion menu's own (its contentItem), so the focus call is made on that id.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -12,15 +13,42 @@ import QtQuick.Controls.Fusion
 Menu {
     id: menu
 
-    // The layer the focus guard reads (LayerStack): the list of items, which takes the keys.
-    readonly property Item layerRoot: menu.contentItem
-    readonly property Item layerHome: menu.contentItem
+    contentItem: ListView {
+        id: items
+        implicitHeight: contentHeight
+        model: menu.contentModel
+        interactive: Window.window
+                     ? contentHeight + menu.topPadding + menu.bottomPadding > menu.height
+                     : false
+        clip: true
+        currentIndex: menu.currentIndex
+
+        ScrollIndicator.vertical: ScrollIndicator {}
+    }
+
+    // The layer the focus guard reads (LayerStack): the list of items, which takes the keys. Its layer is read by the tests
+    // (LayerStack.top is this layer while the menu is open).
+    Layer {
+        id: layer
+        root: items
+        home: items
+    }
+    readonly property Layer keyLayer: layer
 
     onVisibleChanged: {
         if (visible)
-            LayerStack.push(menu);
+            LayerStack.push(layer);
         else
-            LayerStack.remove(menu);
+            LayerStack.remove(layer);
     }
-    Component.onDestruction: LayerStack.remove(menu)
+    Component.onDestruction: LayerStack.remove(layer)
+
+    // The keys go to the list when the focus guard asks and this menu is the top layer.
+    Connections {
+        target: LayerStack
+        function onKeysNeeded(): void {
+            if (LayerStack.top === layer)
+                items.forceActiveFocus();
+        }
+    }
 }

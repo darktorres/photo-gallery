@@ -165,6 +165,12 @@ impl qobject::GalleryModel {
         self.entry(item).map_or(0, |i| qt_int(i.volume))
     }
 
+    /// The name the item's cell says for a screen reader (`ROLE_SPOKEN_NAMES`): its rating, verdict and fix mark in words.
+    pub(super) fn spoken_name(&self, item: i32) -> QString {
+        let verdict = self.entry(item).and_then(|i| i.verdict);
+        QString::from(&pg_wording::cell_name(self.rating(item), verdict, self.fix(item)))
+    }
+
     /// The state of the volume the item's folder is on, from the legend (online for an item with no entry).
     pub(super) fn volume_state(&self, item: i32) -> VolumeState {
         self.entry(item).map_or(VolumeState::Online, |i| self.legend.state(i64::from(i.volume)))

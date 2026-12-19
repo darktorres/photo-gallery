@@ -93,6 +93,7 @@ TestCase {
         keyClick(Qt.Key_Down);
         compare(list.currentIndex, 2);
         verify(list.activeFocus, "the list has the keys after the arrow");
+        tryVerify(() => rowButton(list, 1, "rescanRoot").focusPolicy === Qt.NoFocus, 2000, "the row left behind lets go of Tab");
         keyClick(Qt.Key_Tab);
         tryVerify(() => rowButton(list, 2, "rescanRoot").activeFocus, 2000, "Tab goes to the new current row, not the one left behind");
     }

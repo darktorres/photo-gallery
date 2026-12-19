@@ -17,7 +17,8 @@ use std::cell::RefCell;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QStringList, QVariant};
 use pg_client::revision::Ticket;
-use pg_client::tree::{Tree, Visible};
+pub use pg_client::tree::RowKind;
+use pg_client::tree::{ListingKind, Tree, Visible};
 use pg_model::rules::Merged;
 use pg_model::tree::FolderTree;
 
@@ -64,31 +65,15 @@ fn with_mut<T>(change: impl FnOnce(&mut Tree) -> T) -> T {
     TREE.with(|tree| change(&mut tree.borrow_mut()))
 }
 
-/// What a row shows, read off the tree as shown (the shell's click on a row: `shell::row_event`).
+/// What a row shows, read off the tree as shown (the shell's click on a row: `shell::row_event`). The kinds are the tree's
+/// (`pg_client::tree::RowKind`); a row the tree doesn't have is "All".
 pub fn row_kind(row: i32) -> RowKind {
-    with(|tree| RowKind::of(tree, row))
+    with(|tree| row_kind_of(tree, row))
 }
 
-/// What a row shows, by value: the folder of a node, merged.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RowKind {
-    /// "All", and a row the tree doesn't have.
-    All,
-    /// "Drive roots".
-    DriveRoots,
-    /// A folder: its merged folder, as the tree has it.
-    Folder(Merged),
-}
-
-impl RowKind {
-    /// What `row` shows in `tree` (see [`row_kind`]): the tree's row, or "All" for a row the tree doesn't have.
-    pub fn of(tree: &Tree, row: i32) -> RowKind {
-        match pg_desktop_core::rows::row_of(row).and_then(|row| tree.row(row)) {
-            Some(Visible::Folder(n)) => RowKind::Folder(tree.folders().merged(n)),
-            Some(Visible::DriveRoots) => RowKind::DriveRoots,
-            Some(Visible::All) | None => RowKind::All,
-        }
-    }
+/// [`row_kind`] of a given tree.
+pub fn row_kind_of(tree: &Tree, row: i32) -> RowKind {
+    pg_desktop_core::rows::row_of(row).map_or(RowKind::All, |row| tree.row_kind(row))
 }
 
 /// The kind of the listed folder's label, as the tree names it (the top bar, the save dialog): the empty folder is
@@ -100,10 +85,10 @@ pub fn listing_kind(folder: &Merged, recursive: bool) -> i32 {
 
 /// [`listing_kind`] of a given tree.
 pub fn listing_kind_of(tree: &Tree, folder: &Merged, recursive: bool) -> i32 {
-    match (folder.is_empty(), tree.shown_as(folder, recursive)) {
-        (false, _) => KIND_FOLDER,
-        (true, Some(Visible::DriveRoots)) => KIND_DRIVE_ROOTS,
-        (true, _) => KIND_ALL,
+    match tree.listing_kind(folder, recursive) {
+        ListingKind::All => KIND_ALL,
+        ListingKind::DriveRoots => KIND_DRIVE_ROOTS,
+        ListingKind::Folder => KIND_FOLDER,
     }
 }
 
@@ -351,19 +336,36 @@ impl qobject::FolderModel {
     /// The rows the folder at `row` sits in, outermost first: its parent, that one's parent, down to a top-level folder
     /// (none for a top-level row). The tree pins them above its top row while that row is scrolled past.
     pub fn pinned_rows(&self, row: i32) -> QList<i32> {
-        with(|tree| pinned(tree, row).into_iter().map(|r| to_row(Some(r))).collect())
+        with(|tree| {
+            let pinned = row_of_index(row).map(|r| tree.pinned_rows(r)).unwrap_or_default();
+            pinned.into_iter().map(|r| to_row(Some(r))).collect()
+        })
     }
 
     /// The names of [`pinned_rows`](Self::pinned_rows), in the same order.
     pub fn pinned_names(&self, row: i32) -> QStringList {
         with(|tree| {
-            pinned(tree, row)
+            let pinned = row_of_index(row).map(|r| tree.pinned_rows(r)).unwrap_or_default();
+            pinned
                 .into_iter()
                 .filter_map(|r| match tree.row(r) {
                     Some(Visible::Folder(n)) => Some(QString::from(tree.folders().name(n).display().as_ref())),
                     _ => None,
                 })
                 .collect()
+        })
+    }
+
+    /// The row the folder at `row` sits in: its parent row, -1 for a top-level row ("All" and "Drive roots" too).
+    pub fn parent_row(&self, row: i32) -> i32 {
+        with(|tree| to_row(row_of_index(row).and_then(|r| tree.parent_row(r))))
+    }
+
+    /// Whether `ancestor` is a row `row` sits in (its folder is inside the ancestor's): FolderTree's Left and the keys' hold.
+    pub fn is_ancestor_row(&self, ancestor: i32, row: i32) -> bool {
+        with(|tree| match (row_of_index(ancestor), row_of_index(row)) {
+            (Some(a), Some(r)) => tree.is_ancestor_row(a, r),
+            _ => false,
         })
     }
 
@@ -403,18 +405,6 @@ impl qobject::FolderModel {
 /// The row a model row number is, as the tree counts them (`None` for a negative number).
 fn row_of_index(row: i32) -> Option<usize> {
     pg_desktop_core::rows::row_of(row)
-}
-
-/// The rows `row` sits in, outermost first (see `FolderModel::pinned_rows`).
-fn pinned(tree: &Tree, row: i32) -> Vec<usize> {
-    let mut rows = Vec::new();
-    let Some(mut at) = pg_desktop_core::rows::row_of(row) else { return rows };
-    while let Some(parent) = tree.parent_row(at) {
-        rows.push(parent);
-        at = parent;
-    }
-    rows.reverse();
-    rows
 }
 
 /// A row's key as text, for QML to hold (`keyOfRow`): the key's bytes in hex, so any folder's name survives.

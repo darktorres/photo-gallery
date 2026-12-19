@@ -61,7 +61,7 @@ ModalPanel {
     }
 
     // Only an index that is a result opens: after a failed or empty search there is none, so the preview stays closed.
-    function open(i: int) {
+    function open(i: int): void {
         if (i < 0 || i >= preview.total)
             return;
         preview.item = i;
@@ -70,10 +70,14 @@ ModalPanel {
         preview.shown = true;
     }
 
-    function close() {
+    function close(): void {
         preview.shown = false;
         preview.item = -1;
     }
+
+    // The keys are asked for (the preview opened, or the focus guard asks): the content takes them, where the arrows, Space and
+    // Escape are read (`contentKey`).
+    onHomeNeeded: preview.takeKeys()
 
     // The result shown when the preview last closed: the list gives the keys back to its tile (YandexPanel). Kept while it
     // is shown, since `item` is cleared when it closes (by Escape, by close(), or when its result is marked away).
@@ -92,7 +96,7 @@ ModalPanel {
 
     // The previous (-1) or next (1) result: the search wraps round its results, and says which one is shown now.
     signal stepRequested(int by)
-    function step(by: int) {
+    function step(by: int): void {
         preview.stepRequested(by);
         preview.actual = false;
     }
@@ -291,7 +295,7 @@ ModalPanel {
             }
             Connections {
                 target: video.videoSink
-                function onVideoFrameChanged() {
+                function onVideoFrameChanged(): void {
                     preview.framesShown = true;
                 }
             }

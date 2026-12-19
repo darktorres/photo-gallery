@@ -111,6 +111,17 @@ ListModel {
         return pinnedRows(row).map(r => get(r).name);
     }
 
+    // The row a row's folder is in: the nearest row above it that is shallower, -1 for a top-level row.
+    function parentRow(row) {
+        const pinned = pinnedRows(row);
+        return pinned.length > 0 ? pinned[pinned.length - 1] : -1;
+    }
+
+    // Whether `ancestor` is one of the rows `row` sits in.
+    function isAncestorRow(ancestor, row) {
+        return pinnedRows(row).indexOf(ancestor) >= 0;
+    }
+
     function toggleOpens(row) {
         if (row < 0 || row >= count)
             return false;

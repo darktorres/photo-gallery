@@ -8,8 +8,5 @@ TextEdit {
     id: control
 
     focusPolicy: Qt.ClickFocus
-    // Marks a text entry for the press rule (FieldPress): a press outside it gives the keys back to the grid.
-    readonly property bool keyEntry: true
-
     selectByMouse: true
 }

@@ -22,6 +22,8 @@ Item {
     // The verdict of each item (0 for none), and whether each is marked as needing work (the fix mark).
     required property list<int> verdicts
     required property list<bool> fixes
+    // The name each item's cell says for a screen reader: its rating, verdict and fix mark in words (the model's).
+    required property list<string> spokenNames
     required property list<bool> bordersMarked
     // Each item's animation: whether it is one, and the turns and mirror it is shown with (the viewer's rule).
     required property list<bool> animated
@@ -49,8 +51,6 @@ Item {
     // The item the cells are drawn in: over the view, and not scrolled with its rows (see cellRow).
     required property Item cellLayer
     required property bool showBorders
-    // The wording facade (the grid's), for the cells' names (plan 5.9).
-    required property var words
     required property bool keysOn
     required property int current
     required property bool settling
@@ -88,6 +88,7 @@ Item {
     property list<int> shownRatings: []
     property list<int> shownVerdicts: []
     property list<bool> shownFixes: []
+    property list<string> shownSpokenNames: []
     property list<bool> shownBordersMarked: []
     property list<bool> shownAnimated: []
     property list<int> shownPlayerTurns: []
@@ -175,6 +176,7 @@ Item {
         rowItem.shownRatings = rowItem.ratings;
         rowItem.shownVerdicts = rowItem.verdicts;
         rowItem.shownFixes = rowItem.fixes;
+        rowItem.shownSpokenNames = rowItem.spokenNames;
         rowItem.shownBordersMarked = rowItem.bordersMarked;
         rowItem.shownAnimated = rowItem.animated;
         rowItem.shownPlayerTurns = rowItem.playerTurns;
@@ -271,6 +273,7 @@ Item {
                 itemRating: rowItem.shownRatings[index] ?? 0
                 itemVerdict: rowItem.shownVerdicts[index] ?? 0
                 itemFix: rowItem.shownFixes[index] ?? false
+                itemSpokenName: rowItem.shownSpokenNames[index] ?? ""
                 itemBordersMarked: rowItem.shownBordersMarked[index] ?? false
                 itemImageAspect: rowItem.shownImageAspects[index] ?? 1
                 itemAspect: rowItem.shownAspects[index] ?? 1
@@ -290,7 +293,6 @@ Item {
                 volumeStates: rowItem.volumeStates
                 volumeNotes: rowItem.volumeNotes
                 showBorders: rowItem.showBorders
-                words: rowItem.words
                 keysOn: rowItem.keysOn
                 current: rowItem.current
                 rowUse: rowItem.use

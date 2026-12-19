@@ -13,9 +13,6 @@ TextField {
     // The owner puts the field's text back to what is applied. Escape sends it before the keys move on.
     signal reverting
 
-    // Marks a text entry for the press rule (FieldPress).
-    readonly property bool keyEntry: true
-
     selectByMouse: true
 
     Keys.onEscapePressed: event => {

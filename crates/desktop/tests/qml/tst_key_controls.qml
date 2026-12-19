@@ -138,6 +138,7 @@ TestCase {
 
     function init() {
         escapes = 0;
+        box.value = 5;
         home.forceActiveFocus();
         tryVerify(() => home.activeFocus, 2000, "the page's item has the keys");
     }
@@ -160,13 +161,37 @@ TestCase {
     }
 
     function test_escape_puts_back_the_typed_number_then_leaves_the_box() {
-        box.forceActiveFocus();
-        tryVerify(() => box.activeFocus, 2000, "the box takes the keys");
-        box.contentItem.text = "9";
+        const typed = findChild(box, "numberField");
+        typed.forceActiveFocus();
+        tryVerify(() => typed.activeFocus, 2000, "the box's field takes the keys");
+        typed.text = "9";
         keyClick(Qt.Key_Escape);
-        compare(box.contentItem.text, "5", "Escape shows the value again");
+        compare(typed.text, "5", "Escape shows the value again");
         compare(box.value, 5, "the value is unchanged");
         compare(escapes, 1, "Escape goes on to the layer");
+    }
+
+    function test_up_and_down_step_the_number_and_show_it() {
+        const typed = findChild(box, "numberField");
+        typed.forceActiveFocus();
+        tryVerify(() => typed.activeFocus, 2000, "the box's field takes the keys");
+        keyClick(Qt.Key_Up);
+        compare(box.value, 6, "Up steps it up");
+        compare(typed.text, "6", "the field shows the stepped value");
+        keyClick(Qt.Key_Down);
+        keyClick(Qt.Key_Down);
+        compare(box.value, 4, "Down steps it down");
+        compare(typed.text, "4");
+    }
+
+    function test_enter_applies_the_typed_number() {
+        const typed = findChild(box, "numberField");
+        typed.forceActiveFocus();
+        tryVerify(() => typed.activeFocus, 2000, "the box's field takes the keys");
+        typed.text = "42";
+        keyClick(Qt.Key_Return);
+        compare(box.value, 42, "Enter applies the typed number");
+        compare(typed.text, "42", "the field shows the applied number");
     }
 
     function test_enter_and_space_toggle_the_check_box_once_each() {

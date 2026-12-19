@@ -220,7 +220,10 @@ ModalPanel {
     scrimDismisses: false
     onDismissed: viewer.close()
 
-    // The popup gives the keys to the viewer when it opens (ModalPanel's onOpened), not each time an item is shown.
+    // The popup gives the keys to the viewer when it opens (ModalPanel's homeNeeded), not each time an item is shown; the focus
+    // guard asks again when another layer closes over it. The content takes them: its keys are `onContentKey`.
+    onHomeNeeded: viewer.takeKeys()
+
     function show(i: int) {
         moved(i);
         resetView();

@@ -8,10 +8,6 @@ import pg.gallery.view
 
 TestCase {
     id: tc
-    // The wording facade the cells read their names with (the test stub).
-    Words {
-        id: wordsFacade
-    }
     name: "GridCellAnimation"
     visible: true
     when: windowShown
@@ -27,6 +23,7 @@ TestCase {
             itemRating: 0
             itemVerdict: 0
             itemFix: false
+            itemSpokenName: ""
             itemBordersMarked: false
             itemImageAspect: 1
             itemAspect: 1
@@ -44,7 +41,6 @@ TestCase {
             itemThumbhashUrl: ""
             showBorders: false
             keysOn: true
-            words: wordsFacade
             current: -1
         }
     }

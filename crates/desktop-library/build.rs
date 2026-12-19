@@ -22,6 +22,7 @@ fn main() {
         "src/bridges/log_model_bridge.rs",
         "src/bridges/lane_model_bridge.rs",
         "src/bridges/notices_bridge.rs",
+        "src/bridges/path_rows_bridge.rs",
     ]);
     builder.build();
 }

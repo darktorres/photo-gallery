@@ -36,6 +36,18 @@ ApplicationWindow {
         placeholderText: Theme.palettePlaceholderText
     }
 
+    // The window's focus, for the focus guard and the press rule (WindowFocus): the window is the one that reports it (plan D4).
+    Binding {
+        target: WindowFocus
+        property: "item"
+        value: win.activeFocusItem
+    }
+    Binding {
+        target: WindowFocus
+        property: "active"
+        value: win.active
+    }
+
     // The page, once the app is open.
     readonly property GalleryPage page: view.pageItem as GalleryPage
     // What the screenshot hook reads (cpp/screenshot.cpp): the window is as the command line asked for it. That is the page's

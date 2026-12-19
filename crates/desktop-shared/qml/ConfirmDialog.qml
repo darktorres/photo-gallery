@@ -38,8 +38,9 @@ ModalPanel {
     property alias confirmButton: confirmBtn
     property alias dialogBox: box
 
-    // Cancel takes the keys when the dialog opens, so Enter cancels rather than confirms.
+    // Cancel takes the keys when the dialog opens, so Enter cancels rather than confirms (on its own id, when asked).
     home: cancelBtn
+    onHomeNeeded: cancelBtn.forceActiveFocus()
     // Escape and a click on the scrim: no choice.
     onDismissed: dialog.shown = false
 

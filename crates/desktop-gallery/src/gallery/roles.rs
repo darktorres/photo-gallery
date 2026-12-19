@@ -39,10 +39,12 @@ pub(super) const ROLE_FIXES: i32 = 275;
 /// The catalog's volume id of each item (`Entry.volume`): the cell looks its state up in the model's legend
 /// (`volumeStates`). A value role, so a row whose items change names it too; a mount change names nothing.
 pub(super) const ROLE_VOLUME_IDS: i32 = 276;
+/// The name each item's cell says for a screen reader: its rating, verdict and fix mark in words (`pg_wording::cell_name`).
+pub(super) const ROLE_SPOKEN_NAMES: i32 = 277;
 
 /// The roles that name a row's values. The count is last: a row's change names its values in this order, so the count
 /// is the last of them to land (what GridRow's Repeater reads first is then already the new values).
-const VALUE_ROLES: [i32; 20] = [
+const VALUE_ROLES: [i32; 21] = [
     ROLE_IDS,
     ROLE_THUMB_URLS,
     ROLE_THUMBHASH_URLS,
@@ -61,12 +63,13 @@ const VALUE_ROLES: [i32; 20] = [
     ROLE_VERDICTS,
     ROLE_FIXES,
     ROLE_VOLUME_IDS,
+    ROLE_SPOKEN_NAMES,
     ROLE_FIRST,
     ROLE_COUNT,
 ];
 
 /// Every role with its name in QML (the model's role names).
-pub(super) const ROLE_NAMES: [(i32, &str); 21] = [
+pub(super) const ROLE_NAMES: [(i32, &str); 22] = [
     (ROLE_FIRST, "first"),
     (ROLE_COUNT, "count"),
     (ROLE_IDS, "ids"),
@@ -87,6 +90,7 @@ pub(super) const ROLE_NAMES: [(i32, &str); 21] = [
     (ROLE_VERDICTS, "verdicts"),
     (ROLE_FIXES, "fixes"),
     (ROLE_VOLUME_IDS, "volumeIds"),
+    (ROLE_SPOKEN_NAMES, "spokenNames"),
     (ROLE_HEIGHT, "rowHeight"),
 ];
 

@@ -82,8 +82,11 @@ fn main() -> Result<(), String> {
                 "qml/StatusBar.qml",
                 "qml/BorderOverlay.qml",
                 "qml/FocusGuard.qml",
+                "qml/Layer.qml",
+                "qml/InboxFileRow.qml",
             ])
             .qml_file(QmlFile::from("qml/LayerStack.qml").singleton(true))
+            .qml_file(QmlFile::from("qml/WindowFocus.qml").singleton(true))
             .qml_file(QmlFile::from("qml/Ratings.qml").singleton(true))
             .qml_file(QmlFile::from("qml/Theme.qml").singleton(true))
             .qml_file(QmlFile::from("qml/Wheel.qml").singleton(true)),

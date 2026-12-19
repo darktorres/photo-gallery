@@ -35,6 +35,7 @@ ModalPanel {
     property alias saveButton: saveBtn
 
     home: viewName
+    onHomeNeeded: viewName.forceActiveFocus()
     onDismissed: dialog.shown = false
     onRequestsChanged: {
         viewName.text = "";
@@ -50,12 +51,13 @@ ModalPanel {
     }
 
     Pane {
+        id: box
         anchors.centerIn: parent
         width: 440
         padding: 16
 
         ColumnLayout {
-            width: parent.width - parent.padding * 2
+            width: box.width - box.padding * 2
             spacing: 8
 
             Label {

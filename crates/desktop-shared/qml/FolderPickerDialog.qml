@@ -11,8 +11,9 @@ import pg.gallery
 
 ModalPanel {
     id: overlay
-    // The list takes the keys when the dialog opens.
+    // The list takes the keys when the dialog opens, or when the focus guard asks for them (`placeKeys`).
     home: folderList
+    onHomeNeeded: overlay.placeKeys()
     Words {
         id: words
     }
@@ -44,12 +45,17 @@ ModalPanel {
         interval: Application.styleHints.mouseDoubleClickInterval
     }
     // The listing is replaced when a folder is opened, which destroys the row that had the keys: they go to the list, on its
-    // focus row. The list also takes them when the dialog opens.
-    // (The listing's model takes the new names after this handler, and resets the current row, so the placing waits for it.)
-    onNamesChanged: Qt.callLater(overlay.placeKeys)
-    onOpened: overlay.placeKeys()
+    // focus row. The list also takes them when the dialog opens (the owner's home call).
+    // (The listing's model takes the new names after this handler, and resets the current row, so the placing waits for it,
+    // one turn later: a Timer, as the Qt.callLater it was.)
+    onNamesChanged: placeLater.restart()
+    Timer {
+        id: placeLater
+        interval: 0
+        onTriggered: overlay.placeKeys()
+    }
 
-    function placeKeys() {
+    function placeKeys(): void {
         if (!overlay.shown)
             return;
         folderList.currentIndex = overlay.rowAt(overlay.focusRow);
@@ -57,13 +63,13 @@ ModalPanel {
     }
 
     // A row of the listing, clamped to it (-1 when it lists nothing).
-    function rowAt(row) {
+    function rowAt(row: int): int {
         return Math.min(folderList.count - 1, Math.max(0, row));
     }
 
     // The list's keys: Up and Down move the row, Home and End go to its ends, Enter opens the row (a held Enter opens one
     // folder), Backspace goes up, and Tab goes to "Choose this folder": the rows' own buttons are out of the Tab order.
-    function listKey(event) {
+    function listKey(event: KeyEvent): void {
         switch (event.key) {
         case Qt.Key_Up:
             folderList.currentIndex = overlay.rowAt(folderList.currentIndex - 1);

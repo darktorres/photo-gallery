@@ -179,7 +179,6 @@ ToolBar {
             id: sizeBox
             from: bar.minRowHeight
             to: bar.maxRowHeight
-            editable: true
             Accessible.name: words.text("ui-size")
             onValueModified: bar.sizeChosen(value)
             Layout.preferredWidth: 110

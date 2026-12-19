@@ -27,7 +27,7 @@ Label {
     Words {
         id: words
     }
-    readonly property var verdictWords: ["", "ui-verdict-reject", "ui-verdict-maybe", "ui-verdict-pick"]
+    readonly property list<string> verdictWords: ["", "ui-verdict-reject", "ui-verdict-maybe", "ui-verdict-pick"]
 
     // A rating's symbol: ☆ (no rating) is a symbol; the other ratings are emoji.
     function show(r: int) {

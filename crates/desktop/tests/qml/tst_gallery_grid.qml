@@ -48,6 +48,7 @@ TestCase {
             property list<int> ratings: [0, 0]
             property list<int> verdicts: [0, 0]
             property list<bool> fixes: [false, false]
+            property list<string> spokenNames: ["", ""]
             property list<bool> bordersMarked: [false, false]
             property list<bool> animated: [false, false]
             property list<int> playerTurns: [0, 0]

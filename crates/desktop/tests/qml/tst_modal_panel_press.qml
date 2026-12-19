@@ -12,6 +12,8 @@ TestCase {
     when: windowShown
     width: 900
     height: 700
+    // The press rule reads the window's focus item, as Main.qml gives it (WindowFocus).
+    WindowFocusBinding {}
 
     Component {
         id: panelC
@@ -22,6 +24,8 @@ TestCase {
             // A press outside the content, on the scrim, would close the panel: the test presses on the content.
             scrimDismisses: false
             home: homeItem
+            // The owner gives the keys to its home when the panel asks (ModalPanel's homeNeeded): the panel never focuses it itself.
+            onHomeNeeded: homeItem.forceActiveFocus()
             Item {
                 id: homeItem
                 objectName: "home"

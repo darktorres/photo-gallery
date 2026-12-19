@@ -20,6 +20,8 @@ Item {
     // The verdict (0 for none) and the fix mark (whether the file needs work): badges beside the rating.
     required property int itemVerdict
     required property bool itemFix
+    // The name the cell says for a screen reader: its rating, verdict and fix mark in words (the model's).
+    required property string itemSpokenName
     required property bool itemBordersMarked
     required property real itemImageAspect
     required property real itemAspect
@@ -42,8 +44,6 @@ Item {
     required property string itemThumbhashUrl
     required property bool showBorders
     required property int current
-    // The wording facade, for the cell's name (plan 5.9).
-    required property var words
     // Whether the grid holds the keys: the selected frame is drawn in the keys' colour, and in a paler one while it does not.
     required property bool keysOn
     // The drive the file is on (its volume id; 0 for none), and the legend of the drives from the model: each drive's state
@@ -427,28 +427,16 @@ Item {
             }
         }
     }
-    // The cell's name for a screen reader (plan 5.9): its rating, verdict and fix mark in words, joined. The file's name is
-    // not in the row's values yet, so it is not read. Its drive's note is the description (while the drive isn't connected).
-    readonly property var verdictWords: ["", "ui-verdict-reject", "ui-verdict-maybe", "ui-verdict-pick"]
-    readonly property string photoName: {
-        const parts = [];
-        if (cell.itemRating > 0)
-            parts.push(cell.words.phrase("ui-stars", cell.itemRating, cell.words.count(cell.itemRating), ""));
-        if (cell.itemVerdict > 0 && cell.itemVerdict < cell.verdictWords.length)
-            parts.push(cell.words.text(cell.verdictWords[cell.itemVerdict]));
-        if (cell.itemFix)
-            parts.push(cell.words.text("ui-fix"));
-        return parts.join(", ");
-    }
+    // The cell's name for a screen reader (plan 5.9) is the model's: its rating, verdict and fix mark in words (`itemSpokenName`).
     readonly property bool isCurrent: cell.item === cell.current
     Accessible.role: Accessible.ListItem
-    Accessible.name: cell.photoName
+    Accessible.name: cell.itemSpokenName
     Accessible.selected: cell.isCurrent
     // A change of photo is announced: an arrow moves no focus, so a reader would otherwise say nothing (plan 5.9). The cell that
     // becomes the current one says its name. Not checked by a harness: Qt does not report an announcement to the tests.
     onIsCurrentChanged: {
         if (cell.isCurrent)
-            Accessible.announce(cell.photoName);
+            Accessible.announce(cell.itemSpokenName);
     }
     Accessible.description: cell.volumeNote
 

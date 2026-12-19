@@ -577,15 +577,15 @@ mod tests {
         app.shutdown();
         app.shutdown();
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!dir.exists());
+        pg_testkit::remove_app_folder(&dir).unwrap();
+        assert!(pg_testkit::only_scratch_left(&dir), "nothing of the app is left after the shutdown");
         // Dropped without a shutdown: the drop does it.
         let dir = pg_testkit::run_folder("scratch_app", "shutdown-by-drop").unwrap();
         let app = App::open(Config::in_home(&dir)).unwrap();
         app.stop().unwrap();
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!dir.exists());
+        pg_testkit::remove_app_folder(&dir).unwrap();
+        assert!(pg_testkit::only_scratch_left(&dir), "nothing of the app is left after the shutdown");
     }
 
     // The stop and the shutdown say what the calling thread is doing: the note it kept from the start (here one the test
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(pulse.note().as_deref(), Some("app.shutdown: closed"));
         assert!(!pulse.is_parked(), "the park ends with the shutdown");
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A folder on a drive the table doesn't know yet is added once the drives are read again: the add waits for that read
@@ -675,7 +675,7 @@ mod tests {
 
         app.shutdown();
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A mounted volume whose catalog row does not exist yet owes nothing (no write, no timer), and its name is written once a
@@ -733,7 +733,7 @@ mod tests {
         drop(job);
         app.shutdown();
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // Drives whose listing does not come hold up nothing: the app opens, its library starts, and the late listing makes the
@@ -779,7 +779,7 @@ mod tests {
                 drop(release);
             }
             drop(app);
-            std::fs::remove_dir_all(&dir).unwrap();
+            pg_testkit::remove_app_folder(&dir).unwrap();
         }
     }
 
@@ -817,7 +817,7 @@ mod tests {
                 drop(lock);
             }
             drop(app);
-            std::fs::remove_dir_all(&dir).unwrap();
+            pg_testkit::remove_app_folder(&dir).unwrap();
         }
     }
 
@@ -855,6 +855,6 @@ mod tests {
         assert!(catalogs.with_catalog(|c| c.volume_records()).is_err(), "the closed catalog refuses a borrow");
         drop(catalogs);
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

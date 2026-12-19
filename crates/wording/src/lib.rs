@@ -23,7 +23,8 @@ use pg_model::notice::Notice;
 use pg_model::player::PlayerError;
 use pg_model::progress::{PassPhase, PreparePhase, PrepareUnit, Progress, Unlaned, UnlanedRoot};
 use pg_model::query::{
-    BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape, VerdictFilter,
+    BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, QueryFacet, Range, RatingFilter, Shape,
+    VerdictFilter,
 };
 use pg_model::verdict::Verdict;
 use pg_model::volume::VolumeState;
@@ -164,68 +165,61 @@ fn fix_label(fix: bool) -> String {
     if fix { ui("ui-needs-work", 0.0, "", "") } else { ui("ui-not-marked-for-work", 0.0, "", "") }
 }
 
-/// What `q` keeps, in one line: "all files" when it filters nothing. Every word is the bundle's: each chosen value is
-/// worded as its chip is (`choice_label`), with the case the bundle gives it; a range's ends are Fluent numbers; and
-/// the separators between values and between parts are entries too. Only the user's own text (an extension, a name
-/// needle) and the dates' digits come from elsewhere.
-pub fn describe(q: &Query) -> String {
+/// What `q` keeps by one facet, in words, or `None` when it doesn't filter by it. Every word is the bundle's: each chosen
+/// value is worded as its chip is (`choice_label`), with the case the bundle gives it; a range's ends are Fluent numbers
+/// (`range_text`); the separators are entries too. Only the user's own text (an extension, a name needle) and the dates'
+/// digits come from elsewhere.
+pub fn describe_facet(q: &Query, facet: QueryFacet) -> Option<String> {
+    if !q.is_set(facet) {
+        return None;
+    }
     let list = |values: Vec<String>| values.join(&render(&Message::FilterListSeparator));
-    let chosen = |facet: ListFacet| list(q.chosen(facet).iter().map(choice_label).collect());
-    let ranged = |r: &Range| r.min.is_some() || r.max.is_some();
-    let dated = |r: &DateRange| r.from.is_some() || r.to.is_some();
+    let chosen = |list_facet: ListFacet| list(q.chosen(list_facet).iter().map(choice_label).collect());
     let days = |r: &DateRange| render(&Message::FilterDays { from: day_text(r.from), to: day_text(r.to) });
-    let mut parts: Vec<String> = Vec::new();
-    if !q.types.is_empty() {
-        parts.push(chosen(ListFacet::Types));
+    Some(match facet {
+        QueryFacet::Types => chosen(ListFacet::Types),
+        QueryFacet::Exts => chosen(ListFacet::Exts),
+        QueryFacet::Ratings => chosen(ListFacet::Ratings),
+        QueryFacet::Verdicts => chosen(ListFacet::Verdicts),
+        QueryFacet::ShowRejectedToo => render(&Message::FilterIncludingRejected),
+        QueryFacet::SizeMb => range_text(q.size_mb, render(&Message::UnitMb)),
+        QueryFacet::Megapixels => range_text(q.megapixels, render(&Message::UnitMp)),
+        QueryFacet::Shapes => chosen(ListFacet::Shapes),
+        QueryFacet::Taken => render(&Message::FilterTaken { days: days(&q.taken) }),
+        QueryFacet::Modified => render(&Message::FilterModified { days: days(&q.modified) }),
+        QueryFacet::DurationS => range_text(q.duration_s, render(&Message::UnitSeconds)),
+        QueryFacet::Duplicates => render(&if q.duplicates == Some(true) {
+            Message::FilterWithDuplicates
+        } else {
+            Message::FilterWithoutDuplicates
+        }),
+        QueryFacet::Status => chosen(ListFacet::Status),
+        QueryFacet::Borders => render(&Message::FilterBorders { values: chosen(ListFacet::Borders) }),
+        QueryFacet::BorderMarked => render(&if q.border_marked == Some(true) {
+            Message::FilterBordersMarked
+        } else {
+            Message::FilterBordersNotMarked
+        }),
+        QueryFacet::Fix => fix_label(q.fix == Some(true)),
+        QueryFacet::Name => render(&Message::FilterName { name: q.name.clone() }),
+    })
+}
+
+/// A range in its unit: "2–5 MB" with both ends, "2 MB or more" from a lower end, "up to 5 MB" to an upper one (an open range
+/// says nothing, and `describe_facet` asks only for a set one).
+fn range_text(range: Range, unit: String) -> String {
+    match (range.min, range.max) {
+        (Some(from), Some(to)) => render(&Message::FilterRangeBoth { from, to, unit }),
+        (Some(from), None) => render(&Message::FilterRangeFrom { from, unit }),
+        (None, Some(to)) => render(&Message::FilterRangeTo { to, unit }),
+        (None, None) => String::new(),
     }
-    if !q.exts.is_empty() {
-        parts.push(chosen(ListFacet::Exts));
-    }
-    if !q.ratings.is_empty() {
-        parts.push(chosen(ListFacet::Ratings));
-    }
-    if !q.verdicts.is_empty() {
-        parts.push(chosen(ListFacet::Verdicts));
-    }
-    if q.shows_rejected_too() {
-        parts.push(render(&Message::FilterIncludingRejected));
-    }
-    if ranged(&q.size_mb) {
-        parts.push(render(&Message::FilterRangeMb { from: q.size_mb.min, to: q.size_mb.max }));
-    }
-    if ranged(&q.megapixels) {
-        parts.push(render(&Message::FilterRangeMp { from: q.megapixels.min, to: q.megapixels.max }));
-    }
-    if !q.shapes.is_empty() {
-        parts.push(chosen(ListFacet::Shapes));
-    }
-    if dated(&q.taken) {
-        parts.push(render(&Message::FilterTaken { days: days(&q.taken) }));
-    }
-    if dated(&q.modified) {
-        parts.push(render(&Message::FilterModified { days: days(&q.modified) }));
-    }
-    if ranged(&q.duration_s) {
-        parts.push(render(&Message::FilterRangeSeconds { from: q.duration_s.min, to: q.duration_s.max }));
-    }
-    if let Some(d) = q.duplicates {
-        parts.push(render(&if d { Message::FilterWithDuplicates } else { Message::FilterWithoutDuplicates }));
-    }
-    if !q.status.is_empty() {
-        parts.push(chosen(ListFacet::Status));
-    }
-    if !q.borders.is_empty() {
-        parts.push(render(&Message::FilterBorders { values: chosen(ListFacet::Borders) }));
-    }
-    if let Some(m) = q.border_marked {
-        parts.push(render(&if m { Message::FilterBordersMarked } else { Message::FilterBordersNotMarked }));
-    }
-    if let Some(fix) = q.fix {
-        parts.push(fix_label(fix));
-    }
-    if !q.name.is_empty() {
-        parts.push(render(&Message::FilterName { name: q.name.clone() }));
-    }
+}
+
+/// What `q` keeps, in one line: "all files" when it filters nothing. The parts are `describe_facet`'s, in the panel's order
+/// (`QueryFacet::ALL`), joined by the part separator.
+pub fn describe(q: &Query) -> String {
+    let parts: Vec<String> = QueryFacet::ALL.into_iter().filter_map(|facet| describe_facet(q, facet)).collect();
     if parts.is_empty() { render(&Message::FilterAll) } else { parts.join(&render(&Message::FilterPartSeparator)) }
 }
 
@@ -1382,7 +1376,26 @@ mod tests {
             borders: vec![BorderFacet::Black],
             ..Query::default()
         };
-        assert_eq!(describe(&q), "1.5– MB · Landscape · Imported, Unreadable · borders: Black");
+        assert_eq!(describe(&q), "1.5 MB or more · Landscape · Imported, Unreadable · borders: Black");
+        // Each facet is worded alone, and only while it is set.
+        assert_eq!(describe_facet(&q, QueryFacet::Shapes).as_deref(), Some("Landscape"));
+        assert_eq!(describe_facet(&q, QueryFacet::Megapixels), None);
+        assert_eq!(
+            describe_facet(
+                &Query { size_mb: Range { min: None, max: Some(5.0) }, ..Query::default() },
+                QueryFacet::SizeMb
+            )
+            .as_deref(),
+            Some("up to 5 MB")
+        );
+        assert_eq!(
+            describe_facet(
+                &Query { duration_s: Range { min: Some(2.0), max: Some(10.5) }, ..Query::default() },
+                QueryFacet::DurationS
+            )
+            .as_deref(),
+            Some("2–10.5 s")
+        );
         // A rating reads as its chip does: the symbol, and Unrated's word after its symbol (one entry, `ui-unrated`).
         let rated =
             Query { ratings: vec![RatingFilter::Unrated, RatingFilter::try_from(5).unwrap()], ..Query::default() };

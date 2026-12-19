@@ -39,6 +39,12 @@ QtObject {
     // The calls the page makes on the core, in order, each as [name, arguments...]: the grid's keys, and the viewer's
     // gestures (rating, verdict, fix mark). A test reads them and clears them. The core decides the keys: this stub takes none.
     property var calls: []
+    // Reveal in the file manager: under way, and its last error.
+    property bool revealing: false
+    property string revealError: ""
+    // The page shows a notice when a refused action is asked for (the borders, the options).
+    signal bordersRefused()
+    signal optionsRefused()
 
     function keyPressed(key, modifiers, autoRepeat) {
         calls = calls.concat([["keyPressed", key, modifiers, autoRepeat]]);
@@ -48,6 +54,7 @@ QtObject {
     function setVerdict(item, verdict) { calls = calls.concat([["setVerdict", item, verdict]]); }
     function setVerdictInViewer(item, verdict) { calls = calls.concat([["setVerdictInViewer", item, verdict]]); }
     function toggleFixInViewer(item) { calls = calls.concat([["toggleFixInViewer", item]]); }
+    function select(index) { calls = calls.concat([["select", index]]); }
 
     function globalAction(code) {
     }

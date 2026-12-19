@@ -24,17 +24,14 @@ impl Arg for String {
     }
 }
 
-/// A range's end: a Fluent number, which a locale formats (`NUMBER()`), or empty for an open end.
-impl Arg for Option<f64> {
+/// A range's end: a Fluent number, which a locale formats (`NUMBER()`).
+impl Arg for f64 {
     fn set<'a>(&'a self, key: &'static str, a: &mut FluentArgs<'a>) {
-        match self {
-            Some(value) => a.set(key, *value),
-            None => a.set(key, ""),
-        }
+        a.set(key, *self);
     }
     #[cfg(test)]
     fn sample() -> Self {
-        Some(1.5)
+        1.5
     }
 }
 
@@ -199,27 +196,35 @@ messages! {
         /// The last day, or empty.
         to: String
     } => "msg-filter-days",
-    /// A range's ends, as Fluent numbers (an open end is empty).
-    FilterRangeMb {
-        /// The lower end, in MB, or none.
-        from: Option<f64>,
-        /// The upper end, in MB, or none.
-        to: Option<f64>
-    } => "msg-filter-range-mb",
-    /// A range of megapixels, its ends as for the MB range.
-    FilterRangeMp {
-        /// The lower end, in megapixels, or none.
-        from: Option<f64>,
-        /// The upper end, in megapixels, or none.
-        to: Option<f64>
-    } => "msg-filter-range-mp",
-    /// A range of seconds, its ends as for the MB range.
-    FilterRangeSeconds {
-        /// The lower end, in seconds, or none.
-        from: Option<f64>,
-        /// The upper end, in seconds, or none.
-        to: Option<f64>
-    } => "msg-filter-range-seconds",
+    /// A range with both ends, in its unit: "2–5 MB". The ends are Fluent numbers; the unit is worded already.
+    FilterRangeBoth {
+        /// The lower end.
+        from: f64,
+        /// The upper end.
+        to: f64,
+        /// The unit, worded.
+        unit: String
+    } => "msg-filter-range-both",
+    /// A range from a lower end: "2 MB or more".
+    FilterRangeFrom {
+        /// The lower end.
+        from: f64,
+        /// The unit, worded.
+        unit: String
+    } => "msg-filter-range-from",
+    /// A range up to an upper end: "up to 5 MB".
+    FilterRangeTo {
+        /// The upper end.
+        to: f64,
+        /// The unit, worded.
+        unit: String
+    } => "msg-filter-range-to",
+    /// The unit of a size, in megabytes.
+    UnitMb => "msg-unit-mb",
+    /// The unit of a size, in megapixels.
+    UnitMp => "msg-unit-mp",
+    /// The unit of a length, in seconds.
+    UnitSeconds => "msg-unit-seconds",
     /// Between the values of one facet in the filter line.
     FilterListSeparator => "msg-filter-list-separator",
     /// Between the filter line's parts.
@@ -966,11 +971,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_value_is_worded_as_unset() {
-        // An open range end is no number: its place is empty, and the entry's text stays.
-        let dash = '\u{2013}';
-        assert_eq!(render(&Message::FilterRangeMb { from: None, to: None }), format!("{dash} MB"));
-        assert_eq!(render(&Message::FilterRangeMb { from: None, to: Some(20.0) }), format!("{dash}20 MB"));
+    fn a_range_is_worded_with_its_unit_and_the_open_end_left_out() {
+        let mb = render(&Message::UnitMb);
+        assert_eq!(mb, "MB");
+        assert_eq!(render(&Message::FilterRangeFrom { from: 2.0, unit: mb.clone() }), "2 MB or more");
+        assert_eq!(render(&Message::FilterRangeTo { to: 20.0, unit: mb.clone() }), "up to 20 MB");
+        assert_eq!(render(&Message::FilterRangeBoth { from: 2.0, to: 5.5, unit: mb }), "2–5.5 MB");
     }
 
     #[test]

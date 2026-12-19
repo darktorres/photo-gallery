@@ -289,7 +289,7 @@ Item {
     // The filters changed: the list is shown after a short pause (Shell.queryEdited; the controller's pause opens the list), so typing a number
     // doesn't re-list at every key. The counts next to the filter choices are the filter bar's model's to keep: it counts
     // them while the bar is open or a filter is set.
-    onFiltersOpenChanged: filterBar.setBarOpen(filtersOpen)
+    onFiltersOpenChanged: filterPanel.setBarOpen(filtersOpen)
 
     // The folder picks: the system's dialog where it is used, else the app's own. Each pick is told when its folder is chosen
     // (`chosen`), and then its action takes the folder. A dialog that could not open is said on the window (a folder the
@@ -396,7 +396,7 @@ Item {
     function relayout(): void {
         grid.settling = true;
         if (resizeHold < 0)
-            resizeHold = page.current >= 0 && grid.showsItem(page.current) ? page.current : grid.topItem();
+            resizeHold = page.current >= 0 && grid.showsRow(galleryModel.rowOf(page.current)) ? page.current : grid.topItem();
         galleryModel.relayout(grid.gridWidth, rowHeight);
         if (loadPending) {
             gridLoaded(loadedIndex);
@@ -501,7 +501,7 @@ Item {
     // The list the controller asked for is loading (the shell announces it: listingChanged). The facets and the sort box
     // follow it; the session is saved by the controller.
     function showListing(): void {
-        filterBar.countIfNeeded();
+        filterPanel.countIfNeeded();
         topBar.sortIndex = shell.sortIndex();
     }
 
@@ -511,7 +511,7 @@ Item {
             grid.takeFocus();
             return;
         }
-        filterBar.reloadQuery();
+        filterPanel.reloadQuery();
         // The applied view's folder is shown in the tree (its parents expanded), when the tree has it.
         const row = folderModel.revealListing(true);
         page.highlightTree(row);
@@ -524,7 +524,7 @@ Item {
     // and the scroll kept; the filter bar shows the query it leaves.
     function showRejected(): void {
         shell.showRejected();
-        filterBar.reloadQuery();
+        filterPanel.reloadQuery();
     }
 
     // The inbox asked for a list of its own (a failed file's folder, the failed imports), which the shell has announced:
@@ -532,7 +532,7 @@ Item {
     // The listing that shows a reveal or the failed files: the inbox and the viewer are closed by the controller
     // (ClosePanel, CloseViewer); here the filters, the tree and the focus follow the listing.
     function showAsked(): void {
-        filterBar.reloadQuery();
+        filterPanel.reloadQuery();
         folderModel.revealTree();
         grid.takeFocus();
     }
@@ -706,18 +706,18 @@ Item {
             // A list held under the viewer is loaded: it is not loading to the user until it shows.
             loading: galleryModel.loading && !galleryModel.holding
             fileCount: galleryModel.count
-            filterActive: filterBar.active
-            filterTotal: filterBar.total
+            filterActive: filterPanel.active
+            filterTotal: filterPanel.total
             hidden: galleryModel.hidden
-            filterCountsPending: filterBar.countsPending
-            filterCountsFailed: filterBar.countsFailed
+            filterCountsPending: filterPanel.countsPending
+            filterCountsFailed: filterPanel.countsFailed
             filtersOpen: page.filtersOpen
             onShowRejectedRequested: page.showRejected()
             rowHeight: page.rowHeight
             minRowHeight: shell.minRowHeight
             maxRowHeight: shell.maxRowHeight
             onFiltersToggled: shell.toggleFilters()
-            onClearRequested: filterBar.clearAll()
+            onClearRequested: filterPanel.clearAll()
             onRecursiveToggled: on => {
                 shell.setRecursive(on);
                 page.followListedRow();
@@ -747,8 +747,11 @@ Item {
             onViewsMenuOpenChanged: shell.setPanelShown(PanelKind.ViewsMenu, viewsMenuOpen)
         }
 
-        FilterBar {
-            id: filterBar
+        FilterPanel {
+            id: filterPanel
+            // The style the settings keep (Settings.filterStyle): a switch in the panel saves the new one.
+            filterStyle: appSettings.filterStyle
+            onStyleChosen: index => appSettings.filterStyle = index
             onEdited: shell.queryEdited()
             croppable: galleryModel.croppable
             bordersOn: page.bordersOn
@@ -770,7 +773,7 @@ Item {
         SplitView {
             id: split
             anchors.left: parent.left
-            anchors.right: filterBar.visible ? filterBar.left : parent.right
+            anchors.right: filterPanel.visible ? filterPanel.left : parent.right
             anchors.top: topBar.bottom
             anchors.bottom: bottomBar.top
 
@@ -843,7 +846,7 @@ Item {
                 showBorders: page.showBorders && page.bordersOn
                 // Only once the library has started: before that the roots are not read, and the text would say there are none.
                 noFolders: page.ready && library.roots.length === 0
-                filtering: filterBar.active > 0
+                filtering: filterPanel.active > 0
                 hidden: galleryModel.hidden
                 importing: library.busy
                 onShowRejectedRequested: page.showRejected()
@@ -972,7 +975,7 @@ Item {
                         // filter bar shows the query the listing now has.
                         if (!on) {
                             shell.bordersTurnedOff();
-                            filterBar.reloadQuery();
+                            filterPanel.reloadQuery();
                         }
                     }
                     onDetectDuplicatesToggled: on => {
@@ -1072,7 +1075,7 @@ Item {
                     recursive: shell.recursive
                     folderKind: shell.folderKind
                     descending: shell.descending
-                    filters: filterBar.description
+                    filters: filterPanel.description
                     sortName: topBar.sortText
                     caret: !testHooks.screenshot
                     onSaved: name => shell.saveView(name)

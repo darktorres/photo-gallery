@@ -48,6 +48,10 @@ TestCase {
     }
 
     function test_a_retry_asks_for_a_failed_picture_again() {
+        // The broken URL is one the host's provider answers with no image: its warning is what the test is about. It is asked
+        // twice (the first time, then again on the retry), and each ignoreWarning covers one of them.
+        ignoreWarning(/Failed to get image from provider/);
+        ignoreWarning(/Failed to get image from provider/);
         const layers = createTemporaryObject(layersC, tc, {
             fitSource: "image://full/broken/100x100"
         });
@@ -65,6 +69,8 @@ TestCase {
     // The drive came back after a failed picture: the retry asks for it again, and the next step (a neighbour's fitted picture)
     // shows, because the fitted picture's binding survived the retry.
     function test_a_neighbour_step_after_a_retry_shows_its_picture() {
+        // The broken URL is one the host's provider answers with no image: its warning is what the test is about.
+        ignoreWarning(/Failed to get image from provider/);
         const layers = createTemporaryObject(layersC, tc, {
             fitSource: "image://full/broken/100x100"
         });

@@ -32,9 +32,12 @@ msg-filter-days = { $from } – { $to }
 # Between the values of one facet in the filter line, and between the line's parts
 msg-filter-list-separator = {", "}
 msg-filter-part-separator = {" · "}
-msg-filter-range-mb = { $from }–{ $to } MB
-msg-filter-range-mp = { $from }–{ $to } MP
-msg-filter-range-seconds = { $from }–{ $to } s
+msg-filter-range-both = { $from }–{ $to } { $unit }
+msg-filter-range-from = { $from } { $unit } or more
+msg-filter-range-to = up to { $to } { $unit }
+msg-unit-mb = MB
+msg-unit-mp = MP
+msg-unit-seconds = s
 msg-filter-borders = borders: { $values }
 msg-filter-borders-marked = borders marked not a border
 msg-filter-borders-not-marked = borders not marked

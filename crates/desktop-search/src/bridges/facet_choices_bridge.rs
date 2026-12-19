@@ -79,6 +79,24 @@ pub mod qobject {
         #[cxx_name = "rowCount"]
         fn row_count(self: &FacetChoices, parent: &QModelIndex) -> i32;
 
+        /// The largest count among the rows whose count is current: a count bar's full length (0 when none is).
+        #[qinvokable]
+        fn largest(self: &FacetChoices) -> i32;
+
+        /// How many rows the list has: the choices QML counts, and reads by position (`labelAt`, `countAt`).
+        #[qinvokable]
+        fn size(self: &FacetChoices) -> i32;
+
+        /// The label of the row at `row` ("" when there is none): a search among the choices reads it.
+        #[qinvokable]
+        #[cxx_name = "labelAt"]
+        fn label_at(self: &FacetChoices, row: i32) -> QString;
+
+        /// The count of the row at `row` (0 when there is none).
+        #[qinvokable]
+        #[cxx_name = "countAt"]
+        fn count_at(self: &FacetChoices, row: i32) -> i32;
+
         /// Starts a model reset: the views drop their rows until `endResetModel` says the new rows are in.
         #[inherit]
         #[cxx_name = "beginResetModel"]

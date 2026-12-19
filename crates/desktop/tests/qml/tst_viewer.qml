@@ -297,6 +297,8 @@ TestCase {
     // The shown file's drive came back after its picture failed: the picture is asked again (recoverPictures), and the step to a
     // neighbour on that drive shows the neighbour's picture (the layers' bindings survived the retry).
     function test_a_neighbour_step_after_a_reconnect_shows_its_picture() {
+        // The broken URL is one the host's provider answers with no image: its warning is what the test is about.
+        ignoreWarning(/Failed to get image from provider/);
         galleryStub.viewedKey = "broken";
         galleryStub.viewedVolumeState = 1;
         const v = viewer(-1, 3);

@@ -74,6 +74,50 @@ pub fn run_folder_with(scratch: &str, prefix: &str, dirs: &[&str]) -> Result<Pat
     Ok(dir)
 }
 
+/// The catalog's scratch folder, beside the catalog file (`<catalog>.scratch`, see `pg-spill`), which the process keeps claimed
+/// until it exits: SQLite's temporary folder is process-wide, so the catalog's claim (`pg-catalog`, `TEMP_CLAIMS`) lasts with the
+/// process. The next start's sweep removes it once the process has ended.
+const SCRATCH_FOLDER: &str = "catalog.sqlite.scratch";
+
+/// Removes an app test's run folder as the app's own files go: everything in it, except the catalog's scratch folder (see
+/// [`SCRATCH_FOLDER`]). The check after it is [`only_scratch_left`]. An error names the first file that can't be removed.
+pub fn remove_app_folder(dir: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.file_name().is_some_and(|name| name == "catalog") && path.is_dir() {
+            for child in std::fs::read_dir(&path)? {
+                let child = child?.path();
+                if child.file_name().is_some_and(|name| name != SCRATCH_FOLDER) {
+                    remove_path(&child)?;
+                }
+            }
+        } else {
+            remove_path(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_path(path: &Path) -> io::Result<()> {
+    if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+}
+
+/// Whether a run folder holds nothing but the catalog's scratch folder (or nothing at all): what [`remove_app_folder`] leaves.
+pub fn only_scratch_left(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return !dir.exists();
+    };
+    entries.flatten().all(|entry| {
+        if !entry.file_name().eq("catalog") {
+            return false;
+        }
+        let Ok(children) = std::fs::read_dir(entry.path()) else {
+            return false;
+        };
+        children.flatten().all(|child| child.file_name() == SCRATCH_FOLDER)
+    })
+}
+
 /// Held by each test that runs a detection or thumbnail pass: the pass's process-wide state (the detector's injected
 /// fault, file ids that repeat from one catalog to the next) is shared by every test of the binary, so those tests run
 /// one at a time. Each test binary has its own copy.
@@ -205,5 +249,33 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.join("kept.txt").is_file(), "a call does not remove another call's folder");
         assert_eq!(std::fs::read_dir(&second).unwrap().count(), 0, "a new folder is empty");
+    }
+}
+
+#[cfg(test)]
+mod app_folder_tests {
+    use super::*;
+
+    #[test]
+    fn remove_app_folder_leaves_only_the_catalog_scratch_folder() {
+        let dir = run_folder("testkit", "remove-app").unwrap();
+        std::fs::create_dir_all(dir.join("catalog").join(SCRATCH_FOLDER).join("sqlite")).unwrap();
+        std::fs::write(dir.join("catalog").join("catalog.sqlite"), b"x").unwrap();
+        std::fs::write(dir.join("catalog").join("thumbs.sqlite.live"), b"").unwrap();
+        std::fs::write(dir.join("gallery.json"), b"{}").unwrap();
+        assert!(!only_scratch_left(&dir), "the app's files are there before the removal");
+        remove_app_folder(&dir).unwrap();
+        assert!(only_scratch_left(&dir));
+        assert!(dir.join("catalog").join(SCRATCH_FOLDER).is_dir(), "the scratch folder is kept");
+        assert!(!dir.join("gallery.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_or_missing_folder_has_only_the_scratch_folder_left() {
+        let dir = run_folder("testkit", "remove-empty").unwrap();
+        assert!(only_scratch_left(&dir), "an empty folder");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(only_scratch_left(&dir), "a missing folder");
     }
 }

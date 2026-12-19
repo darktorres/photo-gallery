@@ -1,7 +1,7 @@
-//! The filter bar's query: the files a `query::Query` keeps, edited through typed calls
+//! The filter panel's query: the files a `query::Query` keeps, edited through typed calls
 //! (`pg_model::query`'s editing API), so the QML never builds or reads it, and the counts next to the choices
 //! (`browse::read::facets`). The query is the listing's (`pg_desktop_shared::controller`): this object edits it and shows its properties,
-//! and the list facets' rows are `FacetChoices` (facet_choices.rs), which read the query and the counts directly. FilterBar.qml
+//! and the list facets' rows are `FacetChoices` (facet_choices.rs), which read the query and the counts directly. FilterPanel.qml
 //! makes one and is the only QML that calls into it.
 use crate::bridges::filters_state::FiltersRust;
 
@@ -14,7 +14,7 @@ use cxx_qt_lib::QString;
 use pg_client::input::parse_number;
 use pg_model::date::Day;
 use pg_model::facets::Facets;
-use pg_model::query::{ListFacet, Query};
+use pg_model::query::{ListFacet, Query, QueryFacet};
 
 use pg_client::facets::Counts;
 use pg_client::input::{Edge, Field, bound_is_valid, choice, tri_index, tri_of_index};
@@ -217,6 +217,47 @@ impl qobject::Filters {
         row_of(field).and_then(Field::from_index).is_some_and(|f| bound_is_valid(f, &text.to_string()))
     }
 
+    /// The search's text as it is matched: trimmed, in lower case (`fold_text`).
+    pub fn folded(&self, text: &QString) -> QString {
+        QString::from(&fold_text(&text.to_string()))
+    }
+
+    /// Whether `text` contains `wanted` (both as `folded` makes them); an empty `wanted` matches every text (`contains_folded`).
+    pub fn text_matches(&self, text: &QString, wanted: &QString) -> bool {
+        contains_folded(&text.to_string(), &wanted.to_string())
+    }
+
+    /// How many facets the panel lists: a facet is named by its index in `QueryFacet::ALL`, which the panel's order is.
+    pub fn facet_count(&self) -> i32 {
+        qt_int(QueryFacet::ALL.len())
+    }
+
+    /// The kind of control facet `index` takes (`panel_kind`), -1 for no facet.
+    pub fn facet_kind(&self, index: i32) -> i32 {
+        facet_at(index).map_or(-1, panel_kind)
+    }
+
+    /// Whether facet `index` filters now.
+    pub fn facet_active(&self, index: i32) -> bool {
+        facet_at(index).is_some_and(|facet| controller::listing().query.is_set(facet))
+    }
+
+    /// What facet `index` keeps, in words (`pg_wording::describe_facet`), `""` when it doesn't filter.
+    pub fn facet_summary(&self, index: i32) -> QString {
+        let text = facet_at(index)
+            .and_then(|facet| pg_wording::describe_facet(&controller::listing().query, facet))
+            .unwrap_or_default();
+        QString::from(&text)
+    }
+
+    /// Filters nothing by facet `index`, and leaves the others as they are: the query takes the clear as an edit (its counts
+    /// and the list follow it, as they do for any edit).
+    pub fn clear_facet(self: Pin<&mut Self>, index: i32) {
+        if let Some(facet) = facet_at(index) {
+            self.edit(|q| q.clear(facet));
+        }
+    }
+
     /// Filters nothing: the query is cleared, and the bar shows it.
     pub fn clear(mut self: Pin<&mut Self>) {
         // A count in flight is for the query being cleared: it is not taken for the cleared one.
@@ -293,6 +334,30 @@ fn counts_of(facets: &Facets, q: &Query) -> Counts {
     Counts::new(facets.types.clone(), facets.borders.clone(), facets.verdicts.clone(), &facets.exts, q)
 }
 
+/// The facet an index names in `QueryFacet::ALL` (`Filters.facetCount` says how many).
+fn facet_at(index: i32) -> Option<QueryFacet> {
+    QueryFacet::ALL.get(usize::try_from(index).ok()?).copied()
+}
+
+/// The control a facet's filter takes in the panel: 0 values chosen from a list, 1 one of three (the boxes), 2 a range of
+/// numbers, 3 a span of days, 4 typed text, 5 a flag. The panel's QML names these by value.
+fn panel_kind(facet: QueryFacet) -> i32 {
+    match facet {
+        QueryFacet::Types
+        | QueryFacet::Exts
+        | QueryFacet::Ratings
+        | QueryFacet::Verdicts
+        | QueryFacet::Shapes
+        | QueryFacet::Status
+        | QueryFacet::Borders => 0,
+        QueryFacet::Duplicates | QueryFacet::BorderMarked | QueryFacet::Fix => 1,
+        QueryFacet::SizeMb | QueryFacet::Megapixels | QueryFacet::DurationS => 2,
+        QueryFacet::Taken | QueryFacet::Modified => 3,
+        QueryFacet::Name => 4,
+        QueryFacet::ShowRejectedToo => 5,
+    }
+}
+
 /// The `ListFacetKind` a QML `Filters.ListFacetKind` value names: the int of the enum's value, in declaration order.
 fn kind_of(value: i32) -> Option<ListFacetKind> {
     [
@@ -324,9 +389,28 @@ fn list_facet(kind: ListFacetKind) -> Option<ListFacet> {
     .map(|(_, facet)| facet)
 }
 
+/// The search's text, trimmed and in lower case: the words a search is matched with.
+fn fold_text(text: &str) -> String {
+    text.trim().to_lowercase()
+}
+
+/// Whether `text` contains `wanted`, which is folded already (`fold_text`) and matches every text when it is empty.
+fn contains_folded(text: &str, wanted: &str) -> bool {
+    text.to_lowercase().contains(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_is_trimmed_and_ignores_case() {
+        assert_eq!(fold_text("  Bars  "), "bars");
+        assert!(contains_folded("Count Bars", &fold_text(" BARS ")));
+        assert!(!contains_folded("Count", &fold_text("bars")));
+        // An empty search matches every text: the style shows every filter.
+        assert!(contains_folded("anything", ""));
+    }
 
     #[test]
     fn each_kind_names_the_facet_at_its_index_in_the_bars_order() {
@@ -336,5 +420,20 @@ mod tests {
             assert_eq!(list_facet(kind), Some(facet), "index {i}");
         }
         assert!(kind_of(i32::try_from(pg_client::facets::ALL.len()).unwrap()).is_none());
+    }
+
+    #[test]
+    fn each_panel_index_names_its_facet_and_each_facet_has_a_control() {
+        assert_eq!(facet_at(0), Some(QueryFacet::Types));
+        assert_eq!(facet_at(i32::try_from(QueryFacet::ALL.len()).unwrap()), None);
+        assert_eq!(facet_at(-1), None);
+        for (i, facet) in QueryFacet::ALL.into_iter().enumerate() {
+            assert_eq!(facet_at(i32::try_from(i).unwrap()), Some(facet));
+            assert!((0..=5).contains(&panel_kind(facet)), "{facet:?} takes a control");
+        }
+        // The boxes are the one-of-three facets, the two date facets are days, and the flag is alone.
+        assert_eq!(panel_kind(QueryFacet::Fix), 1);
+        assert_eq!(panel_kind(QueryFacet::Taken), 3);
+        assert_eq!(panel_kind(QueryFacet::ShowRejectedToo), 5);
     }
 }

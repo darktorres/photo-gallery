@@ -1,6 +1,6 @@
 //! The query a view filters by and the order it sorts in: the data, and the edits a filter bar makes to it, as
 //! typed values. Facets combine with AND, the values inside one list facet with OR, and an empty facet filters nothing.
-//! The reject hide (`hide_rejected`) is not a facet, and it filters by default.
+//! The reject hide (`hide_rejected`) filters by default; it is a facet only as `QueryFacet::ShowRejectedToo`.
 //! The SQL is the query compiler's (`pg-query`), and so is the JSON the views and the session store: the serde names
 //! kept here are the stored ones. Text typed into a filter is read by the client (`pg_client::input`), which gives this
 //! module values.
@@ -380,6 +380,69 @@ impl Default for Query {
     }
 }
 
+/// A facet of the query: one filter the panel lists. `ALL` is the order the panel and the query's description list them
+/// in, and a facet's index in it is how the window names it. Each is set or cleared on its own (`is_set`, `clear`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryFacet {
+    /// The media types.
+    Types,
+    /// The extensions.
+    Exts,
+    /// The ratings.
+    Ratings,
+    /// The verdicts.
+    Verdicts,
+    /// The rejected files, listed too (the hide off, with no verdict filter).
+    ShowRejectedToo,
+    /// The size in megabytes.
+    SizeMb,
+    /// The size in megapixels.
+    Megapixels,
+    /// The shapes.
+    Shapes,
+    /// When it was taken.
+    Taken,
+    /// When it was last modified.
+    Modified,
+    /// The length in seconds.
+    DurationS,
+    /// With a duplicate, or without one.
+    Duplicates,
+    /// The import statuses.
+    Status,
+    /// The borders' values.
+    Borders,
+    /// The review: borders marked as not a border, or not.
+    BorderMarked,
+    /// The fix mark: needs work, or not marked.
+    Fix,
+    /// Part of the file name.
+    Name,
+}
+
+impl QueryFacet {
+    /// Every facet, in the panel's order: the 17 that `Query::active` counts.
+    pub const ALL: [QueryFacet; 17] = [
+        QueryFacet::Types,
+        QueryFacet::Exts,
+        QueryFacet::Ratings,
+        QueryFacet::Verdicts,
+        QueryFacet::ShowRejectedToo,
+        QueryFacet::SizeMb,
+        QueryFacet::Megapixels,
+        QueryFacet::Shapes,
+        QueryFacet::Taken,
+        QueryFacet::Modified,
+        QueryFacet::DurationS,
+        QueryFacet::Duplicates,
+        QueryFacet::Status,
+        QueryFacet::Borders,
+        QueryFacet::BorderMarked,
+        QueryFacet::Fix,
+        QueryFacet::Name,
+    ];
+}
+
 /// A list facet of the query: one field whose values the filter bar lists (`Choice::facet` says which a value is of;
 /// the client keeps the bar's order, `pg_client::facets::ALL`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -490,30 +553,56 @@ impl Query {
         !self.hide_rejected && self.verdicts.is_empty()
     }
 
-    /// How many facets filter.
+    /// Whether `facet` filters: the one statement of what a facet's filter is, which `active` counts and `clear` undoes.
+    pub fn is_set(&self, facet: QueryFacet) -> bool {
+        match facet {
+            QueryFacet::Types => !self.types.is_empty(),
+            QueryFacet::Exts => !self.exts.is_empty(),
+            QueryFacet::Ratings => !self.ratings.is_empty(),
+            QueryFacet::Verdicts => !self.verdicts.is_empty(),
+            QueryFacet::ShowRejectedToo => self.shows_rejected_too(),
+            QueryFacet::SizeMb => !self.size_mb.is_empty(),
+            QueryFacet::Megapixels => !self.megapixels.is_empty(),
+            QueryFacet::Shapes => !self.shapes.is_empty(),
+            QueryFacet::Taken => !self.taken.is_empty(),
+            QueryFacet::Modified => !self.modified.is_empty(),
+            QueryFacet::DurationS => !self.duration_s.is_empty(),
+            QueryFacet::Duplicates => self.duplicates.is_some(),
+            QueryFacet::Status => !self.status.is_empty(),
+            QueryFacet::Borders => !self.borders.is_empty(),
+            QueryFacet::BorderMarked => self.border_marked.is_some(),
+            QueryFacet::Fix => self.fix.is_some(),
+            QueryFacet::Name => !self.name.is_empty(),
+        }
+    }
+
+    /// Filters nothing by `facet`, and leaves the others as they are. Clearing the rejected files' facet lists them no more:
+    /// the hide is back on (the default).
+    pub fn clear(&mut self, facet: QueryFacet) {
+        match facet {
+            QueryFacet::Types => self.types.clear(),
+            QueryFacet::Exts => self.exts.clear(),
+            QueryFacet::Ratings => self.ratings.clear(),
+            QueryFacet::Verdicts => self.verdicts.clear(),
+            QueryFacet::ShowRejectedToo => self.hide_rejected = true,
+            QueryFacet::SizeMb => self.size_mb = Range::default(),
+            QueryFacet::Megapixels => self.megapixels = Range::default(),
+            QueryFacet::Shapes => self.shapes.clear(),
+            QueryFacet::Taken => self.taken = DateRange::default(),
+            QueryFacet::Modified => self.modified = DateRange::default(),
+            QueryFacet::DurationS => self.duration_s = Range::default(),
+            QueryFacet::Duplicates => self.duplicates = None,
+            QueryFacet::Status => self.status.clear(),
+            QueryFacet::Borders => self.borders.clear(),
+            QueryFacet::BorderMarked => self.border_marked = None,
+            QueryFacet::Fix => self.fix = None,
+            QueryFacet::Name => self.name.clear(),
+        }
+    }
+
+    /// How many facets filter (`is_set`, over `QueryFacet::ALL`).
     pub fn active(&self) -> usize {
-        [
-            !self.types.is_empty(),
-            !self.exts.is_empty(),
-            !self.ratings.is_empty(),
-            !self.verdicts.is_empty(),
-            self.shows_rejected_too(),
-            !self.size_mb.is_empty(),
-            !self.megapixels.is_empty(),
-            !self.shapes.is_empty(),
-            !self.taken.is_empty(),
-            !self.modified.is_empty(),
-            !self.duration_s.is_empty(),
-            self.duplicates.is_some(),
-            !self.status.is_empty(),
-            !self.borders.is_empty(),
-            self.border_marked.is_some(),
-            self.fix.is_some(),
-            !self.name.is_empty(),
-        ]
-        .into_iter()
-        .filter(|&filters| filters)
-        .count()
+        QueryFacet::ALL.into_iter().filter(|&facet| self.is_set(facet)).count()
     }
 
     /// The values chosen in a list facet, in the order they were chosen.
@@ -639,6 +728,63 @@ mod tests {
 
     fn stars(n: u8) -> RatingFilter {
         RatingFilter::Stars(Rating::new(n).unwrap())
+    }
+
+    /// A query that sets `facet` and nothing else.
+    fn only(facet: QueryFacet) -> Query {
+        let mut q = Query::default();
+        match facet {
+            QueryFacet::Types => q.types.push(MediaType::Video),
+            QueryFacet::Exts => q.exts.push("jpg".into()),
+            QueryFacet::Ratings => q.ratings.push(stars(5)),
+            QueryFacet::Verdicts => q.verdicts.push(VerdictFilter::Unjudged),
+            QueryFacet::ShowRejectedToo => q.hide_rejected = false,
+            QueryFacet::SizeMb => q.size_mb.min = Some(1.0),
+            QueryFacet::Megapixels => q.megapixels.max = Some(12.0),
+            QueryFacet::Shapes => q.shapes.push(Shape::Square),
+            QueryFacet::Taken => q.taken.from = Day::parse("2024-01-01"),
+            QueryFacet::Modified => q.modified.to = Day::parse("2024-01-31"),
+            QueryFacet::DurationS => q.duration_s.min = Some(3.0),
+            QueryFacet::Duplicates => q.duplicates = Some(true),
+            QueryFacet::Status => q.status.push(ImportStatus::Failed),
+            QueryFacet::Borders => q.borders.push(BorderFacet::Blur),
+            QueryFacet::BorderMarked => q.border_marked = Some(false),
+            QueryFacet::Fix => q.fix = Some(true),
+            QueryFacet::Name => q.name = "cat".into(),
+        }
+        q
+    }
+
+    #[test]
+    fn each_facet_is_set_and_cleared_on_its_own() {
+        for facet in QueryFacet::ALL {
+            let q = only(facet);
+            assert!(q.is_set(facet), "{facet:?} is set by its own value");
+            assert_eq!(q.active(), 1, "{facet:?} is the only filter");
+            let mut cleared = q.clone();
+            cleared.clear(facet);
+            assert!(!cleared.is_set(facet), "{facet:?} is clear after its clear");
+            assert!(cleared.is_empty(), "{facet:?}: clearing it gives the default query");
+        }
+    }
+
+    #[test]
+    fn a_clear_leaves_the_other_facets_set() {
+        let mut q = only(QueryFacet::Types);
+        q.name = "cat".into();
+        q.hide_rejected = false;
+        q.clear(QueryFacet::Types);
+        assert!(!q.is_set(QueryFacet::Types));
+        assert!(q.is_set(QueryFacet::Name) && q.is_set(QueryFacet::ShowRejectedToo));
+        assert_eq!(q.active(), 2);
+    }
+
+    #[test]
+    fn the_facets_are_each_listed_once() {
+        for (i, facet) in QueryFacet::ALL.iter().enumerate() {
+            assert!(!QueryFacet::ALL[i + 1..].contains(facet), "{facet:?} is listed twice");
+        }
+        assert_eq!(QueryFacet::ALL.len(), 17, "the facets Query::active counts");
     }
 
     #[test]

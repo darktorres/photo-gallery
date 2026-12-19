@@ -3,6 +3,7 @@
 use pg_client::controller::panels::{Change, Event, PanelKind, Panels};
 use pg_client::controller::{Command, Controller, Event as Report, Start};
 use pg_client::keys::Global;
+use pg_model::filter_style::FilterStyle;
 use pg_model::query::{Query, Sort};
 use pg_model::rules::Merged;
 use pg_model::view::Listing;
@@ -23,7 +24,7 @@ fn toggles_and_sets_report_only_real_changes() {
 /// A window that starts with a panel open has it open: its toggle is the change, and the start itself reports nothing.
 #[test]
 fn a_start_sets_the_flags_without_reporting_them() {
-    let mut panels = Panels::starting(true, true, true);
+    let mut panels = Panels::starting(true, true, true, FilterStyle::Lines);
     assert!(panels.filters_open() && panels.show_borders() && panels.dev_mode());
     assert_eq!(panels.update(Event::ToggleFilters), vec![Change::FiltersOpen(false)]);
     assert_eq!(panels.update(Event::ToggleBorders), vec![Change::ShowBorders(false)]);
@@ -134,6 +135,18 @@ fn dev_mode_as_the_window_starts_reports_only_a_real_change() {
     assert_eq!(panels.update(Event::SetDevMode(false)), vec![]);
     assert_eq!(panels.update(Event::SetDevMode(true)), vec![Change::DevMode(true)]);
     assert!(panels.dev_mode());
+}
+
+#[test]
+fn the_filter_style_is_held_for_the_run_and_a_change_is_reported_once() {
+    let mut panels = Panels::default();
+    assert_eq!(panels.filter_style(), FilterStyle::Lines, "the default style until a start or a choice says otherwise");
+    assert_eq!(panels.update(Event::SetFilterStyle(FilterStyle::Lines)), vec![], "the same style is no change");
+    assert_eq!(panels.update(Event::SetFilterStyle(FilterStyle::Bars)), vec![Change::FilterStyle(FilterStyle::Bars)]);
+    assert_eq!(panels.filter_style(), FilterStyle::Bars);
+    // A start's style is set as the window starts, without a report (as the other flags are).
+    let started = Panels::starting(false, false, false, FilterStyle::Search);
+    assert_eq!(started.filter_style(), FilterStyle::Search);
 }
 
 fn controller() -> Controller {

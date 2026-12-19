@@ -70,6 +70,12 @@ TestCase {
         tryVerify(() => gridView().activeFocus, 5000, name + ": closing the panel gives the keys back to the grid");
     }
 
+    // The name filter sits behind its line in the one-line style (the default): the line is opened, and its field is the one.
+    function openNameLine() {
+        tryVerify(() => findChild(page, "filterStyle") !== null, 5000, "the filter style is shown");
+        findChild(page, "filterStyle").openFacet = 16;
+    }
+
     // F19: a press outside the name field, with the field holding the keys, gives the keys to the grid.
     function test_a_press_outside_the_name_field_leaves_it_for_the_grid() {
         // The page starts first: the test order is not the file's (the startup test may run later).
@@ -78,6 +84,7 @@ TestCase {
         tryVerify(() => page.ready, 5000, "the stub shell completes startup");
         tryVerify(() => gridView().activeFocus, 5000, "the grid owns the keys before the filter bar opens");
         page.shellCore.filtersOpen = true;
+        openNameLine();
         let name = null;
         tryVerify(() => {
             name = findChild(page, "nameField");
@@ -98,6 +105,7 @@ TestCase {
         tryVerify(() => win.active, 5000, "the test window is active");
         tryVerify(() => page.ready, 5000, "the stub shell completes startup");
         page.shellCore.filtersOpen = true;
+        openNameLine();
         let name = null;
         tryVerify(() => {
             name = findChild(page, "nameField");
@@ -115,6 +123,7 @@ TestCase {
         tryVerify(() => win.active, 5000, "the test window is active");
         tryVerify(() => page.ready, 5000, "the stub shell completes startup");
         page.shellCore.filtersOpen = true;
+        openNameLine();
         let name = null;
         tryVerify(() => {
             name = findChild(page, "nameField");

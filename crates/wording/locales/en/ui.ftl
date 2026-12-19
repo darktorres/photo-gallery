@@ -50,7 +50,6 @@ ui-cut-borders-question = Cut the borders off { $text } { $count ->
    *[other] Their originals will be rewritten in place.
 } No backup copy is kept.
 ui-contains = contains…
-ui-clear = Clear
 
 # The grid's empty state. The sentence is defined once, so the grid's message and any other
 # place that says it cannot drift apart. The library panel has its own short form (ui-no-folders-yet).
@@ -98,8 +97,24 @@ ui-thumb-cache = Keep thumbnails in the cache
 ui-thumb-cache-tooltip = Off: every thumbnail is decoded from its original each time it is shown, which is slower, and no new placeholders are made. What the cache holds is kept, and it is used again when this is on.
 ui-borders-disabled = Border detection is off. Turn it on in the Library panel.
 ui-duplicates-disabled = Duplicate detection is off. Turn it on in the Library panel.
-ui-clear-filters-tooltip = Clear all filters
 ui-clear-filters = Clear filters
+# The panel's header: every filter off at once, and one filter's clear button, named for its filter ("Clear Type").
+ui-clear-all = Clear all
+ui-clear-named = Clear { $text }
+# The extensions past the twelve most common: all of them, with their number.
+ui-show-all = Show all ({ $text })
+ui-search-filters = Search filters
+# The panel's style switch and the seven styles (saved as the setting `filter_style`).
+ui-filter-style = Style
+ui-style-lines = One line per filter
+ui-style-split = Two-part panel
+ui-style-icons = Icons and swatches
+ui-style-bars = Count bars
+ui-style-rows = Folder-tree rows
+ui-style-menus = Drop-down menus
+ui-style-search = Search and tags
+# The line that says the rejected files are shown too, with its clear button.
+ui-rejected-shown-too = Rejected shown too
 ui-subfolders = Subfolders
 ui-options-borders-disabled = A view or a start option uses borders, and border detection is off, so it was left out. Turn it on in the Library panel.
 ui-nothing-to-crop = No file in the list has borders to crop.
@@ -345,7 +360,6 @@ ui-count-pending = …
 # A count that could not be read: a failed mark where the number would be (the choices and the total).
 ui-count-failed = !
 ui-folders-unreadable = The folders couldn't be read
-ui-counting = counting…
 ui-dev-reload-failed = The QML did not load. Fix the file and save it, and the window loads again, or quit.
 ui-quit = Quit
 # The window while the app opens, when that takes a while: how long it has taken, what closing the window does, and what is

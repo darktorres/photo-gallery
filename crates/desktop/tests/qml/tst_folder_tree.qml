@@ -199,6 +199,10 @@ TestCase {
         tryVerify(() => tree.itemAtIndex(17) !== null);
         const item = tree.itemAtIndex(17);
         verify(item.y - tree.contentY >= tree.rowHeight * folders.pinnedRows(tree.topRow).length - 0.5, "the row is clear of the pinned rows");
+        // The view goes back to the top, and the rows it was still creating below get finished here: a tree that shrinks under
+        // them makes the view cancel rows it no longer has, and Qt warns about each.
+        tree.positionViewAtBeginning();
+        wait(200);
     }
 
     // A row is a tree item for a reader, named as it shows: the folder's name, and "All" and the drive roots by their words

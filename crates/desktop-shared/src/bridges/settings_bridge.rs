@@ -25,6 +25,9 @@ pub mod qobject {
         #[qproperty(bool, detect_duplicates, cxx_name = "detectDuplicates", READ = read_detect_duplicates, WRITE = set_detect_duplicates_saved, NOTIFY, FINAL)]
         /// Keep the grid's thumbnails in the thumbnail cache (on by default). Off: every thumbnail is decoded from its original.
         #[qproperty(bool, thumb_cache, cxx_name = "thumbCache", READ = read_thumb_cache, WRITE = set_thumb_cache_saved, NOTIFY, FINAL)]
+        /// The filter panel's style, as its index in the styles' order (lines, split, icons, bars, rows, menus, search). A start's
+        /// `--filter-style` shows its own style for that run; choosing one saves it.
+        #[qproperty(i32, filter_style, cxx_name = "filterStyle", READ = read_filter_style, WRITE = set_filter_style_saved, NOTIFY, FINAL)]
         /// How many pictures are marked unavailable on Yandex's results.
         #[qproperty(i32, yandex_mark_count, cxx_name = "yandexMarkCount", READ = read_yandex_mark_count, NOTIFY, FINAL)]
         /// The folder the marked unavailable pictures are kept in, as the path the disk has (empty when they are kept in memory).
@@ -40,6 +43,7 @@ pub mod qobject {
         fn read_detect_borders(self: &Settings) -> bool;
         fn read_detect_duplicates(self: &Settings) -> bool;
         fn read_thumb_cache(self: &Settings) -> bool;
+        fn read_filter_style(self: &Settings) -> i32;
         fn read_yandex_mark_count(self: &Settings) -> i32;
         fn read_yandex_marks_folder(self: &Settings) -> QString;
         fn read_yandex_marks_folder_url(self: &Settings) -> QString;
@@ -58,5 +62,6 @@ pub mod qobject {
         fn set_detect_borders_saved(self: Pin<&mut Settings>, value: bool);
         fn set_detect_duplicates_saved(self: Pin<&mut Settings>, value: bool);
         fn set_thumb_cache_saved(self: Pin<&mut Settings>, value: bool);
+        fn set_filter_style_saved(self: Pin<&mut Settings>, index: i32);
     }
 }

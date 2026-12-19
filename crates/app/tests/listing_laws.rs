@@ -55,7 +55,11 @@ proptest! {
         app.shutdown();
         drop(app);
         // After the shutdown nothing holds the app's files.
-        prop_assert!(std::fs::remove_dir_all(&dir).is_ok() && !dir.exists(), "{} is still held", dir.display());
+        prop_assert!(
+            pg_testkit::remove_app_folder(&dir).is_ok() && pg_testkit::only_scratch_left(&dir),
+            "{} is still held",
+            dir.display()
+        );
         for (back, listing) in read {
             prop_assert_eq!(back, listing);
         }

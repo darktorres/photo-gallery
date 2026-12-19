@@ -10,6 +10,7 @@ use core::pin::Pin;
 use cxx_qt_lib::QString;
 
 use pg_desktop_core::{app, worker};
+use pg_model::filter_style::FilterStyle;
 
 use std::path::Path;
 
@@ -110,6 +111,28 @@ impl qobject::Settings {
             app::get().thumbs().set_suspended(!value);
             app::get().library().wake_job();
             self.thumb_cache_changed();
+        }
+    }
+
+    /// The filter panel's style for this run: a start's `--filter-style`, else the saved choice, as its index in
+    /// `FilterStyle::ALL` (the panel's style menu lists them in that order).
+    pub fn read_filter_style(&self) -> i32 {
+        crate::controller::with(|c| c.panels().filter_style().index())
+    }
+
+    /// Saves the style the user chose, and sets it for the run (replacing a start's). The panel is told at once. An index that
+    /// is no style is ignored.
+    pub fn set_filter_style_saved(self: Pin<&mut Self>, index: i32) {
+        let Some(style) = FilterStyle::from_index(index) else {
+            return;
+        };
+        let shown = crate::controller::with(|c| c.panels().filter_style());
+        if app::get().prefs().get().filter_style != style {
+            change_prefs(|p| p.filter_style = style);
+        }
+        if shown != style {
+            crate::controller::set_filter_style(style);
+            self.filter_style_changed();
         }
     }
 

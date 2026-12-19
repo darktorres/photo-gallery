@@ -10,6 +10,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use pg_model::filter_style::FilterStyle;
 use serde::{Deserialize, Serialize};
 
 /// A modal panel: one that takes the keys while it is open (a dialog, a menu, an overlay; not the viewer, whose keys are
@@ -77,6 +78,9 @@ pub enum Event {
     /// The QML window was reloaded (a dev build's live reload). The new window has no modal panel open, and teardown
     /// reports no close, so the mirror is cleared to that: each panel the new window opens reports itself again.
     WindowReloaded,
+    /// The user chose a filter style (the panel's style menu). The window saves the choice itself; this event sets the
+    /// style the core holds for the run, which a start's `--filter-style` may have set and the choice replaces.
+    SetFilterStyle(FilterStyle),
 }
 
 /// A panel's flag that changed, with its new value.
@@ -90,6 +94,8 @@ pub enum Change {
     ViewerOpen(bool),
     /// Developer mode is on or off.
     DevMode(bool),
+    /// The filter panel's style is now this one.
+    FilterStyle(FilterStyle),
 }
 
 /// The panels' flags, as the core holds them.
@@ -99,6 +105,7 @@ pub struct Panels {
     show_borders: bool,
     viewer_open: bool,
     dev_mode: bool,
+    filter_style: FilterStyle,
     /// The modal panels open, oldest first: an ordered set, each kind at most once.
     modals: Vec<PanelKind>,
 }
@@ -124,6 +131,11 @@ impl Panels {
         self.dev_mode
     }
 
+    /// The filter panel's style for this run (the preferences', or a start's `--filter-style`).
+    pub fn filter_style(&self) -> FilterStyle {
+        self.filter_style
+    }
+
     /// The modal panels open, oldest first, each kind once.
     pub fn modals(&self) -> &[PanelKind] {
         &self.modals
@@ -134,10 +146,10 @@ impl Panels {
         self.modals.contains(&kind)
     }
 
-    /// The panels as a window starts with them: the filter bar, the borders and dev mode as the start says (no change is
-    /// reported for the start's own state).
-    pub fn starting(filters_open: bool, show_borders: bool, dev_mode: bool) -> Panels {
-        Panels { filters_open, show_borders, dev_mode, ..Panels::default() }
+    /// The panels as a window starts with them: the filter bar, the borders, dev mode and the filter style as the start says
+    /// (no change is reported for the start's own state).
+    pub fn starting(filters_open: bool, show_borders: bool, dev_mode: bool, filter_style: FilterStyle) -> Panels {
+        Panels { filters_open, show_borders, dev_mode, filter_style, ..Panels::default() }
     }
 
     /// Apply `event`; the changes it makes, in order (none when a flag already has the value).
@@ -147,6 +159,7 @@ impl Panels {
             Event::ToggleBorders => self.set_borders(!self.show_borders),
             Event::SetViewerOpen(on) => self.set_viewer(on),
             Event::SetDevMode(on) => self.set_dev_mode(on),
+            Event::SetFilterStyle(style) => self.set_filter_style(style),
             Event::PanelOpened(kind) => {
                 self.modals.retain(|k| *k != kind);
                 self.modals.push(kind);
@@ -193,5 +206,13 @@ impl Panels {
         }
         self.dev_mode = on;
         vec![Change::DevMode(on)]
+    }
+
+    fn set_filter_style(&mut self, style: FilterStyle) -> Vec<Change> {
+        if self.filter_style == style {
+            return Vec::new();
+        }
+        self.filter_style = style;
+        vec![Change::FilterStyle(style)]
     }
 }

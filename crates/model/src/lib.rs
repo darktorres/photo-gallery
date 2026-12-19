@@ -39,6 +39,7 @@ pub mod detection;
 pub mod error;
 pub mod facets;
 pub mod features;
+pub mod filter_style;
 pub mod format;
 pub mod grid;
 pub mod ids;

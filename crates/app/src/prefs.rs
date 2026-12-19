@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use pg_jobs::NoticeSink;
 use pg_model::features::Features;
+use pg_model::filter_style::FilterStyle;
 use pg_model::ids::FileStamp;
 use pg_model::rules::Path as RulePath;
 use pg_model::size::RowHeight;
@@ -54,12 +55,32 @@ pub struct Prefs {
     /// Placeholders pass makes no new ThumbHashes (the stored ones still show). What the cache holds is kept, and the
     /// setting takes effect at once.
     pub thumb_cache: bool,
+    /// The filter panel's layout (`FilterStyle`), as the user chose it last. A start's `--filter-style` shows its own style for
+    /// that run and is not saved.
+    #[serde(with = "filter_style")]
+    pub filter_style: FilterStyle,
 }
 
 impl Prefs {
     /// The background features these preferences turn on (`pg_model::features`).
     pub fn features(&self) -> Features {
         Features { borders: self.detect_borders, duplicates: self.detect_duplicates }
+    }
+}
+
+/// `filter_style` as the file holds it: its name. A name that is no style reads as the default (`FilterStyle::Lines`), so a
+/// style removed later leaves the file readable.
+mod filter_style {
+    use super::FilterStyle;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(style: &FilterStyle, serializer: S) -> Result<S::Ok, S::Error> {
+        style.key().serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<FilterStyle, D::Error> {
+        let key = String::deserialize(deserializer)?;
+        Ok(FilterStyle::from_key(&key).unwrap_or(FilterStyle::Lines))
     }
 }
 
@@ -165,6 +186,7 @@ impl Default for Prefs {
             detect_borders: true,
             detect_duplicates: true,
             thumb_cache: true,
+            filter_style: FilterStyle::Lines,
         }
     }
 }
@@ -271,12 +293,38 @@ mod tests {
   "dev_mode": false,
   "detect_borders": true,
   "detect_duplicates": true,
-  "thumb_cache": true
+  "thumb_cache": true,
+  "filter_style": "lines"
 }"#;
 
     #[test]
     fn the_defaults_are_written_as_the_golden_text() {
         assert_eq!(serde_json::to_string_pretty(&Prefs::default()).unwrap(), GOLDEN);
+    }
+
+    #[test]
+    fn a_filter_style_is_saved_by_name_and_an_unknown_name_reads_as_the_default() {
+        let chosen = Prefs { filter_style: FilterStyle::Bars, ..Prefs::default() };
+        let text = serde_json::to_string(&chosen).unwrap();
+        assert!(text.contains(r#""filter_style":"bars""#), "{text}");
+        assert_eq!(serde_json::from_str::<Prefs>(&text).unwrap().filter_style, FilterStyle::Bars);
+        // A name that is no style (one removed later, or a typo) reads as the default and does not fail the file.
+        let unknown = serde_json::from_str::<Prefs>(r#"{"filter_style":"carousel","thumb_cache":false}"#).unwrap();
+        assert_eq!((unknown.filter_style, unknown.thumb_cache), (FilterStyle::Lines, false));
+        // A file without the key reads as the default too.
+        assert_eq!(serde_json::from_str::<Prefs>("{}").unwrap().filter_style, FilterStyle::Lines);
+    }
+
+    #[test]
+    fn the_styles_keep_their_names_and_their_order() {
+        for (i, style) in FilterStyle::ALL.into_iter().enumerate() {
+            assert_eq!(FilterStyle::from_key(style.key()), Some(style));
+            assert_eq!(FilterStyle::from_index(i32::try_from(i).unwrap()), Some(style));
+            assert_eq!(style.index(), i32::try_from(i).unwrap());
+        }
+        assert_eq!(FilterStyle::from_index(7), None);
+        assert_eq!(FilterStyle::from_index(-1), None);
+        assert_eq!(FilterStyle::from_key("LINES"), None, "the names are the file's, in lower case");
     }
 
     #[test]
@@ -311,7 +359,7 @@ mod tests {
         let text = serde_json::to_string(&prefs).unwrap();
         assert_eq!(
             text,
-            r#"{"version":1,"write_back":true,"yandex_folder":"","real_size":true,"show_borders":false,"row_height":334,"last_file":{"volume":7,"file_index":42,"size":10,"mtime":20},"dev_mode":true,"detect_borders":true,"detect_duplicates":true,"thumb_cache":true}"#
+            r#"{"version":1,"write_back":true,"yandex_folder":"","real_size":true,"show_borders":false,"row_height":334,"last_file":{"volume":7,"file_index":42,"size":10,"mtime":20},"dev_mode":true,"detect_borders":true,"detect_duplicates":true,"thumb_cache":true,"filter_style":"lines"}"#
         );
     }
 

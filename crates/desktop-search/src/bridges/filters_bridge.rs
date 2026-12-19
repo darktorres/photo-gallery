@@ -116,9 +116,44 @@ pub mod qobject {
         #[cxx_name = "boundValid"]
         fn bound_valid(self: &Filters, field: i32, text: &QString) -> bool;
 
+        /// The search's text as it is matched: trimmed and in lower case.
+        #[qinvokable]
+        fn folded(self: &Filters, text: &QString) -> QString;
+
+        /// Whether `text` contains `wanted` (both folded as `folded` makes them); an empty `wanted` matches every text.
+        #[qinvokable]
+        #[cxx_name = "textMatches"]
+        fn text_matches(self: &Filters, text: &QString, wanted: &QString) -> bool;
+
         /// Filter nothing.
         #[qinvokable]
         fn clear(self: Pin<&mut Filters>);
+
+        /// How many facets the panel lists. A facet is named by its index in that order (`QueryFacet::ALL`).
+        #[qinvokable]
+        #[cxx_name = "facetCount"]
+        fn facet_count(self: &Filters) -> i32;
+
+        /// The kind of control facet `index` takes: 0 values from a list, 1 one of three, 2 a range of numbers, 3 a span of
+        /// days, 4 text, 5 a flag; -1 for no facet.
+        #[qinvokable]
+        #[cxx_name = "facetKind"]
+        fn facet_kind(self: &Filters, index: i32) -> i32;
+
+        /// Whether facet `index` filters now.
+        #[qinvokable]
+        #[cxx_name = "facetActive"]
+        fn facet_active(self: &Filters, index: i32) -> bool;
+
+        /// What facet `index` keeps, in words; `""` when it doesn't filter.
+        #[qinvokable]
+        #[cxx_name = "facetSummary"]
+        fn facet_summary(self: &Filters, index: i32) -> QString;
+
+        /// Filter nothing by facet `index`; the others stay as they are.
+        #[qinvokable]
+        #[cxx_name = "clearFacet"]
+        fn clear_facet(self: Pin<&mut Filters>, index: i32);
 
         /// Count the files of the listed folder (the controller's listing: its folder, with or without its subfolders):
         /// `total`, `matching`, the types', extensions' and borders' counts. Counted off the GUI thread; they change when

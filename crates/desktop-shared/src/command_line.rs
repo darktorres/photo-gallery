@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use pg_env::Parsed;
+use pg_model::filter_style::FilterStyle;
 use pg_model::query::{Query, Sort};
 use pg_model::size::RowHeight;
 
@@ -30,6 +31,7 @@ pub const OPTIONS: &[&str] = &[
     "apply-view",
     "size",
     "filters",
+    "filter-style",
     "borders",
     "dev",
     // The test hooks: what the window does once its first list is shown.
@@ -118,6 +120,9 @@ pub struct StartOptions {
     pub show_borders: Option<bool>,
     /// Dev mode at the start (`--dev`, else `PG_DEV`).
     pub dev_mode: Option<bool>,
+    /// The filter panel's style at the start (`--filter-style=lines|split|icons|bars|rows|menus|search`). Shown for this run
+    /// only: the preference is not saved by it.
+    pub filter_style: Option<FilterStyle>,
 }
 
 /// A screen of the app's open, held for a look at it (`--opening`): nothing is opened.
@@ -272,6 +277,10 @@ fn read_of(args: &[OsString], dev_env: Parsed) -> Read {
         filters_open: typed(&parsed, "filters", &mut bad, flag),
         show_borders: typed(&parsed, "borders", &mut bad, flag),
         dev_mode: typed(&parsed, "dev", &mut bad, flag).or_else(|| env_flag(dev_env, &mut bad)),
+        filter_style: typed(&parsed, "filter-style", &mut bad, |t| {
+            FilterStyle::from_key(t)
+                .ok_or_else(|| "is not a filter style: lines, split, icons, bars, rows, menus or search".to_string())
+        }),
     };
     let mut hooks = Hooks {
         select: typed(&parsed, "select", &mut bad, index),
@@ -628,6 +637,18 @@ mod tests {
         assert_eq!(env.start.dev_mode, None);
         assert_eq!(bad_names(&env), ["PG_DEV"], "a bad PG_DEV is named");
         assert_eq!(read(&["--dev=1", "--dev=0"], None).start.dev_mode, Some(true), "the first is read");
+    }
+
+    // The filter style is the option's for the run (its names are the file's), else the preferences' (`None`); a name that
+    // is no style is bad, and the preferences decide.
+    #[test]
+    fn filter_style_is_read_by_name_and_a_bad_name_is_said() {
+        assert_eq!(read(&[], None).start.filter_style, None);
+        assert_eq!(read(&["--filter-style=bars"], None).start.filter_style, Some(FilterStyle::Bars));
+        assert_eq!(read(&["--filter-style=search"], None).start.filter_style, Some(FilterStyle::Search));
+        let bad = read(&["--filter-style=carousel"], None);
+        assert_eq!((bad.start.filter_style, bad_names(&bad)), (None, vec!["--filter-style=carousel"]));
+        assert_eq!(read(&["--filter-style=Bars"], None).start.filter_style, None, "the names are in lower case");
     }
 
     #[test]

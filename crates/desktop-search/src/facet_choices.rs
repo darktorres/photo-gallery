@@ -157,11 +157,78 @@ impl qobject::FacetChoices {
     pub fn row_count(&self, _parent: &QModelIndex) -> i32 {
         qt_int(self.rows.len())
     }
+
+    /// The largest count among the rows whose count is current (`largest_of`): what a bar is drawn against.
+    pub fn largest(&self) -> i32 {
+        largest_of(&self.rows)
+    }
+
+    /// How many rows the list has.
+    pub fn size(&self) -> i32 {
+        qt_int(self.rows.len())
+    }
+
+    /// The label of row `row` (`label_at_of`).
+    pub fn label_at(&self, row: i32) -> QString {
+        QString::from(&label_at_of(&self.rows, row))
+    }
+
+    /// The count of row `row` (`count_at_of`).
+    pub fn count_at(&self, row: i32) -> i32 {
+        count_at_of(&self.rows, row)
+    }
+}
+
+/// The largest count among the rows whose count is current (not pending, not failed); 0 when none is. A bar in the panel's
+/// "count bars" style is its count's share of this.
+pub fn largest_of(rows: &[Row]) -> i32 {
+    rows.iter().filter(|row| !row.pending && !row.failed).map(|row| row.count).max().unwrap_or(0)
+}
+
+/// The label of row `row` (`""` when there is none): what a search among the choices reads.
+pub fn label_at_of(rows: &[Row], row: i32) -> String {
+    row_at(rows, row).map_or_else(String::new, |found| found.label.clone())
+}
+
+/// The count of row `row` (0 when there is none); a row still pending or failed has the count it was last given.
+pub fn count_at_of(rows: &[Row], row: i32) -> i32 {
+    row_at(rows, row).map_or(0, |found| found.count)
+}
+
+fn row_at(rows: &[Row], row: i32) -> Option<&Row> {
+    usize::try_from(row).ok().and_then(|at| rows.get(at))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(count: i32, pending: bool, failed: bool) -> Row {
+        Row { key: String::new(), label: String::new(), count, chosen: false, pending, failed }
+    }
+
+    #[test]
+    fn the_largest_count_is_among_the_current_rows_only() {
+        assert_eq!(largest_of(&[]), 0);
+        assert_eq!(
+            largest_of(&[row(3, false, false), row(7, false, false), row(9, true, false)]),
+            7,
+            "a pending count is not one"
+        );
+        assert_eq!(largest_of(&[row(12, false, true), row(2, false, false)]), 2, "a failed count is not one");
+    }
+
+    #[test]
+    fn a_row_is_read_by_its_position_and_a_missing_one_is_empty() {
+        let rows =
+            [Row { key: "a".into(), label: "Alpha".into(), count: 4, chosen: false, pending: false, failed: false }];
+        assert_eq!(label_at_of(&rows, 0), "Alpha");
+        assert_eq!(count_at_of(&rows, 0), 4);
+        assert_eq!(label_at_of(&rows, 1), "");
+        assert_eq!(count_at_of(&rows, 1), 0);
+        assert_eq!(label_at_of(&rows, -1), "", "a negative position is no row");
+        assert_eq!(count_at_of(&rows, -1), 0);
+    }
 
     #[test]
     fn every_list_facet_has_its_qml_value_and_back() {

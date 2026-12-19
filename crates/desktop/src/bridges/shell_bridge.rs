@@ -350,7 +350,7 @@ pub mod qobject {
         fn toggle_descending(self: Pin<&mut Shell>);
 
         /// Show the rejected files too, or hide them again: the same listing, refreshed, with its selection kept. The
-        /// filter bar then reloads the query (`FilterBar.reloadQuery`).
+        /// filter panel then reloads the query (`FilterPanel.reloadQuery`).
         #[qinvokable]
         #[cxx_name = "showRejected"]
         fn show_rejected(self: Pin<&mut Shell>);
@@ -365,7 +365,7 @@ pub mod qobject {
         fn delete_view(self: Pin<&mut Shell>, name: &QString);
 
         /// Show a saved view: its folder, subfolders, sort and query replace the listing's. `false` if there is no view
-        /// by that name. The filter bar then reloads the query (`FilterBar.reloadQuery`).
+        /// by that name. The filter panel then reloads the query (`FilterPanel.reloadQuery`).
         #[qinvokable]
         #[cxx_name = "applyView"]
         fn apply_view(self: Pin<&mut Shell>, name: &QString) -> bool;

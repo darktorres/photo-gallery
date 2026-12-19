@@ -9,6 +9,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use pg_model::filter_style::FilterStyle;
 use pg_model::ids::FileId;
 use pg_model::rating::Rating;
 use pg_model::rules::Merged;
@@ -51,6 +52,10 @@ pub struct Start {
     pub show_borders: bool,
     /// Whether developer mode is on.
     pub dev_mode: bool,
+    /// The filter panel's style for this run (the prefs', or a start's `--filter-style`). A recording made before the style
+    /// existed has none, and replays as the default.
+    #[serde(default)]
+    pub filter_style: FilterStyle,
     /// The session's last file, selected in the first list (the prefs'). `None` when none was remembered.
     pub last_file: Option<FileId>,
     /// The listing came from a saved view a start applied (`--apply-view`): the controller remembers it as the session
@@ -68,6 +73,7 @@ impl Start {
             filters_open: false,
             show_borders: false,
             dev_mode: false,
+            filter_style: FilterStyle::default(),
             last_file: None,
             apply_view: false,
         }
@@ -337,7 +343,7 @@ impl Controller {
             start: StartGate::new(start.last_file),
             listing: start.listing.clone(),
             input: Input::default(),
-            panels: Panels::starting(start.filters_open, start.show_borders, start.dev_mode),
+            panels: Panels::starting(start.filters_open, start.show_borders, start.dev_mode, start.filter_style),
             grid_size: GridSize::new(start.row, start.saved_row),
             deadlines: Deadlines::default(),
             grid_width: None,

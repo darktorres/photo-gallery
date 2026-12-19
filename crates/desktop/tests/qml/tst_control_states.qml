@@ -152,17 +152,22 @@ TestCase {
             width: 200
             indeterminate: true
         }
-        RowFill {
-            id: chosenRow
+        // RowFill fills its parent (its root has anchors), so it sits in a sized Item: a Column does not place anchored children.
+        Item {
             width: 260
             height: 40
-            chosen: true
+            RowFill {
+                id: chosenRow
+                chosen: true
+            }
         }
-        RowFill {
-            id: keyedRow
+        Item {
             width: 260
             height: 40
-            keyed: true
+            RowFill {
+                id: keyedRow
+                keyed: true
+            }
         }
         ListPane {
             id: pane

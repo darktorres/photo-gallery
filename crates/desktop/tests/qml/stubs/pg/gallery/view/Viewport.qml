@@ -48,4 +48,8 @@ QtObject {
     function fitSource(key, w, h) {
         return key.length ? "image://full/" + key + "/" + w + "x" + h : "";
     }
+    // Whether the quarter turns swap the picture's width and height (the real one: pg_model's Turns::swaps_axes).
+    function swapsAxes(turns) {
+        return turns % 2 === 1;
+    }
 }

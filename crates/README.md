@@ -309,7 +309,7 @@ module in a fresh `target/qmllint-<random>` folder, one per module).
 
 The QML compiles to C++ only where it is typed throughout. So the Rust objects' properties are `FINAL`. A Rust
 object's methods are called only in the file that makes it, by its id: through a property, a method can't be
-compiled, because a subclass could replace it. FilterBar owns the filters and Main the gallery model, and the
+compiled, because a subclass could replace it. FilterPanel owns the filters and Main the gallery model, and the
 viewer gets the shown item's values as properties. Text and numbers come typed from Rust (`CommandLine`,
 `Library.writeFailed`), not from JavaScript's string functions, which aren't compiled. qt-build-utils is a pinned fork
 (`vendor/README.md`), so that the compiler sees the module's types.
@@ -459,7 +459,7 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   modified, date taken, date created, rating, verdict, megapixels, width, height, aspect ratio, duration, frames, border depth)
   and its direction (↑ / ↓). **Views ▾** saves the current folder,
   subfolders, filters and sort under a name (a rating app's bookmarks), and opens or deletes saved ones.
-- **Filter bar** (`FilterBar.qml`, `crates/query/src/lib.rs`): type (image, animated, video), extension, rating (unrated,
+- **Filter panel** (`FilterPanel.qml`, `crates/query/src/lib.rs`): type (image, animated, video), extension, rating (unrated,
   1–5), verdict (unjudged, reject, maybe, pick), fix mark, shape (landscape, portrait, square), file size, megapixels, duration, date taken, date modified,
   duplicates (has / has none, from tiers 0a, 0b and tier-1 pairs within PDQ 22; "has none" is listed only once no
   picture owes its pairs, so it is empty until the pairing pass has run), import status (imported, not

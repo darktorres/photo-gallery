@@ -133,8 +133,9 @@ pub(crate) struct Store {
     pub(crate) readers: ReaderPool,
     pub(crate) inbox: Arc<Inbox>,
     pub(crate) writer: Service,
-    /// The shared hold on the file (`pg_dbfile::Live`), for as long as the cache is open.
-    pub(crate) _live: pg_dbfile::Live,
+    /// The shared hold on the file (`pg_dbfile::Live`), for as long as the cache is open. `ThumbCache::close` lets it go (taken
+    /// then), so a cache still referenced by a service that outlives the app's shutdown doesn't keep the file held.
+    pub(crate) live: std::sync::Mutex<Option<pg_dbfile::Live>>,
 }
 
 /// The writer's queue: the ops not yet done, in order, and whether more are taken. The writer is woken after each push.

@@ -313,7 +313,7 @@ impl ThumbCache {
         // behind its callers. Registered once for the process (the first registration of a name stays).
         pg_span::gauge("thumbcache.queue", writer::queued);
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(read_events);
-        Ok((Store { readers: ReaderPool::new(path), inbox, writer, _live: live }, heal_due))
+        Ok((Store { readers: ReaderPool::new(path), inbox, writer, live: Mutex::new(Some(live)) }, heal_due))
     }
 
     /// The open file, when there is one now.
@@ -872,6 +872,11 @@ impl ThumbCache {
             store.inbox.close();
             store.writer.stop();
             store.readers.drain();
+            // The file's shared hold goes with the close, once the writer and the readers have stopped. Whoever still holds
+            // this cache (a service that outlives the app's shutdown) keeps the file's data, not its hold: the app's files
+            // can be removed after the shutdown. Taken once: a second close finds none.
+            let hold = store.live.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(hold);
         }
         // The writer's hold on the bus went when it returned; this one goes now, so the bus has no holder left and its
         // subscribers (the app's event forwarder, which `App::shutdown` joins) see it end.
@@ -2130,6 +2135,21 @@ mod tests {
         let refused = cache.put_batch(&mut vec![thumb(2, 100, 5, 20)], None).unwrap_err();
         assert!(refused.to_string().contains("closed"), "{refused:#}");
         assert_eq!(cache.totals().unwrap(), (10, 1));
+    }
+
+    /// A closed cache lets go of its file's shared hold at once, even while it is still referenced (a service that outlives
+    /// the app's shutdown keeps the cache): an exclusive hold on the file succeeds, so the file can be removed.
+    #[test]
+    fn a_closed_cache_lets_go_of_its_file_while_it_is_still_referenced() {
+        let dir = run_folder(SCRATCH, "closed-hold").unwrap();
+        let cache = open(&dir, i64::MIB);
+        assert!(pg_dbfile::Live::exclusive(&cache_path(&dir)).unwrap().is_none(), "an open cache holds its file");
+        cache.close();
+        assert!(pg_dbfile::Live::exclusive(&cache_path(&dir)).unwrap().is_some(), "a closed cache holds nothing");
+        // Closing again is a no-op: the hold is taken once.
+        cache.close();
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A check queued by an open publishes its fix from the writer, when the writer makes it: not before `open` returns.

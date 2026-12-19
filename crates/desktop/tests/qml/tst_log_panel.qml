@@ -4,6 +4,9 @@
 // the records before it; the level check boxes, the snapshot toggle, the run selector, the verbosity and the two-step delete
 // each make their call. The model is the stub (tests/qml/stubs/pg/gallery/LogModel.qml), which answers as the window does.
 // Run by `just qmltest`.
+// Known: a run prints Qt's "QUnifiedTimer::stopAnimationDriver: driver is not running" (about eight times) with every test
+// that moves the list (a wheel, a click). It is Qt's own animation-timer message, not a failure, and its cause is not found:
+// no QML animation is still running when a test ends, and the message is queued by Qt's timer after the driver has stopped.
 import QtQuick
 import QtTest
 import pg.gallery

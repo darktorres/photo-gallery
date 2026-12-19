@@ -9,6 +9,29 @@ ListModel {
     property int toastLevel: 0
     // A copy's text is being read for the clipboard.
     property bool copying: false
+    // The selected entry (the real model holds the selection by its key): none at first.
+    property int selectedRow: -1
+    property string selectedKey: ""
+    property string selectedText: ""
+    property int selectedPass: -1
+    property real selectedSerial: 0
+    property real selectedCount: 0
+    property bool selectedCanRetry: false
+    property bool selectedCanShowFiles: false
+    property bool detailsOpen: false
+    // A ledger's failed files are to be read again (the pass whose ledger entry was opened).
+    signal filesRequested(int pass)
+
+    function select(row) {
+    }
+    function unselect() {
+    }
+    function setDetailsOpen(open) {
+    }
+    function dismissSelected() {
+    }
+    function retrySelected() {
+    }
 
     function start() {
     }

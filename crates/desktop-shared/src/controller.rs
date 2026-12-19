@@ -104,7 +104,8 @@ impl Core {
 /// folder, subfolders, sort and query), then `--sort` and `--query`, then the saved view `--apply-view` names, when
 /// `applied` has it (its listing wins over the session's). The row shown is `--size` when given, else the prefs' saved
 /// row; the saved row is always the prefs', so a start's size is never saved by the start itself. The panels are the
-/// prefs' (borders, dev mode), each overridden by its option; the filter bar is closed unless `--filters` opens it.
+/// prefs' (borders, dev mode, the filter style), each overridden by its option; the filter bar is closed unless `--filters`
+/// opens it.
 /// Nothing here is saved.
 pub fn start_state(
     prefs: &Prefs,
@@ -139,6 +140,7 @@ pub fn start_state(
         filters_open: options.filters_open.unwrap_or(false),
         show_borders: options.show_borders.unwrap_or(prefs.show_borders) && features.borders,
         dev_mode: options.dev_mode.unwrap_or(prefs.dev_mode),
+        filter_style: options.filter_style.unwrap_or(prefs.filter_style),
         // Resolved by the caller, which has the catalog open (`find_by_stamp`); a start from prefs alone has none yet.
         last_file: None,
         apply_view,
@@ -210,6 +212,12 @@ pub fn query_changed(query: pg_model::query::Query) {
     let _commands = update(Event::Listing(Box::new(pg_client::controller::listing::Event::QueryChanged(query))));
 }
 
+/// The user chose a filter style: the core holds it for the run (a start's `--filter-style` is replaced). The commands are
+/// discarded on purpose: the choice is saved and shown by `Settings`, which made it, and a style change gives no other command.
+pub fn set_filter_style(style: pg_model::filter_style::FilterStyle) {
+    let _commands = update(Event::Panel(pg_client::controller::panels::Event::SetFilterStyle(style)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +242,7 @@ mod tests {
             filters_open: None,
             show_borders: None,
             dev_mode: None,
+            filter_style: None,
         }
     }
 

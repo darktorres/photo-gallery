@@ -999,6 +999,8 @@ impl qobject::Shell {
                 self.as_mut().show_borders_changed();
             }
             panels::Change::ViewerOpen(_) => {}
+            // The style is the window's setting, read from `Settings` (which saves a choice itself): nothing mirrored here.
+            panels::Change::FilterStyle(_) => {}
             panels::Change::DevMode(on) => {
                 self.as_mut().rust_mut().dev_mode = on;
                 self.as_mut().dev_mode_changed();
@@ -1127,6 +1129,7 @@ mod tests {
             filters_open: Some(true),
             show_borders: Some(true),
             dev_mode: Some(true),
+            filter_style: None,
         };
         let start = pg_desktop_shared::controller::start_state(
             &app.prefs().get(),

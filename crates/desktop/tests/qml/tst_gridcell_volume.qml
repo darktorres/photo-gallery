@@ -195,6 +195,8 @@ TestCase {
     // A failed thumbnail of a file on an offline drive is not asked again while the drive is away: the failed mark is hidden (the
     // file isn't broken, it is away), and the retry timer would ask every 1 to 15 s and log each time.
     function test_a_failed_thumbnail_is_not_asked_again_while_its_drive_is_away() {
+        // The broken URL is one the host's provider answers with no image: its warning is what the test is about.
+        ignoreWarning(/Failed to get image from provider/);
         const cell = createTemporaryObject(cellC, tc, {
             itemThumbUrl: "image://thumb/broken/100"
         });
@@ -209,6 +211,10 @@ TestCase {
 
     // The drive is back: the failed thumbnail is asked for at once, and the failed mark shows if it still fails.
     function test_a_failed_thumbnail_is_asked_again_when_its_drive_is_back() {
+        // The broken URL is one the host's provider answers with no image: its warning is what the test is about. It is asked
+        // twice (the first time, then again once the drive is back), and each ignoreWarning covers one of them.
+        ignoreWarning(/Failed to get image from provider/);
+        ignoreWarning(/Failed to get image from provider/);
         const cell = createTemporaryObject(cellC, tc, {
             itemThumbUrl: "image://thumb/broken/100"
         });
@@ -225,6 +231,10 @@ TestCase {
     // The drives are not read yet (the app's first moments): the cell says nothing of its drive and nothing of a thumbnail that
     // failed meanwhile, and asks for it again once they are read.
     function test_a_drive_not_read_yet_says_nothing_and_asks_again_once_it_is() {
+        // The broken URL is one the host's provider answers with no image: its warning is what the test is about. It is asked
+        // twice (while the drive is not read, then once it is), and each ignoreWarning covers one of them.
+        ignoreWarning(/Failed to get image from provider/);
+        ignoreWarning(/Failed to get image from provider/);
         const cell = createTemporaryObject(cellC, tc, {
             volumeStates: [3, 3, 3, 3],
             volumeNotes: ["", "", "", ""],
@@ -241,6 +251,8 @@ TestCase {
         compare(statuses.count, 0, "no ask while the drives are unread");
         cell.volumeStates = [0, 0, 0, 2];
         tryVerify(() => statuses.count > 0, 5000, "the thumbnail is asked again");
+        // The second ask fails too: wait for that, so its warning is in this test (each ignoreWarning covers one of the two).
+        tryCompare(thumb, "status", Image.Error);
     }
 
     // Hovering the mark reports its note and the file, once; leaving it withdraws the report.

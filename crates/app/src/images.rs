@@ -484,8 +484,8 @@ mod tests {
         }
         app.shutdown();
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!dir.exists(), "nothing holds the app's files after the shutdown");
+        pg_testkit::remove_app_folder(&dir).unwrap();
+        assert!(pg_testkit::only_scratch_left(&dir), "nothing of the app is left after the shutdown");
     }
 
     /// The thumbnails' ledger, once the inbox's writer holds `want` files (it writes in the background).

@@ -65,9 +65,9 @@ Item {
         return del ? del.firstItem : -1;
     }
 
-    // Whether the row of `item` is on screen now: its delegate is made and lies in the view.
-    function showsItem(item: int): bool {
-        const row = root.gallery.rowOf(item);
+    // Whether the row `row` is on screen now (-1 for none): its delegate is made and lies in the view. The page gives the row
+    // (GalleryModel.rowOf): a model's call is made by the file that declares the model.
+    function showsRow(row: int): bool {
         const del = row >= 0 ? grid.itemAtIndex(row) as Item : null;
         return del !== null && del.y + del.height > grid.contentY && del.y < grid.contentY + grid.height;
     }

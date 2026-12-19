@@ -47,6 +47,8 @@ TestCase {
     }
 
     function test_a_failed_thumbnail_shows_the_warning() {
+        // The broken URL is one the host's provider answers with no image: its warning is what the test is about.
+        ignoreWarning(/Failed to get image from provider/);
         const cell = createTemporaryObject(cellC, tc, {
             itemThumbUrl: "image://thumb/broken/100"
         });

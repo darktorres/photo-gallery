@@ -103,8 +103,8 @@ impl Layout {
         self.catalog_dir.join("thumbs.sqlite")
     }
 
-    /// Where SQLite's aliases to a catalog folder it can't name are made (Windows: a folder whose name has no UTF-8
-    /// form; `pg_platform::sqlite`): in the home, as everything else is.
+    /// Where SQLite's aliases to a catalog folder it can't name are made (a folder whose name has no UTF-8 form, on
+    /// Windows and Unix; `pg_platform::sqlite`): in the home, as everything else is.
     pub fn sqlite_aliases(&self) -> PathBuf {
         self.home.join("sqlite-aliases")
     }
@@ -225,9 +225,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The alias is a Windows mechanism (`pg_platform::sqlite::openable_folder`): on Unix SQLite takes the folder's bytes as
-    /// they are, and the folder is not aliased there. This test therefore runs on Windows only.
-    #[cfg(windows)]
+    /// A catalog folder with no UTF-8 name is opened through an alias in the home, on Windows (a junction) and on Unix (a
+    /// symbolic link), as `pg_platform::sqlite::openable_folder` makes it.
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_catalog_folder_with_no_utf8_name_is_aliased_inside_the_home() {
         let home = pg_testkit::run_folder("scratch_library", "layout").unwrap();

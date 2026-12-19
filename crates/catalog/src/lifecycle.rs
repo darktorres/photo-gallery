@@ -1298,8 +1298,8 @@ mod tests {
         a_catalog_that_differs_keeps_its_rows_posix
     );
 
-    // Unix: a catalog in a folder whose name has no UTF-8 form is rebuilt with its rows, as the old file is attached
-    // by its exact bytes.
+    /// Unix: a catalog in a folder whose name has no UTF-8 form is opened through its alias, and rebuilt with its rows
+    /// carried (the old file is attached by name, as on Windows).
     #[cfg(unix)]
     #[test]
     fn a_catalog_in_a_folder_with_a_name_that_is_not_utf8_keeps_its_rows_on_unix() {
@@ -1307,7 +1307,9 @@ mod tests {
         let base = run_folder(SCRATCH, "odd-folder-name").unwrap();
         let dir = base.join(std::ffi::OsString::from_vec(b"odd-\xFF".to_vec()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("catalog.sqlite");
+        let alias = pg_platform::sqlite::openable_folder(&dir, &base.join("aliases")).unwrap();
+        assert_ne!(alias, dir, "SQLite can't name the folder: it is opened through an alias");
+        let path = alias.join("catalog.sqlite");
         let rules = PathRules::Posix;
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
         crate::fixture::state::add_scan(&c, 1, "/p").unwrap();

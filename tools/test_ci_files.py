@@ -478,6 +478,11 @@ TEST_INPUTS = {
         "a harness input, not a setting: the QML test's resource folder, read also by tools/qmltest.py and main.cpp",
         "PG_QML_RESOURCES",
     ),
+    **_family(
+        "a harness input, not a setting: the focus plugin test's event log, which tools/focus_run.py sets and the C++ focus "
+        "plugin test writes to",
+        "PG_FOCUS_EVENT_LOG",
+    ),
 }
 
 

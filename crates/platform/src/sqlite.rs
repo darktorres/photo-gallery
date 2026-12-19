@@ -1,29 +1,30 @@
-//! The folder SQLite opens files in, exact. On Unix SQLite takes a path's bytes as they are (rusqlite passes them), so a
-//! folder is used as it is. On Windows SQLite takes a name as UTF-8, and rusqlite refuses any other: a folder whose name
-//! has no UTF-8 form (an unpaired surrogate) is reached through a directory junction whose name is ASCII, made in the
-//! alias folder the caller names (the data folder's `sqlite-aliases`, `pg_library::layout::Layout::sqlite_aliases`),
-//! from the folder's exact UTF-16 units; it points at the folder on any local NTFS volume. SQLite's own files (the
-//! journal, the `-wal`) are then made in the folder, through the junction. Nothing is made outside the alias folder.
+//! The folder SQLite opens files in, exact. A folder whose name has a UTF-8 form is used as it is. One with no UTF-8 form
+//! is reached through an alias whose name is ASCII, made in the alias folder the caller names (the data folder's
+//! `sqlite-aliases`, `pg_library::layout::Layout::sqlite_aliases`): on Windows a directory junction, made from the
+//! folder's exact UTF-16 units (it points at the folder on any local NTFS volume); on Unix a symbolic link to the folder's
+//! bytes. The alias is needed on Unix too: SQLite's temporary-folder setting (`PRAGMA temp_store_directory`) takes its value
+//! as text, which rusqlite passes as UTF-8, so a catalog's temporary files cannot be named by a folder with no UTF-8 form.
+//! SQLite's own files (the journal, the `-wal`) are then made in the folder, through the alias. Nothing is made outside the
+//! alias folder.
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "the Windows directory and handle calls behind the SQLite folder"))]
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The folder SQLite opens files of `folder` in: `folder` itself where SQLite can take its name; on Windows, for a
-/// folder with no UTF-8 form, a junction to it made (or reused) in `aliases`. The files in it are named by the app
+/// The folder SQLite opens files of `folder` in: `folder` itself where its name has a UTF-8 form; otherwise an alias to it,
+/// made (or reused) in `aliases`: a junction on Windows, a symbolic link on Unix. The files in it are named by the app
 /// (ASCII), so a path under the folder returned is one SQLite opens.
 pub fn openable_folder(folder: &Path, aliases: &Path) -> io::Result<PathBuf> {
+    if folder.to_str().is_some() {
+        return Ok(folder.to_path_buf());
+    }
     #[cfg(unix)]
     {
-        let _ = aliases;
-        Ok(folder.to_path_buf())
+        unix::alias_under(aliases, folder)
     }
     #[cfg(windows)]
     {
-        if folder.to_str().is_some() {
-            return Ok(folder.to_path_buf());
-        }
         windows::alias_under(aliases, folder)
     }
 }
@@ -193,7 +194,8 @@ mod windows {
         let substitute: Vec<u16> = NT_PREFIX.iter().copied().chain(units.iter().copied()).collect();
         std::fs::create_dir_all(root)?;
         sweep(root);
-        let link = root.join(format!("{:016x}", fnv1a(&units)));
+        let name_bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let link = root.join(format!("{:016x}", crate::drive::stable_hash(&name_bytes)));
         match read_mount_point(&link)? {
             Some(existing) if existing == substitute => return Ok(link),
             Some(_) => remove_link(&link)?,
@@ -391,14 +393,6 @@ mod windows {
         v
     }
 
-    /// FNV-1a over the units' bytes: the same folder gives the same name in every run (the link is reused).
-    fn fnv1a(units: &[u16]) -> u64 {
-        units
-            .iter()
-            .flat_map(|u| u.to_le_bytes())
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3))
-    }
-
     #[cfg(test)]
     mod tests {
         use super::{NT_PREFIX, alias_under, make_link, sweep};
@@ -492,17 +486,93 @@ mod windows {
     }
 }
 
+/// On Unix, the alias of a folder whose name has no UTF-8 form: a symbolic link to it, in the alias folder, named by the hash
+/// of its bytes. A symbolic link needs no privilege, and its target is the folder's own bytes.
+#[cfg(unix)]
+mod unix {
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    /// The symbolic link at `root\<hash of the folder's bytes>` to `folder`, made or reused. `root` must have a UTF-8 path,
+    /// since SQLite is given `root\...` as text. Links in `root` whose folder is gone are removed first. A path of that name
+    /// that is not a link is an error, not replaced.
+    pub(super) fn alias_under(root: &Path, folder: &Path) -> io::Result<PathBuf> {
+        if root.to_str().is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the alias folder has no UTF-8 path"));
+        }
+        let target = std::path::absolute(folder)?;
+        if !target.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{}: no such folder", target.display())));
+        }
+        std::fs::create_dir_all(root)?;
+        sweep(root);
+        let link = root.join(format!("{:016x}", crate::drive::stable_hash(target.as_os_str().as_bytes())));
+        match std::fs::symlink_metadata(&link) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if std::fs::read_link(&link)? == target {
+                    return Ok(link);
+                }
+                std::fs::remove_file(&link)?;
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{}: is not an alias", link.display()),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        symlink(&target, &link)?;
+        Ok(link)
+    }
+
+    /// Removes the links in `root` whose folder is gone. Best-effort: a link that can't be removed is left for a later sweep.
+    fn sweep(root: &Path) {
+        let Ok(entries) = std::fs::read_dir(root) else { return };
+        for entry in entries.flatten() {
+            let link = entry.path();
+            let is_link = std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink());
+            if is_link && !link.exists() {
+                let _ = std::fs::remove_file(&link);
+            }
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::openable_folder;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
 
-    // On Unix the folder is used as it is, with any bytes, and nothing is made in the alias folder.
     #[test]
-    fn a_folder_is_used_as_it_is_on_unix() {
-        let folder = crate::names::path_buf(b"/tmp/odd\xFF");
-        let aliases = std::path::Path::new("/nonexistent/aliases");
-        assert_eq!(openable_folder(&folder, aliases).unwrap(), folder);
-        assert!(!aliases.exists());
+    fn a_folder_with_a_utf8_name_is_used_as_it_is() {
+        let base = crate::testing::run_folder("scratch_platform", "openable-utf8").unwrap();
+        let folder = base.join("plain");
+        std::fs::create_dir_all(&folder).unwrap();
+        let aliases = base.join("aliases");
+        assert_eq!(openable_folder(&folder, &aliases).unwrap(), folder);
+        assert!(!aliases.exists(), "nothing is made in the alias folder for it");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_no_utf8_name_is_reached_through_a_link_in_the_aliases() {
+        let base = crate::testing::run_folder("scratch_platform", "openable-odd").unwrap();
+        let folder = base.join(OsString::from_vec(b"odd-\xFF".to_vec()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let aliases = base.join("aliases");
+        let alias = openable_folder(&folder, &aliases).unwrap();
+        assert_ne!(alias, folder, "SQLite can't name the folder: it is reached through an alias");
+        assert!(alias.starts_with(&aliases));
+        assert!(alias.to_str().is_some(), "the alias has a UTF-8 path");
+        std::fs::write(alias.join("probe.txt"), b"x").unwrap();
+        assert!(folder.join("probe.txt").exists(), "the alias leads to the folder");
+        assert_eq!(openable_folder(&folder, &aliases).unwrap(), alias, "the same link is reused");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
 

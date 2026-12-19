@@ -132,6 +132,46 @@ TestCase {
         compare(tipText.implicitWidth, plain.implicitWidth);
     }
 
+    // The empty-library message wraps inside a narrow grid. The grid keeps at least 280 px in the window; this one is 60 px, and
+    // the test's words are their ids (no translation), so the text is 52 px and the grid's margins make it wrap.
+    function test_the_empty_message_wraps_inside_a_narrow_grid() {
+        const grid = createTemporaryObject(gridC, tc, {
+            width: 60,
+            noFolders: true
+        });
+        verify(grid !== null);
+        const label = findChild(grid, "emptyLabel");
+        verify(label !== null);
+        tryVerify(() => label.visible);
+        verify(label.width <= grid.width - 32, "the message leaves a margin each side: " + label.width);
+        tryVerify(() => label.lineCount >= 2, 2000, "the message wraps onto two lines: width " + label.width + ", lines " + label.lineCount);
+    }
+
+    // An empty library offers the folder picker, and the button asks for it.
+    function test_an_empty_library_offers_add_folder() {
+        const grid = createTemporaryObject(gridC, tc, {
+            noFolders: true
+        });
+        verify(grid !== null);
+        const button = findChild(grid, "emptyAddFolder");
+        verify(button !== null);
+        tryVerify(() => button.visible);
+        const spy = createTemporaryObject(addFolderSpyC, tc, {
+            target: grid
+        });
+        verify(spy !== null);
+        mouseClick(button);
+        compare(spy.count, 1);
+    }
+
+    // Counts the grid's addFolderRequested signal.
+    Component {
+        id: addFolderSpyC
+        SignalSpy {
+            signalName: "addFolderRequested"
+        }
+    }
+
     // A mark's tooltip is withdrawn by its own cell's leaving, and not by another's.
     function test_the_volume_note_is_withdrawn_for_its_own_cell_only() {
         const grid = createTemporaryObject(gridC, tc);

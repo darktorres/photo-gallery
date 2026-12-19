@@ -49,6 +49,8 @@ Item {
     signal gridResized(real width)
     // The button under the empty-list message asks for the rejected files too (the hide off).
     signal showRejectedRequested
+    // The button under the message for an empty library ("Add folder…"): the page opens the folder picker.
+    signal addFolderRequested
     // The view moved outside a settle (the user scrolled it, or it was moved): a resize holds no photo across that.
     signal viewMoved
 
@@ -254,14 +256,30 @@ Item {
 
     // The empty-list message, or the error when the list could not be read: a failed read keeps the rows it had (the
     // notice says why), and an empty list that failed is not an empty folder.
+    // The message wraps inside the grid (it is as wide as the text, up to the grid's width less a margin each side).
     Label {
         id: emptyLabel
+        objectName: "emptyLabel"
         textFormat: Text.PlainText
         anchors.centerIn: parent
+        width: Math.min(implicitWidth, root.width - 32)
+        wrapMode: Text.WordWrap
         visible: root.gallery.count === 0 && !root.gallery.loading
         text: root.gallery.listingFailed ? words.text("ui-listing-failed") : root.noFolders ? words.text("ui-no-folders") : root.filtering ? words.text("ui-nothing-matches") : root.importing ? words.text("ui-nothing-importing") : words.text("ui-no-images")
         horizontalAlignment: Text.AlignHCenter
         color: root.gallery.listingFailed ? Theme.dangerText : Theme.hintText
+    }
+
+    // An empty library offers the folder picker: the library may be only an icon in a narrow window, so the words are here too.
+    KeyButton {
+        id: emptyAddFolder
+        objectName: "emptyAddFolder"
+        visible: root.gallery.count === 0 && !root.gallery.loading && root.noFolders
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: emptyLabel.bottom
+        anchors.topMargin: 12
+        text: words.text("ui-add-folder")
+        onClicked: root.addFolderRequested()
     }
 
     // An empty list that the hide leaves rejects out says so, and offers to show them (as the top bar's button does).
@@ -269,7 +287,7 @@ Item {
         flat: true
         visible: root.gallery.count === 0 && !root.gallery.loading && root.hidden > 0
         anchors.horizontalCenter: parent.horizontalCenter
-        anchors.top: emptyLabel.bottom
+        anchors.top: emptyAddFolder.visible ? emptyAddFolder.bottom : emptyLabel.bottom
         anchors.topMargin: 8
         text: words.phrase("ui-rejected-hidden", root.hidden, words.count(root.hidden), "")
         onClicked: root.showRejectedRequested()

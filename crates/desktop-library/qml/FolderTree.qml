@@ -9,6 +9,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Fusion
+import QtQuick.Controls.impl
 import QtQuick.Layouts
 import pg.gallery
 import pg.gallery.library
@@ -150,8 +151,11 @@ WheelListView {
         Accessible.role: Accessible.TreeItem
         Accessible.name: node.kind === 0 ? words.text("ui-all-folders") : node.kind === 1 ? words.text("ui-drive-roots") : node.name
         Accessible.selected: node.highlighted
+        // A rounded highlight, inset from the row's edges so that rows next to each other do not run together.
         Rectangle {
             anchors.fill: parent
+            anchors.margins: 2
+            radius: Theme.radius
             color: node.highlighted ? Theme.chosenRow : rowMouse.containsMouse ? Theme.currentRow : "transparent"
         }
         // Under the content, so the arrow's own handlers get their presses (see the arrow).
@@ -179,11 +183,18 @@ WheelListView {
             Item {
                 Layout.preferredWidth: node.depth * 14
             }
-            Label {
-                textFormat: Text.PlainText
-                text: node.expandable ? (node.expanded ? "▾" : "▸") : ""
-                font.family: Theme.symbolFamily
+            Item {
                 Layout.preferredWidth: 12
+                Layout.fillHeight: true
+                // The chevron, right when the folder is shut and down when it is open; none for a folder with nothing under it.
+                ColorImage {
+                    anchors.centerIn: parent
+                    visible: node.expandable
+                    source: Theme.iconPath + (node.expanded ? "chevron-down.svg" : "chevron-right.svg")
+                    color: Theme.paletteText
+                    sourceSize.width: 12
+                    sourceSize.height: 12
+                }
                 // The arrow over the row: a press here expands or collapses, and the row does not list the folder. A double
                 // tap is the double click, which the row answers (onDoubleClicked): one toggle for it, not two.
                 HoverHandler {
@@ -220,6 +231,8 @@ WheelListView {
         // The keys' row, when the tree has the keys.
         Rectangle {
             anchors.fill: parent
+            anchors.margins: 2
+            radius: Theme.radius
             color: "transparent"
             border.color: Theme.selectionOutline
             border.width: 1
@@ -246,8 +259,15 @@ WheelListView {
                 height: tree.rowHeight
                 // Highlighted and keyed as the rows are; the pinned rows take no focus and no key (D2).
                 readonly property bool highlighted: pin.modelData === tree.listedRow && !tree.failed
+                // Opaque, so the rows scrolling under the pinned rows do not show through them.
                 Rectangle {
                     anchors.fill: parent
+                    color: Theme.windowFill
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    radius: Theme.radius
                     color: pin.highlighted ? Theme.chosenRow : pinMouse.containsMouse ? Theme.currentRow : "transparent"
                 }
                 // Under the content, so the arrow's own tap handler gets its presses.
@@ -270,11 +290,16 @@ WheelListView {
                     Item {
                         Layout.preferredWidth: pin.index * 14
                     }
-                    Label {
-                        textFormat: Text.PlainText
-                        text: "▾"
-                        font.family: Theme.symbolFamily
+                    Item {
                         Layout.preferredWidth: 12
+                        Layout.fillHeight: true
+                        ColorImage {
+                            anchors.centerIn: parent
+                            source: Theme.iconPath + "chevron-down.svg"
+                            color: Theme.paletteText
+                            sourceSize.width: 12
+                            sourceSize.height: 12
+                        }
                         // The arrow collapses the folder, as the row's arrow does.
                         TapHandler {
                             onTapped: {
@@ -293,6 +318,8 @@ WheelListView {
                 }
                 Rectangle {
                     anchors.fill: parent
+                    anchors.margins: 2
+                    radius: Theme.radius
                     color: "transparent"
                     border.color: Theme.selectionOutline
                     border.width: 1

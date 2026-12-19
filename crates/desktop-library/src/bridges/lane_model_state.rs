@@ -1,5 +1,6 @@
 //! The state of the `LaneModel` QObject: the rows the model holds, its two properties, and the fixture the screenshots read.
 
+use cxx_qt_lib::QString;
 use pg_app::LaneLines;
 use pg_model::ids::RootId;
 
@@ -13,6 +14,33 @@ pub enum RowKey {
     Lane(usize),
     /// The row of a library folder with no lane, by the folder's id.
     Root(RootId),
+}
+
+/// What a row is doing, for the task indicator's counts and its card's badge: a lane's or the crop's pass is `Running` while it
+/// has work, `Paused` while its pause is its own, `Unavailable` for a folder that can't be read, and `Waiting` otherwise (a
+/// folder waiting for its drive or its lane, or a row only the hold keeps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    /// The row's pass has work now.
+    Running,
+    /// The lane is paused by itself.
+    Paused,
+    /// A folder waiting for its drive or its lane, or a row the hold keeps for a moment.
+    Waiting,
+    /// A folder that can't be read (its drive, its path, its access).
+    Unavailable,
+}
+
+impl RowKind {
+    /// The code the model's `kind` role carries: 0 running, 1 paused, 2 waiting, 3 unavailable (the window's badge reads it).
+    pub fn code(self) -> i32 {
+        match self {
+            RowKind::Running => 0,
+            RowKind::Paused => 1,
+            RowKind::Waiting => 2,
+            RowKind::Unavailable => 3,
+        }
+    }
 }
 
 /// One row, as the model holds it: every role is a field, so a change of any of them is a `dataChanged` of the row.
@@ -41,6 +69,14 @@ pub struct LaneRow {
     pub progress: f64,
     /// The total is unknown: the bar is indeterminate while it runs.
     pub indeterminate: bool,
+    /// What the row is doing (`RowKind`), for the indicator's counts and the card's badge.
+    pub kind: RowKind,
+    /// The pass's failed files as a number (the status bar's link counts them), 0 when none.
+    pub failed_count: u64,
+    /// The row's line without its rate or time left: the pass and how far it is, the paused wording, or a folder's state.
+    pub line: String,
+    /// The pass's rate and time left (`pass_rate`); empty when there is none to tell (paused, idle, no known total).
+    pub detail: String,
 }
 
 /// The state of the `LaneModel` QObject: the rows, whether the model is settling, and the fixture.
@@ -59,4 +95,10 @@ pub struct LaneRust {
     /// The drives' registration: a change of the mount table brings the rows up to date, so a lane's drive name is the drive's
     /// name now. Made at the first refresh, and dropped with the object.
     pub drives: Option<pg_desktop_core::mount_events::Registration>,
+    /// The task indicator's one line (`summary_of`): empty when there is no row to show.
+    pub summary_text: QString,
+    /// The failed files the indicator's line counts (the same rows' failed counts, summed).
+    pub summary_failed: i32,
+    /// The kind the indicator's icon shows (`summary_of`'s `kind`): -1 for none.
+    pub summary_kind: i32,
 }

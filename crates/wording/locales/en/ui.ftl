@@ -123,6 +123,8 @@ ui-rescan-all = Rescan all
 ui-rescan-folder = Rescan
 ui-close = Close
 ui-inbox-title = Inbox
+# The task indicator's card title, and the line it says above the rows.
+ui-task-title = Background work
 ui-inbox-empty = Nothing to tell
 ui-inbox-clear = Clear all
 ui-inbox-copy = Copy

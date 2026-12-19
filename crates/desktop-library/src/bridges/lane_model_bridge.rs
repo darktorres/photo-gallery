@@ -23,6 +23,9 @@ pub mod qobject {
         include!("cxx-qt-lib/qvariant.h");
         /// A cell's value for one role, as `data` returns it to the view.
         type QVariant = cxx_qt_lib::QVariant;
+        include!("cxx-qt-lib/qstring.h");
+        /// A Qt string: the task indicator's line.
+        type QString = cxx_qt_lib::QString;
     }
 
     extern "RustQt" {
@@ -34,6 +37,12 @@ pub mod qobject {
         /// Whether a folder's drive is being asked and has not answered: the window asks for a refresh now and then, so its row
         /// comes when the wait is long enough to show, and says how long it has lasted.
         #[qproperty(bool, asking, READ, NOTIFY, FINAL)]
+        /// The task indicator's one line (`summary_of`): what the lanes are doing, in words, without rates; empty when none.
+        #[qproperty(QString, summary_text, cxx_name = "summaryText", READ, NOTIFY, FINAL)]
+        /// The failed files the indicator's line counts, summed over the rows (its link to them).
+        #[qproperty(i32, summary_failed, cxx_name = "summaryFailed", READ, NOTIFY, FINAL)]
+        /// The kind the indicator's icon shows: the most important row's (`RowKind::code`), -1 for none.
+        #[qproperty(i32, summary_kind, cxx_name = "summaryKind", READ, NOTIFY, FINAL)]
         type LaneModel = super::LaneRust;
     }
 

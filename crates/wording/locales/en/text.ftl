@@ -185,6 +185,16 @@ msg-paused-pass = Paused · { $status }
 msg-lane-paused-pass = Paused · { $what } { $done } of { $total }
 msg-lane-paused-found = Paused · { $what } · { $count } images found
 
+# The task indicator (the status bar's one line, and its card): a running pass without its rate, the rate and time left for the
+# card, the drives when every lane is paused, and the lanes' counts by state.
+msg-pass-progress = { $what } { $done } of { $total }
+msg-pass-rate = { $rate }/s · { $eta }
+msg-task-all-paused = Paused: { $drives }
+msg-task-running = { $count } running
+msg-task-paused = { $count } paused
+msg-task-waiting = { $count } waiting
+msg-task-unavailable = { $count } unavailable
+
 # The row of a library folder nothing reads now (`pg_model::progress::Unlaned`): its state, then the folder, then the detail
 msg-unlaned-asking = Waiting for its drive to answer ({ $time }) · { $folder }
 msg-unlaned-behind = Waiting for the work on { $drive } to stop · { $folder }

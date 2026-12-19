@@ -1,9 +1,9 @@
-// The status bar at the bottom: the selected file's info and rating (or the key hints), the write-back status, the
-// inbox's toast (a click opens the inbox; an info goes by itself), the inbox's button with its unread count, and in dev
-// mode the log view's button. The background job is on its lanes' rows (LaneModel), above this line: each working or
-// paused lane, and the crop, has a row of its own with its status, its failed count, its bar and its own Pause. The
-// library calls are signals: the page makes them. A name, a path or an error is plain text: one holding markup (`<b>`) is
-// shown as written, never as rich text.
+// The status bar at the bottom, one line: the selected file's info and rating (or the key hints), the write-back status, the
+// inbox's toast (a click opens the inbox; an info goes by itself), the background work (TaskIndicator: one line of words, and
+// its card with each lane's row), the inbox's button with its unread count, and in dev mode the log view's button. The
+// selection, the write-back status and the toast give way first when the window is short; the inbox and the log never move.
+// The library calls are signals: the page makes them. A name, a path or an error is plain text: one holding markup (`<b>`)
+// is shown as written, never as rich text.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -31,8 +31,10 @@ ToolBar {
             Accessible.announce(toast);
     }
     required property int unread
-    // The rows of the lanes (LaneModel, src/lane_model.rs).
+    // The rows of the lanes (LaneModel, src/lane_model.rs), and the task indicator's line from it: its words and its kind.
     property var laneModel: null
+    property string laneSummary: ""
+    property int laneSummaryKind: -1
     // The ledgers the inbox lists (Notices' `passes`): a row's failed count is a link only when its ledger has its bit.
     required property int inboxPasses
     // Dev mode is on: the log view's button shows.
@@ -56,26 +58,6 @@ ToolBar {
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-        // A line for each lane that works or is paused (and the crop), above the status bar's line.
-        ColumnLayout {
-            objectName: "laneColumn"
-            visible: laneRepeater.count > 0
-            Layout.alignment: Qt.AlignRight
-            Layout.leftMargin: 8
-            Layout.rightMargin: 8
-            spacing: 2
-            Repeater {
-                id: laneRepeater
-                objectName: "laneRepeater"
-                model: bar.laneModel
-                delegate: LaneRow {
-                    id: lane
-                    inboxPasses: bar.inboxPasses
-                    onPauseRequested: paused => bar.lanePauseRequested(lane.number, paused)
-                    onFailedRequested: pass => bar.laneFailedRequested(pass)
-                }
-            }
-        }
         RowLayout {
             objectName: "statusRow"
             Layout.fillWidth: true
@@ -89,14 +71,14 @@ ToolBar {
                 text: bar.selection
                 textFormat: Text.PlainText
             }
-            // Ratings and turns on their way into the files, or why they aren't.
+            // Ratings and turns on their way into the files, or why they aren't. Short windows give it 120 px.
             Label {
                 visible: bar.writeStatus.length > 0
                 text: bar.writeStatus
                 textFormat: Text.PlainText
                 color: bar.writeFailed ? Theme.statusWarning : Theme.captionText
                 elide: Text.ElideMiddle
-                Layout.maximumWidth: 500
+                Layout.maximumWidth: bar.width < 1000 ? 120 : 500
             }
             // The newest notice, as a toast: a warning or an error stays until it is dismissed or replaced. A click, or Enter or
             // Space on it, opens the inbox: the message is a Tab stop while it shows (F50).
@@ -144,6 +126,18 @@ ToolBar {
                         onTapped: bar.inboxRequested()
                     }
                 }
+            }
+            // The background work: one line of words (300 px; 160 px in a window under 1200 px), and its card above the bar.
+            TaskIndicator {
+                id: taskIndicator
+                objectName: "taskIndicator"
+                laneModel: bar.laneModel
+                summary: bar.laneSummary
+                summaryKind: bar.laneSummaryKind
+                inboxPasses: bar.inboxPasses
+                Layout.preferredWidth: bar.width < 1200 ? 160 : 300
+                onPauseRequested: (number, paused) => bar.lanePauseRequested(number, paused)
+                onFailedRequested: pass => bar.laneFailedRequested(pass)
             }
             Timer {
                 id: toastTimer

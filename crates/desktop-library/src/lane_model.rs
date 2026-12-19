@@ -14,7 +14,7 @@
 //! the library is not asked.
 use crate::bridges::lane_model_bridge::qobject;
 // The row types live with the model's state (which the bridge names): this module names them there.
-use crate::bridges::lane_model_state::{LaneRow, RowKey};
+use crate::bridges::lane_model_state::{LaneRow, RowKey, RowKind};
 
 use core::pin::Pin;
 use std::time::Duration;
@@ -52,6 +52,10 @@ const ROLE_PROGRESS: i32 = 262;
 const ROLE_INDETERMINATE: i32 = 263;
 const ROLE_FAILED: i32 = 264;
 const ROLE_FAILED_PASS: i32 = 265;
+const ROLE_KIND: i32 = 266;
+const ROLE_FAILED_COUNT: i32 = 267;
+const ROLE_LINE: i32 = 268;
+const ROLE_DETAIL: i32 = 269;
 
 /// The `number` of a key: the lane's, or -1 for a row that is no lane's.
 fn number_of(key: RowKey) -> i32 {
@@ -93,6 +97,14 @@ fn row_of(key: RowKey, label: String, progress: &Progress, paused: bool, places:
     } else {
         pg_wording::pass_status(progress, places)
     };
+    let working = progress.phase != PassPhase::Idle;
+    let kind = if paused {
+        RowKind::Paused
+    } else if working {
+        RowKind::Running
+    } else {
+        RowKind::Waiting
+    };
     LaneRow {
         key,
         number: number_of(key),
@@ -102,9 +114,18 @@ fn row_of(key: RowKey, label: String, progress: &Progress, paused: bool, places:
         failed: pg_wording::pass_failed(progress),
         failed_pass: failed_pass_of(&progress.phase),
         paused,
-        working: progress.phase != PassPhase::Idle,
+        working,
         progress: known.unwrap_or(0.0),
         indeterminate: known.is_none(),
+        kind,
+        failed_count: progress.failed,
+        // A paused lane's line says it is paused, and it has no rate: its card says nothing of either.
+        line: if paused {
+            pg_wording::lane_paused_status(progress, places)
+        } else {
+            pg_wording::pass_line(progress, places)
+        },
+        detail: if paused { String::new() } else { pg_wording::pass_rate(progress) },
     }
 }
 
@@ -123,7 +144,84 @@ fn unlaned_row(root: &UnlanedRoot, places: &Places) -> LaneRow {
         working: false,
         progress: 0.0,
         indeterminate: false,
+        kind: match root.why {
+            Unlaned::Unknown { .. } | Unlaned::FolderMissing { .. } | Unlaned::Unsupported { .. } => {
+                RowKind::Unavailable
+            }
+            _ => RowKind::Waiting,
+        },
+        failed_count: 0,
+        line: pg_wording::unlaned_status(root, places),
+        detail: String::new(),
     }
+}
+
+/// What the task indicator shows: its one line, how many files failed over the rows, and the kind that is most important
+/// among them (its icon): -1 for none, else a `RowKind` code (unavailable first, then running, paused and waiting).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    /// The line (`summary_of`); empty when there is no row to show.
+    pub text: String,
+    /// The failed files of the rows, summed.
+    pub failed: u64,
+    /// The most important kind (`RowKind::code`), -1 when there is no row.
+    pub kind: i32,
+}
+
+impl Default for Summary {
+    fn default() -> Self {
+        Summary { text: String::new(), failed: 0, kind: -1 }
+    }
+}
+
+/// How much a kind matters to the indicator's icon: lower first.
+fn importance(kind: RowKind) -> u8 {
+    match kind {
+        RowKind::Unavailable => 0,
+        RowKind::Running => 1,
+        RowKind::Paused => 2,
+        RowKind::Waiting => 3,
+    }
+}
+
+/// Whether a row is a lane's or the crop's that only the hold keeps: no work and no pause of its own (a folder's waiting is
+/// not the hold's, and is counted).
+fn held(row: &LaneRow) -> bool {
+    row.kind == RowKind::Waiting && !matches!(row.key, RowKey::Root(_))
+}
+
+/// The indicator's summary of the rows, in words without rates: the one job's line with its drive ("D: · Importing 10 of 40");
+/// the drives when every lane is paused ("Paused: D:, F:"); else the counts by state. Failed files follow, as a count. Rows
+/// that only the hold keeps show the `previous` summary, as the rows have lost their last status by then. No rows, nothing.
+pub fn summary_of(rows: &[LaneRow], previous: &Summary) -> Summary {
+    if rows.is_empty() {
+        return Summary::default();
+    }
+    if rows.iter().all(held) {
+        return previous.clone();
+    }
+    let failed = rows.iter().fold(0u64, |sum, row| sum.saturating_add(row.failed_count));
+    let kind = rows.iter().map(|row| row.kind).min_by_key(|&kind| importance(kind)).map_or(-1, RowKind::code);
+    let line = if rows.iter().all(|row| row.kind == RowKind::Paused) {
+        let drives: Vec<String> = rows.iter().map(|row| row.label.clone()).collect();
+        pg_wording::task_all_paused(&drives)
+    } else if let [only] = rows {
+        if only.label.is_empty() { only.line.clone() } else { format!("{} · {}", only.label, only.line) }
+    } else {
+        let of = |kind: RowKind| rows.iter().filter(|row| row.kind == kind && !held(row)).count();
+        pg_wording::task_counts(
+            of(RowKind::Running),
+            of(RowKind::Paused),
+            of(RowKind::Waiting),
+            of(RowKind::Unavailable),
+        )
+    };
+    let text = match (line.is_empty(), failed) {
+        (_, 0) => line,
+        (true, _) => pg_wording::failed_count(failed),
+        (false, _) => format!("{line} · {}", pg_wording::failed_count(failed)),
+    };
+    Summary { text, failed, kind }
 }
 
 /// The rows the job's lines show now, in order: the crop's first, then the lanes' by number, then the folders no lane reads.
@@ -308,6 +406,10 @@ impl qobject::LaneModel {
             ROLE_INDETERMINATE => QVariant::from(&row.indeterminate),
             ROLE_FAILED => QVariant::from(&QString::from(&row.failed)),
             ROLE_FAILED_PASS => QVariant::from(&row.failed_pass),
+            ROLE_KIND => QVariant::from(&row.kind.code()),
+            ROLE_FAILED_COUNT => QVariant::from(&i32::try_from(row.failed_count).unwrap_or(i32::MAX)),
+            ROLE_LINE => QVariant::from(&QString::from(&row.line)),
+            ROLE_DETAIL => QVariant::from(&QString::from(&row.detail)),
             _ => QVariant::default(),
         }
     }
@@ -326,6 +428,10 @@ impl qobject::LaneModel {
             (ROLE_INDETERMINATE, "indeterminate"),
             (ROLE_FAILED, "failed"),
             (ROLE_FAILED_PASS, "failedPass"),
+            (ROLE_KIND, "kind"),
+            (ROLE_FAILED_COUNT, "failedCount"),
+            (ROLE_LINE, "line"),
+            (ROLE_DETAIL, "detail"),
         ] {
             roles.insert(role, QByteArray::from(name));
         }
@@ -410,6 +516,29 @@ impl qobject::LaneModel {
             let index = self.index(qt_int(at), 0, &root);
             self.as_mut().data_changed(&index, &index, &QList::default());
         }
+        // The indicator's line, from the rows and the line it had (held while the rows only hold: `summary_of`).
+        let previous = Summary {
+            text: String::from(&self.summary_text),
+            failed: u64::try_from(self.summary_failed).unwrap_or(0),
+            kind: self.summary_kind,
+        };
+        let summary = summary_of(&self.rows, &previous);
+        if summary != previous {
+            let text = QString::from(&summary.text);
+            if self.summary_text != text {
+                self.as_mut().rust_mut().summary_text = text;
+                self.as_mut().summary_text_changed();
+            }
+            let failed = i32::try_from(summary.failed).unwrap_or(i32::MAX);
+            if self.summary_failed != failed {
+                self.as_mut().rust_mut().summary_failed = failed;
+                self.as_mut().summary_failed_changed();
+            }
+            if self.summary_kind != summary.kind {
+                self.as_mut().rust_mut().summary_kind = summary.kind;
+                self.as_mut().summary_kind_changed();
+            }
+        }
         // The fixture is still: it never asks to be refreshed again.
         let settling = change.settling && self.fixture.is_none();
         if self.settling != settling {
@@ -468,7 +597,61 @@ mod tests {
             working: true,
             progress: 0.0,
             indeterminate: false,
+            kind: RowKind::Running,
+            failed_count: 0,
+            line: status.into(),
+            detail: String::new(),
         }
+    }
+
+    /// A row for the indicator's summary: its drive, its kind, its line and its failed files.
+    fn summary_row(key: RowKey, label: &str, kind: RowKind, line: &str, failed: u64) -> LaneRow {
+        LaneRow {
+            label: label.into(),
+            kind,
+            line: line.into(),
+            failed_count: failed,
+            working: kind == RowKind::Running,
+            paused: kind == RowKind::Paused,
+            ..row(key, line)
+        }
+    }
+
+    /// The indicator's line: one job with its drive and no rate; every lane paused names the drives; more jobs are counted
+    /// by state, and a row only the hold keeps is not counted. Failed files follow as a count, and no rows is nothing.
+    #[test]
+    fn the_indicator_says_one_job_by_its_drive_then_the_paused_drives_then_the_counts() {
+        let none = Summary::default();
+        let one = [summary_row(RowKey::Lane(1), "D:", RowKind::Running, "Importing 10 of 40", 0)];
+        let running = RowKind::Running.code();
+        assert_eq!(
+            summary_of(&one, &none),
+            Summary { text: "D: · Importing 10 of 40".into(), failed: 0, kind: running }
+        );
+        let paused = [
+            summary_row(RowKey::Lane(1), "D:", RowKind::Paused, "Paused", 0),
+            summary_row(RowKey::Lane(2), "F:", RowKind::Paused, "Paused", 0),
+        ];
+        assert_eq!(summary_of(&paused, &none).text, "Paused: D:, F:");
+        let several = [
+            summary_row(RowKey::Lane(1), "D:", RowKind::Running, "Importing 10 of 40", 1234),
+            summary_row(RowKey::Lane(2), "F:", RowKind::Paused, "Paused", 0),
+            summary_row(RowKey::Lane(3), "G:", RowKind::Waiting, "", 0),
+        ];
+        assert_eq!(
+            summary_of(&several, &none),
+            Summary { text: "1 running, 1 paused · 1,234 failed".into(), failed: 1234, kind: running },
+            "the hold's row is not counted, and the running one is the icon's"
+        );
+        assert_eq!(summary_of(&[], &none), Summary::default(), "no rows, nothing to show");
+    }
+
+    /// A row that only the hold keeps shows the line it had: its rows have lost their status by then.
+    #[test]
+    fn rows_that_only_the_hold_keeps_show_the_previous_line() {
+        let previous = Summary { text: "D: · Importing 10 of 40".into(), failed: 3, kind: RowKind::Running.code() };
+        let held = [summary_row(RowKey::Lane(1), "D:", RowKind::Waiting, "", 0)];
+        assert_eq!(summary_of(&held, &previous), previous);
     }
 
     #[test]

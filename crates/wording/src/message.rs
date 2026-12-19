@@ -574,6 +574,47 @@ messages! {
         /// The images found so far, as text.
         count: String
     } => "msg-lane-paused-found",
+    /// A running lane's pass with a known total, without its rate or time left: the task indicator's line.
+    PassProgress {
+        /// The pass's name, as text.
+        what: String,
+        /// How far it is, as text.
+        done: String,
+        /// The total, as text.
+        total: String
+    } => "msg-pass-progress",
+    /// A running pass's rate and time left, as text: the task indicator's card.
+    PassRate {
+        /// The rate, in whole units per second, as text.
+        rate: String,
+        /// The time left, as text.
+        eta: String
+    } => "msg-pass-rate",
+    /// The task indicator's line when every lane is paused: the drives' labels, as text.
+    TaskAllPaused {
+        /// The drives, as text.
+        drives: String
+    } => "msg-task-all-paused",
+    /// How many lanes run, as text (the indicator's counts).
+    TaskRunning {
+        /// The count, as text.
+        count: String
+    } => "msg-task-running",
+    /// How many lanes are paused, as text (the indicator's counts).
+    TaskPaused {
+        /// The count, as text.
+        count: String
+    } => "msg-task-paused",
+    /// How many lanes or folders wait, as text (the indicator's counts).
+    TaskWaiting {
+        /// The count, as text.
+        count: String
+    } => "msg-task-waiting",
+    /// How many folders can't be read, as text (the indicator's counts).
+    TaskUnavailable {
+        /// The count, as text.
+        count: String
+    } => "msg-task-unavailable",
     /// A library folder whose drive has not answered yet, and how long it has been asked.
     UnlanedAsking {
         /// The time since the question, as text.

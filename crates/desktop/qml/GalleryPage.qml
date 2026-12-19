@@ -850,6 +850,7 @@ Item {
                 hidden: galleryModel.hidden
                 importing: library.busy
                 onShowRejectedRequested: page.showRejected()
+                onAddFolderRequested: addPicking.chooseCommandLine()
                 onKeyPressed: e => e.accepted = shell.keyPressed(e.key, e.modifiers, e.isAutoRepeat)
                 onCellClicked: i => {
                     page.current = i;
@@ -873,6 +874,8 @@ Item {
             toastLevel: inboxModel.toastLevel
             unread: inboxModel.unread
             laneModel: laneRows
+            laneSummary: laneRows.summaryText
+            laneSummaryKind: laneRows.summaryKind
             inboxPasses: inboxModel.passes
             devMode: shell.devMode
             // The screenshots: an info toast stays up while the window settles (no timer runs).

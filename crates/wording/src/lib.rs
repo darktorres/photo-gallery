@@ -431,6 +431,58 @@ pub fn lane_paused_status(p: &Progress, places: &Places) -> String {
     }
 }
 
+/// A running lane's line for the task indicator, without its rate or time left: its name and how far it is. A scan says what
+/// it found; a pass with no known total says its name only.
+pub fn pass_line(p: &Progress, places: &Places) -> String {
+    let what = pass_name(&p.phase, places);
+    match p.phase {
+        PassPhase::Idle => what,
+        PassPhase::Scan { .. } => render(&Message::PassFound { what, count: group_digits(p.done) }),
+        _ if p.total == 0 => what,
+        _ => render(&Message::PassProgress { what, done: group_digits(p.done), total: group_digits(p.total) }),
+    }
+}
+
+/// A running pass's rate and time left, for the task indicator's card; empty when there is no rate to tell (idle, a scan,
+/// or a pass with no known total).
+pub fn pass_rate(p: &Progress) -> String {
+    match p.phase {
+        PassPhase::Idle | PassPhase::Scan { .. } => String::new(),
+        _ if p.total == 0 => String::new(),
+        _ => render(&Message::PassRate { rate: format!("{:.0}", p.rate()), eta: duration(p.eta()) }),
+    }
+}
+
+/// The task indicator's line when every lane is paused: "Paused: D:, F:" (the drives' labels, in the order given).
+pub fn task_all_paused(drives: &[String]) -> String {
+    render(&Message::TaskAllPaused { drives: drives.join(", ") })
+}
+
+/// The task indicator's counts of lanes and folders by state, the zero ones left out, the most important first: unavailable,
+/// running, paused, waiting ("1 unavailable, 2 running"). Empty when all are zero.
+pub fn task_counts(running: usize, paused: usize, waiting: usize, unavailable: usize) -> String {
+    let count = |n: usize| group_digits(u64::try_from(n).unwrap_or(u64::MAX));
+    let mut parts = Vec::new();
+    if unavailable > 0 {
+        parts.push(render(&Message::TaskUnavailable { count: count(unavailable) }));
+    }
+    if running > 0 {
+        parts.push(render(&Message::TaskRunning { count: count(running) }));
+    }
+    if paused > 0 {
+        parts.push(render(&Message::TaskPaused { count: count(paused) }));
+    }
+    if waiting > 0 {
+        parts.push(render(&Message::TaskWaiting { count: count(waiting) }));
+    }
+    parts.join(", ")
+}
+
+/// The failed files the task indicator's line counts: "2 failed".
+pub fn failed_count(count: u64) -> String {
+    render(&Message::PassFailed { count: group_digits(count) })
+}
+
 /// The row of a library folder no lane reads: its state first, then the folder, then the detail (a row cut short still says
 /// the state). The drive's label is the row's own, not this line's.
 pub fn unlaned_status(row: &UnlanedRoot, places: &Places) -> String {
@@ -963,6 +1015,25 @@ mod tests {
         let folder = at(r"D:\Photos");
         let scan = Progress { phase: PassPhase::Scan { folder }, done: 1234, total: 0, ..Progress::idle() };
         assert_eq!(lane_paused_status(&scan, rules), "Paused · Scanning D:\\Photos · 1,234 images found");
+    }
+
+    /// The task indicator's line has the pass and how far it is, with no rate; its card has the rate and the time left, and
+    /// nothing when no rate is known. The counts leave out the zero states; all paused names the drives.
+    #[test]
+    fn the_task_indicator_says_the_pass_without_its_rate_and_the_counts_by_state() {
+        let rules = &drives();
+        let working = Progress { phase: PassPhase::Import, done: 10, total: 40, ..Progress::idle() };
+        assert_eq!(pass_line(&working, rules), "Importing 10 of 40");
+        let unknown = Progress { phase: PassPhase::Import, done: 10, total: 0, ..Progress::idle() };
+        assert_eq!(pass_line(&unknown, rules), "Importing", "an unknown total says its name only");
+        assert_eq!(pass_rate(&unknown), "", "and no rate");
+        assert_eq!(pass_rate(&Progress::idle()), "");
+        assert!(!pass_rate(&working).is_empty(), "a known total has a rate and a time left");
+        assert_eq!(task_all_paused(&["D:".to_string(), "F:".to_string()]), "Paused: D:, F:");
+        assert_eq!(task_counts(2, 1, 0, 0), "2 running, 1 paused");
+        assert_eq!(task_counts(0, 0, 3, 1), "1 unavailable, 3 waiting", "the most important first");
+        assert_eq!(task_counts(0, 0, 0, 0), "");
+        assert_eq!(failed_count(1234), "1,234 failed");
     }
 
     /// The clipboard's line has no isolation marks in its paths; otherwise it is the same line.

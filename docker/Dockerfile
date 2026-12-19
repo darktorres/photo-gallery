@@ -16,7 +16,7 @@ ARG JUST_VERSION
 ARG CARGO_DENY_VERSION
 ARG CARGO_MACHETE_VERSION
 ARG CARGO_MODULES_VERSION
-ARG SCCACHE_VERSION
+ARG KACHE_REV
 ARG AQTINSTALL_COMMIT
 ARG QT_VERSION
 ARG EXIFTOOL_VERSION
@@ -100,7 +100,7 @@ RUN uv python install "$(cat /opt/lint-src/.python-version)" \
  && npm ci --prefix /opt/lint-src --no-audit --no-fund
 
 # The directories the volumes are mounted on, owned by `pg`: a new named volume starts with its directory's owner.
-RUN install -d -o pg -g pg /cargo-target /home/pg/.cargo /home/pg/.cargo/registry /home/pg/.cargo/git /bench /sccache /opt/pg-venv
+RUN install -d -o pg -g pg /cargo-target /home/pg/.cargo /home/pg/.cargo/registry /home/pg/.cargo/git /bench /kache /opt/pg-venv
 
 # The toolchain file, and the rustup step that installs what it names (the pinned nightly, its components and target).
 COPY rust-toolchain.toml /opt/pg/rust-toolchain.toml
@@ -118,20 +118,22 @@ RUN curl -sSf -o /tmp/rustup-init "${RUSTUP_INIT_URL}" \
  && . "$HOME/.cargo/env" \
  && cd /opt/pg && rustup show
 
-# The tools the Justfile pins (just, cargo-deny, cargo-machete, sccache) and the module-graph tool of the cycle check
-# (tools/modgraph). Installed with the default toolchain, as CI's install step does for just. sccache without its default
-# features: only its local disk cache is used, not the remote storage backends.
+# The tools the Justfile pins (just, cargo-deny, cargo-machete) and the module-graph tool of the cycle check (tools/modgraph).
+# Installed with the default toolchain, as CI's install step does for just.
 RUN cargo install --locked just --version ${JUST_VERSION} \
  && cargo install --locked cargo-deny --version ${CARGO_DENY_VERSION} \
  && cargo install --locked cargo-machete --version ${CARGO_MACHETE_VERSION} \
- && cargo install --locked cargo-modules --version ${CARGO_MODULES_VERSION} \
- && cargo install --locked sccache --version ${SCCACHE_VERSION} --no-default-features
+ && cargo install --locked cargo-modules --version ${CARGO_MODULES_VERSION}
 
-# Every rustc the checks run goes through sccache, whose cache is the pg-sccache volume at /sccache (tools/linux.py). Set after
-# the installs above, which run before sccache exists. A container's sccache server ends with the container; its cache stays.
-ENV RUSTC_WRAPPER=sccache \
-    SCCACHE_DIR=/sccache \
-    SCCACHE_CACHE_SIZE=30G
+# kache, the compiler cache, from our fork at the commit the Justfile pins (kache_rev). The package's binaries are kache and
+# kache-engine, which kache requires from one build; cargo install builds both. Set as RUSTC_WRAPPER below, after this install.
+RUN cargo install --locked --git https://github.com/darktorres/kache.git --rev ${KACHE_REV} kache
+
+# Every rustc the checks run goes through kache, whose store is the pg-kache volume at /kache (tools/linux.py). Set after the
+# install above, which runs before kache exists. The daemon kache starts ends with the container; its store stays.
+ENV RUSTC_WRAPPER=kache \
+    KACHE_CACHE_DIR=/kache \
+    KACHE_MAX_SIZE=30GiB
 
 # The `.env` in /work describes the Windows machine, so the scripts do not load it here (tools/pgtools.py).
 ENV PG_CONTAINER=1
@@ -156,7 +158,7 @@ USER pg
 
 # The runner must be the exact version of the gungraun library in Cargo.lock. No --locked: gungraun-runner 0.20.0's
 # published lock pins yoke-derive 0.8.3, which was yanked, so cargo picks the non-yanked release.
-# RUSTC_WRAPPER is cleared for these installs: through sccache they would leave its cache in the image layer.
+# RUSTC_WRAPPER is cleared for these installs: through kache they would leave its store in the image layer.
 RUN RUSTC_WRAPPER= cargo install gungraun-runner --version ${GUNGRAUN_VERSION} \
  && RUSTC_WRAPPER= cargo install --locked cargo-fuzz --version ${CARGO_FUZZ_VERSION}
 

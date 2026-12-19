@@ -21,7 +21,7 @@ From the repository root, through the Justfile:
 
 `tools/linux.py` is what those recipes run. It builds the image on every call (Docker's layer cache makes an up-to-date build a quick no-op), passes the versions in, and mounts
 the repository. The images are built with the versions the Justfile pins (`just_version`,
-`cargo_deny_version`, `cargo_machete_version`, `cargo_modules_version`, `cargo_fuzz_version`, `sccache_version`,
+`cargo_deny_version`, `cargo_machete_version`, `cargo_modules_version`, `cargo_fuzz_version`, `kache_rev`,
 `qt_version`, `aqtinstall_commit`, `exiftool_version`, `exiftool_source_url`, `exiftool_source_sha256`, `uv_version`, `node_version`, `node_linux_x64_sha256`) and the
 gungraun version in `Cargo.lock`. The Dockerfile repeats two of them as defaults (`UV_VERSION`, `RUSTUP_INIT_SHA256`), and `tools/test_ci_files.py` fails when a copy differs from the Justfile. (ruff is pinned in the `lint` group of `pyproject.toml`.) Build the image by hand
 only through `linux-build`: without the build arguments the build fails at the first step that uses an empty value, since nothing checks them up front.
@@ -52,15 +52,16 @@ device, so masked paths under `/proc` are correct, not a failure.
   are Docker named volumes: `pg-cargo-target`, `pg-cargo-registry` and `pg-cargo-git`. The repository's own `target`
   folder is not touched, except `target/linux-head`: the launcher creates it on every command and refills it with a clone of HEAD. The first run compiles everything; later runs reuse it. To start from nothing:
   `docker volume rm pg-cargo-target`.
-- sccache's cache is the `pg-sccache` volume at `/sccache`. Every rustc in the container goes through it (`RUSTC_WRAPPER`),
-  so a run after `docker volume rm pg-cargo-target` gets the compiled crates back from it. `SCCACHE_CACHE_SIZE` caps it at 30 GB.
+- kache's store is the `pg-kache` volume at `/kache`. Every rustc in the container goes through it (`RUSTC_WRAPPER`),
+  so a run after `docker volume rm pg-cargo-target` gets the compiled crates back from it. `KACHE_MAX_SIZE` caps it at 30 GiB.
+  kache is built from our fork (darktorres/kache) at the commit `kache_rev` pins in the Justfile.
 - The checks' test volumes: `pg-test-volume` at `/test-volume` (`PG_TEST_DIR`), and `pg-ram-volume`, an ext4 file system on the Docker VM's RAM disk (`/dev/ram0`) at `/other-volume` (`PG_TEST_OTHER_VOLUME`, for the park test). A restart of the Docker VM empties `pg-ram-volume`.
-- With `PG_LINUX_CACHE=<folder>` set, the cargo, bench and sccache volumes above are folders under that folder instead, and so is the eval's `pg-eval` volume. The "compiled state is in Docker's named volumes" statement above is the default only.
+- With `PG_LINUX_CACHE=<folder>` set, the cargo, bench and kache volumes above are folders under that folder instead, and so is the eval's `pg-eval` volume. The "compiled state is in Docker's named volumes" statement above is the default only.
 - The benches keep their target and their data in `pg-bench`. `just perf` reads the bench data from the folder
   `PG_BENCH_DATA_SOURCE` names in `.env`, mounted read-only (`docs/reference/PROFILING.md`).
 - A volume made by another user cannot be written by `pg`. The fix is to hand it to `pg` once:
   `docker run --rm --user root --entrypoint chown -v pg-cargo-target:/cargo-target -v pg-cargo-registry:/home/pg/.cargo/registry -v pg-cargo-git:/home/pg/.cargo/git pg-dev -R pg:pg /cargo-target /home/pg/.cargo/registry /home/pg/.cargo/git`
-  `tools/linux.py` hands its test volumes (`pg-test-volume`, `pg-ram-volume`) to `pg` itself on creation. `pg-bench`, `pg-sccache` and `pg-eval` are created owned by `pg` in the image, so a new volume of each needs no step.
+  `tools/linux.py` hands its test volumes (`pg-test-volume`, `pg-ram-volume`) to `pg` itself on creation. `pg-bench`, `pg-kache` and `pg-eval` are created owned by `pg` in the image, so a new volume of each needs no step.
 - The eval's sources, builds, inputs and clone are in `pg-eval`, mounted at `/eval`. Two folders from `.env` are mounted
   when set: `PG_JPEG_SRC_DIR` (the JPEG comparison's photos, read-only) and `PG_JPEG_ENC_DIR` (the encoder comparison's work
   folder, which Windows' `gpu_encoders.py` writes into too).

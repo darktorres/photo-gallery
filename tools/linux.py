@@ -49,7 +49,7 @@ PINS = {
     "NODE_VERSION": "node_version",
     "NODE_LINUX_X64_SHA256": "node_linux_x64_sha256",
     "CARGO_FUZZ_VERSION": "cargo_fuzz_version",
-    "SCCACHE_VERSION": "sccache_version",
+    "KACHE_REV": "kache_rev",
     "AQTINSTALL_COMMIT": "aqtinstall_commit",
     "QT_VERSION": "qt_version",
     "EXIFTOOL_VERSION": "exiftool_version",
@@ -107,12 +107,12 @@ def ensure_image(tag, target):
 
 
 def cache_mounts():
-    """The Cargo target, registry and git checkouts, the bench folder and sccache's cache: volumes, or folders under
+    """The Cargo target, registry and git checkouts, the bench folder and kache's store: volumes, or folders under
     PG_LINUX_CACHE."""
     cache = os.environ.get("PG_LINUX_CACHE")
     if cache:
         root = Path(cache)
-        names = {"target": "cargo-target", "registry": "registry", "git": "git", "bench": "bench", "sccache": "sccache"}
+        names = {"target": "cargo-target", "registry": "registry", "git": "git", "bench": "bench", "kache": "kache"}
         for name in names.values():
             (root / name).mkdir(parents=True, exist_ok=True)
         sources = {name: posix(root / folder) for name, folder in names.items()}
@@ -122,7 +122,7 @@ def cache_mounts():
             "registry": "pg-cargo-registry",
             "git": "pg-cargo-git",
             "bench": "pg-bench",
-            "sccache": "pg-sccache",
+            "kache": "pg-kache",
         }
     return [
         "-v",
@@ -134,7 +134,7 @@ def cache_mounts():
         "-v",
         f"{sources['bench']}:/bench",
         "-v",
-        f"{sources['sccache']}:/sccache",
+        f"{sources['kache']}:/kache",
     ]
 
 

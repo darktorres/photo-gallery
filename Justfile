@@ -122,8 +122,9 @@ uv_version := "0.13.13"
 node_version := "26.13.1"
 node_linux_x64_sha256 := "5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864"
 cargo_fuzz_version := "0.13.2"
-# sccache, the container's compiler cache (RUSTC_WRAPPER in docker/Dockerfile; its cache is the pg-sccache volume).
-sccache_version := "0.20.1"
+# kache, the container's compiler cache: our fork (darktorres/kache), at this commit. docker/Dockerfile builds it from there
+# (RUSTC_WRAPPER); its store is the pg-kache volume.
+kache_rev := "0a9e4575c48520bfef396fd07334a00ce759a326"
 # Python for CI's jobs (setup-python, which runs before the pins step, so ci.yml holds the literal; the tools test asserts it
 # is this value). The local tools' Python is the same patch (tools/pgtools.py needs 3.13 or later).
 python_version := "3.13.17"

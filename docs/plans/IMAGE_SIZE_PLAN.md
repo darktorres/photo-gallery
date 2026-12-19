@@ -1,6 +1,8 @@
 # Make "image size unknown" a real type: `Size`, `Option<Size>`, and one named layout policy
 
-> Record: content as of commit `62546504`, 2026-11-29. 2026-12-18: 333 commits lie between that commit and HEAD (`git rev-list --count 62546504..HEAD`), including the desktop crate split (`1aa9ab10`). The line references below are as of `62546504` and have moved; nothing in the plan is built yet (no `crates/model/src/dimensions.rs`; `Entry` still has `width`/`height` as `u32`).
+> Record: content as of commit `62546504`, 2026-11-29.
+
+2026-12-18: 333 commits lie between that commit and HEAD (`git rev-list --count 62546504..HEAD`), including the desktop crate split (`1aa9ab10`). The line references below are as of `62546504` and have moved; nothing in the plan is built yet (no `crates/model/src/dimensions.rs`; `Entry` still has `width`/`height` as `u32`).
 
 ## Context
 

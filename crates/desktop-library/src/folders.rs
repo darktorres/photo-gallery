@@ -17,8 +17,7 @@ use std::cell::RefCell;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QStringList, QVariant};
 use pg_client::revision::Ticket;
-pub use pg_client::tree::RowKind;
-use pg_client::tree::{ListingKind, Tree, Visible};
+use pg_client::tree::{ListingKind, RowKind, Tree, Visible};
 use pg_model::rules::Merged;
 use pg_model::tree::FolderTree;
 

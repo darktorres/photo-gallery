@@ -297,9 +297,13 @@ Still open:
 - Pre-existing noise, not fixed: the GalleryPage and FilterBar tests print `QWARN` lines, because the test stubs lack
   `gridResized`, `setBarOpen`, `boundValid`, `refreshYandexMarkCount` and `select`, which the committed `GalleryPage.qml` and
   `FilterBar.qml` call. The tests pass.
-- The `PathRows` invokable `setPaths(paths: &QStringList)`: a JavaScript array from QML is assumed to convert to a
-  `QStringList`. A `cargo check` proves the types. The QML tests use the stub `PathRows`, so only a run of the real app shows
-  the conversion.
+- The `PathRows` invokable `setPaths(paths: &QStringList)`: verified offscreen in the real app. `tools/compare_shots.py --self
+  --only library,default` ran the `library` scenario on the synthetic library (2 folders, 12 files each) under `target/shots`,
+  with its own scratch catalog. The screenshot shows the library folder row `D:\...\target\shots\library` with its Rescan and
+  Remove buttons, so the QML array reached the Rust model. The `same` verdict in that report compares the run with itself; the
+  screenshot is what shows the result.
+- The D9 number box (the top bar's Size control, with its spin buttons) renders in the offscreen default screenshot. Offscreen
+  fonts differ from Windows, so the look still needs your visual check on Windows.
 - The new `KeyNumberBox.digitsValue` indexes the text (`text[i]`) and `digitOf` compares locale digits: the lint passes, and
   `tst_key_controls` passes in the full QML run.
 - The page's own controls under a disabled ancestor: the probes covered a plain `Item` and a `Popup`. The real app has not been

@@ -344,7 +344,7 @@ scan's lease is matched by its id, so a reused id would let an old walk's lease 
 catalog is created with incremental auto-vacuum, so a removal gives its free pages back; a file made without it is
 compacted by one `VACUUM` at its next start (`meta.vacuum_owed`).
 
-Development catalogs whose meta marks (`import_version`, `borders_version`, `pairing_version`, `thumbs_version`) are above this build's value (1 today) are refused. 2026-12-18: the schema is at version 7 (`crates/model/src/versions.rs:67`), with migrations v2–v7; "above 1" is stale. Delete them by hand (`catalog.sqlite`
+Development catalogs whose meta marks (`import_version`, `borders_version`, `pairing_version`, `thumbs_version`) are above this build's value (1 today) are refused. 2026-12-18: the schema is at version 7 (`CATALOG_SCHEMA_VERSION` in `crates/model/src/versions.rs`), with migrations v2–v7; "above 1" is stale. Delete them by hand (`catalog.sqlite`
 and its sidecars, `.pre-v*.bak`, `.replaced*`) and let the next start make a new one, then scan again.
 
 Run `.\target\release\gallery.exe` and add folders with **Library…**. The app scans them, imports them and

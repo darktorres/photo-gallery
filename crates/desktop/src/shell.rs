@@ -24,6 +24,7 @@ use pg_client::controller::size;
 use pg_client::controller::{Command, CurrentAct, Event};
 use pg_client::revision::{Revisions, Ticket};
 use pg_client::sort::choice_index;
+use pg_client::tree::RowKind;
 use pg_model::ids::{FileId, FileStamp};
 use pg_model::location::Location;
 use pg_model::notice::{NothingKind, Notice, Op, ViewOp};
@@ -123,11 +124,11 @@ fn reveal_words(notice: &Notice, places: &pg_wording::Places) -> String {
 /// The listing change a click on a tree row makes. Recursion is the listing's one toggle, so the first two rows set it:
 /// "All" is the empty folder with its subfolders, "Drive roots" the empty folder without them (the drive roots' own
 /// files). A folder keeps the recursion as it is.
-fn row_event(kind: folders::RowKind) -> ListingEvent {
+fn row_event(kind: RowKind) -> ListingEvent {
     match kind {
-        folders::RowKind::All => ListingEvent::OpenAll,
-        folders::RowKind::DriveRoots => ListingEvent::OpenRoots,
-        folders::RowKind::Folder(folder) => ListingEvent::OpenFolder(folder),
+        RowKind::All => ListingEvent::OpenAll,
+        RowKind::DriveRoots => ListingEvent::OpenRoots,
+        RowKind::Folder(folder) => ListingEvent::OpenFolder(folder),
     }
 }
 
@@ -1054,7 +1055,6 @@ mod tests {
     use super::*;
     use pg_client::controller::{Controller, Start};
     use pg_client::keys::Global;
-    use pg_desktop_library::folders::RowKind;
 
     /// A started window shows its panels as the start has them, and saves nothing: the preferences file is, byte for byte,
     /// what it was. The user's own toggles afterwards are saved, so the check can fail.

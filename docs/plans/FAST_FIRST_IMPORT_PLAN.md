@@ -1,6 +1,8 @@
 # Plan: a faster first import of a very large volume
 
-> Record: content as of commit `02bbdc55`, 2026-12-08 (the commit's own date; 2026-12-18: the record header said 2026-12-09, and later rows are recorded below).
+> Record: content as of commit `02bbdc55`, 2026-12-08.
+
+The record's date is the commit's own date. 2026-12-18: the record header said 2026-12-09, and later rows are recorded below.
 
 Line citations were checked against `02bbdc55`; they have moved at HEAD, so read them as cites of that commit (rows R1–R3 and R6 cite code added in `856bea70`). The exception: `docs/plans/DATABASE.md` §9 and `eval/catalog-ceiling/`,
 which were checked in the working tree of that day. "User decision" marks the user's own decisions, past or owed;

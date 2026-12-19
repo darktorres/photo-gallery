@@ -131,8 +131,14 @@ mod tests {
 
     #[test]
     fn a_new_path_is_inserted_where_it_goes_and_a_gone_one_is_removed() {
-        assert!(matches!(changes(&paths(&["a", "b"]), &paths(&["a", "x", "b"])).as_slice(), [Op::Insert { at: 1, count: 1 }]));
-        assert!(matches!(changes(&paths(&["a", "b", "c"]), &paths(&["a", "c"])).as_slice(), [Op::Remove { at: 1, count: 1 }]));
+        assert!(matches!(
+            changes(&paths(&["a", "b"]), &paths(&["a", "x", "b"])).as_slice(),
+            [Op::Insert { at: 1, count: 1 }]
+        ));
+        assert!(matches!(
+            changes(&paths(&["a", "b", "c"]), &paths(&["a", "c"])).as_slice(),
+            [Op::Remove { at: 1, count: 1 }]
+        ));
     }
 
     #[test]

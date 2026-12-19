@@ -8,8 +8,12 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QTimer>
 #include <QWindow>
+
+#include <functional>
 
 namespace {
 
@@ -17,6 +21,23 @@ const QObject *qmlParent(const QObject *object)
 {
     const auto visualParent = object->property("parentItem").value<QObject *>();
     return visualParent ? visualParent : object->parent();
+}
+
+// Every item of the window, by the visual tree. A view's delegates are not children of the view in the QObject tree, so a
+// QObject search does not find the controls inside a row (a row's buttons, say).
+QList<QObject *> windowObjects(const QWindow *window)
+{
+    QList<QObject *> out;
+    const auto *quick = qobject_cast<const QQuickWindow *>(window);
+    if (!quick || !quick->contentItem())
+        return out;
+    std::function<void(QQuickItem *)> walk = [&](QQuickItem *item) {
+        out.append(item);
+        for (QQuickItem *child : item->childItems())
+            walk(child);
+    };
+    walk(quick->contentItem());
+    return out;
 }
 
 Qt::Key keyFromName(const QString &name)
@@ -31,6 +52,9 @@ Qt::Key keyFromName(const QString &name)
         {"J", Qt::Key_J}, {"K", Qt::Key_K}, {"1", Qt::Key_1}, {"2", Qt::Key_2},
         {"3", Qt::Key_3}, {"4", Qt::Key_4}, {"5", Qt::Key_5}, {"6", Qt::Key_6},
         {"7", Qt::Key_7}, {"8", Qt::Key_8}, {"9", Qt::Key_9}, {"0", Qt::Key_0},
+        // A modifier key as its own event: press it with its modifier, release it with none, so a chord can lose its
+        // modifier while its main key is still held (F42).
+        {"Shift", Qt::Key_Shift}, {"Control", Qt::Key_Control}, {"Alt", Qt::Key_Alt}, {"Meta", Qt::Key_Meta},
     };
     return keys.value(name, Qt::Key_unknown);
 }
@@ -134,7 +158,7 @@ private:
         QJsonArray activeFocusItems;
         QList<const QObject *> activeFocusObjects;
         if (window) {
-            const auto children = window->findChildren<QObject *>();
+            const auto children = windowObjects(window);
             for (const QObject *child : children) {
                 if (!child->property("activeFocus").toBool()) continue;
                 activeFocusObjects.append(child);
@@ -166,7 +190,9 @@ private:
         // An observe may name the properties to read: {"read": [{"name": objectName, "property": p}]} logs each value of the
         // first item with that objectName (a state the focus does not show: a current row, a count, a flag).
         if (event.value("read").isArray() && window) {
-            const auto children = window->findChildren<QObject *>();
+            // Both trees: the visual one reaches a view's delegates, the QObject one reaches items under an overlay.
+            QList<QObject *> children = windowObjects(window);
+            children += window->findChildren<QObject *>();
             QJsonArray reads;
             for (const auto &entry : event.value("read").toArray()) {
                 const QJsonObject want = entry.toObject();

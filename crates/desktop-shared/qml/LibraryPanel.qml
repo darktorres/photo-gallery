@@ -261,6 +261,7 @@ ModalPanel {
             }
             RowLayout {
                 KeyButton {
+                    objectName: "addFolder"
                     text: words.text("ui-add-folder")
                     onClicked: panel.addRequested()
                 }

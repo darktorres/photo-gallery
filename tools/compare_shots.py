@@ -375,7 +375,13 @@ def invoke_shot(exe: Path, side: str, name: str, hooks: tuple[str, ...], templat
     restore_library()
     png = run_folder / "shot.png"
     argv = [str(exe), f"--screenshot={png}", f"--wait={wait:g}", f"--mascot={MASCOT}", *hook_arguments(hooks, run_folder)]
-    env = {**os.environ, "PG_CATALOG_DIR": str(run_folder / "catalog"), "PG_PREFS": str(run_folder / "prefs.json")}
+    # PG_HOME too: the app writes its logs and state under the home, and a home from the environment would be the live one.
+    env = {
+        **os.environ,
+        "PG_HOME": str(run_folder),
+        "PG_CATALOG_DIR": str(run_folder / "catalog"),
+        "PG_PREFS": str(run_folder / "prefs.json"),
+    }
     process = subprocess.Popen(argv, env=env)
     try:
         code = process.wait(timeout=wait + 110)

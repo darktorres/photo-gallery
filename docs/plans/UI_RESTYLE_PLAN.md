@@ -7,7 +7,7 @@
 
 | Stage (section 6) | State |
 |---|---|
-| 0. Safety | Not started |
+| 0. Safety | Done, not committed: the prototype is copied to `D:\PhotoGallery\dev\ui-prototype`; `tools/compare_shots.py` and `tools/focus_run.py` set `PG_HOME` to their scratch folders; `just shots --self` passed all 32 scenarios, and its pictures are in `D:\PhotoGallery\dev\ui-prototype\before-shots` |
 | 1. Colours, controls, icons | Not started |
 | 2. Top bar, window space, resize rule | Not started |
 | 3. Filters | Not started |

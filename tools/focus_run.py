@@ -53,6 +53,8 @@ def run_live(event_path: Path, timeout: float) -> None:
     env["QT_PLUGIN_PATH"] = str(PLUGIN_BUILD / "plugins")
     env["QT_QPA_GENERIC_PLUGINS"] = f"focusledger:{event_path}"
     env["PG_FOCUS_EVENT_LOG"] = str(LOG)
+    # PG_HOME too: the app writes its logs and state under the home, and a home from the environment would be the live one.
+    env["PG_HOME"] = str(folder)
     env["PG_CATALOG_DIR"] = str(folder / "catalog")
     env["PG_PREFS"] = str(folder / "prefs.json")
     if LOG.exists():

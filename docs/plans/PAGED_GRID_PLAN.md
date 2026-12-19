@@ -20,7 +20,7 @@ A row changes state only when its evidence (a commit, a test or a log) is in the
 |---|---|---|---|---|
 | **Phase 0. Prove what is not proven** | | | | |
 | 0.1 | Why the import probe ran at 15,000 files/s | Found, and fixed as schema 7. Not committed | [0.1](#phase-0-prove-what-is-not-proven): 12,000 to 15,000 files/s before, 32,000 after | Commit it |
-| 0.2 | How the rows look with the new row rule | Measured. Waits for the user | [0.2](#phase-0-prove-what-is-not-proven): the row heights of 48,000 real photos, and a page that draws both rules | The user judges it. Phase 5 waits for this |
+| 0.2 | How the rows look with the new row rule | Accepted by the user, 2026-12-19 (Q1) | [0.2](#phase-0-prove-what-is-not-proven): the row heights of 48,000 real photos, and a page that draws both rules | — |
 | 0.3 | The tables of Phase 1, filled and kept up | Measured on 3 million made-up photos | [0.3](#phase-0-prove-what-is-not-proven): a table per sort, filed in large batches, keeps turns short at 16 to 35 µs a photo | Not shown: tables that don't fit in memory, and small batches. Both are measured as 1.2 and 1.3 are built |
 | 0.4 | Photos with equal values, and the sort by type | Measured on 3 million made-up photos | [0.4](#phase-0-prove-what-is-not-proven): the order is right in 60 of 60 folders, the first page within 0.16 s | — |
 | 0.5 | Filters between common and rare | Measured on 3 million made-up photos, but for duplicates | [0.5](#phase-0-prove-what-is-not-proven): in name order within 75 ms, by date the cheaper way depends on the share kept | Duplicates, with 4.1 |
@@ -65,16 +65,16 @@ A row changes state only when its evidence (a commit, a test or a log) is in the
 | G3 | Every sort is fast, in any folder | User, 2026-12-17 |
 | G4 | The sort indexes are not updated during an import | User, 2026-12-17 |
 | G5 | The most proper design is chosen. How much code changes is no criterion | User, 2026-12-17 |
-| G6 | SQLite stays. The wait comes from reading every row, which any engine would have to do | Proposed; `DATABASE.md` says the same |
-| G7 | The sort values are in their own table, not in the photo's row (`links`) | Proposed; see [Alternatives](#alternatives-rejected) |
-| G8 | The scrollbar stands for photo numbers, not pixels | Proposed |
-| G9 | Rows break at points the photos themselves choose, the same however the user got there | Proposed; 0.2 decides |
-| G10 | Photos with the same value stay in name order, as today, in both directions | Proposed |
+| G6 | SQLite stays. The wait comes from reading every row, which any engine would have to do | Accepted, 2026-12-19; `DATABASE.md` says the same |
+| G7 | The sort values are in their own table, not in the photo's row (`links`) | Accepted, 2026-12-19; see [Alternatives](#alternatives-rejected) |
+| G8 | The scrollbar stands for photo numbers, not pixels | Accepted, 2026-12-19 |
+| G9 | Rows break at points the photos themselves choose, the same however the user got there | Accepted, 2026-12-19; 0.2 accepted |
+| G10 | Photos with the same value stay in name order, as today, in both directions | Accepted, 2026-12-19 |
 | G11 | Every sort is prepared, in the background, after importing finishes. None waits for its first use | User, 2026-12-17 |
-| G12 | There is one grid. Small folders use the same code as the whole library | Proposed |
+| G12 | There is one grid. Small folders use the same code as the whole library | Accepted, 2026-12-19 |
 | G13 | Nothing in memory grows with the number of photos or folders | Standing rule (`BOUNDED_MEMORY_PLAN` 1.2) |
 | G14 | A photo the user rates stays where it is in a list sorted by rating, until the list is opened again | User, 2026-12-17 |
-| G15 | Each sort has a table of its own, filed one sort after another, and not an index on one table | Proposed, from 0.3 |
+| G15 | Each sort has a table of its own, filed one sort after another, and not an index on one table | Accepted, 2026-12-19, from 0.3 |
 
 ## What is known
 
@@ -211,7 +211,7 @@ folders, and gives a file's first link, which nearly all are, a short trigger of
 So what the trigger still costs is lost in the noise. The rest of the way to the figure of 10 December is something else,
 and not found.
 
-**0.2 The rows. The user judges.** Both rules were drawn on the shapes of 48,000 real photos (a page to scroll through, not
+**0.2 The rows. Judged by the user, accepted 2026-12-19 (Q1).** Both rules were drawn on the shapes of 48,000 real photos (a page to scroll through, not
 in the repository). A row's height against the height asked for:
 
 | | 98 rows in 100 | The extremes |
@@ -504,7 +504,7 @@ On the user's library, first read from the drive.
 ## Order of work
 
 1. 0.1, on its own: it is a fault in what is already built.
-2. 0.2, which the user judges. 0.3 to 0.5 are measured.
+2. 0.2, judged and accepted by the user. 0.3 to 0.5 are measured.
 3. Phases 1, 2, 3 and 4. Each adds to the catalog and is tested there. The app does not use them yet.
 4. Phase 5, in one switch, then Phase 6.
 
@@ -546,12 +546,12 @@ stopgap; it would be thrown away.
 | Rows that break at each folder | Only makes sense in name order, and leaves gaps at the end of hundreds of thousands of folders |
 | A scrollbar in pixels | The height of what was not read can only be guessed |
 
-## Open questions for the user
+## Questions for the user (answered 2026-12-19)
 
-| ID | Question | Recommended |
+| ID | Question | Answer |
 |---|---|---|
-| Q1 | Do the new rows look right (0.2)? | Yes: they are closer to the height asked for than today's |
-| Q2 | Files with two names (hard links) can have slightly different dates in each folder's listing. Today both sort by the file's newest. May each sort by its own? | Keep today's order: file the file's own values |
+| Q1 | Do the new rows look right (0.2)? | Yes. The new row rule is accepted, including rows up to 24% above the height asked for |
+| Q2 | Files with two names (hard links) can have slightly different dates in each folder's listing. Today both sort by the file's newest. May each sort by its own? | Keep today's order: each listing files the file's own values |
 
 ## Not checked
 

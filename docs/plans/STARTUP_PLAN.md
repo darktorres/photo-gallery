@@ -779,16 +779,16 @@ Phase 9 goes along with each step. Steps 6 to 8 matter most for a large import: 
 E: import is finished (read in the catalog: the scans have ended and no file is pending), so what
 `FIRST_IMPORT_FOLLOWUPS_PLAN` places "before the app's next start on E:" no longer comes first.
 
-### Open: how catalog writes are organised
+### Decided 2026-12-19: how catalog writes are organised
 
-To be answered before step 6. Steps 1 to 5 don't depend on it.
+Needed before step 6. Steps 1 to 5 don't depend on it.
 
 - `GUI_THREAD_PLAN` wants one writer thread for everything. It is not started.
 - `BOUNDED_MEMORY_PLAN` 1.4.1 built a queue (the FIFO write gate) in which several writers take turns. The import plans made
   since build on it.
 
-**Recommended:** keep the queue, and take from `GUI_THREAD_PLAN` only what it doesn't cover: edits shown as pending, and the
-shutdown. The web client's plan assumes one writer (`DATABASE.md` cites it), so that would have to be looked at again.
+**Decided:** keep the queue (the FIFO write gate), and take from `GUI_THREAD_PLAN` only what it doesn't cover: edits shown as pending, and the
+shutdown.
 
 ### Measured for this section (2026-12-16)
 

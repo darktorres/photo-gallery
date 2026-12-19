@@ -256,7 +256,7 @@ ModalPanel {
                             Layout.preferredWidth: 8
                             Layout.preferredHeight: 8
                             radius: 4
-                            color: row.level === 2 ? Theme.invalidText : (row.level === 1 ? Theme.statusWarning : Theme.infoText)
+                            color: row.level === 2 ? Theme.dangerText : (row.level === 1 ? Theme.statusWarning : Theme.infoText)
                         }
                         Label {
                             text: row.title
@@ -277,12 +277,12 @@ ModalPanel {
                             visible: row.count > 1
                             text: "×" + words.count(row.count)
                             textFormat: Text.PlainText
-                            color: Theme.statusText
+                            color: Theme.captionText
                         }
                         Label {
                             text: row.source
                             textFormat: Text.PlainText
-                            color: Theme.statusText
+                            color: Theme.captionText
                             Layout.preferredWidth: 120
                             elide: Text.ElideRight
                         }
@@ -332,7 +332,7 @@ ModalPanel {
                 Label {
                     text: panel.selectedText
                     textFormat: Text.PlainText
-                    color: Theme.statusText
+                    color: Theme.captionText
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                 }
@@ -349,7 +349,7 @@ ModalPanel {
                     visible: panel.failedError.length > 0
                     text: words.phrase("ui-inbox-unreadable", 0, panel.failedError, "")
                     textFormat: Text.PlainText
-                    color: Theme.invalidText
+                    color: Theme.dangerText
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                 }
@@ -393,7 +393,7 @@ ModalPanel {
                         height: visible ? implicitHeight + 4 : 0
                         text: section
                         textFormat: Text.PlainText
-                        color: Theme.statusText
+                        color: Theme.captionText
                         font.bold: true
                     }
                     delegate: InboxFileRow {
@@ -417,7 +417,7 @@ ModalPanel {
                 visible: panel.revealError.length > 0
                 text: panel.revealError
                 textFormat: Text.PlainText
-                color: Theme.statusText
+                color: Theme.captionText
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
             }

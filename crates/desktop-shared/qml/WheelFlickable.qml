@@ -28,6 +28,32 @@ Flickable {
         return Math.max(top, Math.min(bottom, y));
     }
 
+    // An item's top in the content: its own place and those of the items it is in.
+    function topIn(item: Item): real {
+        return item === null || item === flick.contentItem ? 0 : item.y + flick.topIn(item.parent);
+    }
+
+    // Whether an item is in the content, however deep: showItem ignores any other item.
+    function holdsItem(item: Item): bool {
+        let at = item;
+        while (at !== null && at !== flick.contentItem)
+            at = at.parent;
+        return at !== null;
+    }
+
+    // Scrolls an item of the content into view, with room round it for its focus ring. One taller than the view shows its top.
+    // An item outside the content is ignored.
+    function showItem(item: Item): void {
+        if (!flick.holdsItem(item))
+            return;
+        const top = flick.topIn(item) - 8;
+        const bottom = top + item.height + 16;
+        if (top < flick.contentY || bottom - top > flick.height)
+            flick.contentY = flick.clampContentY(top);
+        else if (bottom > flick.contentY + flick.height)
+            flick.contentY = flick.clampContentY(bottom - flick.height);
+    }
+
     // One wheel event, by its vertical fields (QWheelEvent's angleDelta.y, pixelDelta.y and phase): the handler below
     // calls this. It is a function, not only the handler's body, so the tests can drive it: QtTest's mouseWheel does not
     // reach a WheelHandler (a MouseArea's onWheel does), so the routing is checked by the app, not the tests. Typed

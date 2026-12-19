@@ -147,6 +147,7 @@ const CONTROL_SET: &[&str] = &[
     "KeyMenu.qml",
     "KeyMenuItem.qml",
     "KeyNumberBox.qml",
+    "KeyPopup.qml",
     "KeySlider.qml",
     "KeyTextArea.qml",
     "KeyTextEdit.qml",

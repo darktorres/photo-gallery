@@ -63,7 +63,7 @@ Item {
                 id: countItem
                 anchors.left: parent.left
                 textFormat: Text.PlainText
-                color: Theme.bodyText
+                color: Theme.paletteText
                 text: preparing.count
             }
             Label {

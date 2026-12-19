@@ -90,7 +90,7 @@ Item {
 
         KeyToolButton {
             objectName: "numberLess"
-            text: "−"
+            icon.source: Theme.iconPath + "minus.svg"
             autoRepeat: true
             focusPolicy: Qt.NoFocus
             // The spin role on the box says what the buttons say.
@@ -120,7 +120,7 @@ Item {
         }
         KeyToolButton {
             objectName: "numberMore"
-            text: "+"
+            icon.source: Theme.iconPath + "plus.svg"
             autoRepeat: true
             focusPolicy: Qt.NoFocus
             Accessible.ignored: true

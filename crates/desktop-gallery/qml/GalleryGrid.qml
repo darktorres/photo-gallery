@@ -248,7 +248,7 @@ Item {
         visible: root.gallery.count === 0 && !root.gallery.loading
         text: root.gallery.listingFailed ? words.text("ui-listing-failed") : root.noFolders ? words.text("ui-no-folders") : root.filtering ? words.text("ui-nothing-matches") : root.importing ? words.text("ui-nothing-importing") : words.text("ui-no-images")
         horizontalAlignment: Text.AlignHCenter
-        color: root.gallery.listingFailed ? Theme.invalidText : Theme.hintText
+        color: root.gallery.listingFailed ? Theme.dangerText : Theme.hintText
     }
 
     // An empty list that the hide leaves rejects out says so, and offers to show them (as the top bar's button does).
@@ -309,7 +309,7 @@ Item {
             id: readout
             textFormat: Text.PlainText
             anchors.centerIn: parent
-            color: Theme.popupText
+            color: Theme.paletteText
             font.pixelSize: 12
             text: {
                 const f = gridBar.size < 1 ? Math.min(1, gridBar.position / (1 - gridBar.size)) : 0;
@@ -337,7 +337,7 @@ Item {
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             width: Math.min(implicitWidth, 260)
-            color: Theme.popupText
+            color: Theme.paletteText
             font.pixelSize: 12
         }
     }

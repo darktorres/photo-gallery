@@ -137,7 +137,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         color: "transparent"
-        border.color: Theme.pickedBadge
+        border.color: Theme.accent
         border.width: 2
         visible: tile.keyed
     }
@@ -149,7 +149,7 @@ Item {
         width: 22
         height: 22
         radius: 11
-        color: Theme.pickedBadge
+        color: Theme.accent
         visible: tile.picked
         Label {
             anchors.centerIn: parent

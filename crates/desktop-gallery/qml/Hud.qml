@@ -159,7 +159,7 @@ Item {
     // Each part takes no more than its width.
     component InfoText: Label {
         textFormat: Text.PlainText
-        color: Theme.bodyText
+        color: Theme.paletteText
         style: Text.Outline
         styleColor: Theme.textOutline
         Layout.fillWidth: true

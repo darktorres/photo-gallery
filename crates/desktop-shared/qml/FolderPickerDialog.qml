@@ -140,7 +140,7 @@ ModalPanel {
                 text: overlay.failure
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
-                color: Theme.invalidText
+                color: Theme.dangerText
             }
             WheelListView {
                 id: folderList

@@ -20,6 +20,8 @@ ApplicationWindow {
     visible: false
     title: win.page ? win.page.title : words.text("ui-app-name")
     color: Theme.windowFill
+    // The text size of every label that does not set its own (the one set of rules: 13 px body text).
+    font.pixelSize: Theme.textSize
     palette {
         window: Theme.paletteWindow
         windowText: Theme.paletteText

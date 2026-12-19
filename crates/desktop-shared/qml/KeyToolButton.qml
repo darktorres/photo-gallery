@@ -11,6 +11,19 @@ ToolButton {
     id: control
 
     focusPolicy: Qt.TabFocus
+    ToolTip.delay: control.visualFocus ? 0 : Theme.tipDelay
+    opacity: control.enabled ? 1 : Theme.offOpacity
+    icon.color: control.checked || control.highlighted ? Theme.accentInk : Theme.paletteText
+    icon.width: 20
+    icon.height: 20
+    implicitWidth: Math.max(Theme.controlHeight, implicitContentWidth + leftPadding + rightPadding)
+    implicitHeight: Theme.controlHeight
+    padding: 4
+
+    background: Rectangle {
+        radius: Theme.radius
+        color: control.checked || control.highlighted ? Theme.accent : control.down ? Theme.pressedFill : control.hovered ? Theme.hoverFill : "transparent"
+    }
 
     Keys.onPressed: event => {
         const plain = (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier;
@@ -22,14 +35,7 @@ ToolButton {
     }
 
     // The ring of keyboard focus: shown only while the keys are on this button.
-    Rectangle {
-        anchors.fill: parent
-        anchors.margins: -2
-        visible: control.visualFocus
-        color: "transparent"
-        border.color: Theme.selectionOutline
-        border.width: 2
-        radius: 3
-        z: 1
+    FocusRing {
+        shown: control.visualFocus
     }
 }

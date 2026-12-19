@@ -14,6 +14,20 @@ TextField {
     signal reverting
 
     selectByMouse: true
+    // The text does not parse: the edge says it as well as the text's colour.
+    property bool invalid: false
+    implicitHeight: Theme.controlHeight
+    leftPadding: 11
+    rightPadding: 11
+    color: field.invalid ? Theme.dangerText : Theme.paletteText
+    placeholderTextColor: Theme.palettePlaceholderText
+    background: Rectangle {
+        implicitWidth: 60
+        radius: Theme.radius
+        color: Theme.paletteBase
+        border.width: field.activeFocus || field.invalid ? 2 : 1
+        border.color: field.invalid ? Theme.dangerText : field.activeFocus ? Theme.selectionOutline : Theme.controlEdge
+    }
 
     Keys.onEscapePressed: event => {
         // A repeat is the held key's: it goes nowhere.

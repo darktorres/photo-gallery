@@ -59,7 +59,7 @@ WheelListView {
         padding: 8
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
-        color: Theme.errorText
+        color: Theme.dangerText
         text: words.text("ui-folders-unreadable")
         visible: tree.failed
         height: visible ? implicitHeight : 0

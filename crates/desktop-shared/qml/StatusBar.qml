@@ -85,7 +85,7 @@ ToolBar {
             Label {
                 Layout.fillWidth: true
                 elide: Text.ElideMiddle
-                color: Theme.statusText
+                color: Theme.captionText
                 text: bar.selection
                 textFormat: Text.PlainText
             }
@@ -94,7 +94,7 @@ ToolBar {
                 visible: bar.writeStatus.length > 0
                 text: bar.writeStatus
                 textFormat: Text.PlainText
-                color: bar.writeFailed ? Theme.statusWarning : Theme.statusText
+                color: bar.writeFailed ? Theme.statusWarning : Theme.captionText
                 elide: Text.ElideMiddle
                 Layout.maximumWidth: 500
             }
@@ -135,7 +135,7 @@ ToolBar {
                     Label {
                         text: bar.toast
                         textFormat: Text.PlainText
-                        color: bar.toastLevel > 0 ? Theme.statusWarning : Theme.statusText
+                        color: bar.toastLevel > 0 ? Theme.statusWarning : Theme.captionText
                         elide: Text.ElideMiddle
                         Layout.fillWidth: true
                         Layout.maximumWidth: implicitWidth

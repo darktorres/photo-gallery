@@ -11,4 +11,11 @@ TextArea {
 
     focusPolicy: Qt.ClickFocus
     selectByMouse: true
+    color: Theme.paletteText
+    padding: 12
+    background: Rectangle {
+        radius: Theme.paneRadius
+        color: Theme.paletteBase
+        border.color: control.activeFocus ? Theme.selectionOutline : Theme.divider
+    }
 }

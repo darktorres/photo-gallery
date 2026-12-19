@@ -296,7 +296,7 @@ ModalPanel {
                     visible: panel.verbosityError !== ""
                     text: panel.verbosityError
                     textFormat: Text.PlainText
-                    color: Theme.invalidText
+                    color: Theme.dangerText
                 }
                 Item {
                     Layout.fillWidth: true
@@ -418,13 +418,13 @@ ModalPanel {
                             Label {
                                 text: panel.levelWords[row.level]
                                 textFormat: Text.PlainText
-                                color: row.level === 0 ? Theme.invalidText : (row.level === 1 ? Theme.statusWarning : (row.level >= 3 ? Theme.palettePlaceholderText : Theme.hintText))
+                                color: row.level === 0 ? Theme.dangerText : (row.level === 1 ? Theme.statusWarning : (row.level >= 3 ? Theme.palettePlaceholderText : Theme.hintText))
                                 font.bold: true
                             }
                             Label {
                                 text: row.target
                                 textFormat: Text.PlainText
-                                color: Theme.statusText
+                                color: Theme.captionText
                                 elide: Text.ElideRight
                                 Layout.preferredWidth: 90
                             }

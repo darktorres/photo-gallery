@@ -74,7 +74,7 @@ Rectangle {
         Label {
             textFormat: Text.PlainText
             text: transport.time(transport.position)
-            color: Theme.bodyText
+            color: Theme.paletteText
         }
         KeySlider {
             id: seek
@@ -95,7 +95,7 @@ Rectangle {
         Label {
             textFormat: Text.PlainText
             text: transport.time(transport.duration)
-            color: Theme.bodyText
+            color: Theme.paletteText
         }
         KeyToolButton {
             // Muted, or silent at zero volume: the mute flag decides the icon, so a mute at zero volume shows.

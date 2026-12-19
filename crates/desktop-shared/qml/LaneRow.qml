@@ -48,7 +48,7 @@ RowLayout {
         Layout.preferredWidth: 36
         text: laneRow.label
         textFormat: Text.PlainText
-        color: Theme.statusText
+        color: Theme.captionText
         elide: Text.ElideRight
     }
     // A status too long for its cell (a folder's path and an error) is whole in its tooltip.
@@ -58,7 +58,7 @@ RowLayout {
         Layout.preferredWidth: 320
         text: laneRow.status
         textFormat: Text.PlainText
-        color: Theme.statusText
+        color: Theme.captionText
         elide: Text.ElideRight
         ToolTip.visible: statusHover.hovered && laneStatus.truncated
         ToolTip.text: laneRow.status

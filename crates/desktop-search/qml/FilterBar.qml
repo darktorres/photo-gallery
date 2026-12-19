@@ -131,7 +131,7 @@ Pane {
         placeholderText: isDate ? words.text("ui-date-format") : (end === 0 ? words.text("ui-min") : words.text("ui-max"))
         selectByMouse: true
         font.pixelSize: 12
-        color: bad ? Theme.invalidText : palette.text
+        color: bad ? Theme.dangerText : palette.text
         onTextEdited: filters.setBound(facet, end, text)
         // Escape puts back the bound that is applied (a half-typed date is not), before the keys move on (D1).
         onReverting: reload()

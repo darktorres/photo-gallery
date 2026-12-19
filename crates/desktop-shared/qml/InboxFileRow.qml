@@ -57,7 +57,7 @@ Item {
             Label {
                 text: file.isFolder ? file.reason + ": " + file.error : file.error
                 textFormat: Text.PlainText
-                color: Theme.statusText
+                color: Theme.captionText
                 elide: Text.ElideRight
                 Layout.fillWidth: true
             }

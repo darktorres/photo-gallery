@@ -23,7 +23,16 @@ fn main() -> Result<(), String> {
     println!("cargo:rustc-env=PG_MASCOT_COUNT={count}");
     let mut mascots: Vec<String> = names.iter().map(|name| format!("resources/mascots/{name}")).collect();
     mascots.sort();
+    // The line icons (resources/icons, drawn in one colour by ColorImage): every file of the folder, in name order.
+    let icon_entries = std::fs::read_dir("resources/icons").map_err(|e| format!("reading resources/icons: {e}"))?;
+    let mut icons: Vec<String> = Vec::new();
+    for entry in icon_entries {
+        let name = entry.map_err(|e| format!("reading resources/icons: {e}"))?.file_name();
+        icons.push(format!("resources/icons/{}", name.to_string_lossy()));
+    }
+    icons.sort();
     resources.extend(mascots);
+    resources.extend(icons);
 
     // The `pg_static_qt` cfg (set below for the static build) is declared for every build, so the shared build is checked the
     // same way.
@@ -84,6 +93,17 @@ fn main() -> Result<(), String> {
                 "qml/FocusGuard.qml",
                 "qml/Layer.qml",
                 "qml/InboxFileRow.qml",
+                "qml/FocusRing.qml",
+                "qml/Dot.qml",
+                "qml/SlimScrollBar.qml",
+                "qml/SlimProgressBar.qml",
+                "qml/RowFill.qml",
+                "qml/PanelFill.qml",
+                "qml/PanelFrame.qml",
+                "qml/ListPane.qml",
+                "qml/LevelTile.qml",
+                "qml/LevelIcon.qml",
+                "qml/KeyPopup.qml",
             ])
             .qml_file(QmlFile::from("qml/LayerStack.qml").singleton(true))
             .qml_file(QmlFile::from("qml/WindowFocus.qml").singleton(true))

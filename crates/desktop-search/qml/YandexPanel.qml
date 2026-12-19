@@ -352,7 +352,7 @@ ModalPanel {
                 Layout.fillWidth: true
                 visible: yandex.status !== ""
                 text: yandex.status
-                color: Theme.bodyText
+                color: Theme.paletteText
                 font.pixelSize: 13
                 wrapMode: TextEdit.Wrap
                 readOnly: true

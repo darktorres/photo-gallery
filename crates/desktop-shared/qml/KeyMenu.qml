@@ -12,6 +12,13 @@ import QtQuick.Controls.Fusion
 
 Menu {
     id: menu
+    padding: 4
+    background: Rectangle {
+        implicitWidth: 200
+        radius: Theme.paneRadius
+        color: Theme.popupFill
+        border.color: Theme.popupBorder
+    }
 
     contentItem: ListView {
         id: items
@@ -23,7 +30,7 @@ Menu {
         clip: true
         currentIndex: menu.currentIndex
 
-        ScrollIndicator.vertical: ScrollIndicator {}
+        ScrollBar.vertical: SlimScrollBar {}
     }
 
     // The layer the focus guard reads (LayerStack): the list of items, which takes the keys. Its layer is read by the tests

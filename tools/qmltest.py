@@ -30,6 +30,7 @@ TESTS = CRATES / "desktop" / "tests" / "qml"
 STUBS = TESTS / "stubs" / "pg" / "gallery"
 HOST_SOURCE = CRATES / "desktop" / "tests" / "qml_host"
 MASCOTS = CRATES / "desktop-shared" / "resources" / "mascots"
+ICONS = CRATES / "desktop-shared" / "resources" / "icons"
 # The app's QML modules, each with its crate's qml folder (the media module has no QML) and the stubs of the Rust types
 # its components name. The stubs sit in the folder of the module that owns the type (tests/qml/stubs/pg/gallery/<part>),
 # so a test imports the modules its components come from, as the app's components do.
@@ -75,7 +76,8 @@ def stage() -> None:
 
 def resource_bundle(qt: Path) -> Path:
     """The app's images as a Qt resource bundle, at the paths the QML loads by qrc: URL: the mascots (Mascot.qml,
-    qrc:/qt/qml/pg/gallery/resources/mascots/NN.png) and the volume-offline mark (VolumeOfflineMark.qml).
+    qrc:/qt/qml/pg/gallery/resources/mascots/NN.png), the volume-offline mark (VolumeOfflineMark.qml) and the line icons
+    (Theme.iconPath, resources/icons/*.svg).
 
     rcc is the Qt kit's: in libexec on Linux, in bin on Windows. Each file is listed by its own path, so the bundle has the
     app's images, not copies.
@@ -91,6 +93,8 @@ def resource_bundle(qt: Path) -> Path:
     if not mark.is_file():
         fail(f"no volume-offline mark at {mark}")
     entries.append(f"    <file alias={quoteattr('resources/volume-offline.svg')}>{escape(str(mark))}</file>")
+    for icon in sorted(ICONS.glob("*.svg")):
+        entries.append(f"    <file alias={quoteattr(f'resources/icons/{icon.name}')}>{escape(str(icon))}</file>")
     entries = "\n".join(entries)
     qrc = STAGED / "resources.qrc"
     bundle = STAGED / "resources.rcc"

@@ -263,7 +263,7 @@ Item {
         Rectangle {
             anchors.fill: parent
             radius: width / 2
-            color: Theme.errorText
+            color: Theme.dangerText
         }
         Rectangle {
             anchors.centerIn: parent

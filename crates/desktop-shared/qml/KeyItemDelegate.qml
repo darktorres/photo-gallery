@@ -9,6 +9,7 @@ ItemDelegate {
     id: control
 
     focusPolicy: Qt.TabFocus
+    font.pixelSize: Theme.textSize
 
     Keys.onPressed: event => {
         const plain = (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier;
@@ -19,14 +20,15 @@ ItemDelegate {
         event.accepted = true;
     }
 
-    Rectangle {
-        anchors.fill: parent
-        anchors.margins: -2
-        visible: control.visualFocus
-        color: "transparent"
-        border.color: Theme.selectionOutline
-        border.width: 2
-        radius: 3
-        z: 1
+    implicitHeight: Theme.smallHeight + 2
+    background: Rectangle {
+        radius: Theme.radius
+        color: control.highlighted ? Theme.chosenRow : control.hovered ? Theme.hoverFill : "transparent"
+    }
+    palette.text: Theme.paletteText
+    palette.highlightedText: Theme.paletteText
+
+    FocusRing {
+        shown: control.visualFocus
     }
 }

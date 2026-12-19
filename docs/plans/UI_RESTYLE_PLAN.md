@@ -8,7 +8,7 @@
 | Stage (section 6) | State |
 |---|---|
 | 0. Safety | Done, not committed: the prototype is copied to `D:\PhotoGallery\dev\ui-prototype`; `tools/compare_shots.py` and `tools/focus_run.py` set `PG_HOME` to their scratch folders; `just shots --self` passed all 32 scenarios, and its pictures are in `D:\PhotoGallery\dev\ui-prototype\before-shots` |
-| 1. Colours, controls, icons | Not started |
+| 1. Colours, controls, icons | Done, not committed: `Theme.qml` has the colour table of section 2; the six old names are renamed in 30 places; the control set is restyled and gains `FocusRing`, `Dot`, `SlimScrollBar`, `SlimProgressBar`, `RowFill`, `PanelFill`, `PanelFrame`, `ListPane`, `LevelTile`, `LevelIcon`, `KeyPopup` (in `CONTROL_SET`); `KeyGroup` wraps and `WheelFlickable.showItem` ignores items outside; 31 line icons in `resources/icons`; `Main` sets 13 px text. New test `tst_control_states.qml` (23 checks) and a `showItem` test. Not in this stage: the log font (`monoFamily`, with the log's restyle) and the source test for the size, gap and corner rules (`qml_text.rs`, with the layouts). Checks: `just qmltest` 421 of 421; `cargo test` for the five desktop crates, all pass; `just shots --self`, 32 scenarios same |
 | 2. Top bar, window space, resize rule | Not started |
 | 3. Filters | Not started |
 | 4. Tree, grid messages, status bar, background work | Not started |
@@ -155,7 +155,7 @@ Key handling, focus policy and signals do not change; only drawing does.
 - **`KeyButton`:** normal, `highlighted`, `primary`, `danger` (with `primary`: the red fill), `link`, `small`. A disabled primary button
   uses the neutral fill, as the blue one is unreadable (1.4:1). **`KeyToolButton`:** borderless with a hover fill. **`KeySlider`** dims
   when disabled. **`KeyDropDown`** draws its rows with `KeyItemDelegate` and is as high as they need.
-- **`KeyGroup`:** its `Row` becomes a `Flow` when `wraps` is set; Up and Down then move between lines.
+- **`KeyGroup`:** its `Row` becomes a `Flow`; with `wraps` set it takes the group's width, and Up and Down then move between lines.
 - **New:** `FocusRing`, `SlimScrollBar`, `SlimProgressBar`, `LevelIcon`, `LevelTile`, `Dot`, `ListPane`, `RowFill`, `PanelFill`,
   `PanelFrame`, `KeyPopup` (added to `CONTROL_SET` in `qml_text.rs`). `WheelFlickable.showItem(item)` ignores an item that is not inside it.
 - **A current row is always drawn** in lists that take the keys: task popup, folder picker, inbox, log.

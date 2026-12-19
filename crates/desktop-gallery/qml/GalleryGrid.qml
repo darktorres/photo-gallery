@@ -11,7 +11,7 @@ import pg.gallery.view
 Item {
     id: root
     Words {
-        id: wording
+        id: words
     }
     // The gallery model (made by the page, which also gives it the thumbnail height), the selection and the borders. The gap
     // between the cells is the model's constant (`GalleryModel.gap`).
@@ -246,7 +246,7 @@ Item {
         textFormat: Text.PlainText
         anchors.centerIn: parent
         visible: root.gallery.count === 0 && !root.gallery.loading
-        text: root.gallery.listingFailed ? wording.text("ui-listing-failed") : root.noFolders ? wording.text("ui-no-folders") : root.filtering ? wording.text("ui-nothing-matches") : root.importing ? wording.text("ui-nothing-importing") : wording.text("ui-no-images")
+        text: root.gallery.listingFailed ? words.text("ui-listing-failed") : root.noFolders ? words.text("ui-no-folders") : root.filtering ? words.text("ui-nothing-matches") : root.importing ? words.text("ui-nothing-importing") : words.text("ui-no-images")
         horizontalAlignment: Text.AlignHCenter
         color: root.gallery.listingFailed ? Theme.invalidText : Theme.hintText
     }
@@ -258,10 +258,10 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: emptyLabel.bottom
         anchors.topMargin: 8
-        text: wording.phrase("ui-rejected-hidden", root.hidden, wording.count(root.hidden), "")
+        text: words.phrase("ui-rejected-hidden", root.hidden, words.count(root.hidden), "")
         onClicked: root.showRejectedRequested()
         ToolTip.visible: hovered
-        ToolTip.text: wording.text("ui-show-rejected-too")
+        ToolTip.text: words.text("ui-show-rejected-too")
         Accessible.role: Accessible.Link
     }
 
@@ -313,7 +313,7 @@ Item {
             font.pixelSize: 12
             text: {
                 const f = gridBar.size < 1 ? Math.min(1, gridBar.position / (1 - gridBar.size)) : 0;
-                return wording.phrase("ui-grid-position", 0, wording.count(Math.round(f * (root.gallery.count - 1)) + 1), wording.count(root.gallery.count));
+                return words.phrase("ui-grid-position", 0, words.count(Math.round(f * (root.gallery.count - 1)) + 1), words.count(root.gallery.count));
             }
         }
     }

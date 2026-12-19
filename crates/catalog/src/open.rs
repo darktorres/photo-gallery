@@ -10,10 +10,10 @@ use rusqlite::{Connection, OpenFlags};
 
 use pg_dbfile::Schema;
 use pg_model::rules::PathRules;
+use pg_platform::mounts::MountTable;
 use pg_spill::SpillDir;
 use pg_spill::owner::Owner;
 use pg_spill::scratch::{Priority, ScratchRoot};
-use pg_platform::mounts::MountTable;
 
 use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
 use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};

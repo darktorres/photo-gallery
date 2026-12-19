@@ -28,9 +28,13 @@ KeyButton {
         views.clicked();
     }
 
-    // "Views ▾": the symbol's font.
+    // The icon alone when the top bar is short of room for the word (the word is then in the tooltip).
+    property bool iconOnly: false
     text: words.text("ui-views")
-    font.family: Theme.symbolFamily
+    display: views.iconOnly ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
+    icon.source: Theme.iconPath + "views.svg"
+    ToolTip.visible: views.iconOnly && (hovered || visualFocus) && !views.menuOpen
+    ToolTip.text: views.text
     onClicked: viewsMenu.popup(views, 0, views.height)
 
     KeyMenu {

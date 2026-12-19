@@ -56,6 +56,10 @@ Pane {
     function countIfNeeded() {
         filters.countIfNeeded();
     }
+    // Clears every filter: the top bar's Clear filters, and the panel's Clear all.
+    function clearAll() {
+        filters.clear();
+    }
     // The listing's query changed outside the bar (a saved view was applied): the fields show it again.
     function reloadQuery() {
         filters.reload();

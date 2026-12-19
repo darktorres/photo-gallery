@@ -16,6 +16,9 @@ ApplicationWindow {
     }
     width: 1600
     height: 1000
+    // The smallest window the layout is drawn for: the grid, the tree and the filter panel at their minimum widths (760 x 480).
+    minimumWidth: 760
+    minimumHeight: 480
     // Shown after the load, once it can be handed the app's D3D11 device (src/gpu_device.rs).
     visible: false
     title: win.page ? win.page.title : words.text("ui-app-name")

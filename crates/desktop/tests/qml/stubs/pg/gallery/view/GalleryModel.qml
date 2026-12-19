@@ -75,6 +75,7 @@ ListModel {
     }
     function saveCroppedCopiesPicked() { return 0; }
     function rowOf(index) { return -1; }
-    function relayout(width, rowHeight, top) { return -1; }
+    function relayout(width, rowHeight) {}
     function placeList(index) {}
+    function placeAt(item, contain) {}
 }

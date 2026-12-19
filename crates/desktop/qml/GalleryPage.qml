@@ -92,6 +92,10 @@ Item {
     // The selected item (-1: none): the gallery's, so it stays with its file when the list is refreshed.
     property alias current: galleryModel.current
     readonly property bool filtersOpen: shell.filtersOpen
+    // The filter panel's width, at the right of the grid while it is open.
+    readonly property int filterWidth: 300
+    // The photo a resize holds in view (-1: none yet), see relayout().
+    property int resizeHold: -1
     // B: the grid and the viewer show what cropping the borders would cut. The window starts with the prefs' (or
     // --borders), and the controller saves the user's toggles.
     readonly property bool showBorders: shell.showBorders
@@ -149,6 +153,7 @@ Item {
         // Without a selection, a refreshed list keeps the top row's file in view. The rows change (all of them for
         // another list), then gridLoaded moves the view to where it belongs.
         onAboutToLoad: {
+            page.resizeHold = -1;
             galleryModel.anchor = page.current >= 0 ? -1 : grid.topItem();
             grid.settling = true;
         }
@@ -268,7 +273,11 @@ Item {
 
     // The pauses (the thumbnails, the saved selection, the layout, the list after a query) are the controller's
     // (Shell.currentChanged, gridResized, queryEdited); their commands come back as Shell's signals above.
-    onCurrentChanged: shell.currentChanged(current)
+    onCurrentChanged: {
+        // A new selection is the user's choice: a resize holds a photo again from it (relayout).
+        resizeHold = -1;
+        shell.currentChanged(current);
+    }
     // The window is closing: what waits to be saved is saved now.
     Connections {
         target: page.window
@@ -381,17 +390,20 @@ Item {
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
-    // The item to keep in view is the model's choice (the current item, else the top of the view, read before the change).
+    // A resize holds one photo in view: the selected one when its row is on screen, else the one at the top of the view. It is
+    // chosen once and kept (resizeHold) until the view is scrolled, the selection moves, or a list is shown. Choosing it again at
+    // each step let a drag of the size slider creep up the list, and a selected photo far off was scrolled to.
     function relayout(): void {
-        const top = grid.topItem();
         grid.settling = true;
-        const anchor = galleryModel.relayout(grid.gridWidth, rowHeight, top);
+        if (resizeHold < 0)
+            resizeHold = page.current >= 0 && grid.showsItem(page.current) ? page.current : grid.topItem();
+        galleryModel.relayout(grid.gridWidth, rowHeight);
         if (loadPending) {
             gridLoaded(loadedIndex);
             return;
         }
-        if (anchor >= 0)
-            galleryModel.placeList(anchor);
+        if (resizeHold >= 0)
+            galleryModel.placeAt(resizeHold, resizeHold === page.current);
         grid.settling = false;
     }
 
@@ -406,6 +418,7 @@ Item {
             return;
         }
         loadPending = false;
+        resizeHold = -1;
         shell.listShown(galleryModel.count);
         // Where the view goes is the model's (placeRequested). Not while the scroll bar is dragged: the drag holds the view.
         if (!grid.dragging)
@@ -704,6 +717,7 @@ Item {
             minRowHeight: shell.minRowHeight
             maxRowHeight: shell.maxRowHeight
             onFiltersToggled: shell.toggleFilters()
+            onClearRequested: filterBar.clearAll()
             onRecursiveToggled: on => {
                 shell.setRecursive(on);
                 page.followListedRow();
@@ -745,17 +759,19 @@ Item {
             onNothingToCrop: featurePopup.show(words.text("ui-nothing-to-crop"))
             onSaveCropsRequested: page.askSaveCrops()
             onCutBordersRequested: page.askCutBorders()
-            anchors.left: parent.left
-            anchors.right: parent.right
+            // At the right of the grid: the split stops at its left while it is open.
+            width: page.filterWidth
             anchors.top: topBar.bottom
+            anchors.bottom: bottomBar.top
+            anchors.right: parent.right
             visible: page.filtersOpen
         }
 
         SplitView {
             id: split
             anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: filterBar.visible ? filterBar.bottom : topBar.bottom
+            anchors.right: filterBar.visible ? filterBar.left : parent.right
+            anchors.top: topBar.bottom
             anchors.bottom: bottomBar.top
 
             // The divider between the tree and the grid (2.4, F45): a Tab stop with a ring. Left and Right move it by a step; a held
@@ -819,6 +835,8 @@ Item {
                 id: grid
                 objectName: "grid"
                 SplitView.fillWidth: true
+                // The grid keeps at least 280 px (the window's minimum is 760: tree 160, grid 280, the filter panel 300).
+                SplitView.minimumWidth: 280
                 gallery: galleryModel
                 current: page.current
                 keysOn: page.keysOnGrid
@@ -836,6 +854,8 @@ Item {
                 onCellDoubleClicked: i => viewerItem.show(i)
                 onSizeStepped: factor => shell.sizeStepped(factor)
                 onGridResized: width => shell.gridResized(width)
+                // Scrolled by the user (or moved): a resize no longer holds the photo it held (relayout).
+                onViewMoved: page.resizeHold = -1
             }
         }
 

@@ -49,6 +49,8 @@ Item {
     signal gridResized(real width)
     // The button under the empty-list message asks for the rejected files too (the hide off).
     signal showRejectedRequested
+    // The view moved outside a settle (the user scrolled it, or it was moved): a resize holds no photo across that.
+    signal viewMoved
 
     // The topmost visible row (-1: none). A probe in the gap between two rows finds no row, so the probe moves down past the gap.
     function topRow(): int {
@@ -61,6 +63,13 @@ Item {
         const row = root.topRow();
         const del = row >= 0 ? grid.itemAtIndex(row) as GridRow : null;
         return del ? del.firstItem : -1;
+    }
+
+    // Whether the row of `item` is on screen now: its delegate is made and lies in the view.
+    function showsItem(item: int): bool {
+        const row = root.gallery.rowOf(item);
+        const del = row >= 0 ? grid.itemAtIndex(row) as Item : null;
+        return del !== null && del.y + del.height > grid.contentY && del.y < grid.contentY + grid.height;
     }
 
     // The scroll bar is being dragged: the view follows the drag, not the list's placement.
@@ -210,7 +219,11 @@ Item {
             onVolumeLeft: shown => root.hideVolumeNote(shown)
         }
         // The list's moves take the tooltip away: the cell it was for may have moved from under the pointer.
-        onContentYChanged: root.clearVolumeNote()
+        onContentYChanged: {
+            root.clearVolumeNote();
+            if (!root.settling)
+                root.viewMoved();
+        }
     }
 
     // The note of the drive a cell's mark is on, shown beside the mark. One tooltip for the whole grid: a popup for each cell would

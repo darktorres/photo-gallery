@@ -58,6 +58,7 @@ QtObject {
         return Math.max(0, Math.min(count - 1, from + d));
     }
     function setScale(scale) {}
+    function gridResized(width) {}
     function reloadList() { reloadCalls++; Qt.callLater(() => started()); }
     function currentChanged(index) {}
     function flush() {}

@@ -296,18 +296,20 @@ impl qobject::GalleryModel {
         self.place_requested(item, contain);
     }
 
-    /// Lays the list out at `width`, and returns the item to keep in view across it: the current item, else `top_item`
-    /// (the one at the top of the view, read before the change), or -1 for none. The cells are spaced by
-    /// [`pg_client::layout::GAP`].
-    pub fn relayout(mut self: Pin<&mut Self>, width: f64, row_height: f64, top_item: i32) -> i32 {
-        let anchor = if self.current >= 0 { self.current } else { top_item };
+    /// Lays the list out at `width` and `row_height`. The view does not move: the window places it (`place_at`), on the
+    /// item it holds across the change. The cells are spaced by [`pg_client::layout::GAP`].
+    pub fn relayout(mut self: Pin<&mut Self>, width: f64, row_height: f64) {
         let plan = {
             let mut this = self.as_mut().rust_mut();
             this.grid.set_size(width, row_height, pg_client::layout::GAP);
             this.grid.plan(Changed::Nothing)
         };
         self.show(plan);
-        anchor
+    }
+
+    /// The view goes to `item`: contained in the view when `contain`, else with it at the view's top (`placeRequested`).
+    pub fn place_at(self: Pin<&mut Self>, item: i32, contain: bool) {
+        self.place_requested(item, contain);
     }
 
     /// Puts a laid-out list in (`Grid::plan`). A reset, an insert or a remove is made around the change of the rows,

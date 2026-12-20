@@ -240,6 +240,23 @@ TestCase {
         galleryStub.viewedKey = "";
     }
 
+    // The counter, the key hint and the close button sit on backings that take the clicks: a click on one does not toggle zen
+    // (the picture's tap does); the close button still closes.
+    function test_the_overlays_take_their_clicks_so_zen_stays() {
+        const v = viewer(0, 3);
+        compare(v.zen, false);
+        // A corner of each backing: the close button fills the middle of its own.
+        for (const name of ["hudCounter", "hudHint", "hudCloseBacking"]) {
+            const backing = findChild(v, name);
+            verify(backing !== null, name);
+            mouseClick(backing, 1, 1);
+            compare(v.zen, false, name + " takes the click");
+        }
+        compare(closedSpy.count, 0, "no backing closes the viewer");
+        mouseClick(findChild(v, "hudClose"));
+        compare(closedSpy.count, 1, "the close button closes");
+    }
+
     // The shown file's drive comes back: its fitted picture is asked for again (the viewer was made while the drive was away,
     // so the recovery is noted from its start).
     function test_the_drive_coming_back_asks_the_shown_picture_again() {

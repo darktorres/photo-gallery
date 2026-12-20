@@ -6,6 +6,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Fusion
+import QtQuick.Controls.impl
 import QtQuick.Layouts
 import pg.gallery
 
@@ -160,8 +161,14 @@ Rectangle {
         // The six icons, in their old order. ☆ and ⭐ set the rating (none, and the favorite); ❌ ❔ ✔️ set the verdict
         // (reject, maybe, pick; a lit one clears) and 🔨 toggles the fix mark. Only those four move on to the next picture.
         BarButton {
-            text: Ratings.symbol(0)
-            font.family: Theme.symbolFamily
+            // The empty star is the star icon, as big as the emoji beside it (the font's 22 px).
+            ColorImage {
+                anchors.centerIn: parent
+                source: Theme.iconPath + "star.svg"
+                color: Theme.paletteText
+                sourceSize.width: 22
+                sourceSize.height: 22
+            }
             ringed: bar.rating === 0
             ToolTip.text: words.phrase("ui-stars", 0, words.count(0), "")
             Accessible.name: ToolTip.text

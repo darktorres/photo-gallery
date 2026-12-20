@@ -85,72 +85,115 @@ Item {
         id: keymap
     }
 
-    Label {
-        id: counterLabel
-        textFormat: Text.PlainText
+    // The counter, the key hint and the close button each sit on a dark backing. The backings take the clicks, so a click on one
+    // does not toggle zen (the picture's tap does), and the words stay readable over any picture.
+    Rectangle {
+        id: counterBacking
+        objectName: "hudCounter"
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.margins: 10
-        color: Theme.captionText
-        style: Text.Outline
-        styleColor: Theme.textOutline
-        text: words.phrase("ui-viewer-counter", 0, words.count(hud.index + 1), words.count(hud.count))
+        width: counterLabel.implicitWidth + 16
+        height: counterLabel.implicitHeight + 8
+        radius: Theme.paneRadius
+        color: Theme.scrimBacking
+        MouseArea {
+            anchors.fill: parent
+        }
+        Label {
+            id: counterLabel
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            color: Theme.captionText
+            style: Text.Outline
+            styleColor: Theme.textOutline
+            text: words.phrase("ui-viewer-counter", 0, words.count(hud.index + 1), words.count(hud.count))
+        }
     }
-    // The viewer's key hint: a chip per key, its label beside it. The chips flow right to left, so they are indexed in
-    // reverse to keep the line's reading order from left to right.
+    // The viewer's key hint: a chip per key, its label beside it, read from the left in the keymap's order (the chips wrap
+    // when the window is narrow, and the backing grows with them).
     readonly property int chipCount: keymap.viewerHintCount(hud.kind, hud.hasBorders)
 
-    Flow {
+    Rectangle {
+        id: hintBacking
+        objectName: "hudHint"
         anchors.top: parent.top
         anchors.topMargin: 6
-        anchors.left: counterLabel.right
-        anchors.leftMargin: 16
-        anchors.right: closeButton.left
+        anchors.left: counterBacking.right
+        anchors.leftMargin: 8
+        anchors.right: closeBacking.left
         anchors.rightMargin: 8
-        layoutDirection: Qt.RightToLeft
-        spacing: 5
-        Repeater {
-            model: hud.chipCount
-            Rectangle {
-                id: chip
-                required property int index
-                readonly property int source: hud.chipCount - 1 - index
-                height: 22
-                radius: 4
-                color: Theme.chipFill
-                border.color: Theme.chipBorder
-                width: chipRow.implicitWidth + 12
-                Row {
-                    id: chipRow
-                    anchors.centerIn: parent
-                    spacing: 5
-                    Text {
-                        textFormat: Text.PlainText
-                        text: keymap.viewerHintKey(hud.kind, hud.hasBorders, chip.source)
-                        color: Theme.chipKeyText
-                        // The keys name the turns by their symbols (⟲ ⟳).
-                        font.family: Theme.symbolFamily
-                    }
-                    Text {
-                        visible: text !== ""
-                        textFormat: Text.PlainText
-                        text: keymap.viewerHintLabel(hud.kind, hud.hasBorders, chip.source)
-                        color: Theme.chipLabelText
-                        font.family: Theme.symbolFamily
+        height: hintFlow.height + 8
+        radius: Theme.paneRadius
+        color: Theme.scrimBacking
+        visible: hud.chipCount > 0
+        MouseArea {
+            anchors.fill: parent
+        }
+        Flow {
+            id: hintFlow
+            x: 4
+            y: 4
+            width: hintBacking.width - 8
+            height: childrenRect.height
+            spacing: 5
+            Repeater {
+                model: hud.chipCount
+                Rectangle {
+                    id: chip
+                    required property int index
+                    // The keymap's order, from the left: the first chip is the keymap's first key.
+                    readonly property int source: chip.index
+                    height: 22
+                    radius: 4
+                    color: Theme.chipFill
+                    border.color: Theme.chipBorder
+                    width: chipRow.implicitWidth + 12
+                    Row {
+                        id: chipRow
+                        anchors.centerIn: parent
+                        spacing: 5
+                        Text {
+                            textFormat: Text.PlainText
+                            text: keymap.viewerHintKey(hud.kind, hud.hasBorders, chip.source)
+                            color: Theme.chipKeyText
+                            // The keys name the turns by their symbols (⟲ ⟳).
+                            font.family: Theme.symbolFamily
+                        }
+                        Text {
+                            visible: text !== ""
+                            textFormat: Text.PlainText
+                            text: keymap.viewerHintLabel(hud.kind, hud.hasBorders, chip.source)
+                            color: Theme.chipLabelText
+                            font.family: Theme.symbolFamily
+                        }
                     }
                 }
             }
         }
     }
-    KeyToolButton {
-        id: closeButton
+    Rectangle {
+        id: closeBacking
+        objectName: "hudCloseBacking"
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.margins: 4
-        text: "✕"
-        font.family: Theme.symbolFamily
-        Accessible.name: words.text("ui-close")
-        onClicked: hud.closeRequested()
+        width: closeButton.implicitWidth + 4
+        height: closeButton.implicitHeight + 4
+        radius: Theme.paneRadius
+        color: Theme.scrimBacking
+        MouseArea {
+            anchors.fill: parent
+        }
+        KeyToolButton {
+            id: closeButton
+            objectName: "hudClose"
+            anchors.centerIn: parent
+            text: "✕"
+            font.family: Theme.symbolFamily
+            Accessible.name: words.text("ui-close")
+            onClicked: hud.closeRequested()
+        }
     }
 
     // The line's text, in parts: the item, its rating (stars, in the symbol font), its verdict and its fix mark (emoji,

@@ -371,10 +371,10 @@ ToolBar {
             Accessible.name: words.text("ui-size")
             onValueModified: bar.sizeChosen(value)
             Layout.preferredWidth: 110
-            // Follows the row height whatever set it (a typed value would otherwise break a plain binding).
+            // Follows the row height whatever set it: the box sets its own value as the user types and steps, which would
+            // break a plain binding. A Binding with no `when` holds always, and gives nothing back.
             Binding on value {
                 value: Math.round(bar.rowHeight)
-                restoreMode: Binding.RestoreNone
             }
         }
         Label {

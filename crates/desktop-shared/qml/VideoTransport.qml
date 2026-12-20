@@ -36,6 +36,8 @@ Rectangle {
         return words.timecode(Math.floor(ms / 1000));
     }
 
+    onPositionChanged: seek.follow()
+
     visible: showTransport
     anchors.horizontalCenter: parent.horizontalCenter
     anchors.bottom: parent.bottom
@@ -78,6 +80,7 @@ Rectangle {
         }
         KeySlider {
             id: seek
+            objectName: "seekSlider"
             Accessible.name: words.text("ui-position")
             Layout.fillWidth: true
             from: 0
@@ -86,11 +89,16 @@ Rectangle {
             // See the play button: the arrow keys step the viewer, not this slider.
             focusPolicy: Qt.NoFocus
             onMoved: transport.seekRequested(value)
-            // Follows the playback except while dragged.
-            Binding on value {
-                when: !seek.pressed
-                value: transport.position
+            // Follows the playback, except while it is held: the press and the drag are the user's, and the player's report
+            // of the seek takes over from them. A Binding that let go of `value` while held put back what it had before (0)
+            // as the press began, and the old place as it ended, until the player caught up. The duration follows too: a new
+            // `to` clamps the value, and a later, longer one does not give it back.
+            function follow(): void {
+                if (!seek.pressed)
+                    seek.value = transport.position;
             }
+            Component.onCompleted: seek.follow()
+            onToChanged: seek.follow()
         }
         Label {
             textFormat: Text.PlainText

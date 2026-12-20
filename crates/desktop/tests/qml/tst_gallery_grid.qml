@@ -212,4 +212,49 @@ TestCase {
         compare(grid.volumeNoteShown, -1);
         compare(findChild(grid, "volumeTip").visible, false);
     }
+
+    // A click on the scroll bar's track, outside the handle, takes the view to where it was clicked (Qt's ScrollBar puts the
+    // handle's middle there), from wherever the view was, and a drag of the handle moves the view with it. The bar once
+    // followed the view through a Binding that held only while the bar was not pressed: a press gave the position back its
+    // value from before the Binding (0), and the view went to the top. The bar is the view's own now, in its lane beside the
+    // view, out of the rows.
+    function test_a_click_on_the_scroll_bars_track_goes_where_it_was_clicked() {
+        const grid = createTemporaryObject(gridC, tc, {
+            height: 600
+        });
+        verify(grid !== null);
+        const view = Array.from(grid.children).find(child => child.positionViewAtIndex !== undefined);
+        const bar = findChild(grid, "gridBar");
+        verify(view !== undefined && bar !== null);
+        compare(bar.parent, grid, "the bar is out of the view's clip");
+        verify(bar.x >= view.x + view.width && bar.x + bar.width <= grid.width, "the bar is in its lane: " + bar.x + ", the view ends at " + (view.x + view.width));
+        compare(bar.y, view.y);
+        compare(bar.height, view.height);
+        // No pictures: the thumbnails stay out of the image cache the other tests' rows load from.
+        const rows = Array.from({
+            length: 3000
+        }, (_, i) => createTemporaryObject(rowC, tc, {
+                first: i * 2,
+                thumbUrls: ["", ""]
+            }));
+        view.model = rows;
+        view.forceLayout();
+        grid.positionAt(1500, ListView.Beginning);
+        waitForRendering(view);
+        verify(bar.position > 0.4 && bar.position < 0.6, "the view is in the middle: " + bar.position);
+        mouseClick(bar, bar.width / 2, bar.height * 0.9);
+        tryVerify(() => !bar.pressed);
+        verify(bar.position > 0.8, "the view went to the click, near the end: " + bar.position);
+        const top = view.indexAt(10, view.contentY + 10);
+        verify(top > 2400, "the row at the view's top: " + top);
+        // The handle dragged up by half the track: the view goes up by about half the list.
+        const handleY = (bar.visualPosition + bar.visualSize / 2) * bar.height;
+        mousePress(bar, bar.width / 2, handleY);
+        mouseMove(bar, bar.width / 2, handleY - bar.height / 4);
+        mouseMove(bar, bar.width / 2, handleY - bar.height / 2);
+        mouseRelease(bar, bar.width / 2, handleY - bar.height / 2);
+        verify(bar.position > 0.3 && bar.position < 0.5, "the drag took the view up by half: " + bar.position);
+        const dragged = view.indexAt(10, view.contentY + 10);
+        verify(dragged > 900 && dragged < 1500, "the row at the view's top after the drag: " + dragged);
+    }
 }

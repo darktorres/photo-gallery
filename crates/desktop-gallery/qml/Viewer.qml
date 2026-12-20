@@ -661,8 +661,7 @@ ModalPanel {
                     fullReady: layers.fullReady
                     fullWidth: layers.fullWidth
                     fullHeight: layers.fullHeight
-                    cursorX: hover.point.position.x
-                    cursorY: hover.point.position.y
+                    cursor: hover.point.position
                     hovered: hover.hovered
                     requested: viewer.loupe && viewer.still
                     dpr: viewer.dpr

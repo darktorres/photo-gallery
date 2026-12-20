@@ -1,6 +1,6 @@
 // The drop-down, the field and the number box of the window's one set of controls (plan 2.1, D1): the list of a drop-down takes
 // the keys when it opens and gives them back when it closes; Escape in a field or a number box puts back the text that is not
-// applied, and then leaves the keys to the layer.
+// applied, and then leaves the keys to the layer. A group is one Tab stop, and wraps its items only while asked to.
 import QtQuick
 import QtTest
 import pg.gallery
@@ -98,6 +98,36 @@ TestCase {
             id: afterGroup
             text: "after"
         }
+    }
+
+    // A group of five 50 px buttons, wrapping in 120 px.
+    Component {
+        id: wrappingGroupC
+        KeyGroup {
+            width: 120
+            wraps: true
+            Repeater {
+                model: 5
+                KeyButton {
+                    text: "x"
+                    implicitWidth: 50
+                    focusPolicy: Qt.NoFocus
+                }
+            }
+        }
+    }
+
+    // A group that stops wrapping puts its items back in one line: its Flow's width is reset, not left at what it was before
+    // the group's width was given to it (0, which stacked the items in a column).
+    function test_a_group_that_stops_wrapping_is_one_line() {
+        const group = createTemporaryObject(wrappingGroupC, tc);
+        verify(group !== null);
+        const line = Array.from(group.children[0].children).find(child => child.text !== undefined).height;
+        verify(line > 0, "a button's height");
+        tryVerify(() => group.implicitHeight > line, 2000, "the five wrap in 120 px: " + group.implicitHeight);
+        group.wraps = false;
+        tryVerify(() => group.implicitHeight === line, 2000, "one line: " + group.implicitHeight + ", a button is " + line);
+        compare(group.implicitWidth, 5 * 50 + 4 * group.spacing);
     }
 
     // Tab into the group gives the keys to the item that had them last (Qt's focus scope keeps it), so each test first moves

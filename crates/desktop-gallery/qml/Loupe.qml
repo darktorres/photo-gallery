@@ -1,7 +1,7 @@
 // Loupe: the full-resolution image at 10× (nearest neighbour), centred on the point under the cursor. Shown for a still
 // (L), at the fit. With the pointer off the picture (or no pointer yet, the keys alone), it is centred on the place the
-// pointer was last over the picture, else the picture's centre, so L shows it the same way with the keys. The zoom
-// comes from the Viewport facade.
+// pointer was last over the picture (on this picture or one before), else the picture's centre, so L shows it the same
+// way with the keys. The zoom comes from the Viewport facade.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -19,32 +19,36 @@ Rectangle {
     required property bool fullReady
     required property real fullWidth
     required property real fullHeight
-    // The cursor's place over the picture, and whether it is over it (the viewer's HoverHandler).
-    required property real cursorX
-    required property real cursorY
+    // The cursor's place over the viewer, and whether it is over it (the viewer's HoverHandler). One point, so its x and y
+    // change together: the place it is last over the picture is kept as it changes.
+    required property point cursor
     required property bool hovered
     // L is on, and the shown item is a still.
     required property bool requested
     required property real dpr
 
-    // The cursor over the fitted picture, as fractions of it.
-    readonly property real cu: (cursorX - fit.x) / Math.max(1, fit.width)
-    readonly property real cv: (cursorY - fit.y) / Math.max(1, fit.height)
-    readonly property bool overPicture: cu >= 0 && cu <= 1 && cv >= 0 && cv <= 1
-    // Where the loupe is centred: the pointer's place while it is over the viewer, else where the pointer was last over
-    // the picture (the picture's centre before it has been there), so L with the keys alone shows it.
-    property real lastX: fit.x + fit.width / 2
-    property real lastY: fit.y + fit.height / 2
-    Binding on lastX {
-        value: loupeBox.cursorX
-        when: loupeBox.hovered && loupeBox.overPicture
+    // Where the pointer last moved over the picture, as fractions of it (the picture's centre before it has been there). As
+    // fractions, the place holds when the picture is fitted again: a resized window, the next item. Kept by hand, as the
+    // cursor moves or comes in, from the cursor and the picture themselves (a binding made of them may not have caught up
+    // yet when the handler runs): a Binding that let go as the pointer left gave back the centre, its value from before.
+    property real lastU: 0.5
+    property real lastV: 0.5
+    function keepLast(): void {
+        if (!loupeBox.hovered)
+            return;
+        const u = (loupeBox.cursor.x - loupeBox.fit.x) / Math.max(1, loupeBox.fit.width);
+        const v = (loupeBox.cursor.y - loupeBox.fit.y) / Math.max(1, loupeBox.fit.height);
+        if (u < 0 || u > 1 || v < 0 || v > 1)
+            return;
+        loupeBox.lastU = u;
+        loupeBox.lastV = v;
     }
-    Binding on lastY {
-        value: loupeBox.cursorY
-        when: loupeBox.hovered && loupeBox.overPicture
-    }
-    readonly property real px: hovered ? cursorX : lastX
-    readonly property real py: hovered ? cursorY : lastY
+    onCursorChanged: loupeBox.keepLast()
+    onHoveredChanged: loupeBox.keepLast()
+    // Where the loupe is centred: the pointer's place while it is over the viewer, else where it last moved over the
+    // picture, so L with the keys alone shows it.
+    readonly property real px: hovered ? cursor.x : fit.x + lastU * fit.width
+    readonly property real py: hovered ? cursor.y : fit.y + lastV * fit.height
     readonly property real u: (px - fit.x) / Math.max(1, fit.width)
     readonly property real v: (py - fit.y) / Math.max(1, fit.height)
 

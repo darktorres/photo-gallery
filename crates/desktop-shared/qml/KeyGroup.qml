@@ -141,12 +141,12 @@ FocusScope {
     Keys.onDownPressed: event => group.stepLine(1, event)
 
     // A Flow: with `wraps` it takes the group's width and its items wrap; without it, the items sit in one line, as in a Row.
+    // Without `wraps` the width is reset (undefined), not set: a Flow wraps at a width it is given, and one in a line has
+    // none. A Binding that let go when `wraps` was turned off gave the width back its value from before (0), and the items
+    // stacked in a column.
     Flow {
         id: row
         spacing: group.spacing
-        Binding on width {
-            when: group.wraps
-            value: group.width
-        }
+        width: group.wraps ? group.width : undefined
     }
 }

@@ -233,6 +233,31 @@ Item {
             if (!root.settling)
                 root.viewMoved();
         }
+
+        // The grid's scrollbar: the view's own bar (Qt keeps the two in step, both ways, by the view's exact extents), placed
+        // in its own lane to the right of the grid rather than over the rows' right edge. Its parent is the grid's root, out
+        // of the view's clip; an attached bar given another parent is no longer placed by Qt, so the anchors place it, and
+        // they read `parent` (anchored to the root by its id, the bar was left out of its lane). Qt's style makes the handle a
+        // 6 px nub, as long as it is wide at least: on a big library it is all but impossible to grab, so this one is 12 px
+        // wide and at least 48 px long, and brightens as it is hovered and dragged.
+        ScrollBar.vertical: ScrollBar {
+            id: gridBar
+            objectName: "gridBar"
+            parent: root
+            policy: ScrollBar.AlwaysOn
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: parent.right
+            anchors.topMargin: root.gap
+            anchors.bottomMargin: root.gap
+            anchors.rightMargin: root.gap
+            minimumSize: height > 0 ? Math.min(1, 48 / height) : 0
+            contentItem: Rectangle {
+                implicitWidth: 12
+                radius: width / 2
+                color: gridBar.pressed ? Theme.scrollbarPressed : gridBar.hovered ? Theme.scrollbarHover : Theme.scrollbarIdle
+            }
+        }
     }
 
     // The note of the drive a cell's mark is on, shown beside the mark. One tooltip for the whole grid: a popup for each cell would
@@ -305,34 +330,6 @@ Item {
         ToolTip.visible: hovered
         ToolTip.text: words.text("ui-show-rejected-too")
         Accessible.role: Accessible.Link
-    }
-
-    // The grid's scrollbar, in its own lane to the right of the grid. It is a standalone bar, not the view's
-    // attached one, which lies over the view's own right edge. Qt's style makes the handle a 6 px nub, as
-    // long as it is wide at least: on a big library it is all but impossible to grab, so this one is 12 px
-    // wide and at least 48 px long, and brightens as it is hovered and dragged.
-    ScrollBar {
-        id: gridBar
-        orientation: Qt.Vertical
-        policy: ScrollBar.AlwaysOn
-        anchors.top: grid.top
-        anchors.bottom: grid.bottom
-        anchors.right: parent.right
-        anchors.rightMargin: root.gap
-        size: grid.visibleArea.heightRatio
-        minimumSize: height > 0 ? Math.min(1, 48 / height) : 0
-        // The view follows the bar while it is not dragged; a drag moves the view.
-        Binding on position {
-            value: grid.visibleArea.yPosition
-            when: !gridBar.pressed
-        }
-        onPositionChanged: if (pressed)
-            grid.contentY = grid.originY + position * grid.contentHeight
-        contentItem: Rectangle {
-            implicitWidth: 12
-            radius: width / 2
-            color: gridBar.pressed ? Theme.scrollbarPressed : gridBar.hovered ? Theme.scrollbarHover : Theme.scrollbarIdle
-        }
     }
 
     // While the scrollbar is dragged: about where in the library the grid is, in files. The bar spans the files loaded, so while

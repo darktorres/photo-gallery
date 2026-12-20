@@ -96,6 +96,26 @@ TestCase {
         verify(box.activeFocus);
     }
 
+    // The size box follows the row height whatever set it, also after the user typed and stepped in it (the box sets its own
+    // value then, which would end a plain binding).
+    function test_the_size_box_follows_the_row_height_after_a_typed_value() {
+        const bar = barAt(2400);
+        const box = findChild(bar, "sizeBox");
+        compare(box.value, 220);
+        const field = findChild(box, "numberField");
+        field.forceActiveFocus();
+        field.selectAll();
+        keyClick(Qt.Key_3);
+        keyClick(Qt.Key_0);
+        keyClick(Qt.Key_0);
+        keyClick(Qt.Key_Return);
+        compare(box.value, 300, "the typed value is applied");
+        keyClick(Qt.Key_Up);
+        compare(box.value, 301, "a step");
+        bar.rowHeight = 250.4;
+        compare(box.value, 250, "the box follows the row height again");
+    }
+
     // A slider with the keys is not given up either.
     function test_a_slider_with_the_keys_stays_when_the_bar_narrows() {
         const bar = barAt(2400);

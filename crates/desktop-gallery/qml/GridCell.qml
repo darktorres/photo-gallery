@@ -415,9 +415,7 @@ Item {
     // mark is found by its geometry, not by a handler of its own: the cell's MouseArea is the last item, over everything.
     HoverHandler {
         id: cellHover
-        readonly property bool onMark: cellHover.hovered && volumeMark.active && cellHover.point.position.x >= volumeMark.x
-            && cellHover.point.position.x < volumeMark.x + volumeMark.width && cellHover.point.position.y >= volumeMark.y
-            && cellHover.point.position.y < volumeMark.y + volumeMark.height
+        readonly property bool onMark: cellHover.hovered && volumeMark.active && cellHover.point.position.x >= volumeMark.x && cellHover.point.position.x < volumeMark.x + volumeMark.width && cellHover.point.position.y >= volumeMark.y && cellHover.point.position.y < volumeMark.y + volumeMark.height
         onOnMarkChanged: {
             if (cellHover.onMark) {
                 const at = volumeMark.mapToItem(null, 0, 0);

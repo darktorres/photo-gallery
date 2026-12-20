@@ -132,38 +132,134 @@ Pane {
     property alias pairRows: pairs
     ListModel {
         id: pairs
-        ListElement { facet: 0; clear: false }
-        ListElement { facet: 0; clear: true }
-        ListElement { facet: 2; clear: false }
-        ListElement { facet: 2; clear: true }
-        ListElement { facet: 3; clear: false }
-        ListElement { facet: 3; clear: true }
-        ListElement { facet: 1; clear: false }
-        ListElement { facet: 1; clear: true }
-        ListElement { facet: 7; clear: false }
-        ListElement { facet: 7; clear: true }
-        ListElement { facet: 5; clear: false }
-        ListElement { facet: 5; clear: true }
-        ListElement { facet: 6; clear: false }
-        ListElement { facet: 6; clear: true }
-        ListElement { facet: 10; clear: false }
-        ListElement { facet: 10; clear: true }
-        ListElement { facet: 8; clear: false }
-        ListElement { facet: 8; clear: true }
-        ListElement { facet: 9; clear: false }
-        ListElement { facet: 9; clear: true }
-        ListElement { facet: 11; clear: false }
-        ListElement { facet: 11; clear: true }
-        ListElement { facet: 12; clear: false }
-        ListElement { facet: 12; clear: true }
-        ListElement { facet: 13; clear: false }
-        ListElement { facet: 13; clear: true }
-        ListElement { facet: 14; clear: false }
-        ListElement { facet: 14; clear: true }
-        ListElement { facet: 15; clear: false }
-        ListElement { facet: 15; clear: true }
-        ListElement { facet: 16; clear: false }
-        ListElement { facet: 16; clear: true }
+        ListElement {
+            facet: 0
+            clear: false
+        }
+        ListElement {
+            facet: 0
+            clear: true
+        }
+        ListElement {
+            facet: 2
+            clear: false
+        }
+        ListElement {
+            facet: 2
+            clear: true
+        }
+        ListElement {
+            facet: 3
+            clear: false
+        }
+        ListElement {
+            facet: 3
+            clear: true
+        }
+        ListElement {
+            facet: 1
+            clear: false
+        }
+        ListElement {
+            facet: 1
+            clear: true
+        }
+        ListElement {
+            facet: 7
+            clear: false
+        }
+        ListElement {
+            facet: 7
+            clear: true
+        }
+        ListElement {
+            facet: 5
+            clear: false
+        }
+        ListElement {
+            facet: 5
+            clear: true
+        }
+        ListElement {
+            facet: 6
+            clear: false
+        }
+        ListElement {
+            facet: 6
+            clear: true
+        }
+        ListElement {
+            facet: 10
+            clear: false
+        }
+        ListElement {
+            facet: 10
+            clear: true
+        }
+        ListElement {
+            facet: 8
+            clear: false
+        }
+        ListElement {
+            facet: 8
+            clear: true
+        }
+        ListElement {
+            facet: 9
+            clear: false
+        }
+        ListElement {
+            facet: 9
+            clear: true
+        }
+        ListElement {
+            facet: 11
+            clear: false
+        }
+        ListElement {
+            facet: 11
+            clear: true
+        }
+        ListElement {
+            facet: 12
+            clear: false
+        }
+        ListElement {
+            facet: 12
+            clear: true
+        }
+        ListElement {
+            facet: 13
+            clear: false
+        }
+        ListElement {
+            facet: 13
+            clear: true
+        }
+        ListElement {
+            facet: 14
+            clear: false
+        }
+        ListElement {
+            facet: 14
+            clear: true
+        }
+        ListElement {
+            facet: 15
+            clear: false
+        }
+        ListElement {
+            facet: 15
+            clear: true
+        }
+        ListElement {
+            facet: 16
+            clear: false
+        }
+        ListElement {
+            facet: 16
+            clear: true
+        }
     }
 
     // The choices of a list facet, by QueryFacet index: the panel's own calls into each FacetChoices. A binding does not follow a
@@ -588,25 +684,33 @@ Pane {
 
         Component {
             id: listBody
-            ListBody { owner: editor }
+            ListBody {
+                owner: editor
+            }
         }
         Component {
             id: oneOfBody
-            OneOfBody { owner: editor }
+            OneOfBody {
+                owner: editor
+            }
         }
         Component {
             id: rangeBody
-            RangeBody { owner: editor }
+            RangeBody {
+                owner: editor
+            }
         }
         Component {
             id: nameBody
-            NameBody { owner: editor }
+            NameBody {
+                owner: editor
+            }
         }
     }
 
     component Bound: KeyField {
-        required property FilterEditor owner
         id: field
+        required property FilterEditor owner
         required property int end
         property bool isDate: false
         readonly property bool bad: !panelRoot.boundValid(owner.facet, field.text)
@@ -631,8 +735,8 @@ Pane {
     }
 
     component Choice: KeyButton {
-        required property FilterEditor owner
         id: choice
+        required property FilterEditor owner
         required property string key
         required property string label
         required property int count
@@ -662,9 +766,7 @@ Pane {
         opacity: choice.pending ? 0.5 : 1
         small: choice.look !== "tile"
         // A chip is as wide as its text, but never wider than the list it is in (its label then elides): a long name must not run past the panel.
-        implicitWidth: choice.look === "tile" ? 88 : choice.wholeLine ? choice.fullWidth
-            : choice.fullWidth > 0 ? Math.min(implicitContentWidth + leftPadding + rightPadding, choice.fullWidth)
-            : implicitContentWidth + leftPadding + rightPadding
+        implicitWidth: choice.look === "tile" ? 88 : choice.wholeLine ? choice.fullWidth : choice.fullWidth > 0 ? Math.min(implicitContentWidth + leftPadding + rightPadding, choice.fullWidth) : implicitContentWidth + leftPadding + rightPadding
         implicitHeight: choice.look === "tile" ? 58 : Theme.smallHeight
         contentItem: Label {
             textFormat: Text.PlainText
@@ -691,8 +793,8 @@ Pane {
     }
 
     component ListBody: ColumnLayout {
-        required property FilterEditor owner
         id: list
+        required property FilterEditor owner
         property Item keys: group
         spacing: 4
         Component.onCompleted: list.owner.keysItem = list.keys
@@ -757,8 +859,8 @@ Pane {
     }
 
     component OneOfBody: KeyDropDown {
-        required property FilterEditor owner
         id: box
+        required property FilterEditor owner
         property Item keys: box
         Component.onCompleted: owner.keysItem = box.keys
         Component.onDestruction: owner.keysItem = null
@@ -781,8 +883,8 @@ Pane {
     }
 
     component RangeBody: RowLayout {
-        required property FilterEditor owner
         id: range
+        required property FilterEditor owner
         property Item keys: low
         spacing: 4
         Component.onCompleted: owner.keysItem = range.keys
@@ -794,8 +896,8 @@ Pane {
             }
         }
         Bound {
-            owner: range.owner
             id: low
+            owner: range.owner
             end: 0
             isDate: owner.kind === 3
         }
@@ -811,8 +913,8 @@ Pane {
     }
 
     component NameBody: KeyField {
-        required property FilterEditor owner
         id: nameField
+        required property FilterEditor owner
         objectName: "nameField"
         property Item keys: nameField
         Accessible.name: panelRoot.captionOf(owner.facet)
@@ -873,10 +975,10 @@ Pane {
                             DelegateChoice {
                                 roleValue: false
                                 FilterHead {
+                                    id: head
                                     fullWidth: lines.width
                                     open: styleRoot.openFacet === head.facet
                                     onClicked: styleRoot.openFacet = styleRoot.openFacet === head.facet ? -1 : head.facet
-                                    id: head
                                 }
                             }
                             DelegateChoice {
@@ -1323,7 +1425,6 @@ Pane {
         if (visible)
             opened = true;
     }
-
 
     ColumnLayout {
         anchors.fill: parent

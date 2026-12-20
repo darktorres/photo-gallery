@@ -19,7 +19,7 @@ Item {
     property int to: 99
     property int stepSize: 1
     // The user changed the value (a step, or a typed value applied).
-    signal valueModified()
+    signal valueModified
 
     implicitWidth: row.implicitWidth
     implicitHeight: row.implicitHeight

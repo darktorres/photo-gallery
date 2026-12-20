@@ -14,14 +14,13 @@ Item {
     // The entry the press left, until the event is over.
     property Item pendingEntry: null
     // The entry has the keys once the event is over, and nothing else took them: the owner gives them to its home (on its own id).
-    signal homeNeeded()
+    signal homeNeeded
 
     anchors.fill: parent
 
     // Whether `item` is one of the press-rule entries (D11): the five wrappers that take text or a list's keys.
     function isEntry(item: Item): bool {
-        return (item as KeyField) !== null || (item as KeyNumberBox) !== null || (item as KeyTextArea) !== null
-            || (item as KeyTextEdit) !== null || (item as KeyDropDown) !== null;
+        return (item as KeyField) !== null || (item as KeyNumberBox) !== null || (item as KeyTextArea) !== null || (item as KeyTextEdit) !== null || (item as KeyDropDown) !== null;
     }
 
     // The text entry that holds the keys, or null: an ancestor of the focused item, the focused item itself included.
@@ -60,8 +59,7 @@ Item {
         press.boxWidth = entry.width;
         press.boxHeight = entry.height;
         // A press inside the box keeps the keys in the entry.
-        if (handler.point.position.x >= press.boxOrigin.x && handler.point.position.x < press.boxOrigin.x + press.boxWidth
-            && handler.point.position.y >= press.boxOrigin.y && handler.point.position.y < press.boxOrigin.y + press.boxHeight)
+        if (handler.point.position.x >= press.boxOrigin.x && handler.point.position.x < press.boxOrigin.x + press.boxWidth && handler.point.position.y >= press.boxOrigin.y && handler.point.position.y < press.boxOrigin.y + press.boxHeight)
             return;
         press.pendingEntry = entry;
         later.restart();

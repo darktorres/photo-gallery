@@ -62,8 +62,7 @@ TestCase {
         tryVerify(() => gridView().activeFocus, 5000, name + ": the grid owns the keys before it opens");
         setOpen(true);
         tryVerify(() => isOpen(), 5000, name + ": the panel is open");
-        tryVerify(() => win.activeFocusItem !== null && shownAndEnabled(win.activeFocusItem),
-            5000, name + ": the keys are on a visible, enabled item");
+        tryVerify(() => win.activeFocusItem !== null && shownAndEnabled(win.activeFocusItem), 5000, name + ": the keys are on a visible, enabled item");
         verify(!gridView().activeFocus, name + ": the open panel has the keys, not the grid");
         keyClick(Qt.Key_Escape);
         tryVerify(() => !isOpen(), 5000, name + ": Escape closes the panel");

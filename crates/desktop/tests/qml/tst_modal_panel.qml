@@ -57,8 +57,7 @@ TestCase {
         dismissedSpy.clear();
         panel.shown = true;
         tryVerify(() => panel.visible, 2000, "the panel opens when shown");
-        tryVerify(() => panel.contentItem.activeFocus || findChild(panel, "listItem").activeFocus, 2000,
-            "the keys go into the panel");
+        tryVerify(() => panel.contentItem.activeFocus || findChild(panel, "listItem").activeFocus, 2000, "the keys go into the panel");
         keyClick(Qt.Key_Escape);
         compare(dismissedSpy.count, 1, "Escape asks the owner to dismiss the panel");
         panel.shown = false;

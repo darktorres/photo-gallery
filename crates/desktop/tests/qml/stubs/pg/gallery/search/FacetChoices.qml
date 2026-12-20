@@ -3,9 +3,18 @@
 import QtQuick
 
 ListModel {
-    enum ChoiceFacet { Types, Shapes, Status, Borders, Ratings, Verdicts, Exts }
+    enum ChoiceFacet {
+        Types,
+        Shapes,
+        Status,
+        Borders,
+        Ratings,
+        Verdicts,
+        Exts
+    }
     property int facet: 0
-    function refresh(): void {}
+    function refresh(): void {
+    }
     function size(): int {
         return count;
     }

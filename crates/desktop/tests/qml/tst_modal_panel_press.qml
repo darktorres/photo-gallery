@@ -57,7 +57,6 @@ TestCase {
         verify(field.activeFocus, "a press inside the field keeps the keys");
         // A press on an empty part of the panel gives them to its home.
         mouseClick(p.contentItem, 500, 500);
-        tryVerify(() => findChild(p.contentItem, "home").activeFocus, 2000,
-            "a press outside the field gives the keys to the panel's home");
+        tryVerify(() => findChild(p.contentItem, "home").activeFocus, 2000, "a press outside the field gives the keys to the panel's home");
     }
 }

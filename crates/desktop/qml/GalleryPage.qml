@@ -24,8 +24,7 @@ Item {
     // A layer is open over the page: a panel, or the viewer. Its own Escape closes it; the page's keys wait for it.
     // The Yandex search's panel, once made (the loader's item, typed here for its `visible`).
     readonly property YandexPanel yandexPanelItem: yandexLoader.item as YandexPanel
-    readonly property bool layerOpen: libraryOpen || logOpen || inboxOpen || viewerItem.visible
-        || (yandexPanelItem !== null && yandexPanelItem.visible)
+    readonly property bool layerOpen: libraryOpen || logOpen || inboxOpen || viewerItem.visible || (yandexPanelItem !== null && yandexPanelItem.visible)
 
     // The page is the window's lowest layer (plan 4.1, LayerStack): made, it is on the stack, with the grid as its home. The
     // focus guard keeps the keys in the top layer, so a layer that closes or hides under them gives them to its own home.
@@ -833,9 +832,9 @@ Item {
             }
 
             GalleryGrid {
+                id: grid
                 // The screenshots photograph the stills: a playing animation would never let the window settle.
                 animate: !testHooks.screenshot
-                id: grid
                 objectName: "grid"
                 SplitView.fillWidth: true
                 // The grid keeps at least 280 px (the window's minimum is 760: tree 160, grid 280, the filter panel 300).

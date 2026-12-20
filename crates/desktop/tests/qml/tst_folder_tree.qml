@@ -58,25 +58,91 @@ TestCase {
     // "All", then two folders with children (photos, archive) and a leaf under archive: photos' children are 2020 and 2021.
     function sampleTree() {
         return [
-            {key: "a", name: "", kind: 0, depth: 0, parent: ""},
-            {key: "p", name: "photos", kind: 2, depth: 0, parent: ""},
-            {key: "p20", name: "2020", kind: 2, depth: 1, parent: "p"},
-            {key: "p21", name: "2021", kind: 2, depth: 1, parent: "p"},
-            {key: "ar", name: "archive", kind: 2, depth: 0, parent: ""},
-            {key: "ar1", name: "old", kind: 2, depth: 1, parent: "ar"},
-            {key: "ar1x", name: "deep", kind: 2, depth: 2, parent: "ar1"}
+            {
+                key: "a",
+                name: "",
+                kind: 0,
+                depth: 0,
+                parent: ""
+            },
+            {
+                key: "p",
+                name: "photos",
+                kind: 2,
+                depth: 0,
+                parent: ""
+            },
+            {
+                key: "p20",
+                name: "2020",
+                kind: 2,
+                depth: 1,
+                parent: "p"
+            },
+            {
+                key: "p21",
+                name: "2021",
+                kind: 2,
+                depth: 1,
+                parent: "p"
+            },
+            {
+                key: "ar",
+                name: "archive",
+                kind: 2,
+                depth: 0,
+                parent: ""
+            },
+            {
+                key: "ar1",
+                name: "old",
+                kind: 2,
+                depth: 1,
+                parent: "ar"
+            },
+            {
+                key: "ar1x",
+                name: "deep",
+                kind: 2,
+                depth: 2,
+                parent: "ar1"
+            }
         ];
     }
 
     // "All", then photos with thirty children, then archive: enough rows to scroll.
     function longTree() {
         const nodes = [
-            {key: "a", name: "", kind: 0, depth: 0, parent: ""},
-            {key: "p", name: "photos", kind: 2, depth: 0, parent: ""}
+            {
+                key: "a",
+                name: "",
+                kind: 0,
+                depth: 0,
+                parent: ""
+            },
+            {
+                key: "p",
+                name: "photos",
+                kind: 2,
+                depth: 0,
+                parent: ""
+            }
         ];
         for (let i = 0; i < 30; i++)
-            nodes.push({key: "c" + i, name: "child " + i, kind: 2, depth: 1, parent: "p"});
-        nodes.push({key: "ar", name: "archive", kind: 2, depth: 0, parent: ""});
+            nodes.push({
+                key: "c" + i,
+                name: "child " + i,
+                kind: 2,
+                depth: 1,
+                parent: "p"
+            });
+        nodes.push({
+            key: "ar",
+            name: "archive",
+            kind: 2,
+            depth: 0,
+            parent: ""
+        });
         return nodes;
     }
 

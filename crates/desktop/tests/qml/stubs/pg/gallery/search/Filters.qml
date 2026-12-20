@@ -3,7 +3,15 @@
 import QtQuick
 
 QtObject {
-    enum ListFacetKind { Types, Shapes, Status, Borders, Ratings, Verdicts, Exts }
+    enum ListFacetKind {
+        Types,
+        Shapes,
+        Status,
+        Borders,
+        Ratings,
+        Verdicts,
+        Exts
+    }
     property string name: ""
     property int duplicatesIndex: -1
     property int borderMarkedIndex: -1
@@ -49,8 +57,10 @@ QtObject {
     function reload(): void {
         loaded();
     }
-    function setBarOpen(open: bool): void {}
-    function countIfNeeded(): void {}
+    function setBarOpen(open: bool): void {
+    }
+    function countIfNeeded(): void {
+    }
     function toggle(facet: int, key: string): void {
         calls.push("toggle " + facet + " " + key);
         edited();

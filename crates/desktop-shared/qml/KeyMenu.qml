@@ -24,9 +24,7 @@ Menu {
         id: items
         implicitHeight: contentHeight
         model: menu.contentModel
-        interactive: Window.window
-                     ? contentHeight + menu.topPadding + menu.bottomPadding > menu.height
-                     : false
+        interactive: Window.window ? contentHeight + menu.topPadding + menu.bottomPadding > menu.height : false
         clip: true
         currentIndex: menu.currentIndex
 

@@ -18,7 +18,9 @@ ListModel {
             if (found >= 0)
                 move(found, i, 1);
             else
-                insert(i, {path: want[i]});
+                insert(i, {
+                    path: want[i]
+                });
         }
         while (count > want.length)
             remove(count - 1);

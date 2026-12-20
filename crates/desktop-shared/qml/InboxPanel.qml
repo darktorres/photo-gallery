@@ -18,11 +18,10 @@ import QtQuick.Layouts
 import pg.gallery
 
 ModalPanel {
+    id: panel
     // The keys go to the list when the panel opens, or when the focus guard asks; the popup keeps Tab inside the panel.
     home: list
     onHomeNeeded: list.forceActiveFocus()
-
-    id: panel
     Words {
         id: words
     }
@@ -492,8 +491,8 @@ ModalPanel {
                         Layout.preferredHeight: 110
                         visible: panel.detailsOpen && panel.selected >= 0 && panel.selectedPass < 0
                         KeyTextArea {
-                            objectName: "inboxDetails"
                             id: detailsText
+                            objectName: "inboxDetails"
                             text: panel.selectedText
                             textFormat: TextEdit.PlainText
                             readOnly: true

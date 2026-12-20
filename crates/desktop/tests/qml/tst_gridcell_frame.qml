@@ -56,7 +56,9 @@ TestCase {
     }
 
     function test_the_selected_frame_is_paler_while_the_grid_does_not_hold_the_keys() {
-        const cell = createTemporaryObject(cellC, tc, { keysOn: false });
+        const cell = createTemporaryObject(cellC, tc, {
+            keysOn: false
+        });
         verify(cell !== null);
         const frame = findChild(cell, "selectionFrame");
         verify(frame.visible, "the selected cell has its frame");

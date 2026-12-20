@@ -93,12 +93,18 @@ ListModel {
         return -1;
     }
 
-    function downloadPicked() {}
-    function searchCommandLine() {}
-    function searchFile(fileId) {}
-    function showFailure(message) {}
-    function stepPreview(direction) {}
-    function setPicked(index, picked) {}
+    function downloadPicked() {
+    }
+    function searchCommandLine() {
+    }
+    function searchFile(fileId) {
+    }
+    function showFailure(message) {
+    }
+    function stepPreview(direction) {
+    }
+    function setPicked(index, picked) {
+    }
 
     function togglePick(index) {
         calls.push("pick " + index);

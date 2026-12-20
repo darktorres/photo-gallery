@@ -61,12 +61,21 @@ ListModel {
         };
     }
 
-    function reload() {}
-    function treeLoaded() {}
-    function revealTree() {}
-    function revealListing(first) { return -1; }
-    function listedKnown() { return false; }
-    function currentRowOf(row) { return -1; }
+    function reload() {
+    }
+    function treeLoaded() {
+    }
+    function revealTree() {
+    }
+    function revealListing(first) {
+        return -1;
+    }
+    function listedKnown() {
+        return false;
+    }
+    function currentRowOf(row) {
+        return -1;
+    }
 
     function toggle(row) {
         if (row < 0 || row >= count)

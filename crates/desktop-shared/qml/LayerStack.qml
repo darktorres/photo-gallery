@@ -11,9 +11,9 @@ QtObject {
     // The top layer, which has the keys, or null.
     property Layer top: null
     // A change of the layers: the top one or the order of the rest (the shell is told of it).
-    signal stackChanged()
+    signal stackChanged
     // The keys must go to the top layer's home: each owner that is the top layer gives them on its own id.
-    signal keysNeeded()
+    signal keysNeeded
 
     // Whether the layer is in the stack.
     function contains(layer: Layer): bool {

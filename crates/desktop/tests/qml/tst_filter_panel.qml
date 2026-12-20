@@ -94,7 +94,14 @@ TestCase {
 
     function test_a_choice_toggles_its_facet() {
         const panel = panelWith(2);
-        panel.choicesOf(0).append({ key: "image", label: "Image", count: 3, chosen: false, pending: false, failed: false });
+        panel.choicesOf(0).append({
+            key: "image",
+            label: "Image",
+            count: 3,
+            chosen: false,
+            pending: false,
+            failed: false
+        });
         const choice = choiceOf(panel, "image");
         verify(choice !== null, "the Image choice is shown in the bars or icons style");
         choice.click();
@@ -156,7 +163,14 @@ TestCase {
         const panel = panelWith(2);
         // Fourteen extensions, the first the most common: the last two wait.
         for (let i = 0; i < 14; i++)
-            panel.choicesOf(1).append({ key: "e" + i, label: "e" + i, count: 14 - i, chosen: false, pending: false, failed: false });
+            panel.choicesOf(1).append({
+                key: "e" + i,
+                label: "e" + i,
+                count: 14 - i,
+                chosen: false,
+                pending: false,
+                failed: false
+            });
         compare(choiceOf(panel, "e0").visible, true, "the most common shows");
         compare(choiceOf(panel, "e11").visible, true, "the twelfth shows");
         compare(choiceOf(panel, "e12").visible, false, "the thirteenth most common waits");
@@ -175,7 +189,14 @@ TestCase {
     function test_a_chosen_extension_shows_even_past_the_twelve() {
         const panel = panelWith(2);
         for (let i = 0; i < 14; i++)
-            panel.choicesOf(1).append({ key: "x" + i, label: "x" + i, count: 14 - i, chosen: i === 13, pending: false, failed: false });
+            panel.choicesOf(1).append({
+                key: "x" + i,
+                label: "x" + i,
+                count: 14 - i,
+                chosen: i === 13,
+                pending: false,
+                failed: false
+            });
         compare(choiceOf(panel, "x13").visible, true, "a chosen extension is never hidden");
     }
 
@@ -202,7 +223,14 @@ TestCase {
 
     function test_search_finds_a_filter_by_its_choices() {
         const panel = panelWith(6);
-        panel.choicesOf(0).append({ key: "image", label: "Image", count: 3, chosen: false, pending: false, failed: false });
+        panel.choicesOf(0).append({
+            key: "image",
+            label: "Image",
+            count: 3,
+            chosen: false,
+            pending: false,
+            failed: false
+        });
         const style = styleOf(panel);
         style.query = "ima";
         verify(style.matches(0), "Types has an Image choice");
@@ -254,8 +282,22 @@ TestCase {
     function test_the_keys_stay_in_the_panel_after_every_action() {
         for (let style = 0; style < 7; style++) {
             const panel = panelWith(style);
-            panel.choicesOf(0).append({ key: "image", label: "Image", count: 3, chosen: false, pending: false, failed: false });
-            panel.choicesOf(1).append({ key: "jpg", label: "jpg", count: 2, chosen: false, pending: false, failed: false });
+            panel.choicesOf(0).append({
+                key: "image",
+                label: "Image",
+                count: 3,
+                chosen: false,
+                pending: false,
+                failed: false
+            });
+            panel.choicesOf(1).append({
+                key: "jpg",
+                label: "jpg",
+                count: 2,
+                chosen: false,
+                pending: false,
+                failed: false
+            });
             const styleBox = findItem(panel, item => item.objectName === "styleBox");
             verify(styleBox !== null);
             styleBox.forceActiveFocus(Qt.TabFocusReason);
@@ -304,7 +346,14 @@ TestCase {
         for (const style of [2, 6]) {
             const panel = panelWith(style);
             for (let i = 0; i < 100; i++)
-                panel.choicesOf(1).append({ key: "e" + i, label: "e" + i, count: 100 - i, chosen: i === 99, pending: false, failed: false });
+                panel.choicesOf(1).append({
+                    key: "e" + i,
+                    label: "e" + i,
+                    count: 100 - i,
+                    chosen: i === 99,
+                    pending: false,
+                    failed: false
+                });
             panel.refreshFacets();
             compare(shownChoices(panel, "e"), 13, "style " + style + ": twelve most common and the chosen one");
             verify(choiceOf(panel, "e99") !== null && choiceOf(panel, "e99").visible, "style " + style + ": the chosen one shows");
@@ -319,10 +368,19 @@ TestCase {
     // At 760 by 480 the panel is 300 wide: with a very long choice name, nothing in any style runs past the panel's edges.
     function test_every_style_fits_the_panel_at_300_by_480() {
         for (let style = 0; style < 7; style++) {
-            const panel = createTemporaryObject(panelC, tc, { width: 300, height: 480 });
+            const panel = createTemporaryObject(panelC, tc, {
+                width: 300,
+                height: 480
+            });
             verify(panel !== null);
-            panel.choicesOf(0).append({ key: "long", label: "A very long lengthened choice name that goes on past any width of the panel",
-                count: 123456789, chosen: false, pending: false, failed: false });
+            panel.choicesOf(0).append({
+                key: "long",
+                label: "A very long lengthened choice name that goes on past any width of the panel",
+                count: 123456789,
+                chosen: false,
+                pending: false,
+                failed: false
+            });
             panel.refreshFacets();
             panel.filterStyle = style;
             const bad = overflowing(panel, panel);

@@ -5,5 +5,6 @@ ListModel {
     property int total: 0
     property bool loading: false
     property string error: ""
-    function show(pass) {}
+    function show(pass) {
+    }
 }

@@ -55,7 +55,7 @@ Popup {
     Component.onDestruction: LayerStack.remove(layer)
 
     // The keys go to the home: the owner gives them on its own id (its handler does the focus call).
-    signal homeNeeded()
+    signal homeNeeded
     onOpened: panel.homeNeeded()
 
     // The focus guard (or the press rule) asks for the keys while this panel is the top layer.

@@ -17,12 +17,11 @@ import pg.gallery
 import pg.gallery.library
 
 ModalPanel {
+    id: panel
     objectName: "logPanel"
     // The keys go to the list when the panel opens, or when the focus guard asks for them; the popup keeps Tab inside the panel.
     home: list
     onHomeNeeded: list.forceActiveFocus()
-
-    id: panel
     Words {
         id: words
     }
@@ -53,15 +52,15 @@ ModalPanel {
     property string verbosityError: ""
     // The model's actions. LogPanel asks by signal; the page, which owns the model, makes each call and sets back what it
     // returns (`pageBase`, `verbosityError`, `topRowOffset`, `runNames`), as InboxPanel's requests are answered.
-    signal homeRequested()
-    signal endRequested()
+    signal homeRequested
+    signal endRequested
     signal pageRequested(direction: int, base: real)
     signal fractionRequested(fraction: real)
     signal levelsRequested(mask: int)
     signal runRequested(index: int)
     // Delete older runs: asked for (the page confirms it), then the model deletes.
-    signal deleteOlderAskRequested()
-    signal deleteOlderRunsRequested()
+    signal deleteOlderAskRequested
+    signal deleteOlderRunsRequested
     signal verbosityRequested(directive: string)
     signal snapshotsRequested(shown: bool)
     signal selectRequested(offset: real)

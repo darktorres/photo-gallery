@@ -8,5 +8,6 @@ ListModel {
     property string summaryText: ""
     property int summaryFailed: 0
     property int summaryKind: -1
-    function refresh() {}
+    function refresh() {
+    }
 }

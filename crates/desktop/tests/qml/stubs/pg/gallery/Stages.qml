@@ -2,7 +2,10 @@
 import QtQuick
 
 QtObject {
-    function firstFrame() {}
-    function ready() {}
-    function heartbeat() {}
+    function firstFrame() {
+    }
+    function ready() {
+    }
+    function heartbeat() {
+    }
 }

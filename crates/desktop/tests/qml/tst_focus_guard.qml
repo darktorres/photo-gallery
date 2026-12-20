@@ -89,7 +89,9 @@ TestCase {
     // A layer with its owner, made for the test (the owner lives as long as the test does).
     function ownedLayer(props) {
         const layer = createTemporaryObject(layerC, tc, props);
-        createTemporaryObject(ownerC, tc, {owned: layer});
+        createTemporaryObject(ownerC, tc, {
+            owned: layer
+        });
         return layer;
     }
 

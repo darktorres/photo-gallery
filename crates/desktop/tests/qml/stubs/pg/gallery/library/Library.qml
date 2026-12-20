@@ -15,14 +15,26 @@ QtObject {
     signal progressed
     signal filesChanged
 
-    function start() {}
-    function addPicked() {}
-    function refreshDrives() {}
-    function askRemove(row) { return ""; }
-    function confirmRemove() {}
-    function askDiscard(row) { return ""; }
-    function confirmDiscard() {}
-    function rescan() {}
-    function rescanRoot(row) {}
-    function setLanePaused(number, paused) {}
+    function start() {
+    }
+    function addPicked() {
+    }
+    function refreshDrives() {
+    }
+    function askRemove(row) {
+        return "";
+    }
+    function confirmRemove() {
+    }
+    function askDiscard(row) {
+        return "";
+    }
+    function confirmDiscard() {
+    }
+    function rescan() {
+    }
+    function rescanRoot(row) {
+    }
+    function setLanePaused(number, paused) {
+    }
 }

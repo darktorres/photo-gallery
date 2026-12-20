@@ -78,8 +78,7 @@ TestCase {
         tryVerify(() => rowButton(list, 1, "removeRoot").activeFocus, 2000, "and then to its Remove");
         keyClick(Qt.Key_Tab);
         verify(!rowButton(list, 1, "removeRoot").activeFocus, "Tab from Remove leaves the row");
-        verify(!rowButton(list, 0, "rescanRoot").activeFocus && !rowButton(list, 2, "rescanRoot").activeFocus,
-            "no other row's button has the focus");
+        verify(!rowButton(list, 0, "rescanRoot").activeFocus && !rowButton(list, 2, "rescanRoot").activeFocus, "no other row's button has the focus");
     }
 
     // An arrow pressed on a row's button gives the keys to the list, and the row moves; Tab from the list then goes to the new row.

@@ -64,8 +64,12 @@ TestCase {
 
     // Qt closes a top-level menu when another one opens, so only the newer one is a layer; its closing leaves the stack too.
     function test_a_menu_that_qt_closes_leaves_the_layers_and_escape_leaves_none() {
-        const outer = createTemporaryObject(menuC, tc, { objectName: "outer" });
-        const inner = createTemporaryObject(menuC, tc, { objectName: "inner" });
+        const outer = createTemporaryObject(menuC, tc, {
+            objectName: "outer"
+        });
+        const inner = createTemporaryObject(menuC, tc, {
+            objectName: "inner"
+        });
         outer.popup(tc, 10, 10);
         tryCompare(outer, "visible", true);
         inner.popup(tc, 200, 10);

@@ -43,35 +43,59 @@ QtObject {
     property bool revealing: false
     property string revealError: ""
     // The page shows a notice when a refused action is asked for (the borders, the options).
-    signal bordersRefused()
-    signal optionsRefused()
+    signal bordersRefused
+    signal optionsRefused
 
     function keyPressed(key, modifiers, autoRepeat) {
         calls = calls.concat([["keyPressed", key, modifiers, autoRepeat]]);
         return false;
     }
-    function rate(item, rating) { calls = calls.concat([["rate", item, rating]]); }
-    function setVerdict(item, verdict) { calls = calls.concat([["setVerdict", item, verdict]]); }
-    function setVerdictInViewer(item, verdict) { calls = calls.concat([["setVerdictInViewer", item, verdict]]); }
-    function toggleFixInViewer(item) { calls = calls.concat([["toggleFixInViewer", item]]); }
-    function select(index) { calls = calls.concat([["select", index]]); }
+    function rate(item, rating) {
+        calls = calls.concat([["rate", item, rating]]);
+    }
+    function setVerdict(item, verdict) {
+        calls = calls.concat([["setVerdict", item, verdict]]);
+    }
+    function setVerdictInViewer(item, verdict) {
+        calls = calls.concat([["setVerdictInViewer", item, verdict]]);
+    }
+    function toggleFixInViewer(item) {
+        calls = calls.concat([["toggleFixInViewer", item]]);
+    }
+    function select(index) {
+        calls = calls.concat([["select", index]]);
+    }
 
     function globalAction(code) {
     }
 
-    function sortIndex() { return 0; }
+    function sortIndex() {
+        return 0;
+    }
 
     function viewerStep(from, d) {
         return Math.max(0, Math.min(count - 1, from + d));
     }
-    function setScale(scale) {}
-    function gridResized(width) {}
-    function reloadList() { reloadCalls++; Qt.callLater(() => started()); }
-    function currentChanged(index) {}
-    function flush() {}
-    function runTestHooks() {}
-    function runLibraryHooks() {}
-    function setPanelShown(kind, shown) {}
-    function setViewerOpen(open) {}
-    function layersChanged() {}
+    function setScale(scale) {
+    }
+    function gridResized(width) {
+    }
+    function reloadList() {
+        reloadCalls++;
+        Qt.callLater(() => started());
+    }
+    function currentChanged(index) {
+    }
+    function flush() {
+    }
+    function runTestHooks() {
+    }
+    function runLibraryHooks() {
+    }
+    function setPanelShown(kind, shown) {
+    }
+    function setViewerOpen(open) {
+    }
+    function layersChanged() {
+    }
 }

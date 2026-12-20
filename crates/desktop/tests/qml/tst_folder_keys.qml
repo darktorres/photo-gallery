@@ -37,13 +37,55 @@ TestCase {
     // "All", then two folders with children (photos, archive) and a leaf under archive: photos' children are 2020 and 2021.
     function sampleTree() {
         return [
-            {key: "a", name: "", kind: 0, depth: 0, parent: ""},
-            {key: "p", name: "photos", kind: 2, depth: 0, parent: ""},
-            {key: "p20", name: "2020", kind: 2, depth: 1, parent: "p"},
-            {key: "p21", name: "2021", kind: 2, depth: 1, parent: "p"},
-            {key: "ar", name: "archive", kind: 2, depth: 0, parent: ""},
-            {key: "ar1", name: "old", kind: 2, depth: 1, parent: "ar"},
-            {key: "ar1x", name: "deep", kind: 2, depth: 2, parent: "ar1"}
+            {
+                key: "a",
+                name: "",
+                kind: 0,
+                depth: 0,
+                parent: ""
+            },
+            {
+                key: "p",
+                name: "photos",
+                kind: 2,
+                depth: 0,
+                parent: ""
+            },
+            {
+                key: "p20",
+                name: "2020",
+                kind: 2,
+                depth: 1,
+                parent: "p"
+            },
+            {
+                key: "p21",
+                name: "2021",
+                kind: 2,
+                depth: 1,
+                parent: "p"
+            },
+            {
+                key: "ar",
+                name: "archive",
+                kind: 2,
+                depth: 0,
+                parent: ""
+            },
+            {
+                key: "ar1",
+                name: "old",
+                kind: 2,
+                depth: 1,
+                parent: "ar"
+            },
+            {
+                key: "ar1x",
+                name: "deep",
+                kind: 2,
+                depth: 2,
+                parent: "ar1"
+            }
         ];
     }
 
@@ -64,7 +106,10 @@ TestCase {
         // is still held: Home takes them to the top row, as a user does.
         keyClick(Qt.Key_Home);
         compare(tree.currentIndex, 0, "Home takes the keys to the top row");
-        return {model: model, tree: tree};
+        return {
+            model: model,
+            tree: tree
+        };
     }
 
     function test_right_opens_a_folder_then_goes_to_its_first_child_and_left_goes_back() {

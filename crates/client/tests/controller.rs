@@ -11,6 +11,8 @@ mod input;
 mod listing;
 #[path = "controller/panels.rs"]
 mod panels;
+#[path = "controller/parts.rs"]
+mod parts;
 #[path = "controller/size.rs"]
 mod size;
 #[path = "controller/start.rs"]

@@ -63,9 +63,21 @@ pub mod qobject {
         #[qproperty(i32, revision, READ, WRITE, NOTIFY, FINAL)]
         /// A list asked for (`openList`) hasn't arrived yet; the one shown stays meanwhile.
         #[qproperty(bool, loading, READ, WRITE, NOTIFY, FINAL)]
-        /// The list asked for has arrived and waits under the viewer (`Grid::is_held`): it is loaded, not shown, so
+        /// The list asked for has arrived, or the first part of it, and waits under the viewer: it is there and not shown, so
         /// it is not "loading" to the user. QML reads `loading && !holding`.
         #[qproperty(bool, holding, READ, WRITE, NOTIFY, FINAL)]
+        /// Another list is being read, and nothing of it is shown yet: the one shown is the list before it.
+        #[qproperty(bool, list_replacing, cxx_name = "listReplacing", READ, WRITE, NOTIFY, FINAL)]
+        /// The list shown is still being read: more photos come after its last one.
+        #[qproperty(bool, list_growing, cxx_name = "listGrowing", READ, WRITE, NOTIFY, FINAL)]
+        /// The list shown is a part of one whose rest could not be read. It stays so until another list is shown.
+        #[qproperty(bool, list_incomplete, cxx_name = "listIncomplete", READ, WRITE, NOTIFY, FINAL)]
+        /// The list asked for last is sorted by something else than the name: nothing of it can be shown before all is read.
+        #[qproperty(bool, list_sorting, cxx_name = "listSorting", READ, WRITE, NOTIFY, FINAL)]
+        /// How much of the list that replaces or grows is read, in hundredths, rounded down; -1 until its length is known.
+        #[qproperty(i32, list_progress, cxx_name = "listProgress", READ, WRITE, NOTIFY, FINAL)]
+        /// How many files that list has when no filter leaves any out; -1 until that is known.
+        #[qproperty(i32, list_total, cxx_name = "listTotal", READ, WRITE, NOTIFY, FINAL)]
         /// The list shown is the one asked for but it could not be read (`open_listing`): QML shows an error, not the
         /// folder's empty state. The photos stay only for a refresh of the folder shown; a list of another folder shows none.
         #[qproperty(bool, listing_failed, cxx_name = "listingFailed", READ, WRITE, NOTIFY, FINAL)]
@@ -77,7 +89,8 @@ pub mod qobject {
         #[qproperty(QString, selection_info, cxx_name = "selectionInfo", READ, WRITE, NOTIFY, FINAL)]
         /// The viewer's item (-1: closed). While it is open, a list that arrives is held, and shown when it closes.
         #[qproperty(i32, viewing, READ, WRITE = set_viewing_holding, NOTIFY, FINAL)]
-        /// Without a selection, the item a new list keeps in view (the top one): set in `aboutToLoad`.
+        /// The item a list read again keeps at the view's top, when the view does not hold the selected one: set in
+        /// `aboutToLoad`, -1 else.
         #[qproperty(i32, anchor, READ, WRITE, NOTIFY, FINAL)]
         /// What the viewer shows of its item (`viewing`): set by `refresh_viewed` whenever the item or what it shows
         /// changes, and bound to by the viewer, which asks for none of them one by one.
@@ -145,14 +158,42 @@ pub mod qobject {
         fn set_current_item(self: Pin<&mut GalleryModel>, value: i32);
         fn read_viewed_kind(self: &GalleryModel) -> MediaKind;
 
-        /// A new list is about to replace the shown one: the last moment to set `anchor`.
+        /// Another list, or the same one read again, is about to take the place of the one shown: the last moment to set
+        /// `anchor`. `partShown` or `loaded` follows.
         #[qsignal]
         #[cxx_name = "aboutToLoad"]
         fn about_to_load(self: Pin<&mut GalleryModel>);
 
-        /// The list asked for is shown. `index`: where `anchor`'s file is now (-1: not kept, or gone).
+        /// The list read again is shown, whole. `index`: where `anchor`'s item is now (-1: not kept, or gone).
         #[qsignal]
         fn loaded(self: Pin<&mut GalleryModel>, index: i32);
+
+        /// A part of another list is shown: in place of the one before when it is the `first`, else after its last photo.
+        #[qsignal]
+        #[cxx_name = "partShown"]
+        fn part_shown(self: Pin<&mut GalleryModel>, first: bool);
+
+        /// The list shown is as whole as it gets: its last part is shown, or the rest of it could not be read
+        /// (`listIncomplete`), or it could not be read again and stays as it was.
+        #[qsignal]
+        #[cxx_name = "listEnded"]
+        fn list_ended(self: Pin<&mut GalleryModel>);
+
+        /// The scroll bar is held, or let go: no part is put in while it is, since a list that grows moves away under it.
+        #[qinvokable]
+        #[cxx_name = "holdParts"]
+        fn hold_parts(self: Pin<&mut GalleryModel>, hold: bool);
+
+        /// The rows are about to be laid out again, at another size or after a turn: the last moment to choose the photo the
+        /// view holds.
+        #[qsignal]
+        #[cxx_name = "aboutToLayOut"]
+        fn about_to_lay_out(self: Pin<&mut GalleryModel>);
+
+        /// The rows are laid out again: the window places the view.
+        #[qsignal]
+        #[cxx_name = "laidOut"]
+        fn laid_out(self: Pin<&mut GalleryModel>);
 
         /// The window asks for the list again: a Reject was written from the viewer while the list hides rejects, and
         /// the viewer has closed. The list read again leaves the rejected file out (`Shell::reload_list`).
@@ -239,12 +280,13 @@ pub mod qobject {
         #[inherit]
         fn index(self: &GalleryModel, row: i32, column: i32, parent: &QModelIndex) -> QModelIndex;
 
-        /// Recompute the rows for a viewport width and a target row height (the runtime thumbnail size). The view does not
-        /// move: the window places it (`placeAt`).
+        /// The viewport's width and the target row height (the runtime thumbnail size) are these from now on. The rows follow,
+        /// at once or a moment later for a long list, between `aboutToLayOut` and `laidOut`.
         #[qinvokable]
         fn relayout(self: Pin<&mut GalleryModel>, width: f64, row_height: f64);
 
-        /// The list is shown: where the view goes (`placeRequested`), given the item the list was anchored to (-1: none).
+        /// The list read again is shown: where the view goes (`placeRequested`), given the item that was at its top (-1: it holds
+        /// the current one).
         #[qinvokable]
         #[cxx_name = "placeList"]
         fn place_list(self: Pin<&mut GalleryModel>, anchor: i32);
@@ -266,16 +308,22 @@ pub mod qobject {
         #[cxx_name = "saveCroppedCopiesPicked"]
         fn save_cropped_copies_picked(self: &GalleryModel) -> i32;
 
-        /// How many files the cut dialog says its borders come off (the listed files with borders found).
+        /// The cut dialog opens: how many files it says its borders come off (the listed files with borders found). Those files
+        /// are kept for the answer.
         #[qinvokable]
-        #[cxx_name = "cutBordersCount"]
-        fn cut_borders_count(self: &GalleryModel) -> i32;
+        #[cxx_name = "askCutBorders"]
+        fn ask_cut_borders(self: Pin<&mut GalleryModel>) -> i32;
 
-        /// The user confirmed cutting the borders off the originals (CutBordersDialog): the library rewrites those files in
-        /// place, in the background. Returns how many it asked for.
+        /// The user confirmed cutting the borders off the originals (CutBordersDialog): the library rewrites the files
+        /// `askCutBorders` counted in place, in the background, whatever the list holds by now. Returns how many it asked for.
         #[qinvokable]
         #[cxx_name = "cutBordersConfirmed"]
-        fn cut_borders_confirmed(self: &GalleryModel) -> i32;
+        fn cut_borders_confirmed(self: Pin<&mut GalleryModel>) -> i32;
+
+        /// The cut dialog closed: the files kept for its answer are let go.
+        #[qinvokable]
+        #[cxx_name = "dropCutBorders"]
+        fn drop_cut_borders(self: Pin<&mut GalleryModel>);
 
         #[qinvokable]
         #[cxx_name = "rowOf"]

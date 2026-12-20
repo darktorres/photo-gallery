@@ -62,6 +62,8 @@ ui-nothing-importing = Nothing here yet: the library is being imported.
 ui-no-images = No images here.
 ui-listing-failed = The images here couldn't be read.
 ui-grid-position = file ≈ { $text } of { $other }
+# The same while more files are being read ($other: the files loaded)
+ui-grid-position-growing = file ≈ { $text } of { $other } so far
 
 # The viewer's info line
 ui-real-size = [real size]
@@ -230,6 +232,19 @@ ui-files = { $count ->
    *[other] { $text } files
 }
 ui-files-of = { $text } of { $other } files
+# The same while the list is read ($text: all its files; $other: how much is read, in percent), and before its length is known
+ui-files-reading = { $text } files · reading { $other }%
+ui-files-reading-unknown = … files · reading
+# The same under a filter ($text: the matches found so far)
+ui-matches-reading = { $text } matches so far · reading { $other }%
+ui-matches-reading-unknown = { $text } matches so far · reading
+# A sorted list is read whole before any of it shows ($text: how much is read, in percent): in the top bar over the list
+# before it, and in the empty grid
+ui-reading-to-sort = Reading the list to sort it… { $text }%
+# The read failed part of the way ($other: all the list's files, when that was known), before the button "Try again"
+ui-files-incomplete = { $text } of { $other } files · the rest couldn't be read
+ui-files-incomplete-unknown = { $text } files · the rest couldn't be read
+ui-matches-incomplete = { $text } matches · the rest couldn't be read
 # The rejected files the hide leaves out of the list, after its count: "3 rejected files hidden" (the top bar's button,
 # and the empty list's).
 ui-rejected-hidden = { $count ->

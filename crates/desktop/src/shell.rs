@@ -40,6 +40,7 @@ use pg_desktop_core::app;
 use pg_desktop_core::mount_events::{Gate, Registration};
 use pg_desktop_core::rows::{file_id_of, qt_int};
 use pg_desktop_core::worker;
+use pg_desktop_gallery::bridges::gallery_bridge::qobject::GalleryModel;
 use pg_desktop_gallery::gallery;
 use pg_desktop_library::{folders, library};
 use pg_desktop_shared::command_line::{hooks, path};
@@ -197,6 +198,22 @@ fn remember_shown(shown: Option<FileId>) {
     });
 }
 
+/// Selects the first item of `file`, if the list shown has it by now, and the window shows it. Returns whether it has. Carried
+/// out on the model's lane.
+fn select_file(
+    model: &mut Pin<&mut GalleryModel>,
+    shell: &cxx_qt::CxxQtThread<qobject::Shell>,
+    file: FileId,
+) -> bool {
+    let item = model.as_mut().look_for_file(file);
+    if !model.is_item(item) {
+        return false;
+    }
+    model.as_mut().set_current_item(item);
+    pg_desktop_core::pump::deliver(shell, move |s| s.select_requested(item));
+    true
+}
+
 /// A session save's outcome in `inbox`: a failure is said, and a success clears what a failure kept (`observe_in`).
 fn save_and_say(inbox: &pg_app::Inbox, save: impl FnOnce() -> pg_app::Result<()>) {
     app::observe_in(inbox, Op::Session, save(), |e| Notice::SessionNotSaved { error: pg_model::notice::error_text(e) });
@@ -244,6 +261,20 @@ impl qobject::Shell {
         self.dispatch(Event::ListShown { count, generation: gallery::applied() });
     }
 
+    /// A part of the list is shown, `count` items so far, and more come (`list_shown` is the end).
+    pub(crate) fn list_grew(self: Pin<&mut Self>, count: i32) {
+        let Some(generation) = gallery::applied() else { return };
+        self.dispatch(Event::ListGrew { count: usize::try_from(count).unwrap_or(0), generation });
+    }
+
+    /// The user scrolled the grid. The controller hears of it only while something waits that would move the view: the scroll
+    /// reports each step.
+    pub(crate) fn view_moved(self: Pin<&mut Self>) {
+        if controller::with(|c| c.waits_to_move()) {
+            self.dispatch(Event::ViewMoved);
+        }
+    }
+
     pub(crate) fn list_positioned(self: Pin<&mut Self>) {
         self.dispatch(Event::ListPositioned);
     }
@@ -280,9 +311,13 @@ impl qobject::Shell {
         app::get().prefs().get().detect_borders
     }
 
-    pub(crate) fn viewer_step(&self, from: i32, d: i32) -> i32 {
+    /// The item the viewer's step by `d` from `from` lands on. The controller notes one that stays on the last photo of a list
+    /// that still loads, and goes on when the next photo comes.
+    pub(crate) fn viewer_step(self: Pin<&mut Self>, from: i32, d: i32) -> i32 {
         let from = usize::try_from(from).unwrap_or(0);
-        qt_int(controller::with(|c| c.viewer_step(from, d)))
+        let to = controller::with(|c| c.viewer_step(from, d));
+        self.dispatch(Event::ViewerStep { from, by: d });
+        qt_int(to)
     }
 
     /// The grid's width. A width of zero or less is a list with no width yet (the grid's margins can make one): no width,
@@ -823,7 +858,7 @@ impl qobject::Shell {
                 let file_id = pg_model::num::signed(file.get());
                 let shell = self.qt_thread();
                 gallery::post(move |model| {
-                    let state = model.file_volume_state(file.get());
+                    let state = model.file_volume_state(file);
                     pg_desktop_core::pump::deliver(&shell, move |s| {
                         if let Err(notice) = find_similar_gate(state, || s.similar_requested(file_id)) {
                             app::post(notice);
@@ -834,31 +869,33 @@ impl qobject::Shell {
             Command::FindSimilarCommandLine => {
                 self.as_mut().later(|shell| shell.similar_command_line_requested());
             }
-            // The file a reveal asked for, in the list just shown: selected and shown, or gone since.
+            // The file a reveal asked for, in the list now whole: selected and shown, or gone since.
             Command::Reveal(file) => {
                 let shell = self.qt_thread();
                 gallery::post(move |mut model| {
-                    let item = model.index_of(file.get());
-                    if model.is_item(item) {
-                        model.as_mut().set_current_item(item);
-                        pg_desktop_core::pump::deliver(&shell, move |s| s.select_requested(item));
-                    } else if !model.listing_failed {
-                        // A list that could not be read is the failure the user was told (`ListingFailed`), not a file
-                        // gone from the library. A file gone is the Reveal's message, inline in the panel that asked.
+                    // A list that could not be read, or not to its end, is the failure the user was told (`ListingFailed`), not
+                    // a file gone from the library. A file gone is the Reveal's message, inline in the panel that asked.
+                    let whole = !model.listing_failed && !model.list_incomplete;
+                    if !select_file(&mut model, &shell, file) && whole {
                         pg_desktop_core::pump::deliver(&shell, |s| s.reveal_failed(&Notice::FileNoLongerInLibrary));
                     }
                 });
             }
-            // The session's last file, selected in the list just shown if the list has it, and the window scrolls to it.
-            // The selection is set on the model's lane, which runs after the window has placed the list (`listShown`
-            // comes first): so the list is put at its top, and the scroll to the selection follows, as a Reveal's does.
+            // The same in a list that still loads: a file that is not in it yet may still come.
+            Command::RevealInPart(file) => {
+                let shell = self.qt_thread();
+                gallery::post(move |mut model| {
+                    select_file(&mut model, &shell, file);
+                });
+            }
+            // The session's last file, selected if it is in the photos shown, and the window scrolls to it. The selection is set
+            // on the model's lane, which runs after the window has placed the list: so the list is put at its top, and the
+            // scroll to the selection follows, as a Reveal's does. Not once another photo is selected.
             Command::RestoreSelection(file) => {
                 let shell = self.qt_thread();
                 gallery::post(move |mut model| {
-                    let item = model.index_of(file.get());
-                    if model.is_item(item) {
-                        model.as_mut().set_current_item(item);
-                        pg_desktop_core::pump::deliver(&shell, move |s| s.select_requested(item));
+                    if model.current < 0 {
+                        select_file(&mut model, &shell, file);
                     }
                 });
             }

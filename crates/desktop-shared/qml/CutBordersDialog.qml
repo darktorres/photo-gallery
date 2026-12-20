@@ -1,6 +1,6 @@
 // The confirmation before the borders come off the originals (the filter bar's "Cut borders from originals"): an instance of
 // ConfirmDialog. The originals are rewritten in place, with no backup, so this asks first. `count` is how many files (Main
-// sets it from GalleryModel.cutBordersCount).
+// sets it from GalleryModel.askCutBorders, which keeps those files for the answer).
 pragma ComponentBehavior: Bound
 
 import QtQuick

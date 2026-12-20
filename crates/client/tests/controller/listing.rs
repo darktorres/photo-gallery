@@ -161,7 +161,10 @@ fn every_open_list_has_a_newer_generation() {
     c.update(0, Report::QueryEdited);
     let at = c.next_deadline().expect("the query's pause");
     generations.extend(generation_of(&c.update(at, Report::Timeout)));
-    generations.extend(generation_of(&c.update(at, Report::Reload)));
+    // A refresh asked for while that list loads is made at its end.
+    assert_eq!(generation_of(&c.update(at, Report::Reload)), None);
+    let last = *generations.last().expect("four lists");
+    generations.extend(generation_of(&shown(&mut c, last)));
     assert_eq!(generations.len(), 5, "{generations:?}");
     assert!(generations.windows(2).all(|w| w[0] < w[1]), "{generations:?}");
     assert!(generations[0] > 0, "0 names no list (nothing applied yet)");

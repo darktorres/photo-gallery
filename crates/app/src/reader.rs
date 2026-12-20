@@ -1,7 +1,9 @@
-//! The window's catalog reads off its thread: the grid's files, the folder tree and the filter bar's counts, and the inbox's own reads: a ledger entry's files (or folders) when it is expanded, what Copy puts on the
-//! clipboard, and the folder a Reveal opens, so the inbox reads nothing on the window's thread. One thread with its own
-//! catalog connection runs them, one at a time, oldest request first. The inbox's reads are the user's, so waiting
-//! behind a listing that is running is acceptable: each has a kind of its own, so none cancels another.
+//! The window's catalog reads off its thread: the grid's files, the folder tree and the filter bar's counts, a file's details
+//! and entries, and the inbox's own reads: a ledger entry's files (or folders) when it is expanded, what Copy puts on the
+//! clipboard, and the folder a Reveal opens, so the inbox reads nothing on the window's thread. Three threads run them, each
+//! with its own catalog connection (`Lane`): the grid's list, which can take minutes; the tree and the counts, which can
+//! take seconds; and the quick reads, which wait behind neither. Each thread runs its requests one at a time, oldest first,
+//! and each has a kind of its own, so none cancels another.
 //!
 //! A `Session` is one client's end of it (the desktop has one). Each of its kinds keeps only its newest request: a
 //! request replaces that kind's request not yet started (and goes to the back), so typing in a filter or clicking
@@ -15,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -23,7 +25,7 @@ use std::thread::JoinHandle;
 use pg_catalog::{Catalog, Role};
 use pg_model::details::Details;
 use pg_model::facets::Facets;
-use pg_model::grid::{Entry, ListedGrid};
+use pg_model::grid::{Entry, GridPart, GridSplit, ListedGrid};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::inbox::InboxCounts as Counts;
 use pg_model::ledger::{FailedFile, FailedFolder};
@@ -69,6 +71,46 @@ impl Kind {
             Kind::RevealFolder => "reveal folder",
             Kind::Entries => "entries",
             Kind::Details => "details",
+        }
+    }
+
+    /// The thread that runs it.
+    fn lane(self) -> Lane {
+        match self {
+            Kind::Grid => Lane::List,
+            Kind::Tree | Kind::Facets => Lane::Browse,
+            Kind::FailedFiles | Kind::CopyDetails | Kind::RevealFolder | Kind::Entries | Kind::Details => Lane::Quick,
+        }
+    }
+}
+
+/// The reader's threads. What a request may wait behind is what shares its thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// The grid's list.
+    List,
+    /// The folder tree and the filter bar's counts.
+    Browse,
+    /// The reads of a few rows: details, entries, and the inbox's.
+    Quick,
+}
+
+impl Lane {
+    /// The thread's name.
+    fn thread(self) -> &'static str {
+        match self {
+            Lane::List => "reader-list",
+            Lane::Browse => "reader-browse",
+            Lane::Quick => "reader-quick",
+        }
+    }
+
+    /// The gauge of the requests that wait for it.
+    fn queue(self) -> &'static str {
+        match self {
+            Lane::List => "reader.list.queue",
+            Lane::Browse => "reader.browse.queue",
+            Lane::Quick => "reader.quick.queue",
         }
     }
 }
@@ -126,6 +168,36 @@ fn read_failed(c: &Catalog, kind: LedgerKind, limit: usize, seen_to: Option<i64>
 /// A read this slow is an info record (`reader.slow`), not a debug one.
 const SLOW_READ: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// What a streamed grid read delivers (`Session::grid_parts`): a part of the list as it is read, then `Done` once the whole
+/// list has been delivered.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridStep {
+    /// A part of the list, in the list's order.
+    Part(GridPart),
+    /// The last part has been delivered.
+    Done,
+}
+
+/// How a read ended, for its record.
+fn outcome<T>(result: &Result<T, ReadError>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(ReadError::Catalog(pg_catalog::Error::Interrupted)) => "cut_short",
+        Err(_) => "err",
+    }
+}
+
+/// One read's record: what it was for, how it ended, and how long the catalog took. A read of a second or more is an info
+/// record (`reader.slow`): the window waited that long for it.
+fn record(kind: Kind, how: &str, took: std::time::Duration) {
+    let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+    if took >= SLOW_READ {
+        tracing::info!(?kind, outcome = how, ms, "reader.slow: a read took a second or more");
+    } else {
+        tracing::debug!(?kind, outcome = how, ms, "a read");
+    }
+}
+
 /// A request, given the reader's connection (or why there is none).
 type Job = Box<dyn FnOnce(pg_catalog::Result<&Catalog, &pg_catalog::Error>) + Send>;
 
@@ -138,7 +210,7 @@ struct Slots {
     stop: bool,
 }
 
-/// The reader and its thread, started by the first session.
+/// One of the reader's threads, with its requests and its connection.
 pub(crate) struct Reader {
     slots: Mutex<Slots>,
     wake: Condvar,
@@ -149,8 +221,8 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    /// Start the reader's thread; an error if it can't be started.
-    pub(crate) fn start(catalog_path: PathBuf) -> Result<Arc<Reader>> {
+    /// Start `lane`'s thread; an error if it can't be started.
+    fn start(catalog_path: PathBuf, lane: Lane) -> Result<Arc<Reader>> {
         let reader = Arc::new(Reader {
             slots: Mutex::new(Slots::default()),
             wake: Condvar::new(),
@@ -158,10 +230,10 @@ impl Reader {
             catalog_path,
             thread: Mutex::new(None),
         });
-        // The requests waiting (`reader.queue`, a gauge read on each snapshot): at most one per session and kind, so a
-        // count that stays up is a reader that does not keep up.
+        // The requests waiting (a gauge read on each snapshot): at most one per session and kind, so a count that stays up
+        // is a reader that does not keep up.
         let weak = Arc::downgrade(&reader);
-        pg_span::gauge("reader.queue", move || {
+        pg_span::gauge(lane.queue(), move || {
             weak.upgrade().map_or(0, |reader| {
                 let waiting = reader.slots.lock().unwrap_or_else(PoisonError::into_inner).jobs.len();
                 u64::try_from(waiting).unwrap_or(u64::MAX)
@@ -169,21 +241,26 @@ impl Reader {
         });
         let worker = reader.clone();
         let thread = std::thread::Builder::new()
-            .name("catalog-reader".into())
+            .name(lane.thread().into())
             .spawn(move || worker.run())
             .map_err(|e| Error::Failed(format!("can't start the catalog reader: {e}")))?;
         *reader.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
         Ok(reader)
     }
 
-    /// Stop the thread: a running query is interrupted, waiting requests are dropped. Waits for the thread to end.
-    pub(crate) fn stop(&self) {
+    /// Ask the thread to stop: a running query is interrupted, waiting requests are dropped.
+    fn ask_stop(&self) {
         {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             slots.stop = true;
             self.cancel.store(true, Ordering::SeqCst);
         }
         self.wake.notify_one();
+    }
+
+    /// Stop the thread (`ask_stop`), and wait for it to end.
+    fn stop(&self) {
+        self.ask_stop();
         if let Some(thread) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = thread.join();
         }
@@ -238,19 +315,60 @@ impl Reader {
     }
 }
 
+/// The reader's threads together.
+#[derive(Clone)]
+struct Readers {
+    list: Arc<Reader>,
+    browse: Arc<Reader>,
+    quick: Arc<Reader>,
+}
+
+impl Readers {
+    /// Start the threads; an error if one can't be started, and then none is left running.
+    fn start(catalog_path: &Path) -> Result<Readers> {
+        let mut started = Vec::new();
+        let mut start = |lane| -> Result<Arc<Reader>> {
+            let reader = Reader::start(catalog_path.to_path_buf(), lane).inspect_err(|_| {
+                started.iter().for_each(|r: &Arc<Reader>| r.stop());
+            })?;
+            started.push(reader.clone());
+            Ok(reader)
+        };
+        Ok(Readers { list: start(Lane::List)?, browse: start(Lane::Browse)?, quick: start(Lane::Quick)? })
+    }
+
+    /// The thread of `lane`.
+    fn of(&self, lane: Lane) -> &Arc<Reader> {
+        match lane {
+            Lane::List => &self.list,
+            Lane::Browse => &self.browse,
+            Lane::Quick => &self.quick,
+        }
+    }
+
+    /// Stop the threads: all are asked first, so the wait is the longest of them and not their sum.
+    fn stop(&self) {
+        let all = [&self.list, &self.browse, &self.quick];
+        all.iter().for_each(|r| r.ask_stop());
+        all.iter().for_each(|r| r.stop());
+    }
+}
+
 /// One client's end of the reads: its requests replace its own waiting requests of a kind, and no other client's.
 #[derive(Clone)]
 pub struct Session {
     id: u64,
-    reader: Arc<Reader>,
+    readers: Readers,
 }
 
 impl Session {
-    pub(crate) fn new(id: u64, reader: Arc<Reader>) -> Session {
-        Session { id, reader }
+    /// A session whose every kind is run by `reader`, so a test can hold them all back with one request.
+    #[cfg(test)]
+    fn on_one(id: u64, reader: Arc<Reader>) -> Session {
+        Session { id, readers: Readers { list: reader.clone(), browse: reader.clone(), quick: reader } }
     }
 
-    /// Run `read` on the reader thread and give `deliver` its result there, replacing this session's `kind` request not
+    /// Run `read` on `kind`'s thread and give `deliver` its result there, replacing this session's `kind` request not
     /// yet started, and interrupting its `kind` request running. `deliver` is not called when the read was cut short (by
     /// a newer one, by `stop`).
     pub(crate) fn submit<T: 'static>(
@@ -268,21 +386,8 @@ impl Session {
                     .and_then(|read| read.map_err(ReadError::from)),
                 Err(e) => Err(ReadError::Unopened(format!("{e:#}"))),
             };
-            // Every read the window asks for (the grid, the tree, the facets, the details) is one debug record: what it was
-            // for, how it ended, and how long the catalog took. A read of a second or more is an info record (`reader.slow`):
-            // the window waited that long for it.
-            let outcome = match &result {
-                Ok(_) => "ok",
-                Err(ReadError::Catalog(pg_catalog::Error::Interrupted)) => "cut_short",
-                Err(_) => "err",
-            };
-            let took = started.elapsed();
-            let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-            if took >= SLOW_READ {
-                tracing::info!(?kind, outcome, ms, "reader.slow: a read took a second or more");
-            } else {
-                tracing::debug!(?kind, outcome, ms, "a read");
-            }
+            // Every read the window asks for (the grid, the tree, the facets, the details) is one record (`record`).
+            record(kind, outcome(&result), started.elapsed());
             // A read that the next request (or `stop`) cut short is not delivered. A delivery that panics is logged, and
             // the thread goes on, so the later reads are still served.
             if !matches!(&result, Err(ReadError::Catalog(pg_catalog::Error::Interrupted)))
@@ -291,8 +396,13 @@ impl Session {
                 tracing::error!("a read's delivery panicked; the reader goes on");
             }
         });
+        self.enqueue(kind, job);
+    }
+
+    /// Queue `job` as this session's `kind` request: it replaces the one waiting, and interrupts the one running.
+    fn enqueue(&self, kind: Kind, job: Job) {
         let key = (self.id, kind);
-        let reader = &self.reader;
+        let reader = self.readers.of(kind.lane());
         let mut slots = reader.slots.lock().unwrap_or_else(PoisonError::into_inner);
         let place = slots.next;
         slots.next += 1;
@@ -324,6 +434,45 @@ impl Session {
             move |c| c.listed_grid(&folder, recursive, &query, sort),
             move |r| deliver(r.map_err(Error::from)),
         );
+    }
+
+    /// `grid`, in parts: each part of the list is delivered as it is read (`Catalog::listed_grid_parts`), then `Done`. A
+    /// newer grid request cuts this one short, and nothing more is delivered for it. A part already delivered by a cut
+    /// request stays with its window's generation, which the window drops as stale.
+    pub fn grid_parts(
+        &self,
+        folder: Merged,
+        recursive: bool,
+        query: Query,
+        sort: Sort,
+        split: GridSplit,
+        mut deliver: impl FnMut(Result<GridStep, ReadError>) + Send + 'static,
+    ) {
+        let job: Job = Box::new(move |catalog| {
+            let started = std::time::Instant::now();
+            let result = match catalog {
+                // A panic is caught here (the thread goes on serving the others); a part's delivery that panics is
+                // caught with the read, as a read is.
+                Ok(c) => pg_jobs::panics::catch(AssertUnwindSafe(|| {
+                    c.listed_grid_parts(&folder, recursive, &query, sort, split, |part| {
+                        deliver(Ok(GridStep::Part(part)));
+                        true
+                    })
+                }))
+                .map_err(|_| ReadError::Panicked)
+                .and_then(|read| read.map_err(ReadError::from)),
+                Err(e) => Err(ReadError::Unopened(format!("{e:#}"))),
+            };
+            record(Kind::Grid, outcome(&result), started.elapsed());
+            // A read the next request (or `stop`) cut short is not delivered, as `submit` does.
+            let step = result.map(|()| GridStep::Done);
+            if !matches!(&step, Err(ReadError::Catalog(pg_catalog::Error::Interrupted)))
+                && pg_jobs::panics::catch(AssertUnwindSafe(|| deliver(step))).is_err()
+            {
+                tracing::error!("a read's delivery panicked; the reader goes on");
+            }
+        });
+        self.enqueue(Kind::Grid, job);
     }
 
     /// The filter bar's counts: the files of `folder` in all, and the ones `query` matches.
@@ -391,27 +540,24 @@ impl Session {
         self.submit(Kind::Entries, move |c| c.grid_entries(&file_ids), move |r| deliver(r.map_err(Error::from)));
     }
 
-    /// A file's details, read on the reader thread; `None` when the file is gone from the catalog (the status bar's
+    /// A file's details, read off the window's thread; `None` when the file is gone from the catalog (the status bar's
     /// and the viewer's, which read them off the window's thread). Its kind's newest request, as with `submit`.
     pub fn details(&self, file_id: FileId, deliver: impl FnOnce(Result<Option<Details>>) + Send + 'static) {
         self.submit(Kind::Details, move |c| c.details(file_id), move |r| deliver(r.map_err(Error::from)));
     }
 }
 
-/// The catalog reads: the reader thread's session (the grid, the folder tree, the filter bar's counts, a file's
+/// The catalog reads: the reader threads' session (the grid, the folder tree, the filter bar's counts, a file's
 /// details), and the read a front end makes on its own thread (a file's grid entry).
 pub struct Reading {
-    reader: Arc<Reader>,
     session: Session,
     catalogs: Arc<Catalogs>,
 }
 
 impl Reading {
-    /// Start the reader thread on the catalog at `catalog_path`; an error if the thread can't be started.
-    pub(crate) fn start(catalog_path: PathBuf, catalogs: Arc<Catalogs>) -> Result<Reading> {
-        let reader = Reader::start(catalog_path)?;
-        let session = Session::new(1, reader.clone());
-        Ok(Reading { reader, session, catalogs })
+    /// Start the reader's threads on the catalog at `catalog_path`; an error if one can't be started.
+    pub(crate) fn start(catalog_path: &Path, catalogs: Arc<Catalogs>) -> Result<Reading> {
+        Ok(Reading { session: Session { id: 1, readers: Readers::start(catalog_path)? }, catalogs })
     }
 
     /// The catalog reader's session (the front end's one).
@@ -419,9 +565,9 @@ impl Reading {
         self.session.clone()
     }
 
-    /// Stop the reader thread (see [`Reader::stop`]).
+    /// Stop the reader's threads (see [`Readers::stop`]).
     pub(crate) fn stop(&self) {
-        self.reader.stop();
+        self.session.readers.stop();
     }
 
     /// A grid entry (a file at one of its links) as the catalog has it now; `None` when the link is gone.
@@ -435,6 +581,7 @@ mod tests {
     use super::*;
     use pg_catalog::fixture::{self, File};
     use pg_catalog::ledger::Failure;
+    use pg_model::grid::GridTotals;
     use pg_model::ids::FolderId;
     use pg_model::notice::FilePass;
     use pg_model::turns::Turns;
@@ -498,8 +645,8 @@ mod tests {
     #[test]
     fn a_superseded_failed_files_request_is_not_delivered() {
         let (path, dir) = catalog("reader-failed-superseded");
-        let reader = Reader::start(path).unwrap();
-        let session = Session::new(1, reader.clone());
+        let reader = Reader::start(path, Lane::List).unwrap();
+        let session = Session::on_one(1, reader.clone());
         let (deliver, deliveries) = channel();
         let release = hold(&session);
         for limit in [1, 10] {
@@ -514,12 +661,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // A list that is being read holds back no other read but its own kind's, and a slow tree no quick one.
+    #[test]
+    fn the_other_reads_do_not_wait_for_the_list_nor_the_quick_ones_for_the_tree() {
+        let (path, dir) = catalog("reader-lanes");
+        let session = Session { id: 1, readers: Readers::start(&path).unwrap() };
+        let release_list = hold(&session);
+        let (release_tree, held) = channel::<()>();
+        let (tree, tree_got) = channel();
+        session.submit(
+            Kind::Tree,
+            move |_| {
+                let _ = held.recv();
+                Ok(())
+            },
+            move |_: Result<(), ReadError>| tree.send(()).unwrap(),
+        );
+        let (details, details_got) = channel();
+        session.details(FileId::new(1), move |r| details.send(r.map(|d| d.is_some())).unwrap());
+        assert!(got(&details_got).unwrap(), "the details are read beside the list and the tree");
+        drop(release_tree);
+        got(&tree_got);
+        drop(release_list);
+        session.readers.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The grid in parts: the parts, in order, are the list the one-shot read gives, the totals come after the first part,
+    // and `Done` is last.
+    #[test]
+    fn the_grid_in_parts_is_the_list_then_done() {
+        let (path, dir) = catalog("reader-grid-parts");
+        let reader = Reader::start(path, Lane::List).unwrap();
+        let session = Session::on_one(1, reader.clone());
+        let (whole, whole_got) = channel();
+        session.grid(Merged::default(), true, Query::default(), Sort::default(), move |r| whole.send(r).unwrap());
+        let whole = got(&whole_got).unwrap();
+        let (deliver, steps) = channel();
+        let split = GridSplit { first: 1, rest: 1 };
+        session.grid_parts(Merged::default(), true, Query::default(), Sort::default(), split, move |r| {
+            deliver.send(r).unwrap();
+        });
+        let mut entries = Vec::new();
+        let mut totals = Vec::new();
+        loop {
+            match got(&steps).unwrap() {
+                GridStep::Part(part) => {
+                    entries.extend(part.entries);
+                    totals.push(part.totals);
+                }
+                GridStep::Done => break,
+            }
+        }
+        assert_eq!(entries, whole.entries, "the parts, in order, are the list");
+        assert_eq!(totals, [None, Some(GridTotals { links: 2, hidden: whole.hidden })], "one part a link, the totals second");
+        reader.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // A delivery that panics is caught where it runs: the reader serves the requests after it.
     #[test]
     fn a_panicking_delivery_does_not_stop_the_reader() {
         let (path, dir) = catalog("reader-panicking-delivery");
-        let reader = Reader::start(path).unwrap();
-        let session = Session::new(1, reader.clone());
+        let reader = Reader::start(path, Lane::List).unwrap();
+        let session = Session::on_one(1, reader.clone());
         session.tree(|_| panic!("the delivery panics"));
         let (deliver, deliveries) = channel();
         session.failed_files(THUMBS, 10, None, move |r| deliver.send(r.map(|f| f.items.len())).unwrap());
@@ -533,8 +738,8 @@ mod tests {
     #[test]
     fn the_inboxs_kinds_dont_cancel_each_other() {
         let (path, dir) = catalog("reader-three-kinds");
-        let reader = Reader::start(path).unwrap();
-        let session = Session::new(1, reader.clone());
+        let reader = Reader::start(path, Lane::List).unwrap();
+        let session = Session::on_one(1, reader.clone());
         let (failed, failed_got) = channel();
         let (copied, copied_got) = channel();
         let (revealed, revealed_got) = channel();
@@ -565,8 +770,8 @@ mod tests {
     #[test]
     fn a_superseded_reveal_is_dropped() {
         let (path, dir) = catalog("reader-reveal");
-        let reader = Reader::start(path).unwrap();
-        let session = Session::new(1, reader.clone());
+        let reader = Reader::start(path, Lane::List).unwrap();
+        let session = Session::on_one(1, reader.clone());
         let (deliver, deliveries) = channel();
         let release = hold(&session);
         for file in [1, 99] {
@@ -585,8 +790,8 @@ mod tests {
     #[test]
     fn an_error_is_delivered_as_an_error() {
         let dir = pg_testkit::run_folder("scratch_app", "reader-error").unwrap();
-        let reader = Reader::start(dir.join("no-such-catalog.sqlite")).unwrap();
-        let session = Session::new(1, reader.clone());
+        let reader = Reader::start(dir.join("no-such-catalog.sqlite"), Lane::List).unwrap();
+        let session = Session::on_one(1, reader.clone());
         let (failed, failed_got) = channel();
         let (copied, copied_got) = channel();
         let (revealed, revealed_got) = channel();

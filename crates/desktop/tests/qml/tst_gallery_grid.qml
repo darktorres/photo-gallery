@@ -147,6 +147,35 @@ TestCase {
         tryVerify(() => label.lineCount >= 2, 2000, "the message wraps onto two lines: width " + label.width + ", lines " + label.lineCount);
     }
 
+    // An empty grid says what it waits for while a sorted list is read, and says nothing of any other read.
+    function test_an_empty_grid_says_a_sorted_list_is_being_read() {
+        const model = sortedStub;
+        const grid = createTemporaryObject(gridC, tc, {
+            gallery: model
+        });
+        verify(grid !== null);
+        const label = findChild(grid, "emptyLabel");
+        tryVerify(() => label.visible);
+        model.loading = true;
+        model.listReplacing = true;
+        model.listProgress = 40;
+        compare(label.visible, false, "a list by name shows as soon as it starts");
+        model.listSorting = true;
+        compare(label.visible, true);
+        compare(label.text, "ui-reading-to-sort:40");
+        // The list before it could not be read: this one is another.
+        model.listingFailed = true;
+        compare(label.text, "ui-reading-to-sort:40");
+        compare(label.color, Theme.hintText);
+        model.listReplacing = false;
+        model.loading = false;
+        compare(label.text, "ui-listing-failed");
+        compare(label.color, Theme.dangerText);
+    }
+    GalleryModel {
+        id: sortedStub
+    }
+
     // An empty library offers the folder picker, and the button asks for it.
     function test_an_empty_library_offers_add_folder() {
         const grid = createTemporaryObject(gridC, tc, {

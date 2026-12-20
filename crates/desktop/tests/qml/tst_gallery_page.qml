@@ -289,6 +289,83 @@ TestCase {
         tryVerify(() => gridView().activeFocus, 5000, "closing the log gives the keys back to the grid");
     }
 
+    // The page started, its grid's model, and nothing noted yet of what the page asks the model and the shell.
+    function startedModel(): var {
+        tryVerify(() => page.ready, 5000, "the stub shell completes startup");
+        const gallery = findChild(page, "grid").gallery;
+        gallery.calls = [];
+        page.shellCore.calls = [];
+        return gallery;
+    }
+
+    // A list that comes in parts: the shell hears of each part, and that the list is whole (then placed) only at its end. The
+    // view goes to the top for the first part and is placed for none.
+    function test_a_list_in_parts_is_whole_only_at_its_end() {
+        const gallery = startedModel();
+        const grid = findChild(page, "grid");
+        gallery.aboutToLoad();
+        verify(grid.settling, "the rows wait while the list is replaced");
+        gallery.partShown(true);
+        verify(!grid.settling, "the first part is where it belongs");
+        gallery.partShown(false);
+        verify(!grid.settling, "a later part moves nothing");
+        const said = () => page.shellCore.calls.map(c => c[0]).filter(name => name.startsWith("list"));
+        compare(said(), ["listGrew", "listGrew"], "the list is not whole yet");
+        gallery.listEnded();
+        compare(said(), ["listGrew", "listGrew", "listShown", "listPositioned"]);
+        compare(gallery.calls, [], "the view is placed by none of them");
+    }
+
+    // A list read again comes whole: the model places the view, and the shell hears of the list, then of its placement.
+    function test_a_list_read_again_is_placed_and_whole() {
+        const gallery = startedModel();
+        gallery.aboutToLoad();
+        gallery.loaded(7);
+        compare(gallery.calls, [["placeList", 7]]);
+        compare(page.shellCore.calls.map(c => c[0]).filter(name => name.startsWith("list")), ["listShown", "listPositioned"]);
+        verify(!findChild(page, "grid").settling);
+    }
+
+    // Rows laid out again hold the same photo through every step of a resize, until the view is scrolled. The shell hears of
+    // the scroll.
+    function test_a_layout_holds_one_photo_until_the_view_is_scrolled() {
+        const gallery = startedModel();
+        const grid = findChild(page, "grid");
+        page.resizeHold = 4;
+        for (let step = 0; step < 2; step++) {
+            gallery.aboutToLayOut();
+            verify(grid.settling, "the rows wait while they are laid out");
+            gallery.laidOut();
+            verify(!grid.settling);
+        }
+        compare(gallery.calls, [["placeAt", 4, false], ["placeAt", 4, false]]);
+        grid.viewMoved();
+        compare(page.resizeHold, -1);
+        compare(page.shellCore.calls.filter(c => c[0] === "viewMoved").length, 1);
+    }
+
+    // "Try again" reads the list again.
+    function test_try_again_reads_the_list_again() {
+        startedModel();
+        const before = page.shellCore.reloadCalls;
+        findChild(page, "topBar").readAgainRequested();
+        compare(page.shellCore.reloadCalls, before + 1);
+    }
+
+    // The crop buttons act on the files listed: they are on only for the list asked for, read to its end.
+    function test_the_crop_buttons_wait_for_the_whole_list() {
+        const gallery = startedModel();
+        page.shellCore.filtersOpen = true;
+        const buttons = () => ["saveCrops", "cutOriginals"].map(name => findChild(page, name));
+        tryVerify(() => buttons().every(button => button !== null && button.enabled), 5000, "both are on for a whole list");
+        for (const state of ["listReplacing", "listGrowing", "listIncomplete"]) {
+            gallery[state] = true;
+            verify(buttons().every(button => !button.enabled), "both are off: " + state);
+            gallery[state] = false;
+            verify(buttons().every(button => button.enabled), "both are on again after " + state);
+        }
+    }
+
     // "Show rejected too" asks the shell to flip the hide each time: the page's part of the rejected flag (the shell owns the query).
     function test_show_rejected_asks_the_shell_to_flip_the_hide() {
         page.showRejected();

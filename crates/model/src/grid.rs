@@ -86,6 +86,37 @@ pub struct ListedGrid {
     pub hidden: usize,
 }
 
+/// How a list read is split into parts (`Catalog::listed_grid_parts`): the links each part is read from, the filters
+/// leaving out some of them or all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSplit {
+    /// The links of the first part.
+    pub first: usize,
+    /// The links of each later part.
+    pub rest: usize,
+}
+
+/// One part of a list read in parts: its entries, and how far the read has come. A part may hold no entry: the filters
+/// left out every link it was read from, or the list is sorted and nothing of it can be shown yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridPart {
+    /// The entries of this part, in the list's order.
+    pub entries: Vec<Entry>,
+    /// How many of the scope's present links are read so far, this part's among them.
+    pub examined: usize,
+    /// How many there are to read and what the filters hide: with one part only, since the first one does not wait for it.
+    pub totals: Option<GridTotals>,
+}
+
+/// What is known of a list besides its entries, read from the same state of the catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridTotals {
+    /// The present links of the list's scope: what `GridPart::examined` ends at, and as long as the list can be.
+    pub links: usize,
+    /// The hidden count R (`ListedGrid::hidden`).
+    pub hidden: usize,
+}
+
 /// A row of the whole grid, counted from the first (0). A row holds several files, so a row's index and a file's
 /// [`Rank`] are different numbers. A row's y is a `crate::num::LayoutY`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize)]

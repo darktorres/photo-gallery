@@ -134,10 +134,6 @@ Item {
     property int inboxExpandPass: -1
     // The start is over (Shell.started, the test hooks have run): the --screenshot hook waits for it.
     final property bool ready: false
-    // A list that arrived before the grid had a width: positioned once it is laid out (`loadPending` says there is one;
-    // `loadedIndex` is its index, -1 for none).
-    property bool loadPending: false
-    property int loadedIndex: -1
     // The folder the tree's keys are on: the keys stay on it when the rows change (treeRowsChanged).
     property string treeKeyFolder: ""
 
@@ -149,14 +145,36 @@ Item {
     }
     GalleryModel {
         id: galleryModel
-        // Without a selection, a refreshed list keeps the top row's file in view. The rows change (all of them for
-        // another list), then gridLoaded moves the view to where it belongs.
+        // A refreshed list keeps the view where it is, as a resize does (heldPhoto). The rows change (all of them for another
+        // list), then gridLoaded, or the first part, moves the view to where it belongs.
         onAboutToLoad: {
+            const held = page.heldPhoto();
             page.resizeHold = -1;
-            galleryModel.anchor = page.current >= 0 ? -1 : grid.topItem();
+            galleryModel.anchor = held === page.current ? -1 : held;
             grid.settling = true;
         }
         onLoaded: index => page.gridLoaded(index)
+        // Another list comes in parts: the first takes the old one's place, at the top, and the rest goes after it without
+        // moving the view.
+        onPartShown: first => {
+            if (first) {
+                grid.positionAtBeginning();
+                grid.settling = false;
+            }
+            shell.listGrew(galleryModel.count);
+        }
+        onListEnded: page.listWhole()
+        // The rows are laid out again: the view holds a photo across it.
+        onAboutToLayOut: {
+            grid.settling = true;
+            if (page.resizeHold < 0)
+                page.resizeHold = page.heldPhoto();
+        }
+        onLaidOut: {
+            if (page.resizeHold >= 0)
+                galleryModel.placeAt(page.resizeHold, page.resizeHold === page.current);
+            grid.settling = false;
+        }
         // A Reject written in the viewer leaves the list when it is read again (asked for when the viewer closes).
         onListReloadRequested: shell.reloadList()
     }
@@ -317,9 +335,10 @@ Item {
         cropPicking.pick();
     }
 
-    // Where the filter bar's "Cut borders from originals" starts: the count is asked for, then the dialog confirms.
+    // Where the filter bar's "Cut borders from originals" starts: the model keeps the files and counts them, then the dialog
+    // confirms. The cut takes those files, so a list that comes while the dialog is open changes nothing in it.
     function askCutBorders(): void {
-        cutDialog.count = galleryModel.cutBordersCount();
+        cutDialog.count = galleryModel.askCutBorders();
         cutDialog.shown = true;
     }
 
@@ -328,10 +347,13 @@ Item {
     CutBordersDialog {
         id: cutDialog
         onConfirmed: {
-            // Nothing left to cut (the listed files changed since the count was asked): said, not silently dropped.
+            // Nothing to cut (no listed file had borders found when it was asked): said, not silently dropped.
             if (galleryModel.cutBordersConfirmed() === 0)
                 featurePopup.show(words.text("ui-nothing-to-crop"));
         }
+        // The dialog hides itself before it says it was confirmed, so the files are let go after that.
+        onShownChanged: if (!shown)
+            Qt.callLater(galleryModel.dropCutBorders)
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
@@ -389,40 +411,35 @@ Item {
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
-    // A resize holds one photo in view: the selected one when its row is on screen, else the one at the top of the view. It is
-    // chosen once and kept (resizeHold) until the view is scrolled, the selection moves, or a list is shown. Choosing it again at
-    // each step let a drag of the size slider creep up the list, and a selected photo far off was scrolled to.
-    function relayout(): void {
-        grid.settling = true;
-        if (resizeHold < 0)
-            resizeHold = page.current >= 0 && grid.showsRow(galleryModel.rowOf(page.current)) ? page.current : grid.topItem();
-        galleryModel.relayout(grid.gridWidth, rowHeight);
-        if (loadPending) {
-            gridLoaded(loadedIndex);
-            return;
-        }
-        if (resizeHold >= 0)
-            galleryModel.placeAt(resizeHold, resizeHold === page.current);
-        grid.settling = false;
+    // A resize holds one photo in view: the selected one when its row is on screen, else the one at the top of the view (-1:
+    // neither). It is chosen once and kept (resizeHold) until the view is scrolled, the selection moves, or a list is shown.
+    // Choosing it again at each step let a drag of the size slider creep up the list, and a selected photo far off was scrolled
+    // to. A refreshed list holds the view the same way.
+    function heldPhoto(): int {
+        return page.current >= 0 && grid.showsRow(galleryModel.rowOf(page.current)) ? page.current : grid.topItem();
     }
 
-    // A list asked for is shown: keep the selection in view, else the file that was at the top (`index`), else
-    // start at the top. The gate hears of the list first (Shell.listShown: the file the last session left is selected
-    // before the start), then of its placement (Shell.listPositioned, which can finish the start).
+    // The grid's width or the rows' height changed: the model lays the rows out, at once or a moment later for a long list
+    // (aboutToLayOut, laidOut).
+    function relayout(): void {
+        galleryModel.relayout(grid.gridWidth, rowHeight);
+    }
+
+    // The list read again is shown: the view holds the selected photo, else the one that was at its top (`index`).
     function gridLoaded(index: int): void {
-        // Laid out only once the grid has a width (relayout() comes back here). The grid has no rows meanwhile.
-        if (galleryModel.count > 0 && galleryModel.rowOf(0) < 0) {
-            loadedIndex = index;
-            loadPending = true;
-            return;
-        }
-        loadPending = false;
         resizeHold = -1;
-        shell.listShown(galleryModel.count);
-        // Where the view goes is the model's (placeRequested). Not while the scroll bar is dragged: the drag holds the view.
-        if (!grid.dragging)
+        // Where the view goes is the model's (placeRequested). Not while the scroll bar is dragged: the drag holds the view. And
+        // not when the photo at the top is there still: the view would go up to the start of its row.
+        if (!grid.dragging && (index < 0 || !grid.isAtTop(galleryModel.rowOf(index))))
             galleryModel.placeList(index);
         grid.settling = false;
+        listWhole();
+    }
+
+    // The list shown is whole, or as whole as it gets. The gate hears of the list first (Shell.listShown: the file the last
+    // session left is selected before the start), then of its placement (Shell.listPositioned, which can finish the start).
+    function listWhole(): void {
+        shell.listShown(galleryModel.count);
         shell.listPositioned();
     }
 
@@ -704,6 +721,14 @@ Item {
             hasSavedViews: shell.savedViews.length > 0
             // A list held under the viewer is loaded: it is not loading to the user until it shows.
             loading: galleryModel.loading && !galleryModel.holding
+            listReplacing: galleryModel.listReplacing && !galleryModel.holding
+            // The rest of a list that failed is being read again, with the whole list.
+            listGrowing: galleryModel.listGrowing || (galleryModel.listIncomplete && galleryModel.loading)
+            listIncomplete: galleryModel.listIncomplete
+            listSorting: galleryModel.listSorting
+            listProgress: galleryModel.listProgress
+            listTotal: galleryModel.listTotal
+            onReadAgainRequested: shell.reloadList()
             fileCount: galleryModel.count
             filterActive: filterPanel.active
             filterTotal: filterPanel.total
@@ -753,6 +778,8 @@ Item {
             onStyleChosen: index => appSettings.filterStyle = index
             onEdited: shell.queryEdited()
             croppable: galleryModel.croppable
+            // They take the photos of the list shown, so it has to be the one asked for, to its end.
+            listWhole: !galleryModel.listReplacing && !galleryModel.listGrowing && !galleryModel.listIncomplete
             bordersOn: page.bordersOn
             duplicatesOn: appSettings.detectDuplicates
             busy: library.busy
@@ -857,8 +884,13 @@ Item {
                 onCellDoubleClicked: i => viewerItem.show(i)
                 onSizeStepped: factor => shell.sizeStepped(factor)
                 onGridResized: width => shell.gridResized(width)
-                // Scrolled by the user (or moved): a resize no longer holds the photo it held (relayout).
-                onViewMoved: page.resizeHold = -1
+                // Scrolled by the user (or moved): a resize no longer holds the photo it held (relayout), and nothing that
+                // waits for more of the list takes the view away.
+                onViewMoved: {
+                    page.resizeHold = -1;
+                    shell.viewMoved();
+                }
+                onDraggingChanged: galleryModel.holdParts(dragging)
             }
         }
 

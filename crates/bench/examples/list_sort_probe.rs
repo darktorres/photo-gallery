@@ -1,6 +1,7 @@
 //! The whole list's read as the app does it (`Catalog::list_grid`, the grid's own statement and sort), per sort key: its
 //! time and entry count. A name sort reads in SQL order with no sort in RAM; the other keys sort the entries in RAM
-//! (`crates/catalog/src/browse/read/grid.rs`), so the difference from name is the sort's share.
+//! (`crates/catalog/src/browse/read/grid.rs`), so the difference from name is the sort's share. Each list is then read in
+//! parts (`Catalog::listed_grid_parts`), as the window asks for it.
 //!
 //! It opens the catalog with `Catalog::open`, the app's own open. That can recover the log, take the catalog's lock, or
 //! migrate the file, so it is run on a synthetic catalog only. The real catalog is not opened by it.
@@ -16,10 +17,37 @@ use std::time::Instant;
 
 use pg_catalog::{Catalog, Role};
 use pg_model::bytes::ByteUnits;
+use pg_model::grid::{Entry, GridSplit};
 use pg_model::query::{Query, Sort, SortKey};
 use pg_model::rules::{Merged, PathRules};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Bytes in MiB, for the report.
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// The process's peak working set so far, in bytes (Windows; 0 elsewhere).
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "PeakWorkingSetSize, which the standard library does not expose")]
+fn peak_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: PROCESS_MEMORY_COUNTERS is a plain C struct, for which all-zero bytes are valid.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let Ok(size) = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()) else {
+        return 0;
+    };
+    // SAFETY: the current process handle is always valid, and `counters` is a PROCESS_MEMORY_COUNTERS of `size` bytes.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    u64::try_from(counters.PeakWorkingSetSize).unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+fn peak_bytes() -> u64 {
+    0
+}
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -48,9 +76,11 @@ fn main() -> Result<()> {
     for name in keys.split(',') {
         let key = SortKey::from_key(name).ok_or_else(|| format!("not a sort key: {name}"))?;
         let sort = Sort { key, descending: false };
+        let peak_before = peak_bytes();
         let started = Instant::now();
         let entries = catalog.list_grid(&folder, recursive, &Query::default(), sort)?;
         let ms = started.elapsed().as_secs_f64() * 1e3;
+        let peak_after = peak_bytes();
         let rows = u32::try_from(entries.len().max(1))?;
         writeln!(
             out,
@@ -58,7 +88,46 @@ fn main() -> Result<()> {
             entries.len(),
             ms * 1e3 / f64::from(rows)
         )?;
+        // The kept list's own size (capacity times the row's size), then the peak working set before and after the call.
+        let kept = u64::try_from(entries.capacity().saturating_mul(std::mem::size_of::<Entry>()))?;
+        writeln!(
+            out,
+            "{:<10} kept list {:>10.1} MiB ({} bytes a row); peak working set {:>8.1} -> {:>8.1} MiB",
+            "",
+            mib(kept),
+            std::mem::size_of::<Entry>(),
+            mib(peak_before),
+            mib(peak_after)
+        )?;
+        let listed = entries.len();
         drop(entries);
+        // The same list in parts, as the window asks for it: when its first entries, its totals and its end come.
+        let started = Instant::now();
+        let (mut shown_at, mut totals_at, mut in_parts, mut parts) = (None, None, 0, 0_usize);
+        let split = GridSplit { first: 500, rest: 5000 };
+        catalog.listed_grid_parts(&folder, recursive, &Query::default(), sort, split, |part| {
+            let now = started.elapsed().as_secs_f64() * 1e3;
+            if !part.entries.is_empty() {
+                shown_at.get_or_insert(now);
+            }
+            if part.totals.is_some() {
+                totals_at.get_or_insert(now);
+            }
+            in_parts += part.entries.len();
+            parts += 1;
+            true
+        })?;
+        let ms = started.elapsed().as_secs_f64() * 1e3;
+        if in_parts != listed {
+            return Err(format!("{name}: {in_parts} entries in parts, {listed} in one read").into());
+        }
+        writeln!(
+            out,
+            "{:<10} {ms:>10.0} ms  in {parts} parts; the first entries at {:.1} ms, the totals at {:.1} ms",
+            "",
+            shown_at.unwrap_or(ms),
+            totals_at.unwrap_or(ms)
+        )?;
     }
     Ok(())
 }

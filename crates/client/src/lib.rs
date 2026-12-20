@@ -9,9 +9,12 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod chunks;
 pub mod controller;
 pub mod facets;
 pub mod features;
+#[cfg(test)]
+mod fixtures;
 pub mod grid;
 pub mod image;
 pub mod input;
@@ -19,8 +22,11 @@ pub mod keys;
 pub mod layout;
 pub mod picks;
 pub mod read;
+pub mod refresh;
 pub mod results;
 pub mod revision;
+pub mod shown;
 pub mod sort;
+pub mod stream;
 pub mod tree;
 pub mod viewport;

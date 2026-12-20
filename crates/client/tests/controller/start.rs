@@ -1,14 +1,14 @@
 //! The start gate's traces (`pg_client::controller::start`): the tree and the list in either order, a list placed after
 //! the grid's width, a folder the tree no longer has (the listing stays as it is), a failed tree read (a state the gate
 //! passes), and the events after the start. The session's last file (the prefs') is the gate's, and its selection is
-//! asked for at each list shown until the start is over.
+//! asked for at each part and each list shown, until the start is over or the user did something else.
 
 use pg_client::controller::start::{Command, Event, StartGate};
 use pg_model::ids::FileId;
 use proptest::prelude::*;
 
 use Command::{RestoreSelection, Started};
-use Event::{ListPositioned, ListShown, TreeFailed, TreeLoaded};
+use Event::{Acted, ListGrew, ListPositioned, ListShown, TreeFailed, TreeLoaded};
 
 /// Runs `events` through a new gate that restores `last_file`, and the commands they give in order.
 fn run(last_file: Option<FileId>, events: &[Event]) -> Vec<Command> {
@@ -92,7 +92,14 @@ fn a_list_shown_but_not_placed_is_not_the_start() {
 }
 
 fn event() -> impl Strategy<Value = Event> {
-    prop_oneof![Just(TreeLoaded), Just(TreeFailed), Just(ListShown), Just(ListPositioned)]
+    prop_oneof![
+        Just(TreeLoaded),
+        Just(TreeFailed),
+        Just(ListGrew),
+        Just(ListShown),
+        Just(ListPositioned),
+        Just(Acted)
+    ]
 }
 
 proptest! {
@@ -104,11 +111,13 @@ proptest! {
         let mut tree = false;
         let mut placed = false;
         let mut started = 0;
+        let mut acted = false;
         for e in events {
             match e {
                 TreeLoaded | TreeFailed => tree = true,
-                ListShown => {}
+                ListGrew | ListShown => {}
                 ListPositioned => placed = true,
+                Acted => acted = true,
             }
             for c in gate.update(e) {
                 match c {
@@ -116,7 +125,10 @@ proptest! {
                         started += 1;
                         prop_assert!(tree && placed, "started before the tree and a placed list");
                     }
-                    RestoreSelection(_) => prop_assert_eq!(started, 0, "a selection after the start"),
+                    RestoreSelection(_) => {
+                        prop_assert_eq!(started, 0, "a selection after the start");
+                        prop_assert!(!acted, "a selection after the user's own");
+                    }
                 }
             }
         }

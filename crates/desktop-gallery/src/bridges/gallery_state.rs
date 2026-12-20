@@ -12,10 +12,12 @@ use pg_client::revision::{Revisions, Ticket};
 use pg_desktop_core::mount_events::Registration;
 use pg_model::details::Details;
 use pg_model::grid::{Borders, Entry};
-use pg_model::ids::{FileId, LinkId};
+use pg_model::ids::FileId;
 use pg_model::media::MediaType;
 use pg_model::notice::{Notice, Op};
 use pg_model::turns::Turns;
+
+use crate::gallery::{Incoming, Looked};
 
 /// Hands a details read's answer to the model's thread: the generation the read was asked in, the file, and what the
 /// catalog had (`None`: gone, or unreadable). The model's `initialize` sets it (`gallery.rs`); the state holds it rather
@@ -26,7 +28,8 @@ pub type DetailsDelivery = Arc<dyn Fn(Ticket, FileId, Option<Details>) + Send + 
 pub struct GalleryRust {
     /// How many files the list holds (`count`): its row count.
     pub count: i32,
-    /// How many rejected files the list left out (`hidden`): the hidden count of the list shown (`show_list`).
+    /// How many rejected files the list left out (`hidden`): the hidden count of the list shown, 0 while it is being read and
+    /// the count is not known yet (`say_progress`).
     pub hidden: i32,
     /// The cells' and rows' space (`gap`, a constant): `pg_client::layout::GAP`.
     pub gap: f64,
@@ -40,9 +43,28 @@ pub struct GalleryRust {
     pub holding: bool,
     /// The list shown was asked for and could not be read (`listingFailed`).
     pub listing_failed: bool,
-    /// The generation of a list asked for whose read failed, until that list is applied (`apply_failed`): it may wait
-    /// under the viewer (`Grid::arrive`), and is shown as failed when it is.
-    pub failed_generation: Option<u64>,
+    /// Another list is being read, and nothing of it is shown yet (`listReplacing`).
+    pub list_replacing: bool,
+    /// The list shown is still being read (`listGrowing`).
+    pub list_growing: bool,
+    /// The list shown is a part of one whose rest could not be read (`listIncomplete`).
+    pub list_incomplete: bool,
+    /// The list asked for last is sorted by something else than the name (`listSorting`).
+    pub list_sorting: bool,
+    /// How much of the list on its way is read, in hundredths, -1 until that is known (`listProgress`).
+    pub list_progress: i32,
+    /// How many files that list has without a filter, -1 until that is known (`listTotal`).
+    pub list_total: i32,
+    /// The list on its way in parts, until its end (`parts`).
+    pub(crate) incoming: Option<Incoming>,
+    /// The scroll bar is held: the parts wait (`hold_parts`).
+    pub parts_held: bool,
+    /// The files looked for in the list shown, one part after another (`look_for_file`).
+    pub(crate) looked: BTreeMap<FileId, Looked>,
+    /// The viewer has closed, and the window's select of the photo it was on is still on its way (`viewer_closed`).
+    pub viewer_closing: bool,
+    /// Turns wait to be read again until every item of their files has its press (`request_turned`).
+    pub turns_wait: bool,
     /// The selected item (`current`), -1 for none.
     pub current: i32,
     /// The status bar's text for the selected item (`selectionInfo`), empty for none.
@@ -52,7 +74,7 @@ pub struct GalleryRust {
     /// A Reject was written from the viewer while the list hides rejects, and the viewer has not closed since: the
     /// list is asked for again when it does (`verdict_written`, `viewer_closed`).
     pub reload_on_close: bool,
-    /// Without a selection, the item a new list keeps in view (`anchor`).
+    /// The item a list read again keeps at the view's top, when the view does not hold the selected one (`anchor`).
     pub anchor: i32,
     // The viewer's item's values (`refresh_viewed`): the qproperties' backing fields. Before any refresh they are the
     // values of no item, which `refresh_viewed` gives with `viewing` out of range.
@@ -117,6 +139,9 @@ pub struct GalleryRust {
     pub viewed_volume_note: QString,
     /// The mount watch's registration of the model (`follow_volumes`): it lives as long as the model.
     pub volumes: Option<Registration>,
+    /// The files the open cut dialog asks about, as they were when it opened (`ask_cut_borders`): its answer cuts these, and
+    /// no others. Empty while no cut is asked about.
+    pub cut_asked: Vec<FileId>,
     /// The list, its rows and the list session (`pg_client::grid`).
     pub grid: Grid,
     /// The details read last, of at most two files (the selection's and the viewer's), newest first, each as the
@@ -139,8 +164,8 @@ pub struct GalleryRust {
     pub fix_writes: BTreeMap<FileId, VecDeque<bool>>,
     /// The turns pressed on each file that has a press in flight or not yet counted by a read (`TurnCount`). A press
     /// is counted at once, and a read counts the presses its catalog counter reaches (`settle_turns`); a file's count is
-    /// dropped once a read counts all of them and none is in flight. So the map holds only those files, and does not
-    /// grow with the library.
+    /// dropped once a read that counts all of them is shown and none is in flight (`drop_settled`). So the map holds only
+    /// those files, and does not grow with the library.
     pub turn_counts: BTreeMap<FileId, TurnCount>,
 }
 
@@ -155,7 +180,17 @@ impl Default for GalleryRust {
             loading: false,
             holding: false,
             listing_failed: false,
-            failed_generation: None,
+            list_replacing: false,
+            list_growing: false,
+            list_incomplete: false,
+            list_sorting: false,
+            list_progress: -1,
+            list_total: -1,
+            incoming: None,
+            parts_held: false,
+            looked: BTreeMap::new(),
+            viewer_closing: false,
+            turns_wait: false,
             current: -1,
             selection_info: QString::default(),
             viewing: -1,
@@ -190,6 +225,7 @@ impl Default for GalleryRust {
             viewed_volume_state: 0,
             viewed_volume_note: QString::default(),
             volumes: None,
+            cut_asked: Vec::new(),
             grid: Grid::default(),
             details: Vec::new(),
             details_revisions: Cell::new(Revisions::default()),
@@ -219,11 +255,6 @@ impl GalleryRust {
     /// The file of an item as QML numbers it (`None` for -1, or past the list).
     pub fn file_at(&self, item: i32) -> Option<FileId> {
         self.entry(item).map(|e| e.id)
-    }
-
-    /// The link of an item as QML numbers it, which names the item (`None` for -1, or past the list).
-    pub fn link_at(&self, item: i32) -> Option<LinkId> {
-        self.entry(item).map(|e| e.link)
     }
 
     /// The file the window shows: the viewer's while it is open, else the selection's (`None` for neither).
@@ -328,17 +359,14 @@ impl GalleryRust {
         }
     }
 
-    /// An entry the grid shows for `file` (its first, for a file at two links: their file's state is the same), as it
-    /// stands (before a list or a refresh is put in).
-    pub fn shown_entry(&self, file: FileId) -> Option<&Entry> {
-        self.grid.positions_of(file).first().and_then(|&at| self.grid.item(at))
-    }
-
-    /// A press of `turns` on `file` is made: it is counted at once, and shown from now (`TurnCount::press`). A file with
-    /// no count yet starts at the catalog's counter the shown entry was read at.
-    pub fn press(&mut self, file: FileId, turns: Turns) {
-        let read = self.shown_entry(file).map_or(0, |e| u64::from(e.turns_queued));
-        self.turn_counts.entry(file).or_insert_with(|| TurnCount::new(read)).press(turns);
+    /// A press of `turns` on the file of `shown`, the entry it is made on: it is counted at once, and shown from now
+    /// (`TurnCount::press`). A file with no count yet starts at the catalog's counter that entry was read at.
+    pub fn press(&mut self, shown: &Entry, turns: Turns) {
+        let read = u64::from(shown.turns_queued);
+        let count = self.turn_counts.entry(shown.id).or_insert_with(|| TurnCount::new(read));
+        // A count whose presses are all counted may still be here, and the entry may be newer.
+        count.read(read);
+        count.press(turns);
     }
 
     /// The press on `file` is committed by its write (`TurnCount::written`). The read that reaches its counter counts it.
@@ -346,7 +374,6 @@ impl GalleryRust {
         if let Some(count) = self.turn_counts.get_mut(&file) {
             count.written();
         }
-        self.drop_settled(file);
     }
 
     /// The press on `file` is refused by its write, so it is taken back (`TurnCount::refused`).
@@ -354,12 +381,11 @@ impl GalleryRust {
         if let Some(count) = self.turn_counts.get_mut(&file) {
             count.refused(turns);
         }
-        self.drop_settled(file);
     }
 
     /// The entries a read brings, with their pending turns made to count the presses the read does not reach
-    /// (`TurnCount::pending`). Each file's count takes the read's counter (`TurnCount::read`), and is dropped once a read
-    /// counts all of its presses.
+    /// (`TurnCount::pending`). Each file's count takes the read's counter (`TurnCount::read`). The count stays until the
+    /// entries are shown (`drop_settled`).
     ///
     /// An entry older than the one `shown` gives for its file (its counter below the shown one's: a read asked for
     /// earlier that came in later) takes the file's state from the one shown, and keeps its own link and extension (the
@@ -378,23 +404,16 @@ impl GalleryRust {
                 let pending = count.pending(entry);
                 entry.pending_turns = pending;
             }
-            self.drop_settled(entry.id);
         }
         entries
     }
 
-    /// Drops `file`'s count once a read counts all of its presses and none is in flight (`TurnCount::settled`).
-    fn drop_settled(&mut self, file: FileId) {
-        if self.turn_counts.get(&file).is_some_and(TurnCount::settled) {
-            self.turn_counts.remove(&file);
-        }
+    /// Entries that were read are shown now, of the files `shown` says: the count of each of those goes when the read counts
+    /// all its presses and none is in flight (`TurnCount::settled`). Not before: a press starts a new count at the entry shown,
+    /// and one that is older than the read would count a press twice, or not at all.
+    pub fn drop_settled(&mut self, shown: impl Fn(FileId) -> bool) {
+        self.turn_counts.retain(|&file, count| !(count.settled() && shown(file)));
     }
-}
-
-/// The shown entries `GalleryRust::settle_turns` can take over a read's: those with a turn queued. Its test is that the
-/// shown entry's counter is past the read's, which a counter of 0 never is.
-pub fn turned_entries(shown: &[Entry]) -> BTreeMap<FileId, Entry> {
-    shown.iter().filter(|e| e.turns_queued > 0).map(|e| (e.id, *e)).collect()
 }
 
 /// A file's details as the model shows them (`GalleryRust::with_details`): read and in the catalog, not yet read, or
@@ -421,62 +440,45 @@ impl<R> Detail<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pg_model::grid::Borders;
-    use pg_model::media::Ext;
-    use pg_model::orientation::Orientation;
+    use crate::gallery::fixtures;
 
     fn entry(id: i64, volume: u32, turns_queued: u32) -> Entry {
-        Entry {
-            link: LinkId::new(id),
-            id: FileId::new(id),
-            mtime: 0,
-            content_gen: 1,
-            turns_queued,
-            volume,
-            width: 4,
-            height: 3,
-            duration_ms: Entry::NO_DURATION,
-            ext: Ext::of("jpg").unwrap(),
-            turns: Turns::NONE,
-            pending_turns: Turns::NONE,
-            rating: None,
-            verdict: None,
-            fix: false,
-            animated: false,
-            orientation: Orientation::UPRIGHT,
-            exif_orientation: Orientation::UPRIGHT,
-            cut: [0; 4],
-            borders: Borders::Unknown,
-        }
+        Entry { volume, turns_queued, ..fixtures::entry(id, id) }
     }
 
-    /// The entries with a turn queued settle a read as all of the shown entries do, for every pair of counters, with and
-    /// without a press on the way, and for a file at two links.
+    /// A read counts a press before its entry is shown (a refresh on its way): the next press, made on the older entry still
+    /// shown, is one more, and shows in every read until its own write is counted.
     #[test]
-    fn the_turned_entries_settle_a_read_as_all_the_shown_ones_do() {
-        let mut shown = Vec::new();
-        let mut read = Vec::new();
-        let mut id = 0;
-        for shown_queued in 0..4 {
-            for read_queued in 0..4 {
-                for pressed in [false, true] {
-                    id += 1;
-                    shown.extend([entry(id, 1, shown_queued), entry(id, 2, shown_queued)]);
-                    read.extend([entry(id, 1, read_queued), entry(id, 2, read_queued)].map(|e| (e, pressed)));
-                }
-            }
-        }
-        let all: BTreeMap<FileId, Entry> = shown.iter().map(|e| (e.id, *e)).collect();
-        let turned = turned_entries(&shown);
-        assert_eq!(turned.len(), all.len() * 3 / 4, "the files with no turn queued are not copied");
-        let settled = |prior: &BTreeMap<FileId, Entry>| {
-            let mut state = GalleryRust::default();
-            for (e, _) in read.iter().filter(|(_, pressed)| *pressed) {
-                state.press(e.id, Turns::new(1));
-            }
-            state.settle_turns(read.iter().map(|(e, _)| *e).collect(), |id| prior.get(&id).copied())
-        };
-        assert_eq!(settled(&turned), settled(&all));
+    fn a_press_on_an_entry_older_than_the_last_read_is_counted_once() {
+        let mut state = GalleryRust::default();
+        let (shown, file) = (entry(7, 1, 4), FileId::new(7));
+        let one = Turns::new(1);
+        state.press(&shown, one);
+        state.turn_written(file);
+        // The read after that write: the catalog has the turn queued.
+        let read = Entry { turns_queued: 5, pending_turns: one, ..shown };
+        assert_eq!(state.settle_turns(vec![read], |_| None), [read]);
+        // Other files are shown meanwhile. The count stays, since this file's read is not shown yet.
+        state.drop_settled(|shown| shown != file);
+        state.press(&shown, one);
+        assert_eq!(state.settle_turns(vec![read], |_| None)[0].pending_turns, Turns::new(2), "the second press shows");
+        state.turn_written(file);
+        let both = Entry { turns_queued: 6, pending_turns: Turns::new(2), ..shown };
+        assert_eq!(state.settle_turns(vec![both], |_| None), [both]);
+        state.drop_settled(|shown| shown == file);
+        assert!(state.turn_counts.is_empty(), "nothing is left to count");
+    }
+
+    /// A count that was left over starts from the entry shown when that one is newer.
+    #[test]
+    fn a_press_after_turns_made_elsewhere_is_counted_from_the_entry_shown() {
+        let mut state = GalleryRust::default();
+        let one = Turns::new(1);
+        state.press(&entry(7, 1, 4), one);
+        state.turn_refused(FileId::new(7), one);
+        let newer = entry(7, 1, 7);
+        state.press(&newer, one);
+        assert_eq!(state.settle_turns(vec![newer], |_| None)[0].pending_turns, one);
     }
 
     #[test]

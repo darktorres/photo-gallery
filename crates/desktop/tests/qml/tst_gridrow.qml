@@ -1,5 +1,5 @@
 // GridRow: the cells follow the row's items, a settling view keeps the items it has (no cells are made for a
-// view on its way, nor for a row made while settling), and a change of items makes new cells where their places change.
+// view on its way, nor for a row made while settling), and a change of files makes new cells.
 // The row's values are set here as the model's roles set them: one property per field, each a change that takes the row
 // again. Run by `just qmltest`.
 import QtQuick
@@ -169,8 +169,8 @@ TestCase {
         verify(after[1] !== before[1], "the second cell is new");
     }
 
-    // A span that moves the items along (the same count) makes new cells too: the cells would show another item's image.
-    function test_a_span_change_makes_new_cells() {
+    // The same files at another place in the list (a file was added above them) keep their cells, which take their new items.
+    function test_the_same_files_at_another_place_keep_their_cells() {
         const list = createTemporaryObject(viewC, tc);
         verify(list !== null);
         wait(20);
@@ -180,10 +180,45 @@ TestCase {
         wait(20);
         const after = cellsOf(r);
         compare(after.length, 2);
+        verify(after[0] === before[0], "the first cell is kept");
+        verify(after[1] === before[1], "the second cell is kept");
+        compare(after[0].item, 1);
+        compare(after[1].item, 2);
+    }
+
+    // The same through a refresh, which settles the view while the rows change: the cells are kept when it has settled.
+    function test_the_same_files_keep_their_cells_through_a_refresh() {
+        const list = createTemporaryObject(viewC, tc);
+        verify(list !== null);
+        wait(20);
+        const r = rowOf(list);
+        const before = cellsOf(r);
+        list.rowSettling = true;
+        list.rowSpan = Qt.point(1, 2);
+        wait(20);
+        list.rowSettling = false;
+        wait(20);
+        const after = cellsOf(r);
+        compare(after.length, 2);
+        verify(after[0] === before[0], "the first cell is kept");
+        compare(after[0].item, 1);
+    }
+
+    // Other files at another place (the same count) make new cells: the cells would show another file's image.
+    function test_other_files_at_another_place_make_new_cells() {
+        const list = createTemporaryObject(viewC, tc);
+        verify(list !== null);
+        wait(20);
+        const r = rowOf(list);
+        const before = cellsOf(r);
+        list.rowSpan = Qt.point(1, 2);
+        list.rowFiles = 101;
+        wait(20);
+        const after = cellsOf(r);
+        compare(after.length, 2);
         verify(after[0] !== before[0], "the first cell is new");
         verify(after[1] !== before[1], "the second cell is new");
         compare(after[0].item, 1);
-        compare(after[1].item, 2);
     }
 
     // A row behind a row still waiting for its pictures asks for none; once that row has them, it asks, and then keeps
@@ -764,12 +799,13 @@ TestCase {
             }
             records.push({
                 delegate: d,
-                key: st.first + ":" + st.count + ":" + st.file,
+                key: st.count + ":" + st.file,
                 cells: cells
             });
         }
-        // A cell kept from the last check, for a delegate whose items changed since (another first item, count or
-        // files): its image would be the old file's until the new one loads, so it must have been made anew.
+        // A cell kept from the last check, for a delegate whose files changed since (others, or another number of them): its
+        // image would be the old file's until the new one loads, so it must have been made anew. The same files at another
+        // place in the list may keep their cells.
         for (const now of records) {
             const before = list.lastRecords.find(p => p.delegate === now.delegate);
             if (before === undefined || before.key === now.key)

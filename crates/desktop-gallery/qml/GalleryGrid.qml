@@ -74,6 +74,13 @@ Item {
         return del !== null && del.y + del.height > grid.contentY && del.y < grid.contentY + grid.height;
     }
 
+    // Whether `row` is the topmost visible row, after the model's last change: the view takes a change in before its next frame,
+    // so it is asked to take it in now.
+    function isAtTop(row: int): bool {
+        grid.forceLayout();
+        return row >= 0 && root.topRow() === row;
+    }
+
     // The scroll bar is being dragged: the view follows the drag, not the list's placement.
     readonly property bool dragging: gridBar.pressed
 
@@ -254,6 +261,10 @@ Item {
         root.volumeNoteShown = -1;
     }
 
+    // A sorted list is on its way and the grid is empty: how much of it is read, in hundredths, else -1. Nothing of it can be
+    // shown before all is read, so the message says what the wait is for.
+    readonly property int sortProgress: root.gallery.count === 0 && root.gallery.listReplacing && root.gallery.listSorting ? root.gallery.listProgress : -1
+
     // The empty-list message, or the error when the list could not be read: a failed read keeps the rows it had (the
     // notice says why), and an empty list that failed is not an empty folder.
     // The message wraps inside the grid (it is as wide as the text, up to the grid's width less a margin each side).
@@ -264,10 +275,10 @@ Item {
         anchors.centerIn: parent
         width: Math.min(implicitWidth, root.width - 32)
         wrapMode: Text.WordWrap
-        visible: root.gallery.count === 0 && !root.gallery.loading
-        text: root.gallery.listingFailed ? words.text("ui-listing-failed") : root.noFolders ? words.text("ui-no-folders") : root.filtering ? words.text("ui-nothing-matches") : root.importing ? words.text("ui-nothing-importing") : words.text("ui-no-images")
+        visible: root.gallery.count === 0 && (!root.gallery.loading || root.sortProgress >= 0)
+        text: root.sortProgress >= 0 ? words.phrase("ui-reading-to-sort", 0, words.count(root.sortProgress), "") : root.gallery.listingFailed ? words.text("ui-listing-failed") : root.noFolders ? words.text("ui-no-folders") : root.filtering ? words.text("ui-nothing-matches") : root.importing ? words.text("ui-nothing-importing") : words.text("ui-no-images")
         horizontalAlignment: Text.AlignHCenter
-        color: root.gallery.listingFailed ? Theme.dangerText : Theme.hintText
+        color: root.gallery.listingFailed && root.sortProgress < 0 ? Theme.dangerText : Theme.hintText
     }
 
     // An empty library offers the folder picker: the library may be only an icon in a narrow window, so the words are here too.
@@ -324,7 +335,8 @@ Item {
         }
     }
 
-    // While the scrollbar is dragged: about where in the library the grid is, in files.
+    // While the scrollbar is dragged: about where in the library the grid is, in files. The bar spans the files loaded, so while
+    // the list still loads it says so.
     Rectangle {
         visible: gridBar.pressed && root.gallery.count > 0
         width: readout.implicitWidth + 16
@@ -344,7 +356,9 @@ Item {
             font.pixelSize: 12
             text: {
                 const f = gridBar.size < 1 ? Math.min(1, gridBar.position / (1 - gridBar.size)) : 0;
-                return words.phrase("ui-grid-position", 0, words.count(Math.round(f * (root.gallery.count - 1)) + 1), words.count(root.gallery.count));
+                const at = words.count(Math.round(f * (root.gallery.count - 1)) + 1);
+                const count = words.count(root.gallery.count);
+                return root.gallery.listGrowing ? words.phrase("ui-grid-position-growing", 0, at, count) : words.phrase("ui-grid-position", 0, at, count);
             }
         }
     }

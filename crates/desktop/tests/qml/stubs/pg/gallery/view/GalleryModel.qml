@@ -59,19 +59,36 @@ ListModel {
     // A verdict was written (its code, 0 for a clear), and the fix mark (whether it is now marked).
     signal verdictWritten(int verdict)
     signal fixWritten(bool on)
+    // The list's read: another list is read and not shown yet, the one shown still grows, the rest of it could not be read;
+    // whether the list read is sorted, and how much of it is read (-1: not known yet).
+    property bool listReplacing: false
+    property bool listGrowing: false
+    property bool listIncomplete: false
+    property bool listSorting: false
+    property int listProgress: -1
+    property int listTotal: -1
     signal aboutToLoad
     signal loaded(int index)
+    signal partShown(bool first)
+    signal listEnded
+    signal aboutToLayOut
+    signal laidOut
+
+    // The calls that place the view or hold the parts, in order, each as [name, arguments...].
+    property var calls: []
     signal listReloadRequested
     signal placeRequested(int item, bool contain)
     // The full-size image's URL (the real one comes from the Rust grammar: pg_client::image).
     property string viewedFullUrl: ""
 
     // The cut-borders calls of the page (askCutBorders, the dialog's confirmed): the real ones are the Rust invokables.
-    function cutBordersCount() {
+    function askCutBorders() {
         return 0;
     }
     function cutBordersConfirmed() {
         return 0;
+    }
+    function dropCutBorders() {
     }
     function saveCroppedCopiesPicked() {
         return 0;
@@ -82,7 +99,12 @@ ListModel {
     function relayout(width, rowHeight) {
     }
     function placeList(index) {
+        calls = calls.concat([["placeList", index]]);
     }
     function placeAt(item, contain) {
+        calls = calls.concat([["placeAt", item, contain]]);
+    }
+    function holdParts(hold) {
+        calls = calls.concat([["holdParts", hold]]);
     }
 }

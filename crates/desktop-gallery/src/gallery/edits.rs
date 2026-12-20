@@ -3,11 +3,11 @@
 //! the write is made; a write that fails is a notice, and the item is left as it was.
 
 use core::pin::Pin;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cxx_qt::{CxxQtType, Threading};
 use pg_app::Legend;
-use pg_client::grid::{Changed, is_bordered};
+use pg_client::grid::{Edit, is_bordered};
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::FileId;
 use pg_model::notice::{EditOp, NothingKind, Notice, Op};
@@ -17,7 +17,8 @@ use pg_model::verdict::Verdict;
 use pg_model::volume::VolumeState;
 
 use super::qobject;
-use pg_desktop_core::rows::qt_int;
+use crate::bridges::gallery_state::GalleryRust;
+use pg_desktop_core::rows::{qt_int, row_of};
 use pg_desktop_core::worker;
 
 impl qobject::GalleryModel {
@@ -25,13 +26,15 @@ impl qobject::GalleryModel {
     /// controller's `Turn` command. The item shows the press at once (`pending_turns`), before the write, which waits on
     /// the writes' thread for the catalog's write lock; a press that is not written is taken back off the item.
     pub fn rotate(mut self: Pin<&mut Self>, item: i32, turns: Turns) {
-        let Some(id) = self.file_at(item) else { return };
+        let Some(entry) = self.entry(item).copied() else { return };
         if turns == Turns::NONE {
             return;
         }
-        // The press counts at once (`GalleryRust::press`), and shows on the item before its write.
-        self.as_mut().rust_mut().press(id, turns);
-        self.as_mut().pending_turn(id, turns, true);
+        let id = entry.id;
+        // The press counts at once (`GalleryRust::press`), and shows on the item before its write. A turn that swaps the
+        // picture's axes changes its shape, and so the rows.
+        self.as_mut().rust_mut().press(&entry, turns);
+        self.as_mut().edit_shown(id, row_of(item), Edit::Pressed(turns));
         let model = self.qt_thread();
         worker::run(move || {
             // Done whatever the write does: a write that panics counts as refused, and takes its press back.
@@ -51,41 +54,17 @@ impl qobject::GalleryModel {
     fn turn_done(mut self: Pin<&mut Self>, id: FileId, turns: Turns, written: bool) {
         if !written {
             self.as_mut().rust_mut().turn_refused(id, turns);
-            self.as_mut().pending_turn(id, turns, false);
+            self.edit_shown(id, None, Edit::TakenBack(turns));
             return;
         }
-        self.as_mut().rust_mut().turn_written(id);
-        // The file changed in the catalog: what was read of it before is stale.
-        self.as_mut().rust_mut().forget_details();
-        self.request_turned();
-    }
-
-    /// Puts a turn on the file's items (one per link of it in the list) as waiting to be written (`add`), or takes one
-    /// back (a write that failed), and shows the items with it. A turn that swaps the picture's axes changes their shape,
-    /// and so the rows.
-    fn pending_turn(mut self: Pin<&mut Self>, id: FileId, turns: Turns, add: bool) {
-        let loading = self.loading;
-        let items = {
+        {
             let mut this = self.as_mut().rust_mut();
-            let items = this.grid.edit(id, loading, |e| {
-                e.pending_turns = if add { e.pending_turns.plus(turns) } else { unturned(e.pending_turns, turns) };
-            });
-            if !items.is_empty() {
-                this.forget_details();
-            }
-            items
-        };
-        if items.is_empty() {
-            return;
+            this.turn_written(id);
+            this.note_write(id);
+            // The file changed in the catalog: what was read of it before is stale.
+            this.forget_details();
         }
-        // An odd turn changes the items' shape, and so the rows.
-        if turns.swaps_axes() {
-            let plan = self.as_mut().rust_mut().grid.plan(Changed::Items(&items));
-            self.as_mut().show(plan);
-        } else {
-            self.as_mut().items_changed(&items);
-        }
-        self.as_mut().bump_revision();
+        self.request_turned();
     }
 
     /// Files were turned: re-read the items still waiting for a turn (new image, size and version), in place, so
@@ -98,8 +77,13 @@ impl qobject::GalleryModel {
     }
 
     /// Asks the reader for the entries of the items still waiting for a turn (`Grid::turned_request`). What it reads
-    /// is put in by `turned_read`.
-    fn request_turned(&self) {
+    /// is put in by `turned_read`. While a worker looks for the other items of an edited file, some of them may lack the turn
+    /// they wait for, so the read is made after that (`seek`).
+    pub(super) fn request_turned(mut self: Pin<&mut Self>) {
+        if self.grid.is_seeking() {
+            self.as_mut().rust_mut().turns_wait = true;
+            return;
+        }
         let Some((ids, revision)) = self.grid.turned_request() else { return };
         // The read's answer is made on the reader's thread: it is queued to the Qt thread, not posted (`gallery::post`).
         let model = self.qt_thread();
@@ -118,24 +102,19 @@ impl qobject::GalleryModel {
     fn turned_read(mut self: Pin<&mut Self>, revision: u64, fresh: Vec<Entry>) {
         // What is shown of these files, for a read older than it (`settle_turns`).
         let shown: BTreeMap<FileId, Entry> =
-            fresh.iter().filter_map(|e| self.shown_entry(e.id).map(|s| (e.id, *s))).collect();
+            fresh.iter().filter_map(|e| self.grid.waiting(e.link)).map(|shown| (shown.id, *shown)).collect();
+        let files: BTreeSet<FileId> = fresh.iter().map(|e| e.id).collect();
         let fresh = self.as_mut().rust_mut().settle_turns(fresh, |id| shown.get(&id).copied());
         let Some(turned) = self.as_mut().rust_mut().grid.refresh_turned(revision, fresh) else {
             self.request_turned();
             return;
         };
-        if turned.changed.is_empty() {
-            return;
+        self.as_mut().rust_mut().drop_settled(|file| files.contains(&file));
+        if !turned.items.is_empty() {
+            // A written turn changes the file's size too: what was read of it is stale.
+            self.as_mut().rust_mut().forget_details();
         }
-        // A written turn changes the file's size too: what was read of it is stale.
-        self.as_mut().rust_mut().forget_details();
-        if turned.reshaped {
-            let plan = self.as_mut().rust_mut().grid.plan(Changed::Items(&turned.changed));
-            self.as_mut().show(plan);
-        } else {
-            self.as_mut().items_changed(&turned.changed);
-        }
-        self.as_mut().bump_revision();
+        self.show_edited(&turned);
     }
 
     /// Rate the item (`None` takes its rating away), in the catalog and, through the writer, in its file: the controller's
@@ -145,28 +124,22 @@ impl qobject::GalleryModel {
         let model = self.qt_thread();
         worker::run(move || {
             if edit_outcome(EditOp::Rate, pg_desktop_core::app::get().edit().rate(id, rating)).is_some() {
-                pg_desktop_core::pump::deliver(&model, move |model| model.rating_written(id, rating));
+                pg_desktop_core::pump::deliver(&model, move |model| model.rating_written(id, at, rating));
             }
         });
     }
 
-    /// A rating was written for the file: the viewer's popup says so (`ratingWritten`), and the file's items show it.
-    fn rating_written(mut self: Pin<&mut Self>, id: FileId, rating: Option<Rating>) {
+    /// A rating was written for the file: the viewer's popup says so (`ratingWritten`), and the file's items show it, the item
+    /// `at` it was asked for on first.
+    fn rating_written(mut self: Pin<&mut Self>, id: FileId, at: usize, rating: Option<Rating>) {
         self.as_mut().emit_rating_written(rating.map_or(0, |r| i32::from(r.get())));
-        let loading = self.loading;
-        let items = {
-            let mut this = self.as_mut().rust_mut();
-            let items = this.grid.edit(id, loading, |e| e.rating = rating);
-            if !items.is_empty() {
-                this.forget_details();
-            }
-            items
-        };
-        if items.is_empty() {
-            return;
-        }
-        self.as_mut().items_changed(&items);
-        self.as_mut().bump_revision();
+        self.edit_written(id, at, Edit::Rated(rating));
+    }
+
+    /// An edit of a file is in the catalog: a list on its way reads the file again, and the items show it.
+    fn edit_written(mut self: Pin<&mut Self>, id: FileId, at: usize, edit: Edit) {
+        self.as_mut().rust_mut().note_write(id);
+        self.edit_shown(id, Some(at), edit);
     }
 
     /// Set the file's verdict (`None` clears it), in the catalog only: nothing is written to the file. The write is made
@@ -179,7 +152,7 @@ impl qobject::GalleryModel {
         let model = self.qt_thread();
         worker::run(move || {
             if edit_outcome(EditOp::Verdict, pg_desktop_core::app::get().edit().set_verdict(id, verdict)).is_some() {
-                pg_desktop_core::pump::deliver(&model, move |model| model.verdict_written(id, verdict, in_viewer));
+                pg_desktop_core::pump::deliver(&model, move |model| model.verdict_written(id, at, verdict, in_viewer));
             }
         });
     }
@@ -189,7 +162,7 @@ impl qobject::GalleryModel {
     /// A Reject asked for in the viewer, in a list that hides rejects, asks for the list again, which takes the file
     /// out of it: at once when the viewer has closed since the ask (the write landed after the close), else when it
     /// closes (`viewer_closed`). A Reject in the grid stays until the next reload.
-    fn verdict_written(mut self: Pin<&mut Self>, id: FileId, verdict: Option<Verdict>, in_viewer: bool) {
+    fn verdict_written(mut self: Pin<&mut Self>, id: FileId, at: usize, verdict: Option<Verdict>, in_viewer: bool) {
         self.as_mut().emit_verdict_written(verdict.map_or(0, |v| i32::from(v.code())));
         if in_viewer && verdict == Some(Verdict::Reject) && self.grid.hides_rejected() {
             if self.viewing < 0 {
@@ -198,13 +171,7 @@ impl qobject::GalleryModel {
                 self.as_mut().rust_mut().reload_on_close = true;
             }
         }
-        let loading = self.loading;
-        let items = self.as_mut().rust_mut().grid.edit(id, loading, |e| e.verdict = verdict);
-        if items.is_empty() {
-            return;
-        }
-        self.as_mut().items_changed(&items);
-        self.as_mut().bump_revision();
+        self.edit_written(id, at, Edit::Judged(verdict));
     }
 
     /// Mark the item's borders as not a border, or take the mark back. Only items with borders found. The mark is
@@ -232,28 +199,17 @@ impl qobject::GalleryModel {
             .ok()
             .flatten();
             pg_desktop_core::pump::deliver(&model, move |model| {
-                model.border_mark_done(e.id, marked, written.is_some())
+                model.border_mark_done(e.id, at, marked, written.is_some())
             });
         });
     }
 
     /// A border mark's write is done (written or not): the file's items show the mark when it was written.
-    fn border_mark_done(mut self: Pin<&mut Self>, id: FileId, marked: bool, written: bool) {
+    fn border_mark_done(mut self: Pin<&mut Self>, id: FileId, at: usize, marked: bool, written: bool) {
         self.as_mut().rust_mut().mark_done(id);
-        if !written {
-            return;
+        if written {
+            self.edit_written(id, at, Edit::Bordered(if marked { Borders::Marked } else { Borders::Found }));
         }
-        let loading = self.loading;
-        let items = self
-            .as_mut()
-            .rust_mut()
-            .grid
-            .edit(id, loading, |entry| entry.borders = if marked { Borders::Marked } else { Borders::Found });
-        if items.is_empty() {
-            return;
-        }
-        self.as_mut().items_changed(&items);
-        self.as_mut().bump_revision();
     }
 
     /// Mark the item's file as needing work, or take the mark back (the controller's `ToggleFix` command). The toggle reads
@@ -275,25 +231,21 @@ impl qobject::GalleryModel {
             }))
             .ok()
             .flatten();
-            pg_desktop_core::pump::deliver(&model, move |model| model.fix_mark_done(e.id, marked, written.is_some()));
+            pg_desktop_core::pump::deliver(&model, move |model| {
+                model.fix_mark_done(e.id, at, marked, written.is_some())
+            });
         });
     }
 
     /// A fix mark's write is done (written or not): the file's items show the mark when it was written, and the viewer's
     /// popup says so (`fixWritten`).
-    fn fix_mark_done(mut self: Pin<&mut Self>, id: FileId, marked: bool, written: bool) {
+    fn fix_mark_done(mut self: Pin<&mut Self>, id: FileId, at: usize, marked: bool, written: bool) {
         self.as_mut().rust_mut().fix_done(id);
         if !written {
             return;
         }
         self.as_mut().emit_fix_written(marked);
-        let loading = self.loading;
-        let items = self.as_mut().rust_mut().grid.edit(id, loading, |e| e.fix = marked);
-        if items.is_empty() {
-            return;
-        }
-        self.as_mut().items_changed(&items);
-        self.as_mut().bump_revision();
+        self.edit_written(id, at, Edit::Fixed(marked));
     }
 
     /// Crops the listed files with borders found into the folder the user chose. Nothing queued is said to the user: no
@@ -319,33 +271,44 @@ impl qobject::GalleryModel {
         n
     }
 
-    /// How many files the cut dialog says its borders come off: the files the copy action takes.
-    pub fn cut_borders_count(&self) -> i32 {
-        qt_int(self.borders_found().len())
+    /// The cut dialog opens: the files it asks about are the listed files with borders found now, and they are kept for its
+    /// answer (`GalleryRust::cut_asked`). Returns how many they are.
+    pub fn ask_cut_borders(self: Pin<&mut Self>) -> i32 {
+        qt_int(self.rust_mut().ask_cut())
     }
 
-    /// The user confirmed "Cut borders from originals" in CutBordersDialog: the library rewrites those originals with
-    /// their borders cut off, in the background. The only call that passes `confirmed` as true. Returns how many it asked for.
-    pub fn cut_borders_confirmed(&self) -> i32 {
-        self.with_borders_found(|ids| pg_desktop_core::app::get().library().cut_borders(ids, true))
+    /// The user confirmed "Cut borders from originals" in CutBordersDialog: the library rewrites the originals of the files
+    /// the dialog counted, in the background, and no others: the list may have changed while it was open. A file that went,
+    /// was marked or was rejected meanwhile is left as it is (`pg_crop::cut` reads each again). The only call that passes
+    /// `confirmed` as true. Returns how many it asked for.
+    pub fn cut_borders_confirmed(self: Pin<&mut Self>) -> i32 {
+        let ids = core::mem::take(&mut self.rust_mut().cut_asked);
+        let n = qt_int(ids.len());
+        if n > 0 {
+            pg_desktop_core::app::get().library().cut_borders(ids, true);
+        }
+        n
+    }
+
+    /// The cut dialog closed: the files it asked about are let go, when its answer did not take them.
+    pub fn drop_cut_borders(self: Pin<&mut Self>) {
+        self.rust_mut().cut_asked = Vec::new();
+    }
+}
+
+impl GalleryRust {
+    /// Keeps the files a cut takes now for the dialog's answer (`cut_asked`), in place of any it kept before. Returns how many.
+    fn ask_cut(&mut self) -> usize {
+        self.cut_asked = self.borders_found();
+        self.cut_asked.len()
     }
 
     /// The listed files whose borders were found (and not marked as not a border, nor rejected: `is_bordered`), each once:
     /// a file at two links is cropped once. An entry counts only on an online volume: a file on an offline drive can't be
     /// copied or cut now, so the dialogs' counts leave it out up front (the library still says so for a drive that goes
-    /// away after the request).
+    /// away after the request). A file whose mark is asked for and not written yet counts as marked (`mark_target`).
     fn borders_found(&self) -> Vec<FileId> {
-        self.grid.files(|e| bordered_online(e, &self.legend))
-    }
-
-    /// Hands those files to `act` when there are any, and returns how many there are.
-    fn with_borders_found(&self, act: impl FnOnce(Vec<FileId>)) -> i32 {
-        let ids = self.borders_found();
-        let n = qt_int(ids.len());
-        if n > 0 {
-            act(ids);
-        }
-        n
+        self.grid.files(|e| bordered_online(e, &self.legend) && !self.mark_target(e.id, e.borders))
     }
 }
 
@@ -353,11 +316,6 @@ impl qobject::GalleryModel {
 /// volume is online now. An entry on an offline or unavailable volume is left out of the dialogs' counts and the requests.
 fn bordered_online(entry: &Entry, legend: &Legend) -> bool {
     is_bordered(entry) && legend.state(i64::from(entry.volume)) == VolumeState::Online
-}
-
-/// The quarter turns `pending` less `taken` (the turns a write that failed takes back), modulo four.
-fn unturned(pending: Turns, taken: Turns) -> Turns {
-    Turns::new(pending.get() + 4 - taken.get())
 }
 
 /// The inbox says that the edit `op` couldn't be saved, for `error`.
@@ -370,42 +328,36 @@ fn edit_outcome<T, E: core::error::Error + 'static>(op: EditOp, result: Result<T
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
     use pg_app::{Snapshot, VolumeRecords};
     use pg_catalog::VolumeRecord;
-    use pg_model::ids::LinkId;
-    use pg_model::media::Ext;
-    use pg_model::orientation::Orientation;
     use pg_platform::mounts::MountTable;
 
     use super::*;
+    use crate::gallery::fixtures;
 
     /// An entry on `volume`, with its borders as given and no verdict.
     fn entry(volume: u32, borders: Borders) -> Entry {
-        Entry {
-            link: LinkId::new(1),
-            id: FileId::new(1),
-            mtime: 0,
-            content_gen: 1,
-            turns_queued: 0,
-            volume,
-            width: 4,
-            height: 3,
-            duration_ms: Entry::NO_DURATION,
-            ext: Ext::of("jpg").unwrap(),
-            turns: Turns::NONE,
-            pending_turns: Turns::NONE,
-            rating: None,
-            verdict: None,
-            fix: false,
-            animated: false,
-            orientation: Orientation::UPRIGHT,
-            exif_orientation: Orientation::UPRIGHT,
-            cut: [0; 4],
-            borders,
-        }
+        Entry { volume, borders, ..fixtures::entry(1, 1) }
+    }
+
+    /// The cut takes the files counted when its dialog opened, also when another list came while it was open; a file whose
+    /// "not a border" mark is asked for and not written yet is not among them.
+    #[test]
+    fn a_cut_takes_the_files_its_dialog_counted() {
+        let list = |ids: [i64; 3]| {
+            ids.map(|id| Entry { borders: Borders::Found, volume: 3, ..fixtures::entry(id, id) }).to_vec()
+        };
+        let mut gallery = GalleryRust::default();
+        let plan = gallery.grid.plan_first(list([1, 2, 3]));
+        gallery.grid.commit(plan);
+        gallery.queue_mark(FileId::new(2), true);
+        assert_eq!(gallery.ask_cut(), 2);
+        let plan = gallery.grid.plan_first(list([1, 4, 5]));
+        gallery.grid.commit(plan);
+        assert_eq!(gallery.cut_asked, [FileId::new(1), FileId::new(3)], "the list that came changes nothing in the cut");
+        assert_eq!(gallery.ask_cut(), 3, "asked again, it counts the list shown now");
     }
 
     // Volume 1 is named by a record and not mounted (offline); volume 2 is unavailable; volume 3 has no record, which reads

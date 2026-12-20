@@ -63,6 +63,7 @@ impl Error {
 /// Why a catalog read gave no result (`crate::reader`): the catalog's error, or one of the reader's own two cases.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
+    /// The catalog's error: the read failed, or a newer one took its place (`Interrupted`).
     #[error(transparent)]
     Catalog(#[from] pg_catalog::Error),
     /// The read panicked (the panic hook logged it); the reader goes on serving the others.

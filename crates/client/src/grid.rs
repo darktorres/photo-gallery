@@ -1,34 +1,37 @@
-//! The grid's list session: the list it shows, the rows it is laid out in, and what a change of the list or of an item
-//! sends to the view. The desktop does the Qt part. A change is made in two steps, as Qt wants it: `plan` makes the
-//! new rows without touching the state, the desktop opens the model's insert, remove or reset around `commit`, which
-//! puts them in and returns the rows that changed in place, and the desktop emits a data change for each of those.
-//! The list session (which list is current, which waits for the viewer, which files were edited while it loaded)
-//! is here too; where a file has to be read again, the caller gives the read as a closure.
+//! The grid's list session: the list it shows (`shown`), which list is wanted, and what a change of the list or of an item sends
+//! to the view. The desktop does the Qt part. A change of the rows is made in two steps, as Qt wants it: a `plan_…` makes the
+//! new rows without touching the state, and the desktop opens the model's insert, remove or reset around `commit`, which puts
+//! them in and returns the rows that changed in place, for a data change each.
+//!
+//! What grows with the list is not done here but on a copy of the list, by the desktop's workers: a layout (`layout_job`), a
+//! refresh (`Coming`), and the search for an edited file's other items (`search_job`). Each answer is checked here against what
+//! changed meanwhile. A list that replaces the one shown comes in parts (`stream`), and is put in with `plan_first` and
+//! `plan_part`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::ops::Range;
 
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};
+use pg_model::rating::Rating;
 use pg_model::turns::Turns;
 use pg_model::verdict::Verdict;
 
-use crate::layout::{self, Placement, Row, RowChange, RowUpdate};
+use crate::chunks::Chunks;
+use crate::layout::{self, Placement, Row};
+use crate::refresh::{Changes, Refresh};
+use crate::shown::{NearRows, Relaid, Shown, Size, Tail};
 
-/// What changed in the items since the rows were last shown.
-#[derive(Clone, Copy, Debug)]
-pub enum Changed<'a> {
-    /// Nothing: a new size.
-    Nothing,
-    /// These items (turned, rewritten).
-    Items(&'a [usize]),
-    /// The list was read again (the same folder): what it was.
-    List(&'a [Entry]),
-    /// Another list: every row is made again.
-    All,
-}
+/// The most rows laid out at once for a photo that changed its shape. Photos all of one shape may never fall into step again.
+pub(crate) const NEAR_ROWS: usize = 1000;
+/// How often a refresh that came too late is handed back to the worker, before it is put in as it is.
+const TRIES: u32 = 3;
+/// How many files' items are remembered from the last searches.
+const KNOWN: usize = 8;
 
 /// How the model's rows change, for the desktop to open the matching model change around `commit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +44,17 @@ pub enum Shape {
     Remove(Range<usize>),
     /// The same rows, some of them changed in place (`Update`).
     Same,
+}
+
+impl Shape {
+    /// The change of `was` rows at `at` into `now` others: those both have are changed in place, the rest come after them.
+    fn of(at: usize, was: usize, now: usize) -> Shape {
+        match now.cmp(&was) {
+            Ordering::Greater => Shape::Insert(at + was..at + now),
+            Ordering::Less => Shape::Remove(at + now..at + was),
+            Ordering::Equal => Shape::Same,
+        }
+    }
 }
 
 /// A row that changed in place, in the new rows' numbering, and which of its roles the view is told.
@@ -57,39 +71,109 @@ pub struct Update {
     pub height: bool,
 }
 
-/// A layout made but not yet put in. `Grid::commit` puts it in, and it must be committed before the grid changes
-/// again: it was made against the rows as they are now.
+impl Update {
+    /// Whether the two tell their rows the same.
+    pub(crate) fn same_roles(&self, other: &Update) -> bool {
+        (self.span, self.items, self.height) == (other.span, other.items, other.height)
+    }
+
+    /// These rows were laid out again; none for no row.
+    fn laid(rows: Range<usize>) -> Vec<Update> {
+        if rows.is_empty() { Vec::new() } else { vec![Update { rows, span: true, items: false, height: true }] }
+    }
+}
+
+/// A change made ready and not yet put in. `Grid::commit` puts it in, before the grid changes again: it was made for the rows as
+/// they are now.
 pub struct Plan {
-    rows: Vec<Row>,
-    change: RowChange,
-    updates: Vec<(Range<usize>, RowUpdate)>,
-    reset: bool,
-    /// The size the rows are laid out at (width, row height, spacing).
-    size: (f64, f64, f64),
+    changes: Changes,
+    put: Put,
+}
+
+/// What a plan puts in.
+enum Put {
+    /// Another list, or the same one read again.
+    List(Box<Shown>),
+    /// A part after the last item.
+    Part(Vec<Entry>, Tail),
+    /// The rows of another size.
+    Layout(Relaid),
+    /// A few rows around a photo that changed its shape.
+    Near(NearRows),
 }
 
 impl Plan {
     /// How the model's rows change.
-    pub fn shape(&self) -> Shape {
-        let at = self.change.changed.end;
-        if self.reset {
-            Shape::Reset
-        } else if self.change.inserted > 0 {
-            Shape::Insert(at..at + self.change.inserted)
-        } else if self.change.removed > 0 {
-            Shape::Remove(at..at + self.change.removed)
-        } else {
-            Shape::Same
+    pub fn shape(&self) -> &Shape {
+        &self.changes.shape
+    }
+}
+
+/// What `Grid::commit` did.
+pub struct Committed {
+    /// The rows that changed in place. Each is sent to the view.
+    pub updates: Vec<Update>,
+    /// The rows that hold the photos they held, at other numbers: the view is told their numbers and nothing else.
+    pub renumbered: Range<usize>,
+    /// What was replaced. Letting go of a whole list takes long, so it is done off the window's thread.
+    pub replaced: Replaced,
+}
+
+/// What a change replaced, kept only to be let go elsewhere.
+#[derive(Default)]
+pub struct Replaced {
+    list: Option<Box<Shown>>,
+    rows: Option<Chunks<Row>>,
+}
+
+impl Replaced {
+    /// Whether nothing was replaced.
+    pub fn is_empty(&self) -> bool {
+        self.list.is_none() && self.rows.is_none()
+    }
+}
+
+/// An edit of a file, made on each of its items.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edit {
+    /// Its rating, `None` for none.
+    Rated(Option<Rating>),
+    /// Its verdict, `None` for none.
+    Judged(Option<Verdict>),
+    /// What is known of its borders.
+    Bordered(Borders),
+    /// Its fix mark.
+    Fixed(bool),
+    /// Quarter turns pressed, which wait to be written.
+    Pressed(Turns),
+    /// Quarter turns pressed whose write was refused.
+    TakenBack(Turns),
+    /// The entry of one of its links, read again.
+    Read(Entry),
+}
+
+impl Edit {
+    /// Makes the edit on an item of the file.
+    fn make(&self, entry: &mut Entry) {
+        match *self {
+            Edit::Rated(rating) => entry.rating = rating,
+            Edit::Judged(verdict) => entry.verdict = verdict,
+            Edit::Bordered(borders) => entry.borders = borders,
+            Edit::Fixed(fix) => entry.fix = fix,
+            Edit::Pressed(turns) => entry.pending_turns = entry.pending_turns.plus(turns),
+            Edit::TakenBack(turns) => entry.pending_turns = entry.pending_turns.plus(Turns::new(4 - turns.get())),
+            Edit::Read(now) if now.link == entry.link => *entry = now,
+            Edit::Read(_) => {}
         }
     }
 }
 
-/// What a refresh of the items still waiting for a turn found (`Grid::refresh_turned`).
+/// The items an edit was made on.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Turned {
-    /// The items whose entries changed.
-    pub changed: Vec<usize>,
-    /// Whether one of them changed shape, which changes the rows.
+pub struct Edited {
+    /// Them, in the list's order. Their rows are sent to the view (`touch`).
+    pub items: Vec<usize>,
+    /// One of them changed its shape, which changes the rows (`plan_near` for each).
     pub reshaped: bool,
 }
 
@@ -152,77 +236,147 @@ impl TurnCount {
     }
 }
 
-/// Whether a list asked for has come in (`Grid::arrive`).
-#[derive(Debug)]
-pub enum Arrival {
-    /// A newer list was asked for since: this one is dropped.
-    Stale,
-    /// The viewer is open: it is shown when the viewer closes (`Grid::release_held`).
-    Held,
-    /// Show these entries, with the files edited while it loaded read again.
-    Ready(Vec<Entry>),
-    /// The files edited while it loaded are read again first (on the point lane, not here): `Grid::reloaded` then gives
-    /// the list to show. The ids are the files to read.
-    Reloading(Vec<FileId>),
-}
-
-/// A list whose edited files are being read again (`Arrival::Reloading`): the list, until `Grid::reloaded` finishes it.
-#[derive(Default)]
-struct Reloading {
+/// A refresh on its way to the window: made ready by a worker, and handed back to it when the window went on meanwhile
+/// (`Grid::arrive`).
+pub struct Coming {
     generation: u64,
-    entries: Vec<Entry>,
+    refresh: Refresh,
+    /// How many rejects the list hides.
+    hidden: usize,
+    /// The edits up to this one are in it: their files were read after them.
+    seen: u64,
+    tries: u32,
 }
 
-/// Where the selection goes once a list is shown (`Grid::selection_after`): the item current and the anchor, if any.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Selection {
-    /// The current item, if one is selected.
-    pub current: Option<usize>,
-    /// The item the selection's range starts from.
-    pub anchor: Option<usize>,
+impl Coming {
+    /// The refresh asked for as `generation`, which hides `hidden` rejects.
+    pub fn new(generation: u64, refresh: Refresh, hidden: usize) -> Coming {
+        Coming { generation, refresh, hidden, seen: 0, tries: 0 }
+    }
+
+    /// Which list it is.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// How many rejects the list hides.
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// Where the selection goes.
+    pub fn selection(&self) -> Option<usize> {
+        self.refresh.selection()
+    }
+
+    /// Brings it up to what the window shows by now, after it was handed back (`Arrival::Late`): `fresh` are its late files'
+    /// entries, read again, and one rejected since is taken out of a list that `hides` rejects. Work for a worker.
+    pub fn catch_up(&mut self, shown: &Shown, fresh: &[Entry], hides: bool, size: Size, current: Option<usize>) {
+        let rejected = |e: &&Entry| hides && e.verdict == Some(Verdict::Reject);
+        let gone: BTreeSet<LinkId> = fresh.iter().filter(rejected).map(|e| e.link).collect();
+        self.refresh.patch(fresh);
+        let taken = if gone.is_empty() { 0 } else { self.refresh.take_out(|e| gone.contains(&e.link)) };
+        self.hidden += taken;
+        if taken > 0 {
+            self.refresh = Refresh::new(shown, self.refresh.items().clone(), size, current);
+        } else {
+            self.refresh.relay(size);
+            self.refresh.compare_again(shown, current);
+        }
+    }
+}
+
+/// What to do with a refresh that came (`Grid::arrive`).
+pub enum Arrival {
+    /// A newer list was asked for since: it is let go, off the window's thread.
+    Stale(Box<Coming>),
+    /// The viewer is open: it waits for the viewer to close (`Grid::release_held`).
+    Held,
+    /// The window went on since it was made. These files are read again, and a worker brings it up to date
+    /// (`Coming::catch_up`).
+    Late(Box<Coming>, Vec<FileId>),
+    /// It is put in (`Grid::plan_refresh`). The files named are behind what the window showed, which happens only to a refresh
+    /// that came too late each time: they are read again once it is in, and made as edits (`Edit::Read`).
+    Ready(Box<Coming>, Vec<FileId>),
+}
+
+/// A search for the items of files, over a copy of the list: work for a worker, in ranges if it likes.
+pub struct Search {
+    items: Chunks<Entry>,
+    list: u64,
+    /// In order.
+    files: Vec<FileId>,
+}
+
+impl Search {
+    /// How many items there are to look at.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether there is nothing to look at.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// The files' items in `range`, in order.
+    pub fn find(&self, range: Range<usize>) -> Vec<usize> {
+        let wanted = |e: &Entry| self.files.binary_search(&e.id).is_ok();
+        let items = self.items.iter_from(range.start).zip(range);
+        items.filter(|(e, _)| wanted(e)).map(|(_, item)| item).collect()
+    }
+}
+
+/// An edit of a file whose items are not all known.
+struct Sought {
+    edit: Edit,
+    /// The items before this one are the edit's to change. One that came later was read after the edit, and has it.
+    upto: usize,
+    /// The items that have it.
+    done: BTreeSet<usize>,
+}
+
+/// The items of a file, as a search found them.
+struct Known {
+    file: FileId,
+    /// The items before this one were looked at.
+    upto: usize,
+    items: Vec<usize>,
 }
 
 /// The grid's items and their layout: which rows they fall in, and which are visible.
 #[derive(Default)]
 pub struct Grid {
-    entries: Vec<Entry>,
-    rows: Vec<Row>,
-    /// The last layout's rows, kept for their capacity: a layout is made into it, then swapped in.
-    spare_rows: Vec<Row>,
-    spacing: f64,
-    width: f64,
-    row_height: f64,
+    shown: Shown,
+    /// The size the rows are wanted at; `shown` has the one they have.
+    wanted: Size,
+    /// A worker is making a layout.
+    laying: bool,
+    /// The edits of each file whose items are not all known yet, in the order they were made.
+    seeking: BTreeMap<FileId, Vec<Sought>>,
+    /// A worker is looking for items.
+    searching: bool,
+    /// The items of the files looked for last, so a burst of edits of one file is one search.
+    known: VecDeque<Known>,
     /// The latest list asked for; older ones arriving are dropped.
     generation: u64,
     /// Whether it keeps the selection: every request since the last list shown was a refresh of the same folder.
     keep: bool,
-    /// A list that arrived while the viewer was open (its generation, its entries).
-    held: Option<(u64, Vec<Entry>)>,
-    /// A list waiting for its edited files to be read again (`Arrival::Reloading`).
-    reloading: Option<Reloading>,
-    /// Files rated, turned or marked while the list was loading: its snapshot may predate them.
-    edited: Vec<FileId>,
+    /// A refresh that arrived while the viewer was open.
+    held: Option<Box<Coming>>,
+    /// The files edited since the refresh on its way was asked for, each with the number of its latest edit: what the refresh
+    /// read may be older. `None` while no refresh is on its way.
+    noted: Option<BTreeMap<FileId, u64>>,
+    /// The number of the last edit noted.
+    edits: u64,
     /// Files were turned while the list was loading: the list may predate the turns, so turns are read again.
     turned: bool,
-    /// The bordered files (`is_bordered`), each with how many of its entries are bordered, kept as the entries change
-    /// (`swap_entries`, `edit`, `refresh_turned`), so the bar's count (the files cropping would cut, a file at two links
-    /// once) is not a scan per change.
-    bordered: BTreeMap<FileId, usize>,
-    /// The size the rows (`rows`) are laid out at: a plan at another size is a resize.
-    laid: (f64, f64, f64),
-    /// The items whose turns wait to be written (their entries have `pending_turns`), by link, with the item's index.
-    /// Kept as the list is shown (`swap_entries`) and as the entries change (`edit`, `refresh_turned`), so a refresh
-    /// reads only these.
-    pending: BTreeMap<LinkId, usize>,
     /// Counts the changes to the entries (a list shown, an item edited): a read of the entries made at an earlier count
     /// predates them (`turned_request`, `refresh_turned`).
     revision: u64,
-    /// The hidden count (R) of the list asked for at a generation, which came with its entries (`note_hidden`). Taken
-    /// when the list is shown (`take_hidden`), and dropped by a request.
-    hidden: Option<(u64, usize)>,
     /// Whether the list asked for last hides rejects (`set_hides_rejected`).
     hides_rejected: bool,
-    /// Whether the list shown hid rejects, as its hidden count was taken (`take_hidden`).
+    /// Whether the list shown hides rejects.
     shown_hides: bool,
 }
 
@@ -233,29 +387,34 @@ pub fn is_bordered(entry: &Entry) -> bool {
 }
 
 impl Grid {
+    /// The list shown. A copy of it, for a worker, costs a pointer for each chunk.
+    pub fn shown(&self) -> &Shown {
+        &self.shown
+    }
+
     /// The items, in the order the list has them.
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
+    pub fn items(&self) -> &Chunks<Entry> {
+        self.shown.items()
     }
 
     /// The item at an index (`None` outside the list).
     pub fn item(&self, item: usize) -> Option<&Entry> {
-        self.entries.get(item)
+        self.items().get(item)
     }
 
     /// The number of items.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.items().len()
     }
 
     /// Whether the list is empty.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.items().is_empty()
     }
 
     /// The rows the items are laid out in.
-    pub fn rows(&self) -> &[Row] {
-        &self.rows
+    pub fn rows(&self) -> &Chunks<Row> {
+        self.shown.rows()
     }
 
     /// The file of an item (`None` outside the list).
@@ -263,126 +422,155 @@ impl Grid {
         self.item(item).map(|e| e.id)
     }
 
-    /// The link of an item, which names the item (`None` outside the list).
-    pub fn link_at(&self, item: usize) -> Option<LinkId> {
-        self.item(item).map(|e| e.link)
-    }
-
-    /// The index of a link's item in the list; `None` when it is not there.
-    pub fn position_of(&self, link: LinkId) -> Option<usize> {
-        self.entries.iter().position(|e| e.link == link)
-    }
-
-    /// The indexes of a file's items, in list order: one per link of it the list holds.
-    pub fn positions_of(&self, file: FileId) -> Vec<usize> {
-        self.entries.iter().enumerate().filter(|(_, e)| e.id == file).map(|(i, _)| i).collect()
-    }
-
-    /// The files the list shows, each once (a file at two links has two items), in the order of their first item.
+    /// The files the list shows, each once (a file at two links has two items), in the order of their first item. The whole list
+    /// is looked through.
     pub fn files(&self, keep: impl Fn(&Entry) -> bool) -> Vec<FileId> {
         let mut seen = BTreeSet::new();
-        self.entries.iter().filter(|e| keep(e) && seen.insert(e.id)).map(|e| e.id).collect()
+        self.items().iter().filter(|e| keep(e) && seen.insert(e.id)).map(|e| e.id).collect()
+    }
+
+    /// A search for a file's items in the list shown.
+    pub fn look_for(&self, file: FileId) -> Search {
+        Search { items: self.items().clone(), list: self.shown.list(), files: vec![file] }
     }
 
     /// The layout's rows as they are placed: the items' clamped aspects, read from the entries (1 past them).
     pub fn placement(&self) -> Placement<'_, impl Fn(usize) -> f64 + '_> {
         Placement {
-            rows: &self.rows,
-            spacing: self.spacing,
-            len: self.entries.len(),
-            aspect: |i: usize| self.entries.get(i).map_or(1.0, |e| layout::clamp_aspect(e.aspect())),
+            rows: self.rows(),
+            spacing: self.shown.size().spacing,
+            len: self.len(),
+            aspect: |i: usize| self.item(i).map_or(1.0, |e| layout::clamp_aspect(e.aspect())),
         }
     }
 
     /// The row of an item.
     pub fn row_index(&self, item: usize) -> usize {
-        self.placement().row_index(item)
+        self.shown.row_of(item)
     }
 
-    /// The size the rows are laid out at, for the next `plan`.
-    pub fn set_size(&mut self, width: f64, row_height: f64, spacing: f64) {
-        (self.width, self.row_height, self.spacing) = (width, row_height, spacing);
+    /// The size the rows are wanted at, for the next layout, and for every list put in from now on.
+    pub fn set_size(&mut self, size: Size) {
+        self.wanted = size;
     }
 
-    /// The new rows for a change. Nothing is changed: the rows are made against the current ones, and `commit` puts
-    /// them in.
-    pub fn plan(&mut self, changed: Changed) -> Plan {
-        let mut rows = core::mem::take(&mut self.spare_rows);
-        let size = (self.width, self.row_height, self.spacing);
-        if self.width > 0.0 && self.row_height > 0.0 {
-            let (width, height, spacing) = size;
-            layout::justify_into(&mut rows, self.entries.iter().map(Entry::aspect), width, height, spacing);
-        } else {
-            rows.clear();
+    /// The size the rows are wanted at (`set_size`).
+    pub fn wanted(&self) -> Size {
+        self.wanted
+    }
+
+    /// A layout for a worker to make (`Shown::relay`), when the rows are not those of the size wanted or of the photos' shapes.
+    /// One is made at a time: `None` too while one is on its way.
+    pub fn layout_job(&mut self) -> Option<(Shown, Size)> {
+        let wanted = self.shown.size() != self.wanted || self.shown.is_stale();
+        if self.laying || !wanted {
+            return None;
         }
-        let change = RowChange::between(&self.rows, &rows);
-        let reset = matches!(changed, Changed::All);
-        let updates = if reset {
-            Vec::new()
-        } else if size != self.laid && matches!(changed, Changed::Nothing) {
-            // A new size: the rows are all laid out again, so one update names them all, rather than each row being
-            // compared with the one before it.
-            match rows.len() {
-                0 => Vec::new(),
-                n => vec![(0..n, RowUpdate { span: true, items: false, height: true })],
+        self.laying = true;
+        Some((self.shown.clone(), self.wanted))
+    }
+
+    /// The layout `layout_job` gave out is made. It is put in by `plan_layout`, and then the next one may be wanted.
+    pub fn layout_done(&mut self) {
+        self.laying = false;
+    }
+
+    /// The first part of a list that replaces the one shown.
+    pub fn plan_first(&self, part: Vec<Entry>) -> Plan {
+        let mut next = Shown::new(self.shown.list() + 1, self.wanted);
+        next.append(part);
+        let rows = next.rows().len();
+        let changes = Changes { shape: Shape::Reset, updates: Vec::new(), renumbered: rows..rows };
+        Plan { changes, put: Put::List(Box::new(next)) }
+    }
+
+    /// A part after the last item: rows are added at the end, and the one that was open may take more items.
+    pub fn plan_part(&self, part: Vec<Entry>) -> Plan {
+        let tail = self.shown.lay_part(&part);
+        let added = tail.said.inserted.clone();
+        let updates = tail.said.changed.map_or_else(Vec::new, |row| Update::laid(row..row + 1));
+        let renumbered = added.end..added.end;
+        let shape = if added.is_empty() { Shape::Same } else { Shape::Insert(added) };
+        Plan { changes: Changes { shape, updates, renumbered }, put: Put::Part(part, tail) }
+    }
+
+    /// The rows of a layout a worker made. The items that came since are laid out here. `None`: it is of another list.
+    pub fn plan_layout(&self, mut relaid: Relaid) -> Option<Plan> {
+        if !relaid.is_of(&self.shown) {
+            return None;
+        }
+        relaid.catch_up(&self.shown);
+        let (was, now) = (self.rows().len(), relaid.rows());
+        let (shape, updates) = (Shape::of(0, was, now), Update::laid(0..was.min(now)));
+        Some(Plan { changes: Changes { shape, updates, renumbered: now..now }, put: Put::Layout(relaid) })
+    }
+
+    /// The rows around an item that changed its shape (`Edited::reshaped`). `None` when it is in no row.
+    pub fn plan_near(&self, item: usize) -> Option<Plan> {
+        let rows = self.shown.lay_near(item, NEAR_ROWS)?;
+        let near = rows.near;
+        let shape = Shape::of(near.at, near.removed, near.inserted);
+        let updates = Update::laid(near.at..near.at + near.removed.min(near.inserted));
+        let end = self.rows().len() + near.inserted - near.removed;
+        Some(Plan { changes: Changes { shape, updates, renumbered: end..end }, put: Put::Near(rows) })
+    }
+
+    /// A refresh that is ready (`Arrival::Ready`).
+    pub fn plan_refresh(&self, coming: Coming) -> Plan {
+        let (next, changes) = coming.refresh.into_parts();
+        Plan { changes, put: Put::List(Box::new(next.numbered(self.shown.list() + 1))) }
+    }
+
+    /// Where the item at the view's top is in a refresh, or the nearest one still listed.
+    pub fn top_in(&self, coming: &Coming, top: usize) -> Option<usize> {
+        coming.refresh.top(&self.shown, top)
+    }
+
+    /// Puts a plan in.
+    pub fn commit(&mut self, plan: Plan) -> Committed {
+        let Plan { changes: Changes { shape: _, updates, renumbered }, put } = plan;
+        let mut replaced = Replaced::default();
+        match put {
+            Put::List(next) => {
+                replaced.list = Some(Box::new(core::mem::replace(&mut self.shown, *next)));
+                // What was edited is in what was read, or is read again (`Arrival`, `stream`).
+                self.seeking.clear();
+                self.known.clear();
+                self.noted = None;
+                self.shown_hides = self.hides_rejected;
+                self.revision += 1;
             }
-        } else {
-            change.updates(&self.rows, &rows, |span| match changed {
-                Changed::Nothing | Changed::All => false,
-                Changed::Items(items) => items.iter().any(|i| span.contains(i)),
-                Changed::List(shown) => shown.get(span.clone()) != self.entries.get(span),
-            })
-        };
-        Plan { rows, change, updates, reset, size }
-    }
-
-    /// Puts a plan in: the new rows. Returns the rows that changed in place, for the view to be told about; a reset or
-    /// an insert or remove has none beyond its own.
-    pub fn commit(&mut self, plan: Plan) -> Vec<Update> {
-        let Plan { rows, change: _, updates, reset, size } = plan;
-        self.spare_rows = core::mem::replace(&mut self.rows, rows);
-        self.laid = size;
-        if reset {
-            return Vec::new();
+            Put::Part(part, tail) => self.shown.put_part(part, tail),
+            Put::Layout(relaid) => replaced.rows = Some(self.shown.put_relaid(relaid)),
+            Put::Near(rows) => self.shown.put_near(&rows),
         }
-        updates
-            .into_iter()
-            .map(|(rows, u)| {
-                let height = u.span || !u.items || u.height;
-                Update { rows, span: u.span, items: u.items, height }
-            })
-            .collect()
+        Committed { updates, renumbered, replaced }
     }
 
-    /// Items changed (rated, turned, marked) without changing shape: returns their rows, for the view to read their items
-    /// again.
-    pub fn touch(&mut self, items: &[usize]) -> Vec<usize> {
-        if self.rows.is_empty() {
-            return Vec::new();
-        }
-        let last = self.rows.len() - 1;
-        let mut rows: Vec<usize> = items.iter().map(|&i| self.row_index(i).min(last)).collect();
-        rows.sort_unstable();
-        rows.dedup();
-        rows
-    }
-
-    /// Every row's items must be read again (the thumbnails' height changed): returns the number of rows.
-    pub fn touch_all(&mut self) -> usize {
-        self.rows.len()
+    /// The rows of these items, each once: the view reads their items again.
+    pub fn touch(&self, items: &[usize]) -> Vec<usize> {
+        let rows: BTreeSet<usize> = items.iter().map(|&i| self.row_index(i)).collect();
+        rows.into_iter().filter(|&row| row < self.rows().len()).collect()
     }
 
     /// Asks for a list: `generation` is the controller's for it (`Command::OpenList`, newer than any asked before),
     /// which the list must still have to be shown. A refresh of the folder shown keeps the selection, unless a folder
     /// change is still on its way (`loading`): a refresh asked meanwhile mustn't keep a selection made in another
-    /// folder.
-    pub fn request(&mut self, keep: bool, loading: bool, generation: u64) {
+    /// folder. Gives back a refresh that waited for the viewer, which is stale now, to be let go off the window's thread.
+    pub fn request(&mut self, keep: bool, loading: bool, generation: u64) -> Option<Box<Coming>> {
         self.generation = generation;
         self.keep = keep && (self.keep || !loading);
-        self.edited.clear();
-        self.reloading = None;
         self.turned = false;
-        self.hidden = None;
+        // An edit before this is in what the list is read from.
+        self.edits = 0;
+        self.noted = self.refreshes().then(BTreeMap::new);
+        self.held.take()
+    }
+
+    /// Whether the list asked for last is the one shown, read again: it is put in whole (`arrive`). Any other comes in parts, and
+    /// so does a refresh with nothing on screen.
+    pub fn refreshes(&self) -> bool {
+        self.keep && !self.is_empty()
     }
 
     /// Whether the list asked for last hides rejects: the query's `hides_rejected`, as its request made it.
@@ -395,28 +583,8 @@ impl Grid {
         self.hides_rejected
     }
 
-    /// The hidden count (R) of the list of `generation`, which came with its entries. A count for any other generation
-    /// is a stale one and is dropped.
-    pub fn note_hidden(&mut self, generation: u64, hidden: usize) {
-        if generation == self.generation {
-            self.hidden = Some((generation, hidden));
-        }
-    }
-
-    /// The hidden count the list of `generation` came with, taken as the list is shown. `None` when it came with none
-    /// (a failed list). Records whether the list hides rejects, for `keeps_hidden`.
-    pub fn take_hidden(&mut self, generation: u64) -> Option<usize> {
-        match self.hidden.take() {
-            Some((g, hidden)) if g == generation => {
-                self.shown_hides = self.hides_rejected;
-                Some(hidden)
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether a failed list shown in place of the list before keeps that list's hidden count: only when both hid
-    /// rejects, since the count of one hide is not the other's.
+    /// Whether the list shown keeps its hidden count when the one asked for fails: only when both hide rejects or neither does,
+    /// since the count of one is not the other's.
     pub fn keeps_hidden(&self) -> bool {
         self.shown_hides == self.hides_rejected
     }
@@ -426,172 +594,164 @@ impl Grid {
         self.generation
     }
 
+    /// Counts the changes to the entries: what was read of them at one count may be older than what is shown at the next.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Whether the selection is kept over the list asked for last (`request`).
     pub fn keep(&self) -> bool {
         self.keep
     }
 
-    /// A list came in. It is dropped if a newer one was asked for since; held while the viewer is open; otherwise
-    /// the files edited while it loaded are read again first (`Arrival::Reloading`, then `Grid::reloaded` with their
-    /// entries) and it is ready to show. A list with none edited is ready at once.
-    pub fn arrive(&mut self, generation: u64, entries: Vec<Entry>, viewing: bool) -> Arrival {
-        if generation != self.generation {
-            return Arrival::Stale;
+    /// A refresh came, from a worker or from `release_held`. It is put in when it was made for what the window shows, with
+    /// `current` selected, and no file was edited since it was read. `pressed` are the files with turns that are not written
+    /// yet: what was read of them lacks those. After a few tries it is put in all the same, so that it ends.
+    pub fn arrive(
+        &mut self,
+        mut coming: Box<Coming>,
+        viewing: bool,
+        current: Option<usize>,
+        pressed: impl IntoIterator<Item = FileId>,
+    ) -> Arrival {
+        if coming.generation != self.generation {
+            return Arrival::Stale(coming);
         }
         if viewing {
-            self.held = Some((generation, entries));
+            self.held = Some(coming);
             return Arrival::Held;
         }
-        let reads = self.edited_in(&entries);
-        if reads.is_empty() {
-            return Arrival::Ready(entries);
+        let noted = self.noted.iter().flatten().filter(|&(_, &edit)| edit > coming.seen);
+        let mut late: BTreeSet<FileId> = noted.map(|(&file, _)| file).collect();
+        if coming.tries == 0 {
+            late.extend(pressed);
         }
-        self.reloading = Some(Reloading { generation, entries });
-        Arrival::Reloading(reads)
+        if late.is_empty() && coming.refresh.fits(&self.shown, current) {
+            return Arrival::Ready(coming, Vec::new());
+        }
+        if coming.tries < TRIES {
+            coming.tries += 1;
+            coming.seen = self.edits;
+            return Arrival::Late(coming, late.into_iter().collect());
+        }
+        coming.refresh.compare_again(&self.shown, current);
+        if let Some(mine) = current.and_then(|at| self.item(at)).filter(|e| late.contains(&e.id)) {
+            coming.refresh.keep(mine);
+            coming.refresh.compare_again(&self.shown, current);
+        }
+        Arrival::Ready(coming, late.into_iter().collect())
     }
 
-    /// The files edited while the list loaded that `entries` hold, each once, in order: they are read again. Taking
-    /// them clears them, so an edit is read once.
-    fn edited_in(&mut self, entries: &[Entry]) -> Vec<FileId> {
-        let mut edited = core::mem::take(&mut self.edited);
-        edited.sort_unstable();
-        edited.dedup();
-        // The edited files the list holds: one pass over the list, each entry looked up among the sorted ids; a file at
-        // two links (two entries) is read once.
-        let mut reads: Vec<FileId> =
-            entries.iter().map(|slot| slot.id).filter(|id| edited.binary_search(id).is_ok()).collect();
-        reads.sort_unstable();
-        reads.dedup();
-        reads
-    }
-
-    /// The edited files' entries as the catalog has them now (`fresh`: an entry for each present link of each file read;
-    /// none for a file gone or unreadable), for the list `arrive` made waiting: each entry of the list is replaced by its
-    /// link's, and kept where there is none. When the list hides rejects, a slot a fresh Reject replaces is dropped
-    /// (a snapshot that predates the rejection still holds the file) and counted into the hidden count of the
-    /// generation. A file edited since `arrive` took the edits is read again (`Arrival::Reloading`). The list is then
-    /// ready, or held while the viewer is open (`viewing`). A list no longer waiting (a newer one was asked for) is
-    /// stale.
-    pub fn reloaded(&mut self, generation: u64, fresh: Vec<Entry>, viewing: bool) -> Arrival {
-        let Some(Reloading { generation: waiting, entries }) = self.reloading.take() else { return Arrival::Stale };
-        if waiting != generation || generation != self.generation {
-            return Arrival::Stale;
-        }
-        let fresh: BTreeMap<LinkId, Entry> = fresh.into_iter().map(|entry| (entry.link, entry)).collect();
-        let hides = self.hides_rejected;
-        let mut dropped = 0_usize;
-        // Not a retain over the whole list: with `keep`, a failed list holds entries read under the previous query
-        // (`apply_failed`), which can be Rejects, and a retain would drop them uncounted. Only the slots this read
-        // replaces are dropped, and each one is counted.
-        let entries: Vec<Entry> = entries
-            .into_iter()
-            .filter_map(|slot| match fresh.get(&slot.link) {
-                Some(entry) if hides && entry.verdict == Some(Verdict::Reject) => {
-                    dropped += 1;
-                    None
-                }
-                Some(entry) => Some(*entry),
-                None => Some(slot),
-            })
-            .collect();
-        if let Some((g, n)) = &mut self.hidden
-            && *g == generation
-        {
-            *n = (*n).saturating_add(dropped);
-        }
-        let reads = self.edited_in(&entries);
-        if !reads.is_empty() {
-            self.reloading = Some(Reloading { generation, entries });
-            return Arrival::Reloading(reads);
-        }
-        if viewing {
-            self.held = Some((generation, entries));
-            return Arrival::Held;
-        }
-        Arrival::Ready(entries)
-    }
-
-    /// The list that arrived while the viewer was open, when the viewer closes: to `arrive` again.
-    pub fn release_held(&mut self) -> Option<(u64, Vec<Entry>)> {
+    /// The refresh that arrived while the viewer was open, when the viewer closes: to `arrive` again.
+    pub fn release_held(&mut self) -> Option<Box<Coming>> {
         self.held.take()
     }
 
-    /// Whether the list asked for last (`request`) has arrived and waits under the viewer: loaded, not yet shown. A
-    /// held list asked for before a newer request doesn't count: that one is still loading.
+    /// Whether the refresh asked for last has arrived and waits under the viewer: loaded, not yet shown.
     pub fn is_held(&self) -> bool {
-        matches!(self.held, Some((generation, _)) if generation == self.generation)
-    }
-
-    /// Puts a list in as the items, and returns the ones it replaces (the layout compares them, `Changed::List`).
-    pub fn swap_entries(&mut self, entries: Vec<Entry>) -> Vec<Entry> {
-        self.bordered.clear();
-        for e in entries.iter().filter(|e| is_bordered(e)) {
-            *self.bordered.entry(e.id).or_default() += 1;
-        }
-        self.pending = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.pending_turns != Turns::NONE)
-            .map(|(i, e)| (e.link, i))
-            .collect();
-        self.revision += 1;
-        core::mem::replace(&mut self.entries, entries)
+        self.held.is_some()
     }
 
     /// How many of the listed files are bordered (found and not marked): what cropping them would cut. A file at two
     /// links counts once.
     pub fn bordered(&self) -> usize {
-        self.bordered.len()
+        self.shown.bordered()
     }
 
-    /// Changes every item of a file the user edited (rated, turned, marked): the edit is the file's, so each of its links
-    /// shows it. While the list loads, the file is noted, so it is read again when the list arrives. Returns the items
-    /// changed, in list order (none when the list does not hold the file).
-    pub fn edit(&mut self, file: FileId, loading: bool, change: impl Fn(&mut Entry)) -> Vec<usize> {
-        let items = self.positions_of(file);
-        for &item in &items {
-            let Some(e) = self.entries.get_mut(item) else { continue };
-            let link = e.link;
-            let before = is_bordered(e);
-            change(&mut *e);
-            let after = is_bordered(e);
-            let waiting = e.pending_turns != Turns::NONE;
-            self.count_bordered(file, before, after);
-            self.note_pending(link, item, waiting);
+    /// A file's edit: noted for the refresh on its way, and for the reads of the entries.
+    fn note(&mut self, file: FileId) {
+        self.revision += 1;
+        if let Some(noted) = &mut self.noted {
+            self.edits += 1;
+            noted.insert(file, self.edits);
         }
-        if !items.is_empty() {
-            self.revision += 1;
-            if loading {
-                self.edited.push(file);
-            }
-        }
-        items
     }
 
-    /// One entry of `file` went from bordered `before` to `after`.
-    fn count_bordered(&mut self, file: FileId, before: bool, after: bool) {
-        match (before, after) {
-            (false, true) => *self.bordered.entry(file).or_default() += 1,
-            (true, false) => {
-                if let Some(n) = self.bordered.get_mut(&file) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.bordered.remove(&file);
-                    }
+    /// An edit of a file. It shows at once on those of the items `at` that are the file's, and on all of them when they are
+    /// known; a worker looks for the others (`search_job`).
+    pub fn edit(&mut self, file: FileId, at: &[usize], edit: Edit) -> Edited {
+        self.note(file);
+        let upto = self.len();
+        let known = self.known.iter().find(|k| k.file == file && k.upto == upto).map(|k| k.items.clone());
+        let search = known.is_none();
+        let at = known.unwrap_or_else(|| at.iter().copied().filter(|&i| self.id_at(i) == Some(file)).collect());
+        self.seeking.entry(file).or_default().push(Sought { edit, upto, done: BTreeSet::new() });
+        let edited = self.catch_up(file, &at);
+        // Every item has it. Older edits of the file, if any wait, are waiting for a search that is on its way.
+        if !search && self.seeking.get(&file).is_some_and(|all| all.len() == 1) {
+            self.seeking.remove(&file);
+        }
+        edited
+    }
+
+    /// The items take the edits of their file that they lack, in order, so none gets an older edit after a newer one.
+    fn catch_up(&mut self, file: FileId, at: &[usize]) -> Edited {
+        let (mut items, mut reshaped) = (BTreeSet::new(), false);
+        for sought in self.seeking.get_mut(&file).into_iter().flatten() {
+            for &item in at {
+                if item < sought.upto && sought.done.insert(item) {
+                    reshaped |= self.shown.apply(&[item], |e| sought.edit.make(e));
+                    items.insert(item);
                 }
             }
-            _ => {}
         }
+        Edited { items: items.into_iter().collect(), reshaped }
     }
 
-    /// The item `item` (of link `link`) is in the pending set when its turns wait (`waiting`), and out of it when they
-    /// don't.
-    fn note_pending(&mut self, link: LinkId, item: usize, waiting: bool) {
-        if waiting {
-            self.pending.insert(link, item);
-        } else {
-            self.pending.remove(&link);
+    /// A search for the items of every file that waits. One is made at a time: `None` too while one is on its way.
+    pub fn search_job(&mut self) -> Option<Search> {
+        if self.searching || self.seeking.is_empty() {
+            return None;
         }
+        self.searching = true;
+        Some(Search {
+            items: self.items().clone(),
+            list: self.shown.list(),
+            files: self.seeking.keys().copied().collect(),
+        })
+    }
+
+    /// What a search found: its files' items take the edits they lack. Another list may be shown by now, and then nothing is
+    /// done: what waits is looked for in that one.
+    pub fn found(&mut self, search: &Search, items: &[usize]) -> Edited {
+        self.searching = false;
+        let mut all = Edited::default();
+        if search.list != self.shown.list() {
+            return all;
+        }
+        let mut of_file: BTreeMap<FileId, Vec<usize>> = search.files.iter().map(|&file| (file, Vec::new())).collect();
+        for &item in items {
+            if let Some(its) = self.id_at(item).and_then(|file| of_file.get_mut(&file)) {
+                its.push(item);
+            }
+        }
+        for (file, items) in of_file {
+            let edited = self.catch_up(file, &items);
+            all.reshaped |= edited.reshaped;
+            all.items.extend(edited.items);
+            // An edit made after more items came has those to look at too.
+            if let Some(waiting) = self.seeking.get_mut(&file) {
+                waiting.retain(|sought| sought.upto > search.len());
+                if waiting.is_empty() {
+                    self.seeking.remove(&file);
+                }
+            }
+            self.known.retain(|k| k.file != file);
+            self.known.push_back(Known { file, upto: search.len(), items });
+            if self.known.len() > KNOWN {
+                self.known.pop_front();
+            }
+        }
+        all.items.sort_unstable();
+        if !all.items.is_empty() {
+            self.revision += 1;
+        }
+        all
+    }
+
+    /// Whether edits still wait for their files' other items.
+    pub fn is_seeking(&self) -> bool {
+        !self.seeking.is_empty()
     }
 
     /// Files were turned, while the list loads: the list on its way may predate the turns.
@@ -606,318 +766,273 @@ impl Grid {
         core::mem::take(&mut self.turned)
     }
 
+    /// The item of a link whose turns wait to be written; `None` for any other.
+    pub fn waiting(&self, link: LinkId) -> Option<&Entry> {
+        self.shown.pending().get(&link).and_then(|&item| self.item(item))
+    }
+
     /// The files whose turns still wait to be written (their rotation is queued, not yet written), each once, to be read
     /// again (`refresh_turned`), with the revision the read is made at. `None` when no turn waits.
     pub fn turned_request(&self) -> Option<(Vec<FileId>, u64)> {
-        if self.pending.is_empty() {
-            return None;
-        }
-        let files: BTreeSet<FileId> = self.pending.values().filter_map(|&i| self.id_at(i)).collect();
-        Some((files.into_iter().collect(), self.revision))
+        let files: BTreeSet<FileId> = self.shown.pending().values().filter_map(|&i| self.id_at(i)).collect();
+        (!files.is_empty()).then(|| (files.into_iter().collect(), self.revision))
     }
 
     /// The entries read again for the files `turned_request` named (`fresh`: an entry for each present link of each file
     /// the catalog still has, the rest are gone or unreadable). Applied only when nothing changed the entries since the
     /// read was made at `revision`: otherwise `None`, and the read is made again. Each waiting item takes its link's
     /// entry; only the entries that changed are reported.
-    pub fn refresh_turned(&mut self, revision: u64, fresh: Vec<Entry>) -> Option<Turned> {
+    pub fn refresh_turned(&mut self, revision: u64, fresh: Vec<Entry>) -> Option<Edited> {
         if revision != self.revision {
             return None;
         }
-        let mut turned = Turned::default();
-        // Each changed entry's file and bordered state, before and after, counted once the entries are let go.
-        let mut bordered = Vec::new();
-        for fresh in fresh {
-            let Some(&i) = self.pending.get(&fresh.link) else { continue };
-            let Some(entry) = self.entries.get_mut(i) else { continue };
-            if fresh == *entry {
+        let mut turned = Edited::default();
+        for now in fresh {
+            let Some(&item) = self.shown.pending().get(&now.link) else { continue };
+            if self.item(item).is_none_or(|was| *was == now) {
                 continue;
             }
-            turned.reshaped |= fresh.aspect() != entry.aspect();
-            bordered.push((fresh.id, is_bordered(entry), is_bordered(&fresh)));
-            if fresh.pending_turns == Turns::NONE {
-                self.pending.remove(&fresh.link);
-            }
-            *entry = fresh;
-            turned.changed.push(i);
+            turned.reshaped |= self.shown.apply(&[item], |slot| *slot = now);
+            turned.items.push(item);
+            self.note(now.id);
         }
-        for (file, before, after) in bordered {
-            self.count_bordered(file, before, after);
-        }
-        turned.changed.sort_unstable();
-        // A changed entry is a change to what is listed: the revision counts it, so a read made before it is refused.
-        if !turned.changed.is_empty() {
-            self.revision += 1;
-        }
+        turned.items.sort_unstable();
         Some(turned)
-    }
-
-    /// Where the selection goes once the list `self` holds is shown, `old` being the list it replaces (`swap_entries`'s
-    /// result): the item that was current (its link, at `old_current` in `old`) when it is still listed, else the
-    /// nearest item after it that is, else the nearest before it; none when no item of `old` is listed. The anchor is
-    /// kept only when the selection is. `old_current` is `None` when nothing was selected.
-    pub fn selection_after(
-        &self,
-        old: &[Entry],
-        keep: bool,
-        old_current: Option<usize>,
-        anchor: Option<LinkId>,
-    ) -> Selection {
-        let current = match (keep, old_current) {
-            (false, _) | (true, None) => None,
-            (true, Some(k)) if old.get(k).is_some() => {
-                self.nearest_listed(old, k, true).or_else(|| self.nearest_listed(old, k, false))
-            }
-            // The current item is not in `old` (no list was shown): the index it had, clamped as before.
-            (true, Some(k)) => self.entries.len().checked_sub(1).map(|last| k.min(last)),
-        };
-        let anchor = if keep { anchor.and_then(|id| self.position_of(id)) } else { None };
-        Selection { current, anchor }
-    }
-
-    /// The new index of the nearest item of `old`, from `k` on one side of it (after it, from `k` itself, when `after`;
-    /// else before it) whose link is still listed. `old` is searched in increments that double in size outward, so a
-    /// near survivor costs a small scan; each increment is one pass over the new list.
-    fn nearest_listed(&self, old: &[Entry], k: usize, after: bool) -> Option<usize> {
-        let mut step = 1;
-        let mut edge = k;
-        loop {
-            let increment = if after {
-                if edge >= old.len() {
-                    return None;
-                }
-                let end = edge.saturating_add(step).min(old.len());
-                let increment = edge..end;
-                edge = end;
-                increment
-            } else {
-                if edge == 0 {
-                    return None;
-                }
-                let start = edge.saturating_sub(step);
-                let increment = start..edge;
-                edge = start;
-                increment
-            };
-            if let Some(n) = self.listed_in(old, increment, after) {
-                return Some(n);
-            }
-            step = step.saturating_mul(2);
-        }
-    }
-
-    /// The new index of the listed item among the old items of `increment` (by their links): the one nearest the
-    /// current, the least old index when `after`, else the greatest.
-    fn listed_in(&self, old: &[Entry], increment: Range<usize>, after: bool) -> Option<usize> {
-        let links: BTreeMap<LinkId, usize> =
-            old.get(increment.clone())?.iter().zip(increment).map(|(e, o)| (e.link, o)).collect();
-        let found = self.entries.iter().enumerate().filter_map(|(n, e)| links.get(&e.link).map(|&o| (o, n)));
-        let nearest = if after { found.min() } else { found.max() };
-        nearest.map(|(_, n)| n)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pg_model::grid::Borders;
-    use pg_model::media::Ext;
-    use pg_model::orientation::Orientation;
-    use pg_model::rating::Rating;
+    use crate::fixtures::{View, entry, see, shows, tell};
+    use crate::refresh::Sharer;
+    use proptest::prelude::*;
 
-    /// A landscape image (or portrait, when `h > w`) of file `id`, at its one link (of the same id).
-    fn entry(id: i64, w: u32, h: u32) -> Entry {
-        Entry {
-            link: LinkId::new(id),
-            id: FileId::new(id),
-            mtime: 0,
-            content_gen: 1,
-            turns_queued: 0,
-            volume: 0,
-            width: w,
-            height: h,
-            duration_ms: Entry::NO_DURATION,
-            ext: Ext::of("jpg").unwrap(),
-            turns: Turns::NONE,
-            pending_turns: Turns::NONE,
-            rating: None,
-            verdict: None,
-            fix: false,
-            animated: false,
-            orientation: Orientation::UPRIGHT,
-            exif_orientation: Orientation::UPRIGHT,
-            cut: [0; 4],
-            borders: Borders::Unknown,
-        }
+    /// Three squares are a row at this size: 3 items are one row, 4 are two.
+    const SQUARES: Size = Size { width: 300.0, row_height: 100.0, spacing: 0.0 };
+
+    fn file(id: i64) -> FileId {
+        FileId::new(id)
     }
 
-    /// Lays `entries` out as a list, the way the desktop does: a reset, then committed.
-    fn show(g: &mut Grid, entries: Vec<Entry>) {
-        g.swap_entries(entries);
-        let plan = g.plan(Changed::All);
-        assert_eq!(plan.shape(), Shape::Reset);
-        assert!(g.commit(plan).is_empty());
-    }
-
-    /// Square items, three to a row at this size: 3 items are one row, 4 are two.
-    fn square_grid(entries: Vec<Entry>) -> Grid {
+    /// A grid that shows `entries`.
+    fn grid(entries: Vec<Entry>) -> Grid {
         let mut g = Grid::default();
-        g.set_size(300.0, 100.0, 0.0);
-        show(&mut g, entries);
+        g.set_size(SQUARES);
+        let plan = g.plan_first(entries);
+        assert_eq!(plan.shape(), &Shape::Reset);
+        assert!(g.commit(plan).updates.is_empty());
         g
     }
 
-    #[test]
-    fn a_refresh_with_the_same_items_changes_nothing() {
-        let mut g = square_grid((1..=4).map(|i| entry(i, 100, 100)).collect());
-        let shown = g.entries().to_vec();
-        let plan = g.plan(Changed::List(&shown));
-        assert_eq!(plan.shape(), Shape::Same);
-        assert!(g.commit(plan).is_empty());
+    fn squares(ids: Range<i64>) -> Vec<Entry> {
+        ids.map(|id| entry(id, 100, 100)).collect()
+    }
+
+    fn all(g: &Grid) -> Vec<Entry> {
+        g.items().iter().copied().collect()
+    }
+
+    /// A worker's search, and its answer.
+    fn search(g: &mut Grid) -> Edited {
+        let search = g.search_job().expect("a file is looked for");
+        let found = search.find(0..search.len());
+        g.found(&search, &found)
+    }
+
+    /// The refresh a worker makes of `entries`, for the list asked for last.
+    fn refresh(g: &Grid, entries: &[Entry], hidden: usize, current: Option<usize>) -> Box<Coming> {
+        let mut sharer = Sharer::new(g.items());
+        sharer.part(entries.to_vec());
+        Box::new(Coming::new(
+            g.generation(),
+            Refresh::new(g.shown(), sharer.finish(), g.wanted(), current),
+            hidden,
+        ))
+    }
+
+    fn put(g: &mut Grid, arrival: Arrival) -> Option<usize> {
+        let Arrival::Ready(coming, late) = arrival else { panic!("the refresh is ready") };
+        assert!(late.is_empty(), "{late:?}");
+        let selection = coming.selection();
+        let plan = g.plan_refresh(*coming);
+        g.commit(plan);
+        selection
     }
 
     #[test]
-    fn a_list_that_grows_inserts_the_rows_it_adds_and_changes_no_other_row() {
-        let mut g = square_grid((1..=3).map(|i| entry(i, 100, 100)).collect());
-        let shown = g.swap_entries((1..=4).map(|i| entry(i, 100, 100)).collect());
-        let plan = g.plan(Changed::List(&shown));
-        assert_eq!(plan.shape(), Shape::Insert(1..2));
-        assert!(g.commit(plan).is_empty());
-        assert_eq!(g.rows().len(), 2);
+    fn a_part_inserts_the_rows_it_adds_and_sends_the_row_that_was_open() {
+        let mut g = grid(squares(1..5));
+        let plan = g.plan_part(squares(5..9));
+        assert_eq!(plan.shape(), &Shape::Insert(2..3));
+        let done = g.commit(plan);
+        assert_eq!(done.updates, [Update { rows: 1..2, span: true, items: false, height: true }]);
+        assert_eq!(g.rows().iter().map(|r| r.count).collect::<Vec<_>>(), [3, 3, 2]);
     }
 
     #[test]
-    fn an_item_turned_into_another_shape_changes_its_row_span_and_height_together() {
-        let mut g = square_grid((1..=4).map(|i| entry(i, 100, 100)).collect());
-        // Item 1 becomes wide: its row's span changes, so the row's span and height are sent, not its items alone.
-        let mut wide = g.entries().to_vec();
-        wide[0] = entry(1, 300, 100);
-        let shown = g.swap_entries(wide);
-        let plan = g.plan(Changed::List(&shown));
-        assert_eq!(plan.shape(), Shape::Same);
-        let updates = g.commit(plan);
-        assert!(updates.iter().any(|u| u.span && u.height && !u.items), "{updates:?}");
-    }
-
-    #[test]
-    fn an_item_changed_in_place_signals_its_row_items_alone() {
-        let mut g = square_grid((1..=4).map(|i| entry(i, 100, 100)).collect());
-        let shown = g.entries().to_vec();
-        let mut rated = shown.clone();
-        rated[3].rating = Rating::new(4);
-        g.swap_entries(rated);
-        let plan = g.plan(Changed::List(&shown));
-        let updates = g.commit(plan);
-        assert_eq!(
-            updates,
-            vec![Update { rows: 1..2, span: false, items: true, height: false }],
-            "only the row of the changed item"
-        );
+    fn a_new_size_is_one_update_for_every_row() {
+        let mut g = grid(squares(1..5));
+        assert!(g.layout_job().is_none(), "the rows are of the size wanted");
+        g.set_size(Size { width: 200.0, ..SQUARES });
+        let (shown, size) = g.layout_job().unwrap();
+        assert!(g.layout_job().is_none(), "one at a time");
+        let plan = g.plan_layout(shown.relay(size)).unwrap();
+        assert_eq!(plan.shape(), &Shape::Same);
+        assert_eq!(g.commit(plan).updates, [Update { rows: 0..2, span: true, items: false, height: true }]);
+        assert_eq!(g.rows().iter().map(|r| r.count).collect::<Vec<_>>(), [2, 2]);
+        g.layout_done();
+        assert!(g.layout_job().is_none());
     }
 
     #[test]
     fn touch_returns_the_rows_of_the_items() {
-        let mut g = square_grid((1..=4).map(|i| entry(i, 100, 100)).collect());
-        assert_eq!(g.touch(&[3, 0]), vec![0, 1]);
+        let g = grid(squares(1..5));
+        assert_eq!(g.touch(&[3, 0]), [0, 1]);
         assert!(Grid::default().touch(&[0]).is_empty());
     }
 
     #[test]
     fn a_request_keeps_the_selection_only_for_a_refresh_of_the_list_shown() {
-        let mut g = Grid::default();
+        let mut g = grid(squares(1..3));
         g.request(false, false, 1);
-        assert!(!g.keep());
+        assert!(!g.keep() && !g.refreshes());
         // A refresh asked while a folder change is still loading doesn't keep the selection made in that folder.
         g.request(true, true, 2);
         assert!(!g.keep());
         // Once nothing is loading, a refresh keeps it.
         g.request(true, false, 3);
-        assert!(g.keep());
+        assert!(g.keep() && g.refreshes());
         // The generation is the one given: the controller's, never one of the grid's own.
         assert_eq!(g.generation(), 3);
+        // With nothing on screen a refresh comes in parts, as any list does.
+        let mut empty = grid(Vec::new());
+        empty.request(true, false, 1);
+        assert!(empty.keep() && !empty.refreshes());
     }
 
     #[test]
-    fn a_stale_list_is_dropped_and_a_list_under_the_viewer_is_held_until_it_closes() {
-        let mut g = Grid::default();
-        let (old, new) = (1, 2);
-        g.request(false, false, old);
-        g.request(false, false, new);
-        assert!(matches!(g.arrive(old, vec![entry(1, 1, 1)], false), Arrival::Stale));
-        let list = vec![entry(2, 1, 1)];
-        assert!(matches!(g.arrive(new, list.clone(), true), Arrival::Held));
-        assert_eq!(g.release_held(), Some((new, list.clone())));
-        assert_eq!(g.release_held(), None);
-        assert!(matches!(g.arrive(new, list.clone(), false), Arrival::Ready(l) if l == list));
-    }
-
-    #[test]
-    fn a_held_list_counts_as_held_only_while_it_is_the_newest_request() {
-        let mut g = Grid::default();
-        let first = 1;
-        g.request(false, false, first);
+    fn a_stale_refresh_is_dropped_and_one_under_the_viewer_is_held_until_it_closes() {
+        let mut g = grid(squares(1..5));
+        g.request(true, false, 1);
+        let old = refresh(&g, &squares(1..4), 0, None);
+        g.request(true, true, 2);
+        assert!(matches!(g.arrive(old, false, None, []), Arrival::Stale(_)));
+        let new = refresh(&g, &squares(1..6), 0, None);
         assert!(!g.is_held());
-        assert!(matches!(g.arrive(first, vec![entry(1, 1, 1)], true), Arrival::Held));
+        assert!(matches!(g.arrive(new, true, None, []), Arrival::Held));
         assert!(g.is_held());
-        // A newer list is asked for: the held one is stale and the newer one is still loading.
-        let second = 2;
-        g.request(false, true, second);
-        assert!(!g.is_held());
-        assert!(matches!(g.arrive(second, vec![entry(2, 1, 1)], false), Arrival::Ready(_)));
-        assert!(!g.is_held());
+        let held = g.release_held().unwrap();
+        assert!(!g.is_held() && g.release_held().is_none());
+        let arrival = g.arrive(held, false, None, []);
+        put(&mut g, arrival);
+        assert_eq!(all(&g), squares(1..6));
+        // A newer list is asked for: the held one is stale, and given back.
+        g.request(true, false, 3);
+        let held = refresh(&g, &squares(1..4), 0, None);
+        assert!(matches!(g.arrive(held, true, None, []), Arrival::Held));
+        assert!(g.request(true, false, 4).is_some() && !g.is_held());
     }
 
+    /// The viewer is open while a refresh loads: applied when it closes, the selection goes to the next photo still listed.
     #[test]
-    fn files_edited_while_the_list_loaded_are_read_again_when_it_arrives() {
-        let mut g = Grid::default();
-        let generation = 7;
-        g.request(false, false, generation);
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
-        // File 2 is rated while the list is still loading (loading is the desktop's flag).
-        assert_eq!(g.edit(FileId::new(2), true, |e| e.rating = Rating::new(5)), [1]);
-        let fresh = Entry { rating: Rating::new(3), ..entry(2, 1, 1) };
-        // Arrival asks for the one edited file's entry; the reload's answer finishes the list.
-        let Arrival::Reloading(reads) = g.arrive(generation, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
-            panic!("the list waits for the edited file");
-        };
-        assert_eq!(reads, [FileId::new(2)]);
-        let Arrival::Ready(list) = g.reloaded(generation, vec![fresh], false) else {
-            panic!("the list is ready");
-        };
-        assert_eq!(list[1], fresh);
-        assert_eq!(list[0], entry(1, 1, 1));
+    fn a_refresh_selects_the_photo_after_one_that_is_gone() {
+        let mut g = grid(squares(1..4));
+        g.request(true, false, 7);
+        let mut left = squares(1..4);
+        left.remove(1);
+        let coming = refresh(&g, &left, 0, Some(1));
+        let arrival = g.arrive(coming, false, Some(1), []);
+        assert_eq!(put(&mut g, arrival), Some(1), "link 3");
+        assert_eq!(g.item(1).map(|e| e.link), Some(LinkId::new(3)));
     }
 
-    /// A file shown at two links (two entries of one file) is read again once, and each entry takes its own link's read.
+    /// Another photo selected while the refresh was made: the worker looks for that one.
     #[test]
-    fn a_file_at_two_links_takes_each_links_read() {
-        let mut g = Grid::default();
-        let generation = 3;
-        g.request(false, false, generation);
-        let second = Entry { link: LinkId::new(9), ..entry(2, 1, 1) };
-        let list = vec![entry(1, 1, 1), entry(2, 1, 1), second];
-        g.swap_entries(list.clone());
-        assert_eq!(g.edit(FileId::new(2), true, |e| e.rating = Rating::new(5)), [1, 2], "the file's two entries");
-        let Arrival::Reloading(reads) = g.arrive(generation, list, false) else {
-            panic!("the list waits for the edited file");
-        };
-        assert_eq!(reads, [FileId::new(2)], "the file is read once for its two entries");
-        let fresh = [Entry { rating: Rating::new(5), ..entry(2, 1, 1) }, Entry { rating: Rating::new(5), ..second }];
-        let Arrival::Ready(shown) = g.reloaded(generation, fresh.to_vec(), false) else {
-            panic!("the list is ready");
-        };
-        assert_eq!(shown[1..], fresh, "each entry is its own link's");
+    fn a_selection_made_meanwhile_is_the_one_kept() {
+        let mut g = grid(squares(1..9));
+        g.request(true, false, 7);
+        let coming = refresh(&g, &squares(3..9), 0, Some(4));
+        let Arrival::Late(mut coming, files) = g.arrive(coming, false, Some(6), []) else { panic!("it is handed back") };
+        assert!(files.is_empty());
+        coming.catch_up(g.shown(), &[], false, g.wanted(), Some(6));
+        let arrival = g.arrive(coming, false, Some(6), []);
+        assert_eq!(put(&mut g, arrival), Some(4), "link 7");
     }
 
+    /// Files edited while the refresh loaded are read again before it is shown; one edited meanwhile, once more.
     #[test]
-    fn a_reload_that_a_newer_request_outdates_is_stale() {
-        let mut g = Grid::default();
-        g.request(false, false, 1);
-        g.swap_entries(vec![entry(1, 1, 1)]);
-        g.edit(FileId::new(1), true, |e| e.rating = Rating::new(5));
-        assert!(matches!(g.arrive(1, vec![entry(1, 1, 1)], false), Arrival::Reloading(_)));
-        g.request(false, false, 2);
-        assert!(matches!(g.reloaded(1, Vec::new(), false), Arrival::Stale));
+    fn files_edited_while_a_refresh_loads_are_read_again_before_it_is_shown() {
+        let mut g = grid(squares(1..4));
+        g.request(true, false, 7);
+        let coming = refresh(&g, &squares(1..4), 0, None);
+        assert_eq!(g.edit(file(2), &[1], Edit::Rated(Rating::new(5))).items, [1]);
+        let Arrival::Late(mut coming, files) = g.arrive(coming, false, None, []) else { panic!("it is handed back") };
+        assert_eq!(files, [file(2)]);
+        g.edit(file(1), &[0], Edit::Judged(Some(Verdict::Pick)));
+        let rated = Entry { rating: Rating::new(5), ..entry(2, 100, 100) };
+        coming.catch_up(g.shown(), &[rated], false, g.wanted(), None);
+        let Arrival::Late(mut coming, files) = g.arrive(coming, false, None, []) else { panic!("handed back again") };
+        assert_eq!(files, [file(1)], "only what was edited since");
+        let picked = Entry { verdict: Some(Verdict::Pick), ..entry(1, 100, 100) };
+        coming.catch_up(g.shown(), &[picked], false, g.wanted(), None);
+        let arrival = g.arrive(coming, false, None, []);
+        put(&mut g, arrival);
+        assert_eq!(all(&g), [picked, rated, entry(3, 100, 100)]);
+    }
+
+    /// What was read of a file with a turn on its way lacks the turn: it is read again, once.
+    #[test]
+    fn a_file_with_a_turn_on_its_way_is_read_again_for_a_refresh() {
+        let mut g = grid(squares(1..4));
+        g.request(true, false, 7);
+        let coming = refresh(&g, &squares(1..4), 0, None);
+        let Arrival::Late(mut coming, files) = g.arrive(coming, false, None, [file(3)]) else { panic!("handed back") };
+        assert_eq!(files, [file(3)]);
+        coming.catch_up(g.shown(), &[], false, g.wanted(), None);
+        assert!(matches!(g.arrive(coming, false, None, [file(3)]), Arrival::Ready(_, late) if late.is_empty()));
+    }
+
+    /// A file rejected while a refresh that hides rejects was read is taken out of it, and counted as hidden.
+    #[test]
+    fn a_file_rejected_meanwhile_is_taken_out_and_counted_as_hidden() {
+        for hides in [true, false] {
+            let mut g = grid(squares(1..4));
+            g.set_hides_rejected(hides);
+            g.request(true, false, 7);
+            let coming = refresh(&g, &squares(1..4), 3, None);
+            g.edit(file(2), &[1], Edit::Judged(Some(Verdict::Reject)));
+            let Arrival::Late(mut coming, _) = g.arrive(coming, false, None, []) else { panic!("handed back") };
+            let reject = Entry { verdict: Some(Verdict::Reject), ..entry(2, 100, 100) };
+            coming.catch_up(g.shown(), &[reject], hides, g.wanted(), None);
+            assert_eq!(coming.hidden(), if hides { 4 } else { 3 });
+            let arrival = g.arrive(coming, false, None, []);
+            put(&mut g, arrival);
+            assert_eq!(all(&g).contains(&reject), !hides);
+        }
+    }
+
+    /// An edit at every try: the refresh is put in all the same, with the selected photo as the window has it, and the late
+    /// files are named to be read again.
+    #[test]
+    fn a_refresh_that_is_late_each_time_is_put_in_and_ends() {
+        let mut g = grid(squares(1..9));
+        g.request(true, false, 7);
+        let mut coming = refresh(&g, &squares(1..9), 0, Some(3));
+        for stars in 1..=3 {
+            g.edit(file(4), &[3], Edit::Rated(Rating::new(stars)));
+            let Arrival::Late(mut back, files) = g.arrive(coming, false, Some(3), []) else { panic!("try {stars}") };
+            assert_eq!(files, [file(4)]);
+            let read = Entry { rating: Rating::new(stars), ..entry(4, 100, 100) };
+            back.catch_up(g.shown(), &[read], false, g.wanted(), Some(3));
+            coming = back;
+        }
+        g.edit(file(4), &[3], Edit::Rated(Rating::new(5)));
+        let Arrival::Ready(coming, late) = g.arrive(coming, false, Some(3), []) else { panic!("it ends") };
+        assert_eq!(late, [file(4)]);
+        let plan = g.plan_refresh(*coming);
+        assert!(g.commit(plan).updates.is_empty(), "the photo stays as the window had it");
+        assert_eq!(g.item(3).and_then(|e| e.rating), Rating::new(5));
     }
 
     #[test]
@@ -933,43 +1048,38 @@ mod tests {
     #[test]
     fn a_refresh_of_turns_reports_the_items_whose_entries_changed_and_whether_one_changed_shape() {
         // A 100 × 50 file waiting for a quarter turn: the grid already shows it as 50 × 100 (its aspect is 0.5).
-        let mut waiting = entry(1, 100, 50);
-        waiting.pending_turns = Turns::new(1);
-        let mut g = Grid::default();
-        g.swap_entries(vec![entry(9, 1, 1), waiting, entry(3, 1, 1)]);
+        let waiting = Entry { pending_turns: Turns::new(1), ..entry(1, 100, 50) };
+        let mut g = grid(vec![entry(9, 1, 1), waiting, entry(3, 1, 1)]);
+        assert_eq!(g.waiting(LinkId::new(1)), Some(&waiting));
+        assert_eq!(g.waiting(LinkId::new(3)), None);
         // Only the file that waits is asked for.
         let (ids, revision) = g.turned_request().expect("one turn waits");
-        assert_eq!(ids, vec![FileId::new(1)]);
+        assert_eq!(ids, [file(1)]);
         // The turn is written: the file is stored turned, so it shows the same shape and no row changes.
         let fresh = Entry { turns: Turns::new(1), ..entry(1, 50, 100) };
-        assert_eq!(g.refresh_turned(revision, vec![fresh]), Some(Turned { changed: vec![1], reshaped: false }));
+        assert_eq!(g.refresh_turned(revision, vec![fresh]), Some(Edited { items: vec![1], reshaped: false }));
         // Nothing waits any more, so nothing is read.
         assert_eq!(g.turned_request(), None);
 
         // Another turn that stores the file unturned shows it as 100 × 50 instead: its row changes.
-        let mut waiting = entry(2, 100, 50);
-        waiting.pending_turns = Turns::new(1);
-        g.swap_entries(vec![waiting]);
+        let mut g = grid(vec![Entry { pending_turns: Turns::new(1), ..entry(2, 100, 50) }]);
         let (_, revision) = g.turned_request().expect("the turn waits");
         let turned = g.refresh_turned(revision, vec![entry(2, 100, 50)]);
-        assert_eq!(turned, Some(Turned { changed: vec![0], reshaped: true }));
+        assert_eq!(turned, Some(Edited { items: vec![0], reshaped: true }));
     }
 
     #[test]
     fn a_refresh_read_before_an_edit_of_the_entries_is_not_applied() {
-        let mut waiting = entry(1, 100, 50);
-        waiting.pending_turns = Turns::new(1);
-        let mut g = Grid::default();
-        g.swap_entries(vec![waiting]);
+        let mut g = grid(vec![Entry { pending_turns: Turns::new(1), ..entry(1, 100, 50) }]);
         let (_, revision) = g.turned_request().expect("the turn waits");
         // Rated while the read was on its way: the read predates the rating, so it is not applied, and the read is made
         // again.
-        g.edit(FileId::new(1), false, |e| e.rating = Rating::new(4));
+        g.edit(file(1), &[0], Edit::Rated(Rating::new(4)));
         assert_eq!(g.refresh_turned(revision, vec![entry(1, 100, 50)]), None);
         let (_, revision) = g.turned_request().expect("the turn still waits");
         // The turn is stored as well: the file is turned, so it shows the shape the grid already has.
         let fresh = Entry { rating: Rating::new(4), turns: Turns::new(1), ..entry(1, 50, 100) };
-        assert_eq!(g.refresh_turned(revision, vec![fresh]), Some(Turned { changed: vec![0], reshaped: false }));
+        assert_eq!(g.refresh_turned(revision, vec![fresh]), Some(Edited { items: vec![0], reshaped: false }));
         assert_eq!(g.turned_request(), None);
     }
 
@@ -1000,240 +1110,292 @@ mod tests {
     }
 
     #[test]
-    fn a_new_size_is_one_update_for_every_row() {
-        // Four squares: three to a row at 300 px, two at 200 px.
-        let mut g = square_grid((1..=4).map(|i| entry(i, 100, 100)).collect());
-        assert_eq!(g.rows().len(), 2);
-        g.set_size(200.0, 100.0, 0.0);
-        let plan = g.plan(Changed::Nothing);
-        assert_eq!(plan.shape(), Shape::Same);
-        assert_eq!(g.commit(plan), vec![Update { rows: 0..2, span: true, items: false, height: true }]);
-        assert_eq!(g.rows().iter().map(|r| r.count).collect::<Vec<_>>(), vec![2, 2]);
+    fn a_press_taken_back_leaves_the_turns_there_were() {
+        for (were, pressed) in (0..4).flat_map(|a| (0..4).map(move |b| (Turns::new(a), Turns::new(b)))) {
+            let mut e = Entry { pending_turns: were, ..entry(1, 1, 1) };
+            Edit::Pressed(pressed).make(&mut e);
+            assert_eq!(e.pending_turns, were.plus(pressed));
+            Edit::TakenBack(pressed).make(&mut e);
+            assert_eq!(e.pending_turns, were);
+        }
     }
 
-    #[test]
-    fn the_selection_follows_its_link_or_takes_the_place_of_a_removed_one() {
-        let mut g = Grid::default();
-        // File 2 at two links (2 and 9): the selection is the second one's item, not the file's first.
-        let second = Entry { link: LinkId::new(9), ..entry(2, 1, 1) };
-        let first = vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1), second];
-        g.swap_entries(first.clone());
-        // Kept, the link is there: it's selected where it is now; the anchor too.
-        assert_eq!(
-            g.selection_after(&first, true, Some(3), Some(LinkId::new(1))),
-            Selection { current: Some(3), anchor: Some(0) }
-        );
-        // Kept, the link left the list: the next item listed after it, and no anchor.
-        let old = g.swap_entries(vec![entry(1, 1, 1), entry(3, 1, 1)]);
-        assert_eq!(
-            g.selection_after(&old, true, Some(1), Some(LinkId::new(9))),
-            Selection { current: Some(1), anchor: None }
-        );
-        // Not kept: nothing is selected.
-        assert_eq!(g.selection_after(&old, false, Some(1), None), Selection { current: None, anchor: None });
-    }
-
-    /// Five hundred items with the first two hundred culled: a selection on a culled item lands on the first survivor
-    /// after it, not on the item that many places further on.
-    #[test]
-    fn a_cull_of_the_first_200_of_500_lands_the_selection_on_the_next_survivor() {
-        let mut g = Grid::default();
-        g.swap_entries((1..=500).map(|i| entry(i, 1, 1)).collect());
-        let old = g.swap_entries((201..=500).map(|i| entry(i, 1, 1)).collect());
-        // Item 150 (link 151) was culled: link 201 is the first survivor after it, at the top of the new list.
-        assert_eq!(g.selection_after(&old, true, Some(150), None), Selection { current: Some(0), anchor: None });
-        // Item 350 (link 351) survives, so it stays selected where it is now.
-        assert_eq!(g.selection_after(&old, true, Some(350), None), Selection { current: Some(150), anchor: None });
-    }
-
-    /// The last photo is rejected: the selection falls back to the survivor before it, and with none left, to nothing.
-    #[test]
-    fn the_successor_rule_on_the_last_photo_falls_back_to_the_one_before_it() {
-        let mut g = Grid::default();
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)]);
-        let old = g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
-        assert_eq!(g.selection_after(&old, true, Some(2), None), Selection { current: Some(1), anchor: None });
-        let old = g.swap_entries(Vec::new());
-        assert_eq!(g.selection_after(&old, true, Some(1), None), Selection { current: None, anchor: None });
-    }
-
-    /// The viewer is open while a refresh loads: the list is held, and applied when the viewer closes. Its selection
-    /// follows the item that was current in the list shown before, as it does when the list is shown at once.
-    #[test]
-    fn a_held_list_applied_on_viewer_close_selects_the_successor() {
-        let mut g = Grid::default();
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)]);
-        g.request(true, false, 7);
-        assert!(matches!(g.arrive(7, vec![entry(1, 1, 1), entry(3, 1, 1)], true), Arrival::Held));
-        // The viewer closes: the held list is applied, and the list it replaces is the one shown before.
-        let (_, held) = g.release_held().unwrap();
-        let old = g.swap_entries(held);
-        assert_eq!(g.selection_after(&old, true, Some(1), None), Selection { current: Some(1), anchor: None });
-    }
-
-    /// A file at two links is two items: an edit shows on both, it is bordered once, and a turn waiting on it is read
-    /// once and taken by each item from its own link's entry.
+    /// A file at two links is two items: the one edited shows it at once and the other when it is found, it is bordered once,
+    /// and a turn waiting on it is read once and taken by each item from its own link's entry.
     #[test]
     fn a_file_at_two_links_is_edited_counted_and_refreshed_as_one_file() {
-        let mut g = Grid::default();
         let second = Entry { link: LinkId::new(9), ..entry(2, 1, 1) };
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), second]);
-        assert_eq!(g.positions_of(FileId::new(2)), [1, 2]);
-        assert_eq!(g.files(|_| true), [FileId::new(1), FileId::new(2)]);
-        // Borders found on file 2: both its items, one file to crop.
-        assert_eq!(g.edit(FileId::new(2), false, |e| e.borders = Borders::Found), [1, 2]);
+        let mut g = grid(vec![entry(1, 1, 1), entry(2, 1, 1), second]);
+        assert_eq!(g.files(|_| true), [file(1), file(2)]);
+        let look = g.look_for(file(2));
+        assert_eq!((look.find(0..3), look.find(2..3), look.find(0..1)), (vec![1, 2], vec![2], vec![]));
+        // Borders found on file 2: both its items, one file to crop. Item 0 is another file's.
+        assert_eq!(g.edit(file(2), &[0, 2], Edit::Bordered(Borders::Found)).items, [2]);
+        assert!(g.is_seeking());
+        assert_eq!(search(&mut g).items, [1]);
+        assert!(!g.is_seeking());
         assert_eq!(g.bordered(), 1);
-        g.edit(FileId::new(2), false, |e| e.borders = Borders::Marked);
+        // Its items are known now, so the next edits need no search.
+        assert_eq!(g.edit(file(2), &[1], Edit::Bordered(Borders::Marked)).items, [1, 2]);
         assert_eq!(g.bordered(), 0);
-        // A turn pressed on file 2 waits on both items; the file is read once.
-        g.edit(FileId::new(2), false, |e| e.pending_turns = Turns::new(1));
+        g.edit(file(2), &[1], Edit::Pressed(Turns::new(1)));
+        assert!(!g.is_seeking() && g.search_job().is_none());
         let (ids, revision) = g.turned_request().expect("the turn waits");
-        assert_eq!(ids, [FileId::new(2)]);
+        assert_eq!(ids, [file(2)]);
         let fresh = [
             Entry { turns: Turns::new(1), borders: Borders::Marked, ..entry(2, 1, 1) },
             Entry { turns: Turns::new(1), borders: Borders::Marked, ..second },
         ];
         let turned = g.refresh_turned(revision, fresh.to_vec()).expect("read at the revision");
-        assert_eq!(turned.changed, [1, 2]);
-        assert_eq!(g.entries()[1..], fresh, "each item its own link's");
+        assert_eq!(turned.items, [1, 2]);
+        assert_eq!(all(&g)[1..], fresh, "each item its own link's");
         assert_eq!(g.turned_request(), None);
+    }
+
+    /// Edits made while a search is on its way reach every item, in their order, and a part that comes meanwhile keeps what it
+    /// was read with: a turn pressed before it came is in it.
+    #[test]
+    fn items_take_the_edits_they_lack_in_order_and_later_items_take_none() {
+        let link = |link| Entry { link: LinkId::new(link), ..entry(2, 100, 50) };
+        let mut g = grid(vec![link(2), link(3)]);
+        g.edit(file(2), &[0], Edit::Pressed(Turns::new(1)));
+        let first = g.search_job().unwrap();
+        assert!(g.search_job().is_none(), "one at a time");
+        let part = Entry { pending_turns: Turns::new(1), ..link(4) };
+        let plan = g.plan_part(vec![part]);
+        g.commit(plan);
+        g.edit(file(2), &[0], Edit::Rated(Rating::new(2)));
+        g.edit(file(2), &[0], Edit::Rated(Rating::new(3)));
+        assert_eq!(g.found(&first, &first.find(0..first.len())).items, [1]);
+        assert!(g.is_seeking(), "the ratings are the third item's too");
+        assert_eq!(search(&mut g).items, [2]);
+        assert!(!g.is_seeking());
+        let done = |e| Entry { pending_turns: Turns::new(1), rating: Rating::new(3), ..e };
+        assert_eq!(all(&g), [done(link(2)), done(link(3)), done(link(4))]);
+    }
+
+    /// Another list came while the search was on its way: its answer says nothing about the new one.
+    #[test]
+    fn a_search_of_another_list_changes_nothing() {
+        let mut g = grid(squares(1..4));
+        g.edit(file(2), &[], Edit::Fixed(true));
+        let search = g.search_job().unwrap();
+        let plan = g.plan_first(squares(2..6));
+        g.commit(plan);
+        assert_eq!(g.found(&search, &search.find(0..3)), Edited::default());
+        assert!(!g.is_seeking() && g.search_job().is_none(), "the new list was read with the edit");
+        assert_eq!(all(&g), squares(2..6));
     }
 
     /// A rejected file with borders found is not bordered: it is not counted, nor listed to be cut.
     #[test]
     fn a_rejected_file_with_borders_found_is_not_bordered() {
-        let mut g = square_grid(vec![entry(1, 100, 100), entry(2, 100, 100)]);
-        g.edit(FileId::new(1), false, |e| e.borders = Borders::Found);
-        g.edit(FileId::new(2), false, |e| e.borders = Borders::Found);
+        let mut g = grid(squares(1..3));
+        g.edit(file(1), &[0], Edit::Bordered(Borders::Found));
+        g.edit(file(2), &[1], Edit::Bordered(Borders::Found));
         assert_eq!(g.bordered(), 2);
-        assert_eq!(g.edit(FileId::new(1), false, |e| e.verdict = Some(Verdict::Reject)), [0]);
+        assert_eq!(g.edit(file(1), &[0], Edit::Judged(Some(Verdict::Reject))).items, [0]);
         assert_eq!(g.bordered(), 1);
-        assert_eq!(g.files(is_bordered), [FileId::new(2)]);
+        assert_eq!(g.files(is_bordered), [file(2)]);
         // A maybe is not a reject: the file is cut as before.
-        g.edit(FileId::new(1), false, |e| e.verdict = Some(Verdict::Maybe));
+        g.edit(file(1), &[0], Edit::Judged(Some(Verdict::Maybe)));
         assert_eq!(g.bordered(), 2);
     }
 
-    /// A verdict set while the list loads is read again when the list arrives, as a rating is.
+    /// A list that stays when its refresh failed keeps its hidden count only while the hide is the same.
     #[test]
-    fn a_verdict_edited_while_the_list_loaded_is_read_again_when_it_arrives() {
-        let mut g = Grid::default();
-        let generation = 7;
-        g.request(false, false, generation);
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
-        assert_eq!(g.edit(FileId::new(2), true, |e| e.verdict = Some(Verdict::Pick)), [1]);
-        let fresh = Entry { verdict: Some(Verdict::Pick), ..entry(2, 1, 1) };
-        let Arrival::Reloading(reads) = g.arrive(generation, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
-            panic!("the list waits for the edited file");
-        };
-        assert_eq!(reads, [FileId::new(2)]);
-        let Arrival::Ready(list) = g.reloaded(generation, vec![fresh], false) else {
-            panic!("the list is ready");
-        };
-        assert_eq!(list[1], fresh);
-    }
-
-    /// A Reject edited while the reads of an earlier edit are on their way is read again before the list is shown.
-    #[test]
-    fn a_reject_edited_between_arrive_and_reloaded_is_read_again() {
-        let mut g = Grid::default();
-        g.request(false, false, 7);
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
-        assert_eq!(g.edit(FileId::new(2), true, |e| e.verdict = Some(Verdict::Pick)), [1]);
-        let Arrival::Reloading(reads) = g.arrive(7, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
-            panic!("the list waits for the edited file");
-        };
-        assert_eq!(reads, [FileId::new(2)]);
-        assert_eq!(g.edit(FileId::new(1), true, |e| e.verdict = Some(Verdict::Reject)), [0]);
-        let pick = Entry { verdict: Some(Verdict::Pick), ..entry(2, 1, 1) };
-        let Arrival::Reloading(again) = g.reloaded(7, vec![pick], false) else {
-            panic!("the Reject edited meanwhile is read again");
-        };
-        assert_eq!(again, [FileId::new(1)]);
-        let reject = Entry { verdict: Some(Verdict::Reject), ..entry(1, 1, 1) };
-        let Arrival::Ready(list) = g.reloaded(7, vec![reject], false) else {
-            panic!("the list is ready");
-        };
-        assert_eq!(list[0], reject, "the hide is off here: the Reject entry is kept");
-    }
-
-    /// A Reject that replaces a slot of a list that hides rejects is dropped, and counted into the list's hidden count:
-    /// the read the list came with predates the rejection, so it still holds the file.
-    #[test]
-    fn a_reject_that_replaces_a_slot_is_dropped_and_counted_into_the_hidden_count() {
-        let mut g = Grid::default();
-        g.set_hides_rejected(true);
-        g.request(false, false, 7);
-        g.note_hidden(7, 3);
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)]);
-        assert_eq!(g.edit(FileId::new(2), true, |e| e.verdict = Some(Verdict::Pick)), [1]);
-        let Arrival::Reloading(_) = g.arrive(7, vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)], false) else {
-            panic!("the list waits for the edited file");
-        };
-        let rejected = Entry { verdict: Some(Verdict::Reject), ..entry(2, 1, 1) };
-        let Arrival::Ready(list) = g.reloaded(7, vec![rejected], false) else {
-            panic!("the list is ready");
-        };
-        assert_eq!(list, [entry(1, 1, 1), entry(3, 1, 1)]);
-        assert_eq!(g.take_hidden(7), Some(4), "the dropped Reject is one more hidden");
-    }
-
-    /// The same drop reaches a list held under the viewer: it is filtered before it is held, so the list applied
-    /// when the viewer closes has no Reject in it, and the count goes with it.
-    #[test]
-    fn a_reject_under_the_viewer_is_dropped_before_the_list_is_held() {
-        let mut g = Grid::default();
-        g.set_hides_rejected(true);
-        g.request(false, false, 7);
-        g.note_hidden(7, 0);
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
-        assert_eq!(g.edit(FileId::new(2), true, |e| e.verdict = Some(Verdict::Pick)), [1]);
-        let Arrival::Reloading(_) = g.arrive(7, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
-            panic!("the list waits for the edited file");
-        };
-        let rejected = Entry { verdict: Some(Verdict::Reject), ..entry(2, 1, 1) };
-        let Arrival::Held = g.reloaded(7, vec![rejected], true) else {
-            panic!("the viewer is open: the list is held");
-        };
-        let (_, held) = g.release_held().unwrap();
-        assert_eq!(held, [entry(1, 1, 1)]);
-        assert_eq!(g.take_hidden(7), Some(1));
-    }
-
-    /// The hidden count comes with the list of the generation asked for, and is taken once, as the list is shown.
-    #[test]
-    fn a_hidden_count_is_taken_once_for_the_list_it_came_with() {
-        let mut g = Grid::default();
-        g.request(false, false, 1);
-        g.note_hidden(1, 4);
-        g.note_hidden(2, 9);
-        assert_eq!(g.take_hidden(1), Some(4));
-        assert_eq!(g.take_hidden(1), None);
-    }
-
-    /// A request drops the count of the list before, which never arrives with the new one.
-    #[test]
-    fn a_request_drops_the_hidden_count_of_the_list_before() {
-        let mut g = Grid::default();
-        g.request(false, false, 1);
-        g.note_hidden(1, 4);
-        g.request(false, false, 2);
-        assert_eq!(g.take_hidden(1), None);
-    }
-
-    /// A failed list kept in place of the one shown keeps its count only while the hide is the same.
-    #[test]
-    fn a_failed_list_keeps_the_hidden_count_only_while_the_hide_is_the_same() {
+    fn the_list_that_stays_keeps_its_hidden_count_only_while_the_hide_is_the_same() {
         let mut g = Grid::default();
         g.set_hides_rejected(true);
         g.request(false, false, 1);
-        g.note_hidden(1, 4);
-        assert_eq!(g.take_hidden(1), Some(4));
+        let plan = g.plan_first(squares(1..4));
+        g.commit(plan);
         g.request(true, false, 2);
-        assert_eq!(g.take_hidden(2), None, "a failed list brings no count");
         assert!(g.keeps_hidden(), "the hide is the one the count was taken under");
-        g.request(true, false, 3);
         g.set_hides_rejected(false);
         assert!(!g.keeps_hidden(), "the hide was turned off: the count is not kept");
+    }
+
+    /// A refresh on its way in the random test: what the worker or the catalog has of it.
+    enum Way {
+        Read(Vec<Entry>),
+        Made(Box<Coming>),
+        Back(Box<Coming>, Vec<Entry>),
+    }
+
+    /// The window, its workers and the catalog, one step at a time.
+    struct Desk {
+        g: Grid,
+        /// What the view was told, and nothing else.
+        view: View,
+        catalog: Vec<Entry>,
+        current: Option<usize>,
+        layout: Option<Relaid>,
+        search: Option<(Search, Vec<usize>)>,
+        way: Option<Way>,
+        generation: u64,
+        links: i64,
+    }
+
+    impl Desk {
+        fn show(&mut self, plan: Plan) {
+            let shape = plan.shape().clone();
+            let Committed { updates, renumbered, .. } = self.g.commit(plan);
+            tell(&mut self.view, &Changes { shape, updates, renumbered }, self.g.shown());
+            shows(&self.view, self.g.shown());
+        }
+
+        fn show_edit(&mut self, edited: &Edited) {
+            if edited.reshaped {
+                for &item in &edited.items {
+                    let plan = self.g.plan_near(item).unwrap();
+                    self.show_unchecked(plan);
+                }
+            }
+            for row in self.g.touch(&edited.items) {
+                self.view[row] = see(self.g.shown())[row].clone();
+            }
+            shows(&self.view, self.g.shown());
+        }
+
+        /// One of several photos turned at once: the view has all of them only at the end.
+        fn show_unchecked(&mut self, plan: Plan) {
+            let shape = plan.shape().clone();
+            let Committed { updates, renumbered, .. } = self.g.commit(plan);
+            tell(&mut self.view, &Changes { shape, updates, renumbered }, self.g.shown());
+        }
+
+        fn entries(&self, files: &[FileId]) -> Vec<Entry> {
+            self.catalog.iter().filter(|e| files.contains(&e.id)).copied().collect()
+        }
+
+        fn step(&mut self, step: u8, at: usize, n: u8) {
+            match step {
+                // An edit, written to the catalog, of the item pointed at.
+                0..=2 if !self.g.is_empty() => {
+                    let at = at % self.g.len();
+                    let edit = match n % 3 {
+                        0 => Edit::Rated(Rating::new(n % 6)),
+                        1 => Edit::Pressed(Turns::new(n % 4)),
+                        _ => Edit::Bordered(if n % 2 == 0 { Borders::Found } else { Borders::Marked }),
+                    };
+                    let file = self.g.id_at(at).unwrap();
+                    self.catalog.iter_mut().filter(|e| e.id == file).for_each(|e| edit.make(e));
+                    let edited = self.g.edit(file, &[at], edit);
+                    self.show_edit(&edited);
+                }
+                3 => self.current = (!self.g.is_empty()).then(|| at % self.g.len()),
+                4 => match self.search.take() {
+                    None => {
+                        self.search = self.g.search_job().map(|s| {
+                            let found = s.find(0..s.len());
+                            (s, found)
+                        });
+                    }
+                    Some((search, found)) => {
+                        let edited = self.g.found(&search, &found);
+                        self.show_edit(&edited);
+                    }
+                },
+                5 => self.g.set_size(Size { width: 400.0 + 150.0 * f64::from(n % 12), ..self.g.wanted() }),
+                6 => match self.layout.take() {
+                    None => self.layout = self.g.layout_job().map(|(shown, size)| shown.relay(size)),
+                    Some(relaid) => {
+                        self.g.layout_done();
+                        if let Some(plan) = self.g.plan_layout(relaid) {
+                            self.show(plan);
+                        }
+                    }
+                },
+                // Photos come and go in the catalog, and the list is read again.
+                7 if self.way.is_none() => {
+                    if n % 2 == 0 && !self.catalog.is_empty() {
+                        self.catalog.remove(at % self.catalog.len());
+                    } else {
+                        self.links += 1;
+                        let at = at % (self.catalog.len() + 1);
+                        self.catalog.insert(at, entry(self.links, 300 + 100 * u32::from(n), 600));
+                    }
+                    self.generation += 1;
+                    self.g.request(true, false, self.generation);
+                    if self.g.refreshes() {
+                        self.way = Some(Way::Read(self.catalog.clone()));
+                    } else {
+                        let plan = self.g.plan_first(self.catalog.clone());
+                        self.show(plan);
+                        self.current = None;
+                    }
+                }
+                8 | 9 => self.refresh_on(),
+                _ => {}
+            }
+        }
+
+        fn refresh_on(&mut self) {
+            self.way = match self.way.take() {
+                None => None,
+                Some(Way::Read(read)) => Some(Way::Made(refresh(&self.g, &read, 0, self.current))),
+                Some(Way::Back(mut coming, fresh)) => {
+                    coming.catch_up(self.g.shown(), &fresh, false, self.g.wanted(), self.current);
+                    Some(Way::Made(coming))
+                }
+                Some(Way::Made(coming)) => match self.g.arrive(coming, false, self.current, []) {
+                    Arrival::Late(coming, files) => Some(Way::Back(coming, self.entries(&files))),
+                    Arrival::Ready(coming, late) => {
+                        self.current = coming.selection();
+                        let plan = self.g.plan_refresh(*coming);
+                        self.show(plan);
+                        for now in self.entries(&late) {
+                            let edited = self.g.edit(now.id, self.current.as_slice(), Edit::Read(now));
+                            self.show_edit(&edited);
+                        }
+                        None
+                    }
+                    Arrival::Stale(_) | Arrival::Held => panic!("the newest, and no viewer"),
+                },
+            };
+        }
+    }
+
+    proptest! {
+        /// Edits, searches, layouts, refreshes and selections in any order: the view, told of each change alone, always shows
+        /// the grid, and once everything on its way is in, the grid is the catalog's list, laid out whole.
+        #[test]
+        fn whatever_comes_between_the_view_shows_the_list(
+            shapes in prop::collection::vec((200u32..4000, 200u32..3000, 0u8..5), 1..120),
+            steps in prop::collection::vec((0u8..10, any::<usize>(), any::<u8>()), 0..80),
+        ) {
+            let catalog: Vec<Entry> = (1..)
+                .zip(shapes)
+                .map(|(id, (w, h, kind))| Entry {
+                    link: LinkId::new(id),
+                    ..entry(if kind == 0 { (id - 1).max(1) } else { id }, w, h)
+                })
+                .collect();
+            let mut g = grid(Vec::new());
+            g.set_size(Size { width: 1000.0, row_height: 150.0, spacing: 4.0 });
+            let plan = g.plan_first(catalog.clone());
+            let links = 1000;
+            g.commit(plan);
+            let view = see(g.shown());
+            let mut desk = Desk {
+                g, view, catalog, current: None, layout: None, search: None, way: None, generation: 1, links,
+            };
+            for (step, at, n) in steps {
+                desk.step(step, at, n);
+            }
+            for _ in 0..12 {
+                for step in [4, 6, 8] {
+                    desk.step(step, 0, 0);
+                }
+            }
+            prop_assert!(desk.way.is_none() && !desk.g.is_seeking() && desk.layout.is_none());
+            prop_assert_eq!(all(&desk.g), desk.catalog.clone());
+            let mut whole = Shown::new(0, desk.g.wanted());
+            whole.append(desk.catalog);
+            prop_assert_eq!(see(desk.g.shown()), see(&whole), "laid out as a new list is");
+            prop_assert_eq!(desk.g.bordered(), whole.bordered());
+            prop_assert_eq!(desk.g.shown().pending(), whole.pending());
+        }
     }
 }

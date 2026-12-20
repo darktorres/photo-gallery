@@ -37,6 +37,15 @@ ToolBar {
     required property int fileCount
     required property int filterActive
     required property int filterTotal
+    // The list's read (GalleryModel): another list is read and nothing of it shows yet; the list shown is still read; the rest of
+    // it could not be read. Then whether the list read is sorted, how much of it is read in percent, and how many files it has
+    // (both -1 until that is known).
+    property bool listReplacing: false
+    property bool listGrowing: false
+    property bool listIncomplete: false
+    property bool listSorting: false
+    property int listProgress: -1
+    property int listTotal: -1
     // The rejected files the hide leaves out of the list (R): the button after the count lists them.
     required property int hidden
     // The folder's total is not counted yet (Filters.countsPending): the total reads as pending, not as 0 or the last folder's.
@@ -68,6 +77,8 @@ ToolBar {
     signal libraryRequested
     signal sizeChosen(real size)
     signal showRejectedRequested
+    // "Try again" beside the count of a list whose rest could not be read.
+    signal readAgainRequested
 
     // Opens the saved views menu (the test hook --menu=views).
     function openViewsMenu() {
@@ -89,6 +100,14 @@ ToolBar {
     Wide {
         id: countWide
         text: bar.countTotalText
+    }
+    Wide {
+        id: failedWide
+        text: bar.listFailed ? bar.countText : ""
+    }
+    Wide {
+        id: againWide
+        text: words.text("ui-try-again")
     }
     Wide {
         id: clearWide
@@ -137,6 +156,34 @@ ToolBar {
     // The count's widest text: the folder's total, not the count shown (the count changes with the filters, the width must not).
     readonly property string countTotalText: bar.filterActive > 0 ? words.phrase("ui-files-of", 0, words.count(bar.filterTotal), words.count(bar.filterTotal)) : words.phrase("ui-files", bar.filterTotal, words.count(bar.filterTotal), "")
 
+    // The width the count is sure of: the folder's total's, so the bar does not move as the count changes or a list is read. A
+    // list that failed part of the way stays so, and its text gets its own width.
+    readonly property real countRoom: bar.listFailed ? failedWide.advanceWidth : countWide.advanceWidth
+
+    // Whether the count is of a list that failed part of the way, and nothing is being done about it.
+    readonly property bool listFailed: bar.listIncomplete && !bar.listReplacing && !bar.listGrowing
+    // What the count says: how far the list's read is, or that it failed part of the way, else how many files the list has.
+    readonly property string countText: {
+        const shown = words.count(bar.fileCount);
+        const filtered = bar.filterActive > 0;
+        const percent = bar.listProgress < 0 ? "" : words.count(bar.listProgress);
+        if (bar.listReplacing)
+            return bar.listSorting && percent.length > 0 ? words.phrase("ui-reading-to-sort", 0, percent, "") : words.text("ui-loading");
+        if (bar.listGrowing && filtered)
+            return percent.length > 0 ? words.phrase("ui-matches-reading", 0, shown, percent) : words.phrase("ui-matches-reading-unknown", 0, shown, "");
+        if (bar.listGrowing)
+            return percent.length > 0 ? words.phrase("ui-files-reading", 0, words.count(bar.listTotal), percent) : words.text("ui-files-reading-unknown");
+        if (bar.listFailed && filtered)
+            return words.phrase("ui-matches-incomplete", 0, shown, "");
+        if (bar.listFailed)
+            return bar.listTotal >= 0 ? words.phrase("ui-files-incomplete", 0, shown, words.count(bar.listTotal)) : words.phrase("ui-files-incomplete-unknown", 0, shown, "");
+        if (bar.loading && bar.fileCount === 0)
+            return words.text("ui-loading");
+        if (filtered)
+            return words.phrase("ui-files-of", 0, shown, bar.filterCountsFailed ? words.text("ui-count-failed") : bar.filterCountsPending ? words.text("ui-count-pending") : words.count(bar.filterTotal));
+        return words.phrase("ui-files", bar.fileCount, shown, "");
+    }
+
     // The width the bar needs at each step of giving way (0 gives nothing up). The steps, in order: the number box (1), the
     // slider's width (2), the rejected link's words (3), the Views' and Library's words (4), the subfolders' words (5), the
     // slider (6), the sort's width (7), the Filters' word (8), the count (9). The path keeps 120 px at every step; Clear filters
@@ -152,8 +199,8 @@ ToolBar {
         const sort = step >= 7 ? 120 : 160;
         // The busy ring's room is always kept, so a load does not move the bar.
         const filters = bar.iconOnly + (step >= 8 ? (bar.filterActive > 0 ? 6 + filtersShort.advanceWidth : 0) : 6 + filtersWide.advanceWidth);
-        // The count is measured at the width of the folder's total, so the bar does not move as the count changes.
-        const count = step >= 9 ? 0 : countWide.advanceWidth + gap;
+        // "Try again" stays at every step, as the one way to read the rest of the list.
+        const count = (step >= 9 ? 0 : bar.countRoom + gap) + (bar.listFailed ? againWide.advanceWidth + 8 + gap : 0);
         const clear = bar.filterActive === 0 ? 0 : gap + clearWide.advanceWidth + 8;
         return 2 * Theme.panelPadding + clear + 120 + gap + count + hiddenWidth + 20 + gap + subfolders + gap + sort + gap + Theme.controlHeight + gap + iconic + gap + size + keyed + gap + filters + gap;
     }
@@ -190,11 +237,24 @@ ToolBar {
         }
         Label {
             id: countLabel
+            objectName: "count"
             visible: bar.step < 9
             textFormat: Text.PlainText
-            color: Theme.captionText
+            color: bar.listFailed ? Theme.dangerText : Theme.captionText
             elide: Text.ElideRight
-            text: bar.loading && bar.fileCount === 0 ? words.text("ui-loading") : bar.filterActive > 0 ? words.phrase("ui-files-of", 0, words.count(bar.fileCount), bar.filterCountsFailed ? words.text("ui-count-failed") : bar.filterCountsPending ? words.text("ui-count-pending") : words.count(bar.filterTotal)) : words.phrase("ui-files", bar.fileCount, words.count(bar.fileCount), "")
+            // It keeps the room `need` gives it. What it says of a read is longer, and takes the room there is.
+            Layout.fillWidth: true
+            Layout.minimumWidth: Math.min(implicitWidth, Math.ceil(bar.countRoom))
+            Layout.maximumWidth: implicitWidth + 1
+            text: bar.countText
+        }
+        KeyButton {
+            objectName: "readAgain"
+            visible: bar.listFailed
+            link: true
+            text: words.text("ui-try-again")
+            Accessible.name: words.text("ui-try-again")
+            onClicked: bar.readAgainRequested()
         }
         KeyButton {
             objectName: "clearFromBar"

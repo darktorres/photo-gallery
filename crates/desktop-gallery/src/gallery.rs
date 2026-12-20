@@ -4,20 +4,31 @@
 //! (`GalleryRust::read_details`, on the reader), for the selection and the viewer's file.
 //!
 //! The files are listed off the GUI thread (the app's catalog reader): the controller's `OpenList` command asks (the
-//! listing says what), and the list arrives later (`loaded`).
+//! listing says what). Another list comes in parts (`partShown`, and `listEnded` after the last), and the list shown, read
+//! again, comes whole (`loaded`).
 //! So that nothing is renumbered under the user, the model keeps the items QML holds: the selection (`current`)
-//! moves with its file when a new list arrives, and while the viewer is open (`viewing`) an arriving list waits
-//! for it to close. A rating or a turn made while a list was on its way is read again into it.
+//! moves with its file when the list is refreshed, and while the viewer is open (`viewing`) a list that would take the place
+//! of the one shown waits for it to close. A rating or a turn made while a list was on its way is read again into it.
 //!
-//! The bridge and the registry (`post`) are here; the model's methods are in its children: `model` (the rows
-//! and the values the views follow), `items` (what it says of one item), `edits` and `nav`, over the roles
-//! (`roles`) and the backing struct ([`GalleryRust`](crate::bridges::gallery_state::GalleryRust)).
+//! The bridge and the registry (`post`) are here; the model's methods are in its children: `model` (the rows Qt reads
+//! and the values the views follow), `listing`, `parts` and `refresh` (a list asked for, in parts, or read again), `rows`
+//! (every change of the rows, the layouts and the edits shown), `items` (what it says of one item), `edits` and `nav`, over
+//! the roles (`roles`), the workers' threads (`workers`) and the backing struct
+//! ([`GalleryRust`](crate::bridges::gallery_state::GalleryRust)).
 
 mod edits;
+#[cfg(test)]
+pub(crate) mod fixtures;
 mod items;
+mod listing;
 mod model;
 mod nav;
+mod parts;
+mod refresh;
 mod roles;
+mod rows;
+mod workers;
+pub(crate) use parts::{Incoming, Looked};
 use crate::bridges::gallery_bridge::qobject;
 
 use core::pin::Pin;
@@ -39,9 +50,10 @@ thread_local! {
     /// The window's refresh in progress (`ui.refresh`): begun where the window asks for its files and tree again, and
     /// closed when the refreshed list is shown (`refresh_shown`). Only the GUI thread touches it.
     static REFRESH: RefCell<Option<tracing::Span>> = const { RefCell::new(None) };
-    /// The generation (`Command::OpenList`'s) of the list the model put in last, `None` before any: written by
-    /// `GalleryModel::apply` right after it swaps the entries in, and read by `Shell::list_shown` on the same thread,
-    /// since the shell reaches the model only through `post`, queued. The one record of what is applied.
+    /// The generation (`Command::OpenList`'s) of the list the model put in last, `None` before any: written as the list's
+    /// first part, or a refresh, is put in (or a refresh failed, and the list shown stays), and read by `Shell::list_grew` and
+    /// `Shell::list_shown` on the same thread, since the shell reaches the model only through `post`, queued. The one
+    /// record of what is applied.
     pub static APPLIED: Cell<Option<u64>> = const { Cell::new(None) };
     /// The file the window shows (the viewer's, while it is open, else the selection's), as the model last set it:
     /// written where either changes (`publish_shown`), read where the session's last file is saved (`shown_file`).

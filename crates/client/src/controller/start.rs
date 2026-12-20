@@ -23,9 +23,14 @@ pub enum Event {
     /// The folder tree couldn't be read (the failure is a `TreeFailed` notice): the gate treats the tree as in, so the
     /// start goes on with the listing it has, and no other folder is listed in its place.
     TreeFailed,
-    /// The list was shown with rows (the grid has a width). Whether the session's last file is in it is the model's to
-    /// say: the gate asks for its selection (`RestoreSelection`) and the model selects it if it is there.
+    /// A part of the list is shown, and more is to come. Whether the session's last file is among the photos shown is the
+    /// model's to say: the gate asks for its selection (`RestoreSelection`) and the model selects it if it is there.
+    ListGrew,
+    /// The whole list is shown (the grid has a width). The last file is asked for once more.
     ListShown,
+    /// The user selected, scrolled, pressed a key that moves, or opened the viewer: the last file is not selected any more,
+    /// since that would take the view away from them.
+    Acted,
     /// The list shown is placed in the view: the start's last part of the list.
     ListPositioned,
 }
@@ -33,7 +38,7 @@ pub enum Event {
 /// What the gate asks the desktop to do, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
-    /// Select the session's last file, if the list shown has it.
+    /// Select the session's last file, if it is among the photos that came since the last time this was asked.
     RestoreSelection(FileId),
     /// The start is over: the tree and the first list are in.
     Started,
@@ -42,7 +47,7 @@ pub enum Command {
 /// Where the start is. Once `Started` is sent, the gate sends nothing more of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StartGate {
-    /// The session's last file, selected in the first list shown (from the prefs).
+    /// The session's last file (from the prefs), until it is selected in the first list, or the user did something else.
     last_file: Option<FileId>,
     /// The tree has been loaded, or its read failed (`TreeFailed`): either way the start doesn't wait for it.
     tree: bool,
@@ -64,12 +69,12 @@ impl StartGate {
         let mut out = Vec::new();
         match event {
             Event::TreeLoaded | Event::TreeFailed => self.tree = true,
+            Event::ListGrew => out.extend(self.restore()),
             Event::ListShown => {
                 self.shown = true;
-                if !self.started {
-                    out.extend(self.last_file.map(Command::RestoreSelection));
-                }
+                out.extend(self.restore());
             }
+            Event::Acted => self.last_file = None,
             Event::ListPositioned => {
                 if self.shown {
                     self.shown = false;
@@ -82,6 +87,16 @@ impl StartGate {
             out.push(Command::Started);
         }
         out
+    }
+
+    /// The last file's selection, while the start goes on.
+    fn restore(&self) -> Option<Command> {
+        self.last_file.filter(|_| !self.started).map(Command::RestoreSelection)
+    }
+
+    /// Whether the last file is still to be selected.
+    pub fn is_restoring(&self) -> bool {
+        self.last_file.is_some() && !self.started
     }
 
     /// Whether the start is over.

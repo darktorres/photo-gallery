@@ -36,6 +36,8 @@ Pane {
     signal edited
     // Listed files with borders to crop off (GalleryModel.croppable), and the user asking to save them cropped.
     final property int croppable: 0
+    // The list shown is the one asked for, to its end. Until then the crop buttons are off: they act on the files listed.
+    final property bool listWhole: true
     signal saveCropsRequested
     // Border detection is on: the borders controls act only then. Used while it is off, they say so (bordersBlocked), and the
     // crop and cut buttons with nothing to cut say so too (nothingToCrop).
@@ -1583,7 +1585,9 @@ Pane {
             visible: panelRoot.croppable > 0
 
             KeyButton {
+                objectName: "saveCrops"
                 Layout.fillWidth: true
+                enabled: panelRoot.listWhole
                 text: words.phrase("ui-save-crops", 0, words.count(panelRoot.croppable), "")
                 small: true
                 onClicked: {
@@ -1599,7 +1603,9 @@ Pane {
                 ToolTip.text: words.text("ui-crop-tooltip")
             }
             KeyButton {
+                objectName: "cutOriginals"
                 Layout.fillWidth: true
+                enabled: panelRoot.listWhole
                 text: words.text("ui-cut-originals")
                 small: true
                 // Busy while a job runs: a second cut would queue the same originals again. It keeps the keys (F34).

@@ -89,7 +89,24 @@ pub enum Event {
     TreeLoaded,
     /// The folder tree couldn't be read: the start goes on with the listing it has (see the start gate).
     TreeFailed,
-    /// The list was shown with `count` rows. `generation` is the [`Command::OpenList`] whose list it is (the one the
+    /// A part of the list is shown, and more is to come: `ListShown` is its end.
+    ListGrew {
+        /// How many items are shown so far.
+        count: usize,
+        /// The list's generation, as the command named it.
+        generation: u64,
+    },
+    /// The user scrolled the grid. Reported while something waits that would move it (`Controller::waits_to_move`).
+    ViewMoved,
+    /// The viewer's step from the item `from` by `by`, which the window makes with `Controller::viewer_step`. A step past the
+    /// last photo loaded, while the list loads, goes on when the next one comes.
+    ViewerStep {
+        /// The item the viewer is on.
+        from: usize,
+        /// How far it goes.
+        by: i32,
+    },
+    /// The whole list is shown, with `count` items. `generation` is the [`Command::OpenList`] whose list it is (the one the
     /// model applied last); `None` when no list was applied yet, and in a recording made before it was reported.
     ListShown {
         /// How many rows the list has.
@@ -110,7 +127,8 @@ pub enum Event {
     FindSimilarCommandLine,
     /// A grid key, already decided by the key map against the current item.
     Key(GridKey),
-    /// The grid's width changed, in pixels. `None` when the list has no width yet (the shell's width of zero or less).
+    /// The grid's width changed, in pixels. `None` when the list has no width yet (the shell's width of zero or less). The grid
+    /// is laid out after a short rest, or at once while it shows nothing.
     GridResized(Option<GridWidth>),
     /// The filter bar's query was typed: the list is shown once the typing rests.
     QueryEdited,
@@ -190,8 +208,12 @@ pub enum Event {
 pub enum Command {
     /// Select this item of the list: a key's, or the grid's own (Select for the session's last file at the start).
     Select(usize),
-    /// The session's last file is selected, at the start (the list is shown, then this).
+    /// The session's last file is selected, at the start, if it is among the items that came since the model last looked for a
+    /// file (the items are shown, then this).
     RestoreSelection(FileId),
+    /// The file a reveal asked for is selected, if it is among the items that came since the model last looked for a file. The
+    /// list is still loading, so one that is not there may still come: [`Command::Reveal`] is the last word.
+    RevealInPart(FileId),
     /// The start is over: the tree and the first list are in.
     Started,
     /// Move the selection to the neighbour `dx` columns and `dy` rows away (the grid's layout resolves it).
@@ -332,6 +354,17 @@ pub struct Controller {
     /// A listing's save (the user's change, or a query's pause) came before the start was over: it is held back, and
     /// made when the start is over, so a start's listing is never saved by a change that happens during the start.
     listing_save_pending: bool,
+    /// The list asked for last has not ended: no `ListShown` of its generation came yet.
+    reading: bool,
+    /// Parts of it are shown, so the list on screen goes on (`ListGrew`).
+    growing: bool,
+    /// A refresh was asked for while the list loads: it is made when the list has ended, and several are one. A refresh at once
+    /// would begin the read again, and during an import no list would end.
+    refresh_waits: bool,
+    /// The viewer stepped on from this item, the last one loaded: it goes on when the next one comes.
+    next_waits: Option<usize>,
+    /// End was pressed while the list loads: the last item is selected when it is known.
+    end_waits: bool,
     /// The start the controller was made from: the recording's `Init`, which replays it.
     initial: Start,
 }
@@ -352,6 +385,11 @@ impl Controller {
             session_listing: start.apply_view,
             selection_pending: false,
             listing_save_pending: false,
+            reading: false,
+            growing: false,
+            refresh_waits: false,
+            next_waits: None,
+            end_waits: false,
             initial: start,
         }
     }
@@ -396,6 +434,12 @@ impl Controller {
         self.input.viewer_step(from, d)
     }
 
+    /// Whether something waits that would move the view when more of the list comes, and is dropped when the user scrolls
+    /// (`Event::ViewMoved`): the End key, the last session's photo, a reveal's.
+    pub fn waits_to_move(&self) -> bool {
+        self.end_waits || self.start.is_restoring() || (self.growing && self.reveal.is_some())
+    }
+
     /// Whether any pause is running (the screenshot waits for none).
     pub fn pending(&self) -> bool {
         self.deadlines.pending()
@@ -415,16 +459,57 @@ impl Controller {
                 let mut out = self.input_update(input::Event::ListShown { count });
                 out.extend(self.start(start::Event::ListShown));
                 out.extend(self.reveal_shown(generation));
+                out.extend(self.next_came(count));
+                if generation.is_none_or(|g| g == self.generation) {
+                    out.extend(self.list_ended(now_ms));
+                }
+                out
+            }
+            Event::ListGrew { count, generation } => {
+                if generation != self.generation {
+                    return Vec::new();
+                }
+                self.growing = true;
+                let mut out = self.input_update(input::Event::ListShown { count });
+                out.extend(self.next_came(count));
+                out.extend(self.start(start::Event::ListGrew));
+                let revealed = self.reveal.filter(|&(_, wanted)| wanted == generation);
+                out.extend(revealed.map(|(file, _)| Command::RevealInPart(file)));
                 out
             }
             Event::ListPositioned => self.start(start::Event::ListPositioned),
             Event::CurrentChanged(current) => {
                 self.deadlines.arm(Timer::SaveSession, now_ms);
+                if current.is_some() {
+                    self.user_moved();
+                }
                 self.input_update(input::Event::CurrentChanged(current))
             }
-            Event::Key(grid) => self.key(now_ms, grid),
+            Event::ViewMoved => {
+                self.user_moved();
+                Vec::new()
+            }
+            Event::ViewerStep { from, by } => {
+                let stays = by > 0 && self.viewer_step(from, by) == from;
+                self.next_waits = (stays && self.growing).then_some(from);
+                Vec::new()
+            }
+            Event::Key(grid) => {
+                if matches!(grid, GridKey::Step { .. } | GridKey::First | GridKey::Last | GridKey::Open) {
+                    self.user_moved();
+                }
+                // The End key waits for the list's end; any other key is something else the user wants.
+                self.end_waits = grid == GridKey::Last && self.growing;
+                if self.end_waits { Vec::new() } else { self.key(now_ms, grid) }
+            }
             Event::GridResized(width) => {
                 self.grid_width = width;
+                // The pause keeps the photos on screen from being laid out at every step of a drag. With none there, the width
+                // counts at once: the window starts with a few, and its first photos are laid out at the last of them.
+                if self.input.is_empty() {
+                    self.deadlines.cancel(Timer::Layout);
+                    return self.relayout(self.grid_size.row_height()).into_iter().collect();
+                }
                 self.deadlines.arm(Timer::Layout, now_ms);
                 Vec::new()
             }
@@ -432,7 +517,17 @@ impl Controller {
                 self.deadlines.arm(Timer::ApplyQuery, now_ms);
                 Vec::new()
             }
-            Event::Panel(event) => self.panel(event),
+            Event::Panel(event) => {
+                // The viewer closed, or a panel came over it: its step no longer waits.
+                self.next_waits = None;
+                match event {
+                    panels::Event::SetViewerOpen(true) => self.user_moved(),
+                    // The window is made again, and asks for its list again: the old one's never ends.
+                    panels::Event::WindowReloaded => (self.reading, self.growing) = (false, false),
+                    _ => {}
+                }
+                self.panel(event)
+            }
             Event::Global(global) => self.global(global),
             Event::Size(event) => self.size(now_ms, event),
             Event::Listing(event) => {
@@ -482,6 +577,10 @@ impl Controller {
                 });
                 self.closed_for_listing(out)
             }
+            Event::Reload if self.reading => {
+                self.refresh_waits = true;
+                Vec::new()
+            }
             Event::Reload => vec![self.open_list(true)],
             Event::FilesChanged => vec![Command::RefreshTurned],
             Event::Timeout => self.run_due(now_ms),
@@ -492,7 +591,42 @@ impl Controller {
     /// An `OpenList` of the listing as it is now, with the next generation: every `OpenList` is made here.
     fn open_list(&mut self, keep: bool) -> Command {
         self.generation += 1;
+        // It reads what a refresh that waits would have, and the list that was loading is over.
+        (self.reading, self.growing, self.refresh_waits) = (true, false, false);
+        (self.next_waits, self.end_waits) = (None, false);
         Command::OpenList { listing: self.listing.clone(), keep, generation: self.generation }
+    }
+
+    /// The list asked for last is shown whole, or failed: what waited for its end is done.
+    fn list_ended(&mut self, now_ms: u64) -> Vec<Command> {
+        (self.reading, self.growing, self.next_waits) = (false, false, None);
+        let mut out = Vec::new();
+        if core::mem::take(&mut self.end_waits) {
+            out.extend(self.key(now_ms, GridKey::Last));
+        }
+        if core::mem::take(&mut self.refresh_waits) {
+            out.push(self.open_list(true));
+        }
+        out
+    }
+
+    /// The viewer's step that waited at the last item loaded, once there is one after it.
+    fn next_came(&mut self, count: usize) -> Option<Command> {
+        let next = self.next_waits? + 1;
+        (next < count).then(|| {
+            self.next_waits = None;
+            Command::ShowViewer(next)
+        })
+    }
+
+    /// The user went somewhere in the list: nothing that waited for more of it takes them away from there.
+    fn user_moved(&mut self) {
+        self.end_waits = false;
+        self.start.update(start::Event::Acted);
+        // A reveal whose list is not shown yet goes on: the user moved in the list before it.
+        if self.growing {
+            self.reveal = None;
+        }
     }
 
     /// The reveal's `Command::Reveal` when the list shown is the one it waits for; a newer list drops it, an older one
@@ -677,9 +811,11 @@ impl Controller {
         out
     }
 
-    /// The viewer's step to the next item after `item`, when `advance` holds and there is one (none on the last item).
-    fn viewer_next(&self, item: usize, advance: bool) -> Option<Command> {
+    /// The viewer's step to the next item after `item`, when `advance` holds and there is one (none on the last item). On the
+    /// last one loaded, while the list loads, it waits for the next.
+    fn viewer_next(&mut self, item: usize, advance: bool) -> Option<Command> {
         let next = self.viewer_step(item, 1);
+        self.next_waits = (advance && next == item && self.growing).then_some(item);
         (advance && next != item).then_some(Command::ShowViewer(next))
     }
 

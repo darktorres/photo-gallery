@@ -7,9 +7,10 @@ use crate::fixture;
 use crate::fixture::raw;
 use crate::queue;
 use pg_model::facets::Facets;
-use pg_query::{Counted, condition, condition_without};
+use pg_query::{Counted, condition, condition_without, key_sql};
 use rusqlite::types::Value;
 
+use super::pieces::{PieceSql, cut_sql};
 use super::scope::{SCOPE_FROM, scope};
 use crate::Role;
 use crate::core::Catalog;
@@ -18,7 +19,7 @@ use pg_model::analysis::{THUMBHASH_MAX, ThumbHash};
 use pg_model::bytes::ByteUnits;
 use pg_model::date::Day;
 use pg_model::detection;
-use pg_model::grid::{Borders, Entry};
+use pg_model::grid::{Borders, Entry, GridSplit, GridTotals};
 use pg_model::ids::{FileId, FolderId, LinkId};
 use pg_model::media::Ext;
 use pg_model::media::MediaType;
@@ -725,6 +726,95 @@ under_both_rules!(
     lists_are_made_at_their_size_posix
 );
 
+/// `mixed_library(rules)` with more links, so that pieces end inside folders, between them and among links of one name: the
+/// same name on both drives, a file at two links, a missing file, and folders before and after the others in name order.
+fn library_of_many_places(rules: PathRules) -> Catalog {
+    let c = mixed_library(rules);
+    for (id, path) in [(10, r"D:\a"), (11, r"D:\p\sub\deep"), (12, r"D:\z")] {
+        fixture::state::add_folder(&c, id, &spelled(rules, path)).unwrap();
+    }
+    let second = if rules == PathRules::Windows { 2 } else { 11 };
+    let places = [(1, "same.jpg"), (second, "same.jpg"), (10, "a.jpg"), (10, "b.jpg"), (11, "b.jpg"), (12, "a.jpg"), (12, "Z.jpg")];
+    for (id, (folder, name)) in (100..).zip(places) {
+        fixture::insert(&c, &[fixture::File::new(FileId::new(id), FolderId::new(folder), name, 7, id)]).unwrap();
+    }
+    let gone = fixture::File { missing: true, ..fixture::File::new(FileId::new(120), FolderId::new(1), "gone.jpg", 7, 1) };
+    fixture::insert(&c, &[gone]).unwrap();
+    c.set_verdict(FileId::new(102), Some(Verdict::Reject)).unwrap();
+    c
+}
+
+/// A list read in parts is the list read whole, by one statement, for every scope, filter, order and size of parts. The links
+/// examined rise by each part's size to the scope's present links, whatever the filters leave; the totals come once, and not
+/// with the first part that shows something while more is to come; and nothing of a sorted list comes before all is read.
+fn a_list_read_in_parts_is_the_whole_list(rules: PathRules) {
+    let c = library_of_many_places(rules);
+    let queries = [
+        Query::default(),
+        all_files(),
+        Query { ratings: vec![RatingFilter::try_from(5).unwrap()], ..Query::default() },
+        Query { ratings: vec![RatingFilter::Unrated], ..Query::default() },
+        Query { verdicts: vec![VerdictFilter::Is(Verdict::Reject)], ..Query::default() },
+    ];
+    let sorts = [Sort::default(), by(SortKey::Name, true), by(SortKey::Size, true), by(SortKey::Extension, false)];
+    let mut lists = 0;
+    for (text, recursive) in [("", true), ("", false), ("p", true), ("p", false), (r"p\sub", true), ("nowhere", true)] {
+        let folder = folder_of(&c, &text.replace('\\', if rules == PathRules::Windows { "\\" } else { "/" }));
+        let links = c.list_grid(&folder, recursive, &all_files(), Sort::default()).unwrap().len();
+        for query in &queries {
+            for sort in sorts {
+                let whole = c.listed_grid(&folder, recursive, query, sort).unwrap();
+                for (first, rest) in [(1, 1), (1, 2), (2, 3), (3, 1), (5, 4), (100, 100)] {
+                    let at = format!("{text:?} {recursive} {query:?} {sort:?} {first} then {rest}");
+                    let mut parts = Vec::new();
+                    c.listed_grid_parts(&folder, recursive, query, sort, GridSplit { first, rest }, |part| {
+                        parts.push(part);
+                        true
+                    })
+                    .unwrap();
+                    let joined: Vec<Entry> = parts.iter().flat_map(|p| p.entries.clone()).collect();
+                    assert_eq!(joined, whole.entries, "{at}: the parts, in order, are the list");
+                    let totals: Vec<_> = parts.iter().filter_map(|p| p.totals).collect();
+                    assert_eq!(totals, [GridTotals { links, hidden: whole.hidden }], "{at}: the totals, once");
+                    assert!(links == 0 || parts[0].totals.is_none(), "{at}: the first part waits for no total");
+                    let (mut before, mut shown) = (0, 0);
+                    for (i, part) in parts.iter().enumerate() {
+                        let read = part.examined - before;
+                        let size = if i == 0 { first } else { rest };
+                        assert!(read == size || part.examined == links, "{at}: part {i} was read from {read} links");
+                        // A sorted list's entries start anew, after its last link is read.
+                        let size = if i == 0 || (sort.key != SortKey::Name && shown == 0) { first } else { rest };
+                        assert!(part.entries.len() <= size, "{at}: part {i} holds {}", part.entries.len());
+                        before = part.examined;
+                        shown += part.entries.len();
+                    }
+                    assert_eq!(before, links, "{at}: every link was examined");
+                    if sort.key != SortKey::Name {
+                        assert!(parts.iter().all(|p| p.entries.is_empty() || p.examined == links), "{at}: shown too early");
+                    }
+                    lists += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(lists, 720);
+    // A false from `emit` stops the read after the part it came from.
+    let mut calls = 0;
+    let split = GridSplit { first: 2, rest: 3 };
+    c.listed_grid_parts(&folder_of(&c, ""), true, &all_files(), Sort::default(), split, |_| {
+        calls += 1;
+        false
+    })
+    .unwrap();
+    assert_eq!(calls, 1, "the read stops at once");
+}
+
+under_both_rules!(
+    a_list_read_in_parts_is_the_whole_list,
+    a_list_read_in_parts_is_the_whole_list_windows,
+    a_list_read_in_parts_is_the_whole_list_posix
+);
+
 /// The hidden count R is the rejected links the list leaves out: under the same scope and other filters, a hard-linked
 /// file counted at each of its links, and 0 while the hide is off, a verdict filter is set, or no file is rejected.
 fn the_hidden_count_is_the_rejects_the_list_leaves_out(rules: PathRules) {
@@ -904,7 +994,23 @@ fn lists_read_the_order_index(rules: PathRules) {
                 assert!(plan.contains("SEARCH mf USING COVERING INDEX sqlite_autoindex_mfolders_1"), "{plan}");
                 assert!(plan.contains("SEARCH v USING INTEGER PRIMARY KEY") && !plan.contains("SCAN v"), "{plan}");
                 assert!(!plan.contains("TEMP B-TREE"), "sorted: {plan}");
+                // The pieces of the same list: each a seek of the name index by its bounds, or the folders between.
+                let cond = condition(&query);
+                let down = sort == by(SortKey::Name, true);
+                let pieces = PieceSql::new((&scope, values.clone()), (&cond.sql, cond.params), key_sql(sort), down);
+                for (sql, values) in pieces.all() {
+                    let plan = raw::query_plan(&c, sql, params_from_iter(values));
+                    let seeks = plan.contains("links_mn (mid=? AND missing=? AND <expr>") || sql.contains("mf.key >")
+                        || sql.contains("mf.key <");
+                    assert!(seeks && plan.contains("USING INDEX links_mn"), "{sql}: {plan}");
+                    assert!(!plan.contains("TEMP B-TREE") && !plan.contains("SCAN"), "{sql}: {plan}");
+                }
             }
+            // The cut reads the two indexes and no table.
+            let cut = cut_sql(&scope, sort == by(SortKey::Name, true));
+            let plan = raw::query_plan(&c, &cut, params_from_iter(values.clone()));
+            assert!(plan.contains("SEARCH l USING COVERING INDEX links_mn"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE") && !plan.contains("SCAN"), "{plan}");
         }
         // The list's size, from the scope's folders: no link is read.
         let (scope, values) = scope(c.rules(), &folder_of(&c, text), recursive);

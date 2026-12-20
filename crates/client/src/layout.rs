@@ -3,7 +3,8 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::ops::Range;
+
+use crate::chunks::Chunks;
 
 /// The space between the grid's rows and between its cells, in pixels. The gallery and the Yandex results both lay out
 /// with it, so they agree.
@@ -41,24 +42,59 @@ pub(crate) fn justify_into(
     greedy(aspects, width, target_height, spacing, |row| rows.push(row));
 }
 
-fn greedy(aspects: impl Iterator<Item = f64>, width: f64, target_height: f64, spacing: f64, mut row: impl FnMut(Row)) {
-    let mut first = 0;
-    let mut sum = 0.0;
-    let mut n = 0;
-    for (i, a) in aspects.enumerate() {
-        n = i + 1;
-        sum += clamp_aspect(a);
-        let count = i + 1 - first;
-        let gaps = spacing * pg_model::num::count(count - 1);
-        if sum * target_height + gaps >= width {
-            let height = ((width - gaps) / sum).max(1.0);
-            row(Row { first, count, height });
-            first = i + 1;
-            sum = 0.0;
+pub(crate) fn greedy(
+    aspects: impl Iterator<Item = f64>,
+    width: f64,
+    target_height: f64,
+    spacing: f64,
+    mut row: impl FnMut(Row),
+) {
+    let mut open = OpenRow::at(0);
+    for aspect in aspects {
+        if let Some(closed) = open.add(aspect, width, target_height, spacing) {
+            row(closed);
         }
     }
-    if first < n {
-        row(Row { first, count: n - first, height: target_height });
+    if let Some(last) = open.rest(target_height) {
+        row(last);
+    }
+}
+
+/// The row being filled: what closes a row, for every layout of the grid. It looks at the items before the row's end and at
+/// none after it, so a closed row stays as it is whatever the list holds after it.
+pub(crate) struct OpenRow {
+    first: usize,
+    count: usize,
+    sum: f64,
+}
+
+impl OpenRow {
+    /// An empty row that begins at the item `first`.
+    pub(crate) fn at(first: usize) -> OpenRow {
+        OpenRow { first, count: 0, sum: 0.0 }
+    }
+
+    /// The row's first item.
+    pub(crate) fn first(&self) -> usize {
+        self.first
+    }
+
+    /// Adds the next item. The row, when the item closes it: the next one is then empty, after it.
+    pub(crate) fn add(&mut self, aspect: f64, width: f64, target_height: f64, spacing: f64) -> Option<Row> {
+        let gaps = spacing * pg_model::num::count(self.count);
+        self.count += 1;
+        self.sum += clamp_aspect(aspect);
+        if self.sum * target_height + gaps < width {
+            return None;
+        }
+        let row = Row { first: self.first, count: self.count, height: ((width - gaps) / self.sum).max(1.0) };
+        *self = OpenRow::at(self.first + self.count);
+        Some(row)
+    }
+
+    /// The row as the list's last one, which keeps the target height; `None` when it holds no item.
+    pub(crate) fn rest(&self, target_height: f64) -> Option<Row> {
+        (self.count > 0).then_some(Row { first: self.first, count: self.count, height: target_height })
     }
 }
 
@@ -101,12 +137,22 @@ pub fn frames(aspects: &[f64], width: f64, target_height: f64, spacing: f64) -> 
     (frames, height)
 }
 
+/// The row an item is in: past the last one for an item that is in none.
+pub(crate) fn row_of(rows: &Chunks<Row>, item: usize) -> usize {
+    let (mut from, mut to) = (0, rows.len());
+    while from < to {
+        let middle = usize::midpoint(from, to);
+        if rows.get(middle).is_some_and(|r| r.first + r.count <= item) { from = middle + 1 } else { to = middle }
+    }
+    from
+}
+
 /// Where the items of a laid-out grid are: the rows, the spacing, and the clamped aspect each item is laid out at
 /// (`aspect(i)` for item `i`, of `len` items). It answers the cursor's questions: an item's row, its span in the row,
 /// and the item a step away.
 pub struct Placement<'a, A> {
     /// The rows, in order.
-    pub rows: &'a [Row],
+    pub rows: &'a Chunks<Row>,
     /// The space between items, in pixels.
     pub spacing: f64,
     /// The number of items.
@@ -118,7 +164,7 @@ pub struct Placement<'a, A> {
 impl<A: Fn(usize) -> f64> Placement<'_, A> {
     /// The row an item is in.
     pub fn row_index(&self, item: usize) -> usize {
-        self.rows.partition_point(|r| r.first + r.count <= item)
+        row_of(self.rows, item)
     }
 
     /// Left edge and width of an item in its row; `None` for an item past the rows.
@@ -160,77 +206,6 @@ impl<A: Fn(usize) -> f64> Placement<'_, A> {
 fn step(at: usize, by: i32, last: usize) -> usize {
     let by_abs = usize::try_from(by.unsigned_abs()).unwrap_or(usize::MAX);
     if by < 0 { at.saturating_sub(by_abs) } else { at.saturating_add(by_abs).min(last) }
-}
-
-/// How a new layout changes the rows shown, so that a view keeps the delegates of the rows that stay: the rows
-/// before and after those whose items differ are kept, the ones between are changed in place, then rows are
-/// inserted or removed after them. Rows are told apart by their items' range: a row is kept when it holds the same
-/// range, whatever the items in it are now ([`RowChange::updates`] says which to read again).
-#[derive(Debug, PartialEq)]
-pub(crate) struct RowChange {
-    /// Rows changed in place, numbered alike in both layouts.
-    pub(crate) changed: Range<usize>,
-    /// Rows inserted, or removed, at `changed.end`.
-    pub(crate) inserted: usize,
-    pub(crate) removed: usize,
-}
-
-/// What a row kept or changed in place needs to show the new layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RowUpdate {
-    /// It holds other items: its range changed.
-    pub(crate) span: bool,
-    /// The same range, but its items changed.
-    pub(crate) items: bool,
-    pub(crate) height: bool,
-}
-
-impl RowChange {
-    pub(crate) fn between(old: &[Row], new: &[Row]) -> RowChange {
-        let same = |(a, b): &(&Row, &Row)| (a.first, a.count) == (b.first, b.count);
-        let before = old.iter().zip(new).take_while(same).count();
-        let after = old.iter().skip(before).rev().zip(new.iter().skip(before).rev()).take_while(same).count();
-        let (old_end, new_end) = (old.len() - after, new.len() - after);
-        RowChange {
-            changed: before..before + (old_end - before).min(new_end - before),
-            inserted: new_end.saturating_sub(old_end),
-            removed: old_end.saturating_sub(new_end),
-        }
-    }
-
-    /// What the rows of `new` that aren't inserted need, in runs of rows that need the same (rows that need nothing
-    /// left out). `items_changed(range)`: whether the items in a range both layouts have a row for changed.
-    pub(crate) fn updates(
-        &self,
-        old: &[Row],
-        new: &[Row],
-        items_changed: impl Fn(Range<usize>) -> bool,
-    ) -> Vec<(Range<usize>, RowUpdate)> {
-        let mut runs: Vec<(Range<usize>, RowUpdate)> = Vec::new();
-        let inserted = self.changed.end..self.changed.end + self.inserted;
-        for (n, row) in new.iter().enumerate() {
-            if inserted.contains(&n) {
-                continue;
-            }
-            // The rows after the inserted or removed ones are numbered apart by as many.
-            let o = if n < inserted.start { n } else { n + self.removed - self.inserted };
-            let Some(was) = old.get(o) else { continue };
-            let span = (was.first, was.count) != (row.first, row.count);
-            let update = RowUpdate {
-                span,
-                items: !span && items_changed(row.first..row.first + row.count),
-                height: was.height != row.height,
-            };
-            if update == (RowUpdate { span: false, items: false, height: false }) {
-                continue;
-            }
-            match runs.last_mut() {
-                Some((range, last)) if range.end == n && *last == update => range.end += 1,
-                _ => runs.push((n..n + 1, update)),
-            }
-        }
-        runs
-    }
 }
 
 #[cfg(test)]
@@ -306,68 +281,8 @@ mod tests {
         }
     }
 
-    fn rows(spans: &[(usize, usize, f64)]) -> Vec<Row> {
+    fn rows(spans: &[(usize, usize, f64)]) -> Chunks<Row> {
         spans.iter().map(|&(first, count, height)| Row { first, count, height }).collect()
-    }
-
-    /// The rows the change leaves, applied as a view applies it to the old ones; and the rows read again.
-    fn apply(old: &[Row], new: &[Row], c: &RowChange, items: &[usize]) -> (Vec<Row>, Vec<usize>) {
-        let mut out = old.to_vec();
-        let at = c.changed.end;
-        out.splice(at..at + c.removed, new[at..at + c.inserted].iter().copied());
-        let mut read = Vec::new();
-        for (range, u) in c.updates(old, new, |span| items.iter().any(|i| span.contains(i))) {
-            for i in range {
-                if u.span {
-                    (out[i].first, out[i].count) = (new[i].first, new[i].count);
-                }
-                if u.height {
-                    out[i].height = new[i].height;
-                }
-                if u.span || u.items {
-                    read.push(i);
-                }
-            }
-        }
-        (out, read)
-    }
-
-    #[test]
-    fn row_changes_turn_the_old_rows_into_the_new() {
-        let a = rows(&[(0, 3, 100.0), (3, 2, 90.0), (5, 4, 80.0), (9, 3, 100.0)]);
-        // The change from `a` to `new` with `items` changed: (changed, inserted, removed), and the rows read again.
-        let check = |new: Vec<Row>, items: &[usize], (changed, inserted, removed), read: &[usize]| {
-            let c = RowChange::between(&a, &new);
-            assert_eq!(c, RowChange { changed, inserted, removed }, "{new:?}");
-            assert_eq!(apply(&a, &new, &c, items), (new.clone(), read.to_vec()), "{new:?}");
-        };
-        // The same rows.
-        check(a.clone(), &[], (4..4, 0, 0), &[]);
-        // An item rewritten: its row reads its items again.
-        check(a.clone(), &[6], (4..4, 0, 0), &[2]);
-        // A turn in the second row: it splits (the second half is a row inserted, made anew), the rows after it are
-        // kept.
-        check(
-            rows(&[(0, 3, 100.0), (3, 1, 95.0), (4, 1, 95.0), (5, 4, 80.0), (9, 3, 100.0)]),
-            &[3],
-            (1..2, 1, 0),
-            &[1],
-        );
-        // Two rows merge, one after them changes height.
-        check(rows(&[(0, 3, 100.0), (3, 6, 70.0), (9, 3, 110.0)]), &[], (1..2, 0, 1), &[1]);
-        // A resize: every row differs.
-        check(rows(&[(0, 4, 90.0), (4, 4, 90.0), (8, 4, 90.0)]), &[], (0..3, 0, 1), &[0, 1, 2]);
-        // Heights alone.
-        check(rows(&[(0, 3, 101.0), (3, 2, 90.0), (5, 4, 81.0), (9, 3, 100.0)]), &[], (4..4, 0, 0), &[]);
-        // A row between changed ones that keeps its range is read again only if its items changed.
-        let between = rows(&[(0, 2, 100.0), (2, 3, 90.0), (5, 4, 80.0), (9, 2, 100.0), (11, 1, 50.0)]);
-        check(between.clone(), &[], (0..4, 1, 0), &[0, 1, 3]);
-        check(between, &[5], (0..4, 1, 0), &[0, 1, 2, 3]);
-        // To no rows (no width).
-        check(Vec::new(), &[], (0..0, 0, 4), &[]);
-        let c = RowChange::between(&[], &a);
-        assert_eq!(c, RowChange { changed: 0..0, inserted: 4, removed: 0 });
-        assert_eq!(apply(&[], &a, &c, &[]), (a.clone(), Vec::new()));
     }
 
     #[test]
@@ -449,7 +364,7 @@ mod tests {
         assert_eq!(p.neighbor(3, 0, -1), Some(0));
         // No row that way: the item stays.
         assert_eq!(p.neighbor(3, 0, 1), Some(3));
-        let none = Placement { rows: &[], spacing: 0.0, len: 0, aspect: |_: usize| 1.0 };
+        let none = Placement { rows: &Chunks::default(), spacing: 0.0, len: 0, aspect: |_: usize| 1.0 };
         assert_eq!(none.neighbor(0, 1, 0), None);
     }
 }

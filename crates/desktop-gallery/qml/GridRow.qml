@@ -163,9 +163,9 @@ Item {
         if (!rowItem.live)
             return;
         // A cell keeps its place only while it shows the same file in it: a kept cell would show another file's image
-        // until the new one loads. A row whose first item or files change makes new cells; a row given again with the
-        // same files keeps them, and each cell reads its item's values again.
-        if (rowItem.shownFirst !== rowItem.first || !rowItem.sameFiles(rowItem.shownIds, rowItem.ids))
+        // until the new one loads. A row whose files change makes new cells; a row given again with the same files keeps
+        // them, also at another place in the list (a file was added above it), and each cell reads its item's values again.
+        if (!rowItem.sameFiles(rowItem.shownIds, rowItem.ids))
             rowItem.cellCount = 0;
         rowItem.shownFirst = rowItem.first;
         rowItem.shownCount = rowItem.count;

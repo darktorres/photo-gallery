@@ -1,7 +1,9 @@
-//! Laws of the grid's rows: after a list is set and planned, the rows are consecutive and cover every item
-//! once, each item is in the row that holds it, and an item's position and link are each other's inverse.
+//! Laws of the grid's rows: after a list is put in, the rows are consecutive and cover every item once, and each item is in the
+//! row that holds it.
 
-use pg_client::grid::{Changed, Grid};
+use pg_client::grid::Grid;
+use pg_client::layout::Row;
+use pg_client::shown::Size;
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::media::Ext;
@@ -49,20 +51,22 @@ proptest! {
     #[test]
     fn the_rows_cover_every_item_once_in_order(
         sizes in item_sizes(),
+        first in 0usize..60,
         width in 200.0f64..1200.0,
         row_height in 50.0f64..300.0,
         spacing in 0.0f64..10.0,
     ) {
-        let entries = list(sizes)?;
+        let mut entries = list(sizes)?;
         let n = entries.len();
-        let links: Vec<LinkId> = entries.iter().map(|e| e.link).collect();
+        let rest = entries.split_off(first.min(n));
         let mut grid = Grid::default();
-        grid.set_size(width, row_height, spacing);
-        grid.swap_entries(entries);
-        let plan = grid.plan(Changed::All);
+        grid.set_size(Size { width, row_height, spacing });
+        let plan = grid.plan_first(entries);
+        grid.commit(plan);
+        let plan = grid.plan_part(rest);
         grid.commit(plan);
 
-        let rows = grid.rows();
+        let rows: Vec<Row> = grid.rows().iter().copied().collect();
         prop_assert!(!rows.is_empty());
         prop_assert_eq!(rows[0].first, 0);
         for pair in rows.windows(2) {
@@ -75,9 +79,6 @@ proptest! {
         for item in 0..n {
             let r = grid.row_index(item);
             prop_assert!(rows[r].first <= item && item < rows[r].first + rows[r].count, "item {item} in row {r}");
-            let link = grid.link_at(item);
-            prop_assert_eq!(link.and_then(|link| grid.position_of(link)), Some(item));
         }
-        prop_assert!(links.iter().all(|&link| grid.position_of(link).is_some()));
     }
 }

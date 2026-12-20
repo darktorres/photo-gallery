@@ -60,6 +60,11 @@ impl Input {
         self.current.is_some()
     }
 
+    /// Whether the list shown has no items.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     /// The item a viewer step from `from` by `d` lands on, clamped to the list.
     pub fn viewer_step(&self, from: usize, d: i32) -> usize {
         let last = i64::try_from(self.count.saturating_sub(1)).unwrap_or(i64::MAX);

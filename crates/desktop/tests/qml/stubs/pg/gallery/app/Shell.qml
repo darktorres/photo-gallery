@@ -80,6 +80,19 @@ QtObject {
     }
     function gridResized(width) {
     }
+    // What the page says of the list it shows, in order with the other calls.
+    function listGrew(count) {
+        calls = calls.concat([["listGrew", count]]);
+    }
+    function listShown(count) {
+        calls = calls.concat([["listShown", count]]);
+    }
+    function listPositioned() {
+        calls = calls.concat([["listPositioned"]]);
+    }
+    function viewMoved() {
+        calls = calls.concat([["viewMoved"]]);
+    }
     function reloadList() {
         reloadCalls++;
         Qt.callLater(() => started());

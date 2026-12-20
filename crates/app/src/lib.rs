@@ -37,14 +37,14 @@ pub use app::{App, StartReads};
 pub use catalogs::Catalogs;
 pub use config::{Config, MountParts, MountsSource};
 pub use edit::Edit;
-pub use error::{Error, Result};
+pub use error::{Error, ReadError, Result};
 pub use images::{Images, Keep, Thumbnail};
 pub use inbox::{Inbox, InboxEvent, InboxListing};
 pub use library::{LaneLines, Library, LibraryActivity, LibraryService, StartConfig};
 pub use mount_watch::{Legend, MountWatch, NoNotifications, Snapshot, Ticket, VolumeRecords, Wait};
 pub use point::Point;
 pub use prefs::{PrefStore, Prefs};
-pub use reader::{Failed, FailedItems, Kind, Reading, Session};
+pub use reader::{Failed, FailedItems, GridStep, Kind, Reading, Session};
 pub use views::{Views, query_from_json, sort_from_json};
 
 /// Whether the job on this thread caught a panic: the front end's one panic check (`pg_jobs::panics::caught`), which the

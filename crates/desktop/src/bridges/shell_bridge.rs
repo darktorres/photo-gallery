@@ -65,11 +65,22 @@ pub mod qobject {
         #[cxx_name = "treeLoaded"]
         fn tree_loaded(self: Pin<&mut Shell>, failed: bool);
 
-        /// A list of `count` items was shown. Which list it is, the shell reads from the grid model (the one it applied
+        /// A part of a list is shown, `count` items so far; `listShown` is its end. Which list it is, the shell reads from the
+        /// grid model (the one it applied last).
+        #[qinvokable]
+        #[cxx_name = "listGrew"]
+        fn list_grew(self: Pin<&mut Shell>, count: i32);
+
+        /// A list of `count` items was shown, whole. Which list it is, the shell reads from the grid model (the one it applied
         /// last). The session's last file is selected by the controller's start, not reported here.
         #[qinvokable]
         #[cxx_name = "listShown"]
         fn list_shown(self: Pin<&mut Shell>, count: i32);
+
+        /// The user scrolled the grid: what waits to move the view (the last session's photo, the End key) moves it no more.
+        #[qinvokable]
+        #[cxx_name = "viewMoved"]
+        fn view_moved(self: Pin<&mut Shell>);
 
         /// The list shown was placed in the view (its rows are positioned).
         #[qinvokable]
@@ -106,10 +117,11 @@ pub mod qobject {
         #[cxx_name = "keyPressed"]
         fn key_pressed(self: Pin<&mut Shell>, key: i32, modifiers: i32, auto_repeat: bool) -> bool;
 
-        /// The item a viewer step from `from` by `d` lands on, clamped to the list (the viewer moves there).
+        /// The item a viewer step from `from` by `d` lands on, clamped to the list (the viewer moves there). A step past the last
+        /// photo of a list that still loads goes on when the next one comes (`viewerRequested`).
         #[qinvokable]
         #[cxx_name = "viewerStep"]
-        fn viewer_step(self: &Shell, from: i32, d: i32) -> i32;
+        fn viewer_step(self: Pin<&mut Shell>, from: i32, d: i32) -> i32;
 
         /// The grid's width changed (in pixels): a relayout is due after a short pause (`relayoutDue`).
         #[qinvokable]

@@ -6,10 +6,11 @@ use std::cmp::Ordering;
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use rusqlite::types::Value;
-use rusqlite::{OptionalExtension, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
+use super::pieces::{Cutter, PieceSql, cut_sql};
 use super::scope::{SCOPE_FROM, scope};
-use pg_model::grid::{Borders, Entry, ListedGrid};
+use pg_model::grid::{Borders, Entry, GridPart, GridSplit, GridTotals, ListedGrid};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::orientation::Orientation;
 use pg_model::query::{Query, Sort};
@@ -30,7 +31,7 @@ macro_rules! entry_columns {
     };
 }
 
-const ENTRY_COLUMNS: &str = entry_columns!();
+pub(super) const ENTRY_COLUMNS: &str = entry_columns!();
 
 /// The column after `ENTRY_COLUMNS`: a sort key (`list_grid`). `ENTRY_COLUMNS` ends with the link's folder's volume (index 22).
 const SORT_COLUMN: usize = 23;
@@ -198,16 +199,7 @@ impl Catalog {
         let (scope, mut values) = scope(self.rules(), folder, recursive);
         let tx = conn.unchecked_transaction()?;
         let bound: usize = tx.query_row(&total_sql(&scope), params_from_iter(&values), |r| r.get(0))?;
-        // R: the rejected links the list leaves out, under the same scope and other filters. Zero while the hide is off
-        // or a verdict filter is set (the list then shows the rejects or narrows to them anyway).
-        let hidden: usize = if count_hidden && query.hide_rejected && query.verdicts.is_empty() {
-            let hide = condition_without(query, Some(Counted::Verdicts));
-            let mut hidden_values = values.clone();
-            hidden_values.extend(hide.params);
-            tx.query_row(&hidden_sql(&scope, &hide.sql), params_from_iter(hidden_values), |r| r.get(0))?
-        } else {
-            0
-        };
+        let hidden = if count_hidden { hidden_count(&tx, &scope, &values, query)? } else { 0 };
         let cond = condition(query);
         values.extend(cond.params);
         let mut stmt = tx.prepare(&grid_sql(&scope, &cond.sql, sort))?;
@@ -238,6 +230,85 @@ impl Catalog {
         tx.commit()?;
         Ok(ListedGrid { entries, hidden })
     }
+
+    /// `listed_grid` in parts, each handed to `emit` as it is read; `emit` returns false to stop the read. The scope's links
+    /// are read in pieces (`pieces`), of `split.first` links, then `split.rest`, all in one transaction. In name order each
+    /// piece is a part. A sort needs every key before its first entry: its pieces give parts without entries, which say how
+    /// far the read is, and the sorted list follows in parts of `split`'s sizes.
+    ///
+    /// The first part does not wait for the totals, which can take seconds on a large scope: they come with the part after it,
+    /// or with one of their own when there is none. Every list has them once, an empty one too.
+    pub fn listed_grid_parts(
+        &self,
+        folder: &Merged,
+        recursive: bool,
+        query: &Query,
+        sort: Sort,
+        split: GridSplit,
+        mut emit: impl FnMut(GridPart) -> bool,
+    ) -> Result<()> {
+        let key = key_sql(sort);
+        let by_name_down = key.is_none() && sort.descending;
+        let (scope, values) = scope(self.rules(), folder, recursive);
+        let cond = condition(query);
+        let sql = PieceSql::new((&scope, values.clone()), (&cond.sql, cond.params), key, by_name_down);
+        let tx = self.conn.unchecked_transaction()?;
+        let totals = || -> Result<GridTotals> {
+            let links = tx.query_row(&total_sql(&scope), params_from_iter(&values), |r| r.get(0))?;
+            Ok(GridTotals { links, hidden: hidden_count(&tx, &scope, &values, query)? })
+        };
+        let mut cut = tx.prepare_cached(&cut_sql(&scope, by_name_down))?;
+        let mut cutter = Cutter::new(cut.query(params_from_iter(&values))?)?;
+        let (mut examined, mut told, mut size) = (0, false, split.first);
+        let mut keyed = Vec::new();
+        while let Some(piece) = cutter.cut(size)? {
+            let totals = if examined > 0 && !told { Some(totals()?) } else { None };
+            told |= totals.is_some();
+            let mut entries = Vec::new();
+            sql.read(&tx, &piece, |r| {
+                let entry = entry_from_row(r)?;
+                if key.is_none() {
+                    entries.push(entry);
+                } else {
+                    keyed.push((r.get::<_, Value>(SORT_COLUMN)?, entry));
+                }
+                Ok(())
+            })?;
+            examined += piece.links;
+            size = split.rest;
+            if !emit(GridPart { entries, examined, totals }) {
+                return Ok(());
+            }
+        }
+        if !told && !emit(GridPart { entries: Vec::new(), examined, totals: Some(totals()?) }) {
+            return Ok(());
+        }
+        drop(cutter);
+        drop(cut);
+        tx.commit()?;
+        keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, sort.descending));
+        let mut sorted = keyed.into_iter().map(|(_, e)| e);
+        let mut size = split.first.max(1);
+        while sorted.len() > 0 {
+            let entries = sorted.by_ref().take(size).collect();
+            if !emit(GridPart { entries, examined, totals: None }) {
+                break;
+            }
+            size = split.rest.max(1);
+        }
+        Ok(())
+    }
+}
+
+/// The hidden count R: the rejected links the list leaves out, under the same scope and its other filters. Zero while the hide
+/// is off or a verdict filter is set (the list then shows the rejects, or narrows to them anyway).
+fn hidden_count(conn: &Connection, scope: &str, values: &[Value], query: &Query) -> Result<usize> {
+    if !query.hide_rejected || !query.verdicts.is_empty() {
+        return Ok(0);
+    }
+    let hide = condition_without(query, Some(Counted::Verdicts));
+    let values = values.iter().cloned().chain(hide.params);
+    Ok(conn.query_row(&hidden_sql(scope, &hide.sql), params_from_iter(values), |r| r.get(0))?)
 }
 
 /// The present links of a scope: the sum of its folders' own counts (`folders.present`, kept exact by the

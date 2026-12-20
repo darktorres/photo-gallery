@@ -17,7 +17,7 @@ use pg_model::turns::Turns;
 use pg_model::volume::VolumeState;
 use pg_wording::FoundBorders;
 
-use super::qobject;
+use super::{qobject, workers};
 use crate::bridges::gallery_state::Detail;
 use pg_desktop_core::rows::qt_int;
 
@@ -55,16 +55,13 @@ impl qobject::GalleryModel {
         self.file_at(item).map_or(0, FileId::get)
     }
 
-    /// The first item of a file (a reveal's, the session's last file), -1 when the list does not hold it.
-    pub fn index_of(&self, file_id: i64) -> i32 {
-        pg_desktop_core::rows::to_row(self.grid.positions_of(FileId::new(file_id)).first().copied())
-    }
-
     /// The volume state of the file's item in the list, `None` when the file is not in the list. The list's entries carry
-    /// the volume, so this is read without a catalog or mount read: a window's action on a file gates on it.
-    pub fn file_volume_state(&self, file_id: i64) -> Option<VolumeState> {
-        let item = self.index_of(file_id);
-        self.is_item(item).then(|| self.volume_state(item))
+    /// the volume, so this is read without a catalog or mount read: a window's action on a file gates on it. The file is the
+    /// viewer's or the selected one; any other is looked for in the whole list.
+    pub fn file_volume_state(&self, file: FileId) -> Option<VolumeState> {
+        let pointed = [self.viewing, self.current].into_iter().find(|&item| self.file_at(item) == Some(file));
+        let item = pointed.or_else(|| workers::find(&self.grid.look_for(file)).first().map(|&at| qt_int(at)))?;
+        Some(self.volume_state(item))
     }
 
     /// Width ÷ height, as laid out (`ROLE_ASPECTS`).

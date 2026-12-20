@@ -218,7 +218,7 @@ impl App {
         let makers = Arc::new(Makers::new());
         let reading = {
             let _reading = open_stage("app.reading");
-            Reading::start(catalog_path.clone(), catalogs.clone())?
+            Reading::start(&catalog_path, catalogs.clone())?
         };
         let features = prefs.get().features();
         // The lanes keep what they learn of their drives beside the preferences (a run's own home for the driver), and

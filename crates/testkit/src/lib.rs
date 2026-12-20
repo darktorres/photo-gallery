@@ -80,7 +80,7 @@ pub fn run_folder_with(scratch: &str, prefix: &str, dirs: &[&str]) -> Result<Pat
 const SCRATCH_FOLDER: &str = "catalog.sqlite.scratch";
 
 /// Removes an app test's run folder as the app's own files go: everything in it, except the catalog's scratch folder (see
-/// [`SCRATCH_FOLDER`]). The check after it is [`only_scratch_left`]. An error names the first file that can't be removed.
+/// `SCRATCH_FOLDER`, which is private). The check after it is [`only_scratch_left`]. An error names the first file that can't be removed.
 pub fn remove_app_folder(dir: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();

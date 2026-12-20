@@ -141,6 +141,6 @@ The offscreen platform has no taskbar, so these can't run in CI.
 
 ## Not in scope
 
-- The desktop's status bar: it already shows per-lane progress.
+- The desktop's status bar: it already shows per-lane progress (2026-12-19: one summary line, which opens a card with each lane's row, `TaskIndicator.qml`).
 - A taskbar overlay icon for the failure count.
 - Notification toasts.

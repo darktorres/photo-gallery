@@ -1,6 +1,7 @@
 # Keyboard focus: the keys always go where the user is looking
 
 > Record: content as of commit `498d3cab`, 2026-12-17.
+> Restyle note (2026-12-19, UI restyle stage 7): `LaneRow.qml` is `TaskRow.qml` now (a row of the status bar's card), and `FilterBar.qml` is `FilterPanel.qml`. The file names and line numbers in the rows below are the ones of `498d3cab`; they are not re-checked.
 > Implementation is in progress. Each design point says how it is known: **tried in the app** (the real `gallery.exe`, offscreen, on
 > a made-up library, with a scratch copy of the QML), **tried in the harness** (the page's real QML with stand-ins for the
 > Rust objects), **tried in Rust** (a scratch crate), or **not tried**.

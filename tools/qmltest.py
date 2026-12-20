@@ -93,8 +93,10 @@ def resource_bundle(qt: Path) -> Path:
     if not mark.is_file():
         fail(f"no volume-offline mark at {mark}")
     entries.append(f"    <file alias={quoteattr('resources/volume-offline.svg')}>{escape(str(mark))}</file>")
-    for icon in sorted(ICONS.glob("*.svg")):
-        entries.append(f"    <file alias={quoteattr(f'resources/icons/{icon.name}')}>{escape(str(icon))}</file>")
+    entries.extend(
+        f"    <file alias={quoteattr(f'resources/icons/{icon.name}')}>{escape(str(icon))}</file>"
+        for icon in sorted(ICONS.glob("*.svg"))
+    )
     entries = "\n".join(entries)
     qrc = STAGED / "resources.qrc"
     bundle = STAGED / "resources.rcc"

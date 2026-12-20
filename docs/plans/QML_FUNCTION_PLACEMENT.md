@@ -15,7 +15,7 @@ Counts: R 26, D 9, Q 64, H 19. The total is 118. (The third pass moved five back
 
 This is the second pass. The first pass kept some flow-starting functions in QML and treated some selection handlers as permanent. Both are corrected here: where the audit's A-017 policy says the controller decides, the function moves, and QML only renders. Handlers that exist only to keep selection on its row go away once Rust holds the selection by key.
 
-## FilterBar.qml
+## FilterPanel.qml (`FilterBar.qml` before the UI restyle's stage 2, `5f2c7bb1`)
 
 | Line | Function              | What it does                                  | Verdict | Where it goes                                                                                                                                                              |
 |------|-----------------------|-----------------------------------------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

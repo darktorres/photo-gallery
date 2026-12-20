@@ -65,7 +65,8 @@ Item {
                     textFormat: Text.PlainText
                     color: Theme.captionText
                     elide: Text.ElideRight
-                    Layout.maximumWidth: parent.width * 0.5
+                    // Half the row: the row's own width, not the layout's (the layout sizes itself from its labels, which loops).
+                    Layout.maximumWidth: file.width * 0.5
                 }
                 Label {
                     visible: file.folder.length > 0

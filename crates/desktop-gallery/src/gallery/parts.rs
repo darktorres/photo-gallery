@@ -93,7 +93,7 @@ impl Incoming {
             Some(Err(())) => self.ended = Some(true),
             None => {}
         }
-        let next = self.order.next();
+        let next = self.order.advance();
         self.dropped += self.order.take_dropped();
         next
     }

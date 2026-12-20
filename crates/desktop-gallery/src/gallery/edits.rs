@@ -290,7 +290,7 @@ impl qobject::GalleryModel {
         n
     }
 
-    /// The cut dialog closed: the files it asked about are let go, when its answer did not take them.
+    /// The cut dialog was closed without a choice: the files it asked about are let go (a confirm took them already).
     pub fn drop_cut_borders(self: Pin<&mut Self>) {
         self.rust_mut().cut_asked = Vec::new();
     }

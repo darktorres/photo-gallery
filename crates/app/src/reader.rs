@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use pg_catalog::{Catalog, ListPool, Role};
+use pg_catalog::browse::read::pool::ListPool;
+use pg_catalog::{Catalog, Role};
 use pg_model::details::Details;
 use pg_model::facets::Facets;
 use pg_model::grid::{Entry, GridPart, GridSplit, ListedGrid};

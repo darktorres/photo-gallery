@@ -15,6 +15,10 @@ use super::common::{ROW_200, controller, folder};
 const LAST: FileId = FileId::new(5);
 
 /// The generation of the one `OpenList` among `commands`.
+#[expect(
+    clippy::panic,
+    reason = "a test's helper, which fails the test it serves; clippy counts only a `#[test]` function or a `#[cfg(test)]` item as a test"
+)]
 fn opened(commands: &[Command]) -> u64 {
     let mut lists = commands.iter().filter_map(|c| match c {
         Command::OpenList { generation, .. } => Some(*generation),

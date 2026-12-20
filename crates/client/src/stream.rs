@@ -66,8 +66,9 @@ impl Stream {
         self.parts.push_back(Part { entries, seen: 0, reading: None });
     }
 
-    /// What to do for the first waiting part. A part that is ready is given out here, so the parts come in their order.
-    pub fn next(&mut self) -> Next {
+    /// Moves the stream on, by what the first waiting part needs: a part that is ready is given out here, so the parts come in
+    /// their order. Not an iterator's next: [`Next::Wait`] is no end, and the stream is asked again when more comes.
+    pub fn advance(&mut self) -> Next {
         let Some(front) = self.parts.front_mut() else { return Next::Wait };
         if front.reading.is_some() {
             return Next::Wait;
@@ -87,7 +88,7 @@ impl Stream {
         Next::Read(files)
     }
 
-    /// The entries of the files `next` named, as the catalog has them now: each takes its link's place in the first part. A
+    /// The entries of the files `advance` named, as the catalog has them now: each takes its link's place in the first part. A
     /// file that could not be read keeps the entry it had. In a list that hides rejects, a file rejected since is taken out.
     pub fn fresh(&mut self, fresh: Vec<Entry>) {
         let Some(front) = self.parts.front_mut() else { return };
@@ -124,12 +125,12 @@ mod tests {
     #[test]
     fn a_part_without_an_edited_file_is_shown_as_it_came() {
         let mut s = Stream::new(false);
-        assert_eq!(s.next(), Next::Wait);
+        assert_eq!(s.advance(), Next::Wait);
         s.edited(file(9));
         s.part(vec![entry(1, 1, 1)]);
         s.part(vec![entry(2, 1, 1)]);
-        assert_eq!(s.next(), Next::Show(vec![entry(1, 1, 1)]));
-        assert_eq!(s.next(), Next::Show(vec![entry(2, 1, 1)]));
+        assert_eq!(s.advance(), Next::Show(vec![entry(1, 1, 1)]));
+        assert_eq!(s.advance(), Next::Show(vec![entry(2, 1, 1)]));
         assert!(s.is_empty());
     }
 
@@ -141,17 +142,17 @@ mod tests {
         s.part(vec![entry(1, 1, 1)]);
         s.part(vec![entry(2, 1, 1), entry(3, 1, 1)]);
         s.part(vec![entry(4, 1, 1)]);
-        assert_eq!(s.next(), Next::Show(vec![entry(1, 1, 1)]));
-        assert_eq!(s.next(), Next::Read(vec![file(2)]));
-        assert_eq!(s.next(), Next::Wait, "the third part doesn't overtake it");
+        assert_eq!(s.advance(), Next::Show(vec![entry(1, 1, 1)]));
+        assert_eq!(s.advance(), Next::Read(vec![file(2)]));
+        assert_eq!(s.advance(), Next::Wait, "the third part doesn't overtake it");
         // Edited again while it is read: it is read once more.
         s.edited(file(2));
         s.fresh(vec![entry(2, 1, 1)]);
-        assert_eq!(s.next(), Next::Read(vec![file(2)]));
+        assert_eq!(s.advance(), Next::Read(vec![file(2)]));
         let rated = Entry { rating: Rating::new(4), ..entry(2, 1, 1) };
         s.fresh(vec![rated]);
-        assert_eq!(s.next(), Next::Show(vec![rated, entry(3, 1, 1)]));
-        assert_eq!(s.next(), Next::Show(vec![entry(4, 1, 1)]));
+        assert_eq!(s.advance(), Next::Show(vec![rated, entry(3, 1, 1)]));
+        assert_eq!(s.advance(), Next::Show(vec![entry(4, 1, 1)]));
     }
 
     /// A file at two links is read once, and each item takes its own link's entry; one that can't be read stays as it was.
@@ -162,10 +163,10 @@ mod tests {
         s.part(vec![entry(2, 1, 1), second, entry(5, 1, 1)]);
         s.edited(file(2));
         s.edited(file(5));
-        assert_eq!(s.next(), Next::Read(vec![file(2), file(5)]));
+        assert_eq!(s.advance(), Next::Read(vec![file(2), file(5)]));
         let rated = |e: Entry| Entry { rating: Rating::new(3), ..e };
         s.fresh(vec![rated(second), rated(entry(2, 1, 1))]);
-        assert_eq!(s.next(), Next::Show(vec![rated(entry(2, 1, 1)), rated(second), entry(5, 1, 1)]));
+        assert_eq!(s.advance(), Next::Show(vec![rated(entry(2, 1, 1)), rated(second), entry(5, 1, 1)]));
     }
 
     #[test]
@@ -175,10 +176,10 @@ mod tests {
             let mut s = Stream::new(hides);
             s.part(vec![entry(1, 1, 1), entry(2, 1, 1)]);
             s.edited(file(2));
-            assert_eq!(s.next(), Next::Read(vec![file(2)]));
+            assert_eq!(s.advance(), Next::Read(vec![file(2)]));
             s.fresh(vec![reject]);
             let left = if hides { vec![entry(1, 1, 1)] } else { vec![entry(1, 1, 1), reject] };
-            assert_eq!(s.next(), Next::Show(left));
+            assert_eq!(s.advance(), Next::Show(left));
             assert_eq!((s.take_dropped(), s.take_dropped()), (usize::from(hides), 0));
         }
     }
@@ -203,7 +204,7 @@ mod tests {
                         s.edited(file(id));
                     }
                     1 => coming.next().into_iter().for_each(|part| s.part(part.to_vec())),
-                    2 => match s.next() {
+                    2 => match s.advance() {
                         Next::Wait => {}
                         Next::Read(files) => asked = Some(files),
                         Next::Show(entries) => shown.extend(entries),

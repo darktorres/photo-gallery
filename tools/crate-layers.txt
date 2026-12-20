@@ -8,9 +8,9 @@
 # units every size is written in, `pg_model::bytes`).
 env:
 model:
-# The SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame count). A leaf: it
-# depends on no workspace crate.
-sqlite:
+# The SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame count, the snapshots,
+# the read-ahead file layer). On the model alone, for the units of the read-ahead's blocks.
+sqlite: model
 # The operating system behind portable functions, and the failure classes every crate counts (`pg_platform::diag`).
 platform: env model
 # The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.

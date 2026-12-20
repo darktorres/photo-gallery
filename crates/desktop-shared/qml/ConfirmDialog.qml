@@ -1,9 +1,10 @@
 // The base of the confirmation dialogs: the cut, remove, discard and delete-view ones are instances that set only their words
 // (`title`, `subject`, `question`, `confirmText`). Each asks before something is lost for good. Cancel has the focus when the
 // dialog opens, so Enter does not confirm; Escape, a click on the scrim and Cancel close it without a choice. Only the confirm
-// button accepts, and `confirmed()` follows that press, once. The dialog is a ModalPanel (a popup over the window, centred on
-// it), so its owner opens it by setting `shown`, and the dialog clears `shown` itself on any choice. Its box is a PanelFrame:
-// the title, the subject and question as the body, and the two answers in the footer.
+// button accepts, and `confirmed()` follows that press, once; each close without a choice is followed by `cancelled()`, once.
+// The dialog is a ModalPanel (a popup over the window, centred on it), so its owner opens it by setting `shown`, and the
+// dialog clears `shown` itself on any choice. Its box is a PanelFrame: the title, the subject and question as the body, and
+// the two answers in the footer.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -28,6 +29,9 @@ ModalPanel {
 
     // The user chose the confirm button: the owner acts on it (the page connects it).
     signal confirmed
+    // The user closed it without a choice (Cancel, Escape or a click on the scrim): what the owner kept for the answer is let
+    // go. A close by its owner, which set `shown`, is not one.
+    signal cancelled
 
     // The texts and the buttons, for the tests; the box is what is centred on the window.
     property alias titleText: box.title
@@ -43,7 +47,13 @@ ModalPanel {
     home: cancelBtn
     onHomeNeeded: cancelBtn.forceActiveFocus()
     // Escape and a click on the scrim: no choice.
-    onDismissed: dialog.shown = false
+    onDismissed: dialog.cancel()
+
+    // Closes it without a choice, and says so.
+    function cancel(): void {
+        dialog.shown = false;
+        dialog.cancelled();
+    }
 
     PanelFrame {
         id: box
@@ -81,7 +91,7 @@ ModalPanel {
             KeyButton {
                 id: cancelBtn
                 text: words.text("ui-cancel")
-                onClicked: dialog.shown = false
+                onClicked: dialog.cancel()
             },
             KeyButton {
                 id: confirmBtn

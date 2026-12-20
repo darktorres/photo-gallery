@@ -381,7 +381,7 @@ impl Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::entry;
+    use crate::fixtures::{entry, shown_in_parts};
     use pg_model::grid::Borders;
     use proptest::prelude::*;
 
@@ -477,8 +477,7 @@ mod tests {
                 // The rows may never begin again where they did.
                 items.iter_mut().for_each(|e| (e.width, e.height) = (1500, 1000));
             }
-            let mut shown = Shown::new(1, size);
-            items.chunks(90).for_each(|part| drop(shown.append(part.to_vec())));
+            let mut shown = shown_in_parts(&items, size, 90);
             for at in turned {
                 let at = usize::from(at) % items.len();
                 let turn = |e: &mut Entry| e.pending_turns = e.pending_turns.plus(Turns::new(1));

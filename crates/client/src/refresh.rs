@@ -324,7 +324,7 @@ fn nearest_listed(old: &Chunks<Entry>, new: &Chunks<Entry>, k: usize, after: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{View, entry, see, shows, tell};
+    use crate::fixtures::{View, entry, see, shown_in_parts, shows, tell};
     use pg_model::rating::Rating;
     use proptest::prelude::*;
 
@@ -410,8 +410,7 @@ mod tests {
         ) {
             let old = list(&shapes);
             let mut new = changed(&old, &list_changes);
-            let mut shown = Shown::new(1, SIZE);
-            old.chunks(parts.0).for_each(|part| drop(shown.append(part.to_vec())));
+            let mut shown = shown_in_parts(&old, SIZE, parts.0);
             let mut sharer = Sharer::new(shown.items());
             new.chunks(parts.1).for_each(|part| sharer.part(part.to_vec()));
             let mut refresh = Refresh::new(&shown, sharer.finish(), SIZE, current);
@@ -455,8 +454,7 @@ mod tests {
     #[test]
     fn the_same_list_read_again_changes_nothing_and_is_held_once() {
         let all = list(&[(900, 600); 12_000]);
-        let mut shown = Shown::new(1, SIZE);
-        all.chunks(CHUNK).for_each(|part| drop(shown.append(part.to_vec())));
+        let shown = shown_in_parts(&all, SIZE, CHUNK);
         let mut sharer = Sharer::new(shown.items());
         all.chunks(700).for_each(|part| sharer.part(part.to_vec()));
         let items = sharer.finish();

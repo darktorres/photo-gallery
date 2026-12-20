@@ -320,7 +320,7 @@ pub mod qobject {
         #[cxx_name = "cutBordersConfirmed"]
         fn cut_borders_confirmed(self: Pin<&mut GalleryModel>) -> i32;
 
-        /// The cut dialog closed: the files kept for its answer are let go.
+        /// The cut dialog was closed without a choice: the files kept for its answer are let go.
         #[qinvokable]
         #[cxx_name = "dropCutBorders"]
         fn drop_cut_borders(self: Pin<&mut GalleryModel>);

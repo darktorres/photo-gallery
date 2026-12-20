@@ -1,8 +1,8 @@
 //! A list read through several connections at once (GRID_LOAD_PLAN L5): the read is the wait, and eight connections read the
-//! drive about five times as fast as one. One connection cuts the scope into pieces ([`super::pieces`]) and keeps its read open
-//! to the end; the state it reads at is a snapshot ([`pg_sqlite::Snapshot`]), which the eight readers and the totals' connection
-//! begin their reads at, so all read the same rows, whatever is written meanwhile. The pieces are handed on in the list's order,
-//! as the one connection's read hands them on ([`Catalog::listed_grid_parts`]), and give the same parts.
+//! drive about five times as fast as one. One connection cuts the scope into pieces (the crate's own `pieces` module) and keeps
+//! its read open to the end; the state it reads at is a snapshot ([`pg_sqlite::Snapshot`]), which the eight readers and the
+//! totals' connection begin their reads at, so all read the same rows, whatever is written meanwhile. The pieces are handed on
+//! in the list's order, as the one connection's read hands them on ([`Catalog::listed_grid_parts`]), and give the same parts.
 //!
 //! The pool's connections read through the read-ahead file layer ([`pg_sqlite::read_ahead`], L6), by the kind of the catalog's
 //! drive (LD24), and share the page cache one list connection has.
@@ -30,7 +30,8 @@ use crate::error::{Error, Result};
 use crate::role::{DEFAULT_CACHE, Role};
 
 /// The connections that read a list's pieces (LD2).
-pub const READERS: usize = 8;
+/// A `u8`, so it widens to the cache's `u64` and to a count's `usize` without a cast.
+pub const READERS: u8 = 8;
 
 /// How many pieces each reader may be ahead of the one handed on next. With four, at most about 235,000 rows waited for their
 /// turn, and the read was as fast as with no limit (L5).
@@ -124,10 +125,11 @@ impl ListPool {
             };
             // The cutter reads the name index alone, and the totals a few rows: a small cache each. The readers share the one
             // a list connection has, so eight hold no more than one did.
-            let share = Role::Grid.cache_size() / READERS as u64;
+            let share = Role::Grid.cache_size() / u64::from(READERS);
             let cutter = connect(Some(self.ahead), DEFAULT_CACHE)?;
             let totals = connect(None, DEFAULT_CACHE)?;
-            let readers = (0..READERS).map(|_| connect(Some(self.ahead), share)).collect::<Result<Vec<_>>>()?;
+            let readers =
+                (0..usize::from(READERS)).map(|_| connect(Some(self.ahead), share)).collect::<Result<Vec<_>>>()?;
             self.open = Some(Connections { cutter, totals, readers });
         }
         self.open.as_mut().ok_or_else(|| Error::bare(std::io::Error::other("the list's connections are not open")))
@@ -280,7 +282,7 @@ impl Job<'_> {
         keyed: &mut Vec<(Value, Entry)>,
         emit: &mut dyn FnMut(GridPart) -> bool,
     ) -> Result<Ended> {
-        let limit = READERS * AHEAD;
+        let limit = usize::from(READERS) * AHEAD;
         let (mut cut, mut size, mut cutting) = (0, split.first, true);
         loop {
             // The pieces are cut ahead of the readers, while fewer than the limit wait to be handed on; what is read meanwhile

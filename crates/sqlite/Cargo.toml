@@ -11,7 +11,9 @@ workspace = true
 # The SQLite calls the safe rusqlite API lacks: the cache flush, the cache-write count, the WAL frame count, the snapshots
 # and the read-ahead file layer. This is the one crate that calls SQLite's C interface for them. It is a database wrapper
 # (`deny.toml` lists it with the others that may use rusqlite), so the platform crate needs no SQLite dependency.
+# `pg-model` gives the units of the read-ahead's blocks (`pg_model::bytes`).
 [dependencies]
+pg-model = { path = "../model" }
 rusqlite.workspace = true
 
 [dev-dependencies]

@@ -17,7 +17,8 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use pg_catalog::{Catalog, ListPool, Role, Versions};
+use pg_catalog::browse::read::pool::ListPool;
+use pg_catalog::{Catalog, Role, Versions};
 use pg_model::bytes::ByteUnits;
 use pg_model::grid::{Entry, GridSplit};
 use pg_model::query::{Query, Sort, SortKey};
@@ -28,7 +29,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Bytes in MiB, for the report.
 fn mib(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
+    pg_model::num::size(bytes) / f64::MIB
 }
 
 /// The process's peak working set so far, in bytes (Windows; 0 elsewhere).

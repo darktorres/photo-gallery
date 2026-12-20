@@ -48,7 +48,7 @@ Everything this plan has still to do or to check, in the order it is to be done.
 | # | What | Kind | Where it is described | State |
 |---|---|---|---|---|
 | R1 | **Sorted lists through the pool:** keys of 16 bytes beside the chunks, sorted by eight threads, the first 5,000 shown at once, the photos moved in place. Today the keys are read through the pool but sorted in one piece on the list's thread, and the first sorted photos wait for the whole sort | Build | [L4, what is left](#what-is-left-sorted-lists) | Next |
-| R2 | **`just lint` and `check-linux`** on the committed work (`cdb72099`, `7b5e4a05`): neither was run | Check | — | Not run; the owner asks for them |
+| R2 | **`just lint` and `check-linux`** on the committed work (`cdb72099`, `7b5e4a05`) | Check | — | `just lint` passes, after nine fixes: two from L1 (a test helper's `panic!`; the cut dialog's `Qt.callLater` on a C++ method, which the QML compiler left to the interpreter, now the dialog's `cancelled()`), the rest from L5 and L6 (the stream's `next` is `advance`, a test fixture builds a list in parts, `READERS` is a `u8`, the read-ahead's sizes in `pg_model::bytes`, a needless cache pragma, the probe's MiB, and the pool reached by its own path). `check-linux` not run; the owner asks for it |
 | R3 | **The pool cold, and on a hard disk (1 MiB read-ahead), in the app.** M44 is warm on a solid drive, so the read-ahead's gain has been measured only by probes (M29, M38) | Measure | [L6](#l6-read-ahead) | Not run |
 | R4 | **A filtered list through the pool, in the app.** The catalog's tests read filtered lists through it; no app run did | Measure | [L5](#l5-eight-connections) | Not run |
 | R5 | **LD25 in the app:** a refresh while the view is away from the selected photo. The page's tests place the view as LD25 says | Measure | [The window](#the-window) | Not run |
@@ -297,7 +297,7 @@ The largest gain in this plan: the read is the wait, and eight connections read 
 
 ### How it works
 
-- **The pool** (`pg_catalog::ListPool`, `browse/read/pool.rs`) has ten connections: the cutter, the totals' connection and the eight
+- **The pool** (`pg_catalog::browse::read::pool::ListPool`) has ten connections: the cutter, the totals' connection and the eight
   readers. They open at the first list and stay open; each list gives their pages back. The list's thread (LD13) holds the pool, and every
   list and refresh in parts goes through it. A list asked of another thread is read on that thread's connection.
 - **One state, by SQLite's snapshots (LD14),** and not by holding the write gate while the readers begin: one write transaction, of hiding a

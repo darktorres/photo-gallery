@@ -1,5 +1,6 @@
 // ConfirmDialog, the base of the confirmation dialogs: Cancel has the focus when it opens, so Enter does not confirm; Escape
-// and Cancel close it with no choice; the confirm button accepts exactly once; an empty subject takes no line. The instances
+// and Cancel close it with no choice, and say so once; the confirm button accepts exactly once, and is no cancel; an empty
+// subject takes no line. The instances
 // (RemoveFolderDialog and the others) set only their words, so their tests pin the words. Run by `just qmltest`.
 import QtQuick
 import QtTest
@@ -27,6 +28,14 @@ TestCase {
     Component {
         id: spyC
         SignalSpy {}
+    }
+
+    // A spy on the dialog's `name` signal.
+    function spy(d, name) {
+        return createTemporaryObject(spyC, tc, {
+            target: d,
+            signalName: name
+        });
     }
 
     // The dialog, open and with its focus where it opens.
@@ -81,37 +90,43 @@ TestCase {
 
     function test_cancel_closes_it_without_a_choice() {
         const d = shown({});
-        const confirmed = createTemporaryObject(spyC, tc, {
-            target: d,
-            signalName: "confirmed"
-        });
+        const confirmed = spy(d, "confirmed");
+        const cancelled = spy(d, "cancelled");
         waitForRendering(d.cancelButton);
         mouseClick(d.cancelButton);
         tryVerify(() => !d.opened);
         compare(confirmed.count, 0);
+        compare(cancelled.count, 1);
     }
 
     function test_escape_closes_it_without_a_choice() {
         const d = shown({});
-        const confirmed = createTemporaryObject(spyC, tc, {
-            target: d,
-            signalName: "confirmed"
-        });
+        const confirmed = spy(d, "confirmed");
+        const cancelled = spy(d, "cancelled");
         tryVerify(() => d.cancelButton.activeFocus);
         keyClick(Qt.Key_Escape);
         tryVerify(() => !d.opened);
         compare(confirmed.count, 0);
+        compare(cancelled.count, 1);
     }
 
     function test_the_confirm_button_confirms_exactly_once() {
         const d = shown({});
-        const confirmed = createTemporaryObject(spyC, tc, {
-            target: d,
-            signalName: "confirmed"
-        });
+        const confirmed = spy(d, "confirmed");
+        const cancelled = spy(d, "cancelled");
         waitForRendering(d.confirmButton);
         mouseClick(d.confirmButton);
         tryVerify(() => !d.opened);
         compare(confirmed.count, 1);
+        compare(cancelled.count, 0);
+    }
+
+    // Its owner closing it is no answer, and no cancel.
+    function test_a_close_by_its_owner_is_no_cancel() {
+        const d = shown({});
+        const cancelled = spy(d, "cancelled");
+        d.shown = false;
+        tryVerify(() => !d.opened);
+        compare(cancelled.count, 0);
     }
 }

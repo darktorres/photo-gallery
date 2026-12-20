@@ -13,6 +13,7 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use pg_model::bytes::ByteUnits;
 use rusqlite::ffi;
 
 /// How much is read around a page: by the kind of drive the database is on (GRID_LOAD_PLAN LD24).
@@ -28,8 +29,8 @@ impl ReadAhead {
     /// The bytes read around a page.
     pub const fn block(self) -> i64 {
         match self {
-            ReadAhead::Small => 64 * 1024,
-            ReadAhead::Large => 1024 * 1024,
+            ReadAhead::Small => 64 * i64::KIB,
+            ReadAhead::Large => i64::MIB,
         }
     }
 
@@ -229,13 +230,14 @@ mod tests {
     fn a_read_through_the_layer_is_the_same_read_and_reads_blocks_ahead() {
         let dir = pg_testkit::run_folder("scratch_sqlite", "read-ahead").unwrap();
         let path = dir.join("ahead.db");
+        let page = 4 * i64::KIB;
         {
             let made = Connection::open(&path).unwrap();
-            made.execute_batch(
-                "PRAGMA journal_mode = WAL; PRAGMA page_size = 4096; CREATE TABLE t(x INTEGER, y BLOB);
+            made.execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; PRAGMA page_size = {page}; CREATE TABLE t(x INTEGER, y BLOB);
                  WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
-                 INSERT INTO t SELECT i, randomblob(200) FROM n;",
-            )
+                 INSERT INTO t SELECT i, randomblob(200) FROM n;"
+            ))
             .unwrap();
         }
         let plain = Connection::open(&path).unwrap();
@@ -246,12 +248,12 @@ mod tests {
         for ahead in [ReadAhead::Small, ReadAhead::Large] {
             let name = read_ahead(ahead).unwrap();
             let before = blocks_read();
+            // A new connection's cache is empty, and the sum reads each page once: every page comes through the layer.
             let c = Connection::open_with_flags_and_vfs(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, name).unwrap();
-            c.execute_batch("PRAGMA cache_size = 0").unwrap();
             assert_eq!(sum(&c), expected, "{ahead:?}");
             let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
             let read = blocks_read() - before;
-            let per_block = ahead.block() / 4096;
+            let per_block = ahead.block() / page;
             assert!(read > 0, "{ahead:?}: blocks were read ahead");
             assert!(
                 i64::try_from(read).unwrap() <= pages / per_block + 2,

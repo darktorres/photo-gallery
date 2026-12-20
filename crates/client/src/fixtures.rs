@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::grid::Shape;
 use crate::layout::Row;
 use crate::refresh::Changes;
-use crate::shown::Shown;
+use crate::shown::{Shown, Size};
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::media::Ext;
@@ -19,6 +19,16 @@ pub(crate) type View = Vec<(Row, Vec<Entry>)>;
 pub(crate) fn see(shown: &Shown) -> View {
     let items = shown.items();
     shown.rows().iter().map(|r| (*r, items.iter_from(r.first).take(r.count).copied().collect())).collect()
+}
+
+/// The list `items`, shown as it comes in parts of `part` items: each appended after the last ([`Shown::append`]), laid out at
+/// `size`. What an append did to the rows is not looked at; the tests of the append itself look at it.
+pub(crate) fn shown_in_parts(items: &[Entry], size: Size, part: usize) -> Shown {
+    let mut shown = Shown::new(1, size);
+    for part in items.chunks(part) {
+        shown.append(part.to_vec());
+    }
+    shown
 }
 
 /// Tells a view what changed, and nothing else, as Qt does: it reads again what it is told of, from the list shown now.

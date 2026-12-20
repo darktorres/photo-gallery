@@ -351,9 +351,8 @@ Item {
             if (galleryModel.cutBordersConfirmed() === 0)
                 featurePopup.show(words.text("ui-nothing-to-crop"));
         }
-        // The dialog hides itself before it says it was confirmed, so the files are let go after that.
-        onShownChanged: if (!shown)
-            Qt.callLater(galleryModel.dropCutBorders)
+        // Closed without a choice: the files kept for the answer are let go (a confirm takes them).
+        onCancelled: galleryModel.dropCutBorders()
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 

@@ -844,11 +844,7 @@ mod tests {
     fn refresh(g: &Grid, entries: &[Entry], hidden: usize, current: Option<usize>) -> Box<Coming> {
         let mut sharer = Sharer::new(g.items());
         sharer.part(entries.to_vec());
-        Box::new(Coming::new(
-            g.generation(),
-            Refresh::new(g.shown(), sharer.finish(), g.wanted(), current),
-            hidden,
-        ))
+        Box::new(Coming::new(g.generation(), Refresh::new(g.shown(), sharer.finish(), g.wanted(), current), hidden))
     }
 
     fn put(g: &mut Grid, arrival: Arrival) -> Option<usize> {
@@ -953,7 +949,9 @@ mod tests {
         let mut g = grid(squares(1..9));
         g.request(true, false, 7);
         let coming = refresh(&g, &squares(3..9), 0, Some(4));
-        let Arrival::Late(mut coming, files) = g.arrive(coming, false, Some(6), []) else { panic!("it is handed back") };
+        let Arrival::Late(mut coming, files) = g.arrive(coming, false, Some(6), []) else {
+            panic!("it is handed back")
+        };
         assert!(files.is_empty());
         coming.catch_up(g.shown(), &[], false, g.wanted(), Some(6));
         let arrival = g.arrive(coming, false, Some(6), []);

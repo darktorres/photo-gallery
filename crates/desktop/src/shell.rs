@@ -200,11 +200,7 @@ fn remember_shown(shown: Option<FileId>) {
 
 /// Selects the first item of `file`, if the list shown has it by now, and the window shows it. Returns whether it has. Carried
 /// out on the model's lane.
-fn select_file(
-    model: &mut Pin<&mut GalleryModel>,
-    shell: &cxx_qt::CxxQtThread<qobject::Shell>,
-    file: FileId,
-) -> bool {
+fn select_file(model: &mut Pin<&mut GalleryModel>, shell: &cxx_qt::CxxQtThread<qobject::Shell>, file: FileId) -> bool {
     let item = model.as_mut().look_for_file(file);
     if !model.is_item(item) {
         return false;

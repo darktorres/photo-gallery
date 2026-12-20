@@ -517,7 +517,10 @@ mod tests {
         next.append((1..=3).map(|i| entry(i, 100, 100)).collect());
         assert!(relaid.is_of(&shown) && !relaid.is_of(&next));
         // The shape that changed after the layout was asked for is not in it: another is wanted.
-        assert!(shown.apply(&[0], |e| e.pending_turns = Turns::new(1)) || !shown.is_stale(), "a square keeps its shape");
+        assert!(
+            shown.apply(&[0], |e| e.pending_turns = Turns::new(1)) || !shown.is_stale(),
+            "a square keeps its shape"
+        );
         shown.apply(&[0], |e| e.width = 400);
         shown.put_relaid(relaid);
         assert!(shown.is_stale() && shown.size().width == 200.0);

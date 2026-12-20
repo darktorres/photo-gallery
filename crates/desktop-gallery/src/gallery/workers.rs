@@ -91,9 +91,7 @@ pub(super) fn find(search: &Search) -> Vec<usize> {
         // A thread that could not be started, or that panicked, leaves its share to this one.
         looks
             .into_iter()
-            .flat_map(|(range, look)| {
-                look.ok().and_then(|look| look.join().ok()).unwrap_or_else(|| search.find(range))
-            })
+            .flat_map(|(range, look)| look.ok().and_then(|look| look.join().ok()).unwrap_or_else(|| search.find(range)))
             .collect()
     })
 }

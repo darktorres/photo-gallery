@@ -92,14 +92,7 @@ fn a_list_shown_but_not_placed_is_not_the_start() {
 }
 
 fn event() -> impl Strategy<Value = Event> {
-    prop_oneof![
-        Just(TreeLoaded),
-        Just(TreeFailed),
-        Just(ListGrew),
-        Just(ListShown),
-        Just(ListPositioned),
-        Just(Acted)
-    ]
+    prop_oneof![Just(TreeLoaded), Just(TreeFailed), Just(ListGrew), Just(ListShown), Just(ListPositioned), Just(Acted)]
 }
 
 proptest! {

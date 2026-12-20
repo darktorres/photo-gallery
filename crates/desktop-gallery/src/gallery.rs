@@ -28,8 +28,8 @@ mod refresh;
 mod roles;
 mod rows;
 mod workers;
-pub(crate) use parts::{Incoming, Looked};
 use crate::bridges::gallery_bridge::qobject;
+pub(crate) use parts::{Incoming, Looked};
 
 use core::pin::Pin;
 use std::cell::{Cell, RefCell};

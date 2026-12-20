@@ -180,7 +180,8 @@ impl Refresh {
 
     /// Puts the window's own entry of the selected photo in: the window is ahead of what was read of it.
     pub(crate) fn keep(&mut self, mine: &Entry) {
-        let Some(at) = self.selected.1.filter(|&at| self.next.items().get(at).is_some_and(|e| e.link == mine.link)) else {
+        let Some(at) = self.selected.1.filter(|&at| self.next.items().get(at).is_some_and(|e| e.link == mine.link))
+        else {
             return;
         };
         if self.next.apply(&[at], |slot| *slot = *mine) {
@@ -304,11 +305,8 @@ fn select(old: &Chunks<Entry>, new: &Chunks<Entry>, current: Option<usize>) -> O
 fn nearest_listed(old: &Chunks<Entry>, new: &Chunks<Entry>, k: usize, after: bool) -> Option<usize> {
     let (mut step, mut edge) = (1_usize, k);
     loop {
-        let range = if after {
-            edge..edge.saturating_add(step).min(old.len())
-        } else {
-            edge.saturating_sub(step)..edge
-        };
+        let range =
+            if after { edge..edge.saturating_add(step).min(old.len()) } else { edge.saturating_sub(step)..edge };
         if range.is_empty() {
             return None;
         }

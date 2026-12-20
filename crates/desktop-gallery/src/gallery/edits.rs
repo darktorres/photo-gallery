@@ -356,7 +356,11 @@ mod tests {
         assert_eq!(gallery.ask_cut(), 2);
         let plan = gallery.grid.plan_first(list([1, 4, 5]));
         gallery.grid.commit(plan);
-        assert_eq!(gallery.cut_asked, [FileId::new(1), FileId::new(3)], "the list that came changes nothing in the cut");
+        assert_eq!(
+            gallery.cut_asked,
+            [FileId::new(1), FileId::new(3)],
+            "the list that came changes nothing in the cut"
+        );
         assert_eq!(gallery.ask_cut(), 3, "asked again, it counts the list shown now");
     }
 

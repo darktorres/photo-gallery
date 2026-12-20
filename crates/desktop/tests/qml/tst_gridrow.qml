@@ -472,6 +472,9 @@ TestCase {
         tryVerify(() => list.itemAtIndex(54) !== null, 5000, "the view made rows ahead");
         for (let step = 0; step < 24; step++) {
             list.contentY += step % 6 === 5 ? 4000 : 97;
+            // The view places its rows and moves their cells in a frame: the places are read after one, not before it
+            // (before, a row not yet placed still has its cells at the clamp, or at a place from its last parent).
+            waitForRendering(list);
             const kids = list.contentItem.children;
             for (let i = 0; i < kids.length; i++) {
                 const r = kids[i];

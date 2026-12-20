@@ -8,13 +8,22 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use pg_model::grid::Entry;
+use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 
 use crate::chunks::{Chunks, Filler};
-use crate::grid::is_bordered;
 use crate::layout::{self, OpenRow, Row};
+
+/// The most rows laid out at once for a photo that changed its shape. Photos all of one shape may never fall into step again.
+pub(crate) const NEAR_ROWS: usize = 1000;
+
+/// Whether an entry counts as bordered: its borders are found and not marked as not a border, and its file is not
+/// rejected (what cropping cuts: a rejected file is never cut).
+pub fn is_bordered(entry: &Entry) -> bool {
+    entry.borders == Borders::Found && entry.verdict != Some(Verdict::Reject)
+}
 
 /// The size rows are laid out at, in pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -382,7 +391,6 @@ impl Shown {
 mod tests {
     use super::*;
     use crate::fixtures::{entry, shown_in_parts};
-    use pg_model::grid::Borders;
     use proptest::prelude::*;
 
     /// Items of these shapes: some bordered, some with a turn that waits, each file at two links now and then.

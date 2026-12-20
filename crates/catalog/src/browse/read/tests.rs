@@ -1,4 +1,5 @@
-use super::grid::{FILE_JOINS, grid_sql, hidden_sql, total_sql};
+use super::entry::FILE_JOINS;
+use super::grid::{grid_sql, hidden_sql, total_sql};
 use super::tree::FOLDER_COUNTS;
 use crate::browse::fixtures::{
     by, folder_of, ids, library, merged_folder, mixed_library, sorted_by_sqlite, spelled, under_both_rules,
@@ -1622,8 +1623,8 @@ fn the_folder_join_is_a_key_search_after_the_file_in_all_three_reads() {
         assert!(folder > file, "the folder follows the file: {plan}");
         plan
     };
-    by_key(super::grid::ENTRY_SQL, vec![Value::Integer(1)]);
-    by_key(super::grid::ENTRIES_SQL, vec![Value::Text("[1]".into())]);
+    by_key(super::entry::ENTRY_SQL, vec![Value::Integer(1)]);
+    by_key(super::entry::ENTRIES_SQL, vec![Value::Text("[1]".into())]);
     let scope = scope(c.rules(), &folder_of(&c, ""), true);
     let cond = condition(&Query::default());
     let list =

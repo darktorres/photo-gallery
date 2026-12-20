@@ -7,7 +7,7 @@ use pg_model::rating::Rating;
 use pg_model::rules::PathRules;
 use pg_model::verdict::Verdict;
 
-use crate::browse::read::grid::FILE_JOINS;
+use crate::browse::read::entry::FILE_JOINS;
 use crate::fixture::{self, raw};
 use pg_model::query::{Query, Sort, SortKey};
 use pg_query::key_sql;

@@ -103,7 +103,7 @@ pub fn read_ahead(ahead: ReadAhead) -> rusqlite::Result<&'static CStr> {
         ReadAhead::Small => &SMALL,
         ReadAhead::Large => &LARGE,
     };
-    crate::result(*once.get_or_init(|| register(ahead)))?;
+    crate::rc::result(*once.get_or_init(|| register(ahead)))?;
     Ok(ahead.name())
 }
 

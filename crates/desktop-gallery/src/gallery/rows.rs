@@ -7,7 +7,8 @@ use std::ops::Range;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QList, QModelIndex};
-use pg_client::grid::{Committed, Edit, Edited, Plan, Shape};
+use pg_client::changes::Shape;
+use pg_client::grid::{Committed, Edit, Edited, Plan};
 use pg_client::shown::{Relaid, Size};
 use pg_desktop_core::pump;
 use pg_desktop_core::rows::{qt_int, row_of};

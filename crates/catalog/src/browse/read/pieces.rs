@@ -6,7 +6,7 @@
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row, Rows, params_from_iter};
 
-use super::grid::{ENTRY_COLUMNS, FILE_JOINS, FOLDER_JOIN};
+use super::entry::{ENTRY_COLUMNS, FILE_JOINS, FOLDER_JOIN};
 use super::scope::SCOPE_FROM;
 use crate::error::Result;
 

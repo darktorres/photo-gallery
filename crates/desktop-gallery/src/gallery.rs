@@ -11,7 +11,8 @@
 //! of the one shown waits for it to close. A rating or a turn made while a list was on its way is read again into it.
 //!
 //! The bridge and the registry (`post`) are here; the model's methods are in its children: `model` (the rows Qt reads
-//! and the values the views follow), `listing`, `parts` and `refresh` (a list asked for, in parts, or read again), `rows`
+//! and the values the views follow), `listing`, `parts` and `refresh` (a list asked for, in parts, or read again; `incoming`
+//! holds a list on its way in parts, as the backing struct keeps it), `rows`
 //! (every change of the rows, the layouts and the edits shown), `items` (what it says of one item), `edits` and `nav`, over
 //! the roles (`roles`), the workers' threads (`workers`) and the backing struct
 //! ([`GalleryRust`](crate::bridges::gallery_state::GalleryRust)).
@@ -19,6 +20,7 @@
 mod edits;
 #[cfg(test)]
 pub(crate) mod fixtures;
+pub(crate) mod incoming;
 mod items;
 mod listing;
 mod model;
@@ -29,7 +31,6 @@ mod roles;
 mod rows;
 mod workers;
 use crate::bridges::gallery_bridge::qobject;
-pub(crate) use parts::{Incoming, Looked};
 
 use core::pin::Pin;
 use std::cell::{Cell, RefCell};

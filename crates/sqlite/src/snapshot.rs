@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ffi};
 
-use crate::result;
+use crate::rc::result;
 
 /// How long an open waits while a writer holds the log's header for a moment (SQLite answers busy then).
 const PATIENCE: Duration = Duration::from_secs(5);

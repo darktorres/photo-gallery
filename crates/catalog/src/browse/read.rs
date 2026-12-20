@@ -4,6 +4,7 @@
 
 mod details;
 pub(crate) use details::border_sides_on;
+pub(crate) mod entry;
 pub mod facets;
 pub(crate) mod grid;
 mod pieces;

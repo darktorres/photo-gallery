@@ -22,7 +22,8 @@ use pg_sqlite::{ReadAhead, Snapshot};
 use rusqlite::types::Value;
 use rusqlite::{Connection, InterruptHandle, params_from_iter};
 
-use super::grid::{SORT_COLUMN, compare_keys, entry_from_row, hidden_count, total_sql};
+use super::entry::{SORT_COLUMN, entry_from_row};
+use super::grid::{compare_keys, hidden_count, total_sql};
 use super::pieces::{Cutter, Piece, PieceSql, cut_sql};
 use super::scope::scope;
 use crate::core::Catalog;

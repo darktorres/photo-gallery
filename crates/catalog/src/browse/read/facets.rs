@@ -9,7 +9,7 @@ use rusqlite::types::Value;
 
 use strum::{EnumCount, IntoEnumIterator};
 
-use super::grid::FILE_JOINS;
+use super::entry::FILE_JOINS;
 use super::scope::{SCOPE_FROM, scope};
 use pg_model::media::MediaType;
 use pg_model::query::{BorderFacet, Query, VerdictFilter};

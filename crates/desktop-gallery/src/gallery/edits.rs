@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cxx_qt::{CxxQtType, Threading};
 use pg_app::Legend;
-use pg_client::grid::{Edit, is_bordered};
+use pg_client::grid::Edit;
+use pg_client::shown::is_bordered;
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::FileId;
 use pg_model::notice::{EditOp, NothingKind, Notice, Op};

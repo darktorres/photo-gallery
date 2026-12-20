@@ -14,10 +14,13 @@ use std::ffi::c_int;
 use rusqlite::{Connection, ffi};
 
 mod ahead;
+mod rc;
 mod snapshot;
 
 pub use ahead::{ReadAhead, read_ahead};
 pub use snapshot::Snapshot;
+
+use rc::result;
 
 /// Flushes the dirty pages of `conn`'s cache to its file (`sqlite3_db_cacheflush`). Inside a write transaction the pages go
 /// to the WAL, uncommitted: the transaction's frames are then counted by [`cache_writes`].
@@ -62,11 +65,6 @@ pub fn wal_frames(conn: &Connection) -> rusqlite::Result<u32> {
     };
     result(rc)?;
     Ok(u32::try_from(log).unwrap_or(0))
-}
-
-/// The SQLite result code `rc` as the error a failed call returns; `SQLITE_OK` is `Ok`.
-fn result(rc: c_int) -> rusqlite::Result<()> {
-    if rc == ffi::SQLITE_OK { Ok(()) } else { Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None)) }
 }
 
 #[cfg(test)]

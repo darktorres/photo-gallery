@@ -12,7 +12,6 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 use core::ops::Range;
 
 use pg_model::grid::{Borders, Entry};
@@ -21,67 +20,16 @@ use pg_model::rating::Rating;
 use pg_model::turns::Turns;
 use pg_model::verdict::Verdict;
 
+use crate::changes::{Changes, Shape, Update};
 use crate::chunks::Chunks;
 use crate::layout::{self, Placement, Row};
-use crate::refresh::{Changes, Refresh};
-use crate::shown::{NearRows, Relaid, Shown, Size, Tail};
+use crate::refresh::Refresh;
+use crate::shown::{NEAR_ROWS, NearRows, Relaid, Shown, Size, Tail};
 
-/// The most rows laid out at once for a photo that changed its shape. Photos all of one shape may never fall into step again.
-pub(crate) const NEAR_ROWS: usize = 1000;
 /// How often a refresh that came too late is handed back to the worker, before it is put in as it is.
 const TRIES: u32 = 3;
 /// How many files' items are remembered from the last searches.
 const KNOWN: usize = 8;
-
-/// How the model's rows change, for the desktop to open the matching model change around `commit`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Shape {
-    /// Every row is made again: the view goes back to the top.
-    Reset,
-    /// These rows are inserted, in the new rows' numbering.
-    Insert(Range<usize>),
-    /// These rows of the old rows are removed.
-    Remove(Range<usize>),
-    /// The same rows, some of them changed in place (`Update`).
-    Same,
-}
-
-impl Shape {
-    /// The change of `was` rows at `at` into `now` others: those both have are changed in place, the rest come after them.
-    fn of(at: usize, was: usize, now: usize) -> Shape {
-        match now.cmp(&was) {
-            Ordering::Greater => Shape::Insert(at + was..at + now),
-            Ordering::Less => Shape::Remove(at + now..at + was),
-            Ordering::Equal => Shape::Same,
-        }
-    }
-}
-
-/// A row that changed in place, in the new rows' numbering, and which of its roles the view is told.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Update {
-    /// The rows the update covers.
-    pub rows: Range<usize>,
-    /// Its span (its first item and count) changed.
-    pub span: bool,
-    /// Its items changed (rated, turned, marked, a new list): its cells read their items again.
-    pub items: bool,
-    /// The height role is sent with the others, unless the row's only change is its items: a row whose span or height
-    /// changed is sent its height, and a row whose only change is its items is sent its items alone.
-    pub height: bool,
-}
-
-impl Update {
-    /// Whether the two tell their rows the same.
-    pub(crate) fn same_roles(&self, other: &Update) -> bool {
-        (self.span, self.items, self.height) == (other.span, other.items, other.height)
-    }
-
-    /// These rows were laid out again; none for no row.
-    fn laid(rows: Range<usize>) -> Vec<Update> {
-        if rows.is_empty() { Vec::new() } else { vec![Update { rows, span: true, items: false, height: true }] }
-    }
-}
 
 /// A change made ready and not yet put in. `Grid::commit` puts it in, before the grid changes again: it was made for the rows as
 /// they are now.
@@ -378,12 +326,6 @@ pub struct Grid {
     hides_rejected: bool,
     /// Whether the list shown hides rejects.
     shown_hides: bool,
-}
-
-/// Whether an entry counts as bordered: its borders are found and not marked as not a border, and its file is not
-/// rejected (what cropping cuts: a rejected file is never cut).
-pub fn is_bordered(entry: &Entry) -> bool {
-    entry.borders == Borders::Found && entry.verdict != Some(Verdict::Reject)
 }
 
 impl Grid {
@@ -806,6 +748,7 @@ mod tests {
     use super::*;
     use crate::fixtures::{View, entry, see, shows, tell};
     use crate::refresh::Sharer;
+    use crate::shown::is_bordered;
     use proptest::prelude::*;
 
     /// Three squares are a row at this size: 3 items are one row, 4 are two.

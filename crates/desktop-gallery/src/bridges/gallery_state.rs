@@ -17,7 +17,7 @@ use pg_model::media::MediaType;
 use pg_model::notice::{Notice, Op};
 use pg_model::turns::Turns;
 
-use crate::gallery::{Incoming, Looked};
+use crate::gallery::incoming::{Incoming, Looked};
 
 /// Hands a details read's answer to the model's thread: the generation the read was asked in, the file, and what the
 /// catalog had (`None`: gone, or unreadable). The model's `initialize` sets it (`gallery.rs`); the state holds it rather

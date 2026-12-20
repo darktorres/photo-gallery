@@ -2,9 +2,8 @@
 
 use alloc::vec::Vec;
 
-use crate::grid::Shape;
+use crate::changes::{Changes, Shape};
 use crate::layout::Row;
-use crate::refresh::Changes;
 use crate::shown::{Shown, Size};
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};

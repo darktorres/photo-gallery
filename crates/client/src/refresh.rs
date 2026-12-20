@@ -7,15 +7,14 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::ops::Range;
 
 use pg_model::grid::Entry;
 use pg_model::ids::LinkId;
 
+use crate::changes::{Changes, Shape, Update};
 use crate::chunks::{CHUNK, Chunks, Cursor};
-use crate::grid::{NEAR_ROWS, Shape, Update};
 use crate::layout::Row;
-use crate::shown::{Shown, Size};
+use crate::shown::{NEAR_ROWS, Shown, Size};
 
 /// A run of new entries shorter than this joins the chunk beside it, so that refreshes don't leave crumbs.
 const CRUMB: usize = CHUNK / 10;
@@ -111,17 +110,6 @@ pub struct Refresh {
     selected: (Option<usize>, Option<usize>),
     /// The rows it was compared with (`Shown::laid`).
     laid: u64,
-}
-
-/// How the view goes from the rows shown to the new ones.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Changes {
-    /// The rows inserted or removed.
-    pub shape: Shape,
-    /// The rows that changed in place.
-    pub updates: Vec<Update>,
-    /// The rows that hold the photos they held, at other numbers: the view is told the numbers and nothing else.
-    pub renumbered: Range<usize>,
 }
 
 impl Refresh {
@@ -323,6 +311,8 @@ fn nearest_listed(old: &Chunks<Entry>, new: &Chunks<Entry>, k: usize, after: boo
 
 #[cfg(test)]
 mod tests {
+    use core::ops::Range;
+
     use super::*;
     use crate::fixtures::{View, entry, see, shown_in_parts, shows, tell};
     use pg_model::rating::Rating;

@@ -13,10 +13,8 @@ use pg_model::notice::{ERROR_CAP, Notice, Op, error_text, tidy};
 use pg_model::query::SortKey;
 use pg_model::view::Listing;
 
+use super::incoming::Step;
 use super::{qobject, workers};
-
-/// A step of the list's read as the window takes it: its failure is said already.
-pub(super) type Step = Result<GridStep, ()>;
 
 /// Says how the read of the list that `label` leads has ended. A part is passed on as it is.
 pub(super) fn said(label: &str, step: Result<GridStep, ReadError>) -> Step {

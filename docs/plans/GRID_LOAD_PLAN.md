@@ -1,23 +1,27 @@
 # Current grid: load time until the paged grid replaces it
 
-> Record: content as of commit `ec4fc503`, 2026-12-20.
-> 6.0, LD17, the six steps of L1 with the list in chunks, and the memory report of `list_sort_probe` are committed (`cdb72099`). L5 with L6
-> is described as it stands in the working tree, not committed. "Today" in the tables below is the code before all of it.
+> Record: content as of commit `b9d8073c`, 2026-12-20.
+> Built and committed: 6.0, LD17, L1 with the list in chunks and most of L4 (`cdb72099`), then L5 with L6 (`7b5e4a05`). Left: L4's
+> sorted lists, and L3 only if it is needed. **Before** in this plan is the app before `cdb72099`.
 
-**Goal.** Shorten the wait on today's whole-list grid, from opening a folder to its first rows, and to the full list. For the
-user's library of 97,672,357 photos the full list takes 17.9 minutes, and nothing shows until it is in.
+**Goal.** Shorten the wait on the whole-list grid, from opening a folder to its first rows, and to the full list. For the user's library of
+97,672,357 photos the full list took 17.9 minutes, and nothing showed until it was in.
 
-**How, in short.** In name order, the rows are shown as they are read, so the first screen no longer waits for the list (L1). Eight
-connections then read the list: the whole real list took 197 s that way, and 102 s with a read-ahead (L5, L6). The work on a whole list
-leaves the window's thread, so the window does not freeze (L4).
+**How, in short.** In name order the rows are shown as they are read, so the first screen does not wait for the list (L1). Eight
+connections read the list at one state of the catalog, with a read-ahead around each page (L5, L6): the whole real list took 102 s that way
+in a probe, against about 17 minutes on one connection. The work on a whole list is done off the window's thread, so the window does not
+freeze (L4). A sorted list still waits for its whole read, and is still sorted in one piece on the list's thread: that is what is left.
 
-**Scope.** `PAGED_GRID_PLAN` replaces the whole list at its Phase 5 switch. This plan covers the time until then, and what it
-builds for the whole list is dropped at that switch. Until then the list still grows with the library, which breaks the
-bounded-memory rule (`BOUNDED_MEMORY_PLAN` 1.2). L3 makes each row smaller; only the paged grid ends the growth.
+**Scope.** `PAGED_GRID_PLAN` replaces the whole list at its Phase 5 switch. This plan covers the time until then, and what it builds for the
+whole list is dropped at that switch. Until then the list still grows with the library, which breaks the bounded-memory rule
+(`BOUNDED_MEMORY_PLAN` 1.2). L3 makes each row smaller; only the paged grid ends the growth.
 
 **How sure each claim is.** **Recorded**: from another plan. **Measured**: a probe or an app run, M1 to M44 under
 [Measurements](#measurements). **Tested**: a test that ran. **Prototype**: built and tested in a scratch copy, not in the app.
 **Read**: the code says so. **Calculated**: arithmetic on the figures named. **Reasoned**: none of these.
+
+**Decisions.** LD1 to LD26, all accepted by the user on 2026-12-20, are each stated where they apply, with their id and their reason. The
+code cites some of them by id (LD2, LD23, LD24).
 
 **The ids of `STARTUP_PLAN` Phase 6.** That plan defines 6.1 to 6.5 twice, with different meanings. Here they always mean its later
 section, "Phase 6 as the order uses it": 6.0 the cut dialog, 6.1 first page then the full list, 6.2 changes saved at once, 6.3
@@ -29,193 +33,238 @@ A row changes state only when its evidence (a commit, a test or a log) is in the
 
 | ID | Lever | State | Evidence | Next |
 |---|---|---|---|---|
-| L1 | Show name order as it is read | Built, all six steps, committed (`cdb72099`) | The tests of [the steps](#steps), and the QML tests of the page, the grid and the top bar. In the app as built: the first photos after 0.38 to 0.52 s, at 3 million photos (M43). The prototypes: M18 to M20, M34, M35, M40 and M41 | — |
-| L5 | Eight connections | Built, not committed; the sorted list's sort is still L4's rest | The tests of [L5's build](#l5-eight-connections). In the app at 3 million photos, warm: the whole list by name in 1.9 to 2.4 s against 5.9, by size 3.2 to 3.3 s against 7.0 (M44). The whole real list in 197 s by a probe (M29) | Commit; then the sorted list (L4) |
-| L4 | Whole-list work off the window's thread | Built with L1, but for sorted lists, committed (`cdb72099`) | The window's freeze is 3.0 to 7.2 s for the full list (M33). In the app's prototype, at 3 million photos, a refresh takes 1.3 to 2.1 ms of the window, plus the rows on screen that change (M40) | Sorted lists, next |
-| L6 | Read-ahead, or memory mapping | Read-ahead (LD15), built with L5, not committed | The tests of [L6's build](#l6-read-ahead-or-memory-mapping). M44 is warm, so it shows none of the read-ahead's gain; the whole real list in 102 s by a probe (M29) | Commit with L5 |
+| L1 | Show name order as it is read | Built, committed (`cdb72099`) | [Its tests](#l1s-tests). In the app: the first photos after 0.38 to 0.53 s at 3 million photos, where the window waited 5 to 25 s for the whole list (M43). The prototypes: M18 to M20, M34, M35, M40 and M41 | — |
+| L5 | Eight connections | Built, committed (`7b5e4a05`) | [Its tests](#l5s-tests). In the app at 3 million photos, warm: the whole list by name in 1.9 to 2.4 s against 5.9, by size 3.2 to 3.3 s against 7.0 (M44). The whole real list in 197 s by a probe (M29) | — |
+| L6 | Read-ahead | Built with L5, committed (`7b5e4a05`) | [Its tests](#l6-read-ahead). The whole real list in 102 s by a probe (M29). M44 is warm, so it shows none of its gain | A cold run and a hard disk, in the app ([Not checked](#not-checked)) |
+| L4 | Whole-list work off the window's thread | Built but for sorted lists, committed (`cdb72099`) | The window's freeze was 3.0 to 7.2 s for the full list (M33). In the app's prototype, at 3 million photos, a refresh took 1.3 to 2.1 ms of the window, plus the rows on screen that change (M40) | [Sorted lists](#what-is-left-sorted-lists): next |
 | L3 | A smaller kept row | Measured (M10); designed on paper only | 80 bytes a row, 7.8 GB for the full list | Only if the paged grid is still far off |
 | L2 | Read less for each row | Dropped (LD11) | It would save about 0.2 µs of a row's 10 (M16) | — |
 | L7 | An index per sort, for the whole library | Dropped (LD1) | The whole list takes 10 times as long through the index (M15) | — |
 
-## Decisions
+## Where the time goes
 
-All accepted by the user, 2026-12-20: LD1 to LD13 first, then LD14 to LD20, which came from checking what was unchecked and designing what
-was not designed, then LD21 to LD24, which came from running the prototype in the app (M35), on other drives (M38) and on a catalog whose
-log was empty (M39).
+What the wait was before this plan's work.
 
-| ID | Question | Decision | Why |
-|---|---|---|---|
-| LD1 | Build L7, an index per sort? | No | The first 500 rows come in 25 ms, but this grid needs the whole list, and that takes 62 to 66 s through the index against 6.2 s today (M15). The paged grid gives the quick first page without it |
-| LD2 | Connections for the grid's read | Eight | Cold, on the real catalog: 1 connection reads 100,000 rows a second, 4 read 330,000, 8 read 530,000 and 12 read 620,000 (M14). The paged plan has eight too (2.3) |
-| LD3 | Are L1 and 6.1 one piece of work? | One build; the list is read from one state of the catalog | See [Why one state](#why-one-state-and-not-pages) |
-| LD4 | The count while a list loads | Unknown until the total is read, then the total with progress: 6.4 and ST-D5 | The total takes up to 7.4 s, the first rows 13 ms (M17). Counting the rows examined costs nothing that can be measured |
-| LD5 | A refresh of the list on screen | Held until it is complete, then compared with the list shown, as today | Shown part by part, the photos below the part read so far would vanish and come back. With nothing on screen, a refresh streams like any list |
-| LD6 | Parts that arrive while the viewer is open | Appended. Only a list that replaces the one shown is held | An append moves no photo to another number (M18), so the viewer's photo keeps its own |
-| LD7 | What the rest of the app is told | `ListGrew` for each part; `ListShown` and `ListPositioned` once, at the end | With `ListShown` at each part, the start would end after the first, and a Reveal would say that a photo in a later part is gone |
-| LD8 | The End key, and the viewer's next step at the last loaded photo | Both wait: the viewer for the next part, End for the list's end | Stopping there passes the loaded part off as the whole list. The last page is read in 8 ms (M17), but a list loaded in part has no place to show it |
-| LD9 | An edit made while a list streams | Each edited file is noted until the stream ends, and read again in each part that holds it | Nothing stale in 4,000 random streams. Checking whole parts against an edit counter would read 19 times as much again (M18) |
-| LD10 | A stream that fails | The parts shown stay, with a visible mark that the list is incomplete | They are the right folder's photos. Today's message shows only over an empty list, so the mark is new. A refresh that fails keeps the old list, as today |
-| LD11 | Which joins leave the full read (L2) | None | See [L2](#l2-read-less-for-each-row-dropped) |
-| LD12 | A refresh asked for while a list loads | It waits for the end: 6.3. One at most. A change of folder, sort or filter cancels, and so does the rejects toggle | A refresh every 2 s let no list finish in 30 s; waiting, five did (M20). Cancelling also loses the selection: `Grid::request` keeps it only when nothing is loading |
-| LD13 | Other reads while a list streams | Three threads, each with its connection: the list; the tree and the filter counts; the quick reads (details, turned files, the inbox's) | 6.3. A photo's details take 0.25 ms. On one other thread they waited 7 to 14 s behind the filter counts. Between the parts, on the stream's own connection, they fail (M19) |
-| — | Part sizes | 500 photos first, then 5,000 at a time | |
-| — | A saved list on disk | No | G1 of the paged plan |
+| | Figure | Source |
+|---|---|---|
+| Full list, 97,672,357 photos | 17.9 min, 8.4 GB | `PAGED_GRID_PLAN`, goal |
+| The list's read during a start | 20.7 min | `STARTUP_PLAN`, "Measured for this section" |
+| The lists read in full, 11 to 19 December | 7.8 to 22.3 min | The app's logs (`reader.slow`) |
+| The total, for all folders, before the first row | 7.4 s cold, 0.6 s warm | M17 |
+| The window's freeze when the list lands | 3.0 to 7.2 s since `2d3e1a0e` | M33. `STARTUP_PLAN`, "After the window", has 1.7 to 6.5 s |
 
-| ID | Question | Decision | Why |
-|---|---|---|---|
-| LD14 | How do the eight connections see one state? | By SQLite's snapshots, and not by holding the write gate | One write transaction, of hiding a folder, held the catalog for 228 s (M33), and the list would wait for it. By snapshot, none of 4,000 starts was mixed and no write was held back (M27). It needs `SQLITE_ENABLE_SNAPSHOT` in the project's fork of rusqlite, and two calls in `pg_sqlite` |
-| LD15 | Read-ahead or memory mapping? | Read-ahead, in blocks of 64 KiB, for the list's connections only | On the real catalog, read-ahead is about 1.6 times as fast as a plain read, and a mapping 1.5 (M28). With a mapping, an error of the drive ends the app: SQLite guards its log's index against that, not the pages of the database (read in its source) |
-| LD16 | Where is the work on a whole list done? | On a worker, from a snapshot of a list kept in shared chunks. The window only puts the result in | See [L4](#l4-whole-list-work-off-the-windows-thread). It changes how LD5's compare is done, not what it shows |
-| LD17 | A row whose photos are the same at another number | It keeps its cells and takes the number | `GridRow.take` makes every cell anew whenever a photo is added above the view. In the app, with real pictures, such a refresh took 58 to 80 ms, and 4 with the rule changed in `take()` itself. When the rows on screen hold other photos than before, it still takes about 70 (M36). Two tests of `tst_gridrow.qml` state the old rule and change with it |
-| LD18 | Parts that come faster than the window takes them, or while the scroll bar is held | One queue, taken by one call at a time for 4 ms at most. While the bar is held, the list takes the parts and the view is told of the rows at the release | A queued call for each part held the window for a second (M23). A held bar moved by one pixel went from row 9,518 to row 16,222 or 30,535 as rows came in (M24) |
-| LD19 | An edit of a file with several links | The item edited changes at once. The file's other items are found by the worker | Today `positions_of` reads the whole list on the window's thread for each rating: 134 ms at 24 million photos, so about 0.5 s for the full list (calculated, M26) |
-| LD20 | What the window says | See [the texts](#the-texts) | |
-
-| ID | Question | Decision | Why |
-|---|---|---|---|
-| LD21 | When is the last session's photo selected? | When the part that holds it comes, and never once the user has selected, scrolled, pressed a moving key or opened the viewer | LD7 had it at the list's end. The view then jumped there, 5 s after the start in the prototype and 1.5 to 3 minutes for the real library, whatever the user had done. A Reveal can find its photo the same way; only "it is gone" has to wait for the end |
-| LD22 | How long does the mark of an incomplete list stay (LD10)? | It belongs to the list shown, and goes when a complete one is put in | In the prototype a "Try again" that failed took the mark away from the same incomplete list |
-| LD23 | What if SQLite refuses the snapshot (LD14)? | One small commit when the app opens the catalog for writing, before any list is read | A snapshot needs a commit in the log, and a clean close leaves the log empty. On the real catalog, closed, it was refused. After one small commit it was given (M39). Later merges that empty the log do no harm (M27) |
-| LD24 | The read-ahead's block on a hard disk (LD15) | 1 MiB on a hard disk, 64 KiB on a solid drive, by the kind the app already finds for each drive. An unknown kind takes 64 KiB | With eight connections on a hard disk: 2.7 times a plain read at 64 KiB, 6.6 at 256 KiB, 7.1 at 1 MiB. On a solid drive, 256 KiB is slower than 64 (M38) |
-
-LD25 and LD26 were accepted on 2026-12-20 too. Both come from running the list in chunks in the app (M40).
-
-| ID | Question | Decision | Why |
-|---|---|---|---|
-| LD25 | Where does the view stay when a refresh is put in? | As at a resize: on the selected photo if its row is on screen, else on the photo at the top | Today it goes to the selected photo, however far the user has scrolled from it. The last session's photo is selected at the start, so a refresh during an import takes the view back to it |
-| LD26 | What does the window say while another list is read and the old one is still on screen? | In the top bar: "Reading the list to sort it… 12%" for a sorted list, "Loading…" for another | LD20 has the sort's text in the empty grid only. After a change of the sort the old list stays until the new one is read: 6.7 s at 3 million photos, minutes for the full list |
+The read explains the wait: one connection reads about 100,000 rows a second from the drive, or 10 µs a row (M8, M14). The full list then
+takes about 16 to 17 minutes. Sorting adds about 30 s (calculated from M8).
 
 ## L1. Show name order as it is read
 
 ### Why it works
 
-Rows are filled from the start of the list. `greedy` (`crates/client/src/layout.rs`) closes a row using only the photos before it,
-so a closed row never changes when more photos come. Only the last, open row can. Name order has its index, so SQLite gives the
-first rows without a sort: the first 500 took 13 ms on the real catalog (M17).
+Rows are filled from the start of the list. `greedy` (`crates/client/src/layout.rs`) closes a row using only the photos before it, so a
+closed row never changes when more photos come. Only the last, open row can. Name order has its index, so SQLite gives the first rows
+without a sort: the first 500 took 13 ms on the real catalog (M17).
 
 It helps name order only. Any other sort needs the whole list before its first row, and waits, with progress.
 
-### Why one state, and not pages
+### One state, and not pages (LD3)
+
+L1 and 6.1 are one build, and the list is read from one state of the catalog.
 
 - **One state is exact.** The total, the hidden count and the rows belong together.
 - **Separate reads are not.** A photo can move between two pages without changing any count, so each page would need checks on what it
   follows.
-- **Several connections can share a state,** by a snapshot (LD14) or by beginning while no write can be committed. That is how the pool
-  of L5 keeps to LD3.
-- **If pages are ever read here, the query's form matters (M13).** Comparing the whole place as one row value does not seek, so each
-  page skips all before it: about 3.5 to 4 hours for the largest folder of 9,159,781 photos, against 2 to 3 minutes for two
-  `UNION ALL` arms, which do seek (calculated).
+- **Several connections can share a state,** by a snapshot (LD14). That is how L5's pool keeps to it.
+- **If pages are ever read here, the query's form matters (M13).** Comparing the whole place as one row value does not seek, so each page
+  skips all before it: about 3.5 to 4 hours for the largest folder of 9,159,781 photos, against 2 to 3 minutes for two `UNION ALL` arms,
+  which do seek (calculated).
 - **The cost:** SQLite's log cannot be trimmed while the read is open. With 200 MB written meanwhile it reached 196 MiB, against 1 MiB
-  (M20). That is so today, for about 17 minutes. With L5 and L6 it is 2 to 3. Beside an import it reached 1,114 MiB, against 519 without
-  a reader (M32).
+  (M20). It was so before, for about 17 minutes of the full list; with L5 and L6 it is 2 to 3. Beside an import it reached 1,114 MiB,
+  against 519 without a reader (M32).
+- **No saved list on disk** (G1 of the paged plan).
 
-### What exists
+### The read
 
-| Part | What it does |
-|---|---|
-| `Catalog::listed_grid_parts` | Reads the list in one transaction, in pieces of the sizes in `GridSplit`, and hands over a part after each. The totals come with the part after the first. A sorted list is one part |
-| `Session::grid_parts` | Delivers each part (`GridStep::Part`), then `GridStep::Done`. A newer grid request cuts it short. The list, the tree with the counts, and the quick reads have a thread each (LD13) |
-| `pg_client`: `chunks`, `shown`, `stream`, `refresh`, `grid` | The list in chunks and its rows, the parts that wait in order, a refresh made beside the list shown, and the plans of every change |
-| The controller | `ListGrew`, the last photo and a Reveal looked for in each part, and what waits: a refresh, End, the viewer's step |
-| The model (`gallery/`: `listing`, `parts`, `refresh`, `rows`, `workers`) | One queue for the parts (LD18), three workers (L4), and each change told to Qt around its commit |
-| The page and the top bar | The view's place (LD21, LD25), and the texts (LD20, LD26) |
+- **In pieces** (`browse/read/pieces.rs`). The scope's present links are cut into pieces by walking the name index (`links_mn`) alone. A
+  piece is bounded by the first link of the next one, and not by a count of rows, so it holds the same links whatever the filters leave. A
+  part goes out after each piece, also an empty one, and the links read so far are known. Under a filter that keeps one file in 40,000 the
+  first match showed after 100 ms, against 1,512 when a part went out only when full (M17). A function in the query's condition would have
+  done the same, but it needs `unsafe` code in the catalog's crate.
+- **Part sizes:** 500 photos first, then 5,000 at a time (`GridSplit`).
+- **The count while a list loads (LD4).** The totals (the scope's present links and the hidden count) are read from the same state, and come
+  with the part after the first, or with one of their own: the first rows take 13 ms on the real catalog, the total up to 7.4 s (M17). Until
+  the totals come the count says only that the list is being read; then it shows how far, the links examined of the total (6.4, ST-D5).
+  Counting the links examined costs nothing that can be measured.
+- **A sorted list** needs every key before its first row. Its pieces give parts without entries, which say how far the read is, and the
+  sorted list follows in parts of the same sizes. Nothing of it goes to the window as one part: a list by date in one part held the window
+  for 95 ms (M40).
+- **The reader** (`Session::grid_parts`) delivers each part (`GridStep::Part`), then `GridStep::Done`. A newer grid request cuts it short.
+  The read itself is the pool's (L5). `Catalog::listed_grid_parts` is the same read on one connection, which the pool falls back to.
+- **Three threads (LD13, 6.3):** the list; the tree and the filter counts; the quick reads (details, turned files, the inbox's). Each has its
+  connection. A photo's details take 0.25 ms; on one thread with the filter counts they waited 7 to 14 s, and between two parts, on the
+  stream's own connection, they fail (M19). The tree is asked for before the list, at the start and after a scan.
 
-### What has to change
+### The list in the client
 
-What today's code does when a list comes in parts. The tests named are those of the scratch crates (M13).
+- **An append** lays out the new photos and the open row only: 0.1 ms a part, whatever is loaded (M18). Before, each show worked through the
+  whole list, 8.5 hours in all for the full library (calculated, M11). The list and its rows are kept in chunks (LD16), so nothing is moved
+  as the list grows: 0.22 ms at most for a part at 3 million photos, 3.7 at 24 million, and no total is needed first (M26).
+- **Work done once a list** (turned entries, pressed turns, selection, anchor, placement) is done when a list replaces another. An append
+  leaves the selection and the view alone, and extends the border and turn records.
+- **Parts that come while the viewer is open are appended (LD6).** An append moves no photo to another number (M18), so the viewer's photo
+  keeps its own. Only a list that replaces the one shown waits, with all its parts, and a little longer than the viewer is open: at the
+  close the window still selects the viewer's photo by its number in the list shown. While a list loads, `count` is the number loaded, and
+  every entry the viewer is given keeps to it. The viewer's neighbours are read again when a part comes after a photo within four of the
+  loaded edge.
+- **An edit made while a list streams (LD9)** is noted, also for a file not shown yet, until the stream ends, and the file is read again in
+  each part that holds it. The parts wait in a queue and are shown in order. Nothing was stale in 4,000 random streams; checking whole parts
+  against an edit counter would have read 19 times as much again (M18). An edit reaches the list only after its write is committed, so a
+  file read again always has it.
+- **The hidden count** is kept for the whole stream, with the rejects that edits take out of later parts.
+- **A refresh of the list on screen (LD5)** is held until it is complete, then compared with the list shown. Shown part by part, the photos
+  below the part read so far would vanish and come back. With nothing on screen, a refresh streams like any list. The compare is made on a
+  worker (L4).
+- **`loading`** stays true until the end, so edits are noted and an empty list does not read as "no images". A count of pressed turns is
+  dropped only when the read that has them is on screen: dropped when the read came in, a turn pressed between the two began again from
+  the older photo, and the next read could count it twice or not at all.
+- **Cut and crop** are off until the list is whole. The cut takes the files counted when its dialog opened (6.0, `ask_cut_borders`), so a
+  list that grew meanwhile changes nothing.
 
-| Where | Today | Needed |
-|---|---|---|
-| The total (`listed_grid_parts`) | Read before the first row, so the first part waits for it: up to 7.4 s | The first part goes out first. The total and the hidden count follow, from the same state |
-| Part size under a filter | A part goes out only when it is full, so with a rare filter the first match waits | A part also goes out after 100 ms. Built by reading the list in pieces of 5,000 links, as L5 does, each bounded by the next one's first link: a part goes out after each, also an empty one, and the links read are known (6.4). The prototype had a function in the query's condition, which would need `unsafe` code in the catalog's crate. First match shown after 100 ms, not 1,512 (M17) |
-| The layout (`swap_entries`, `plan`) | Each show works through the whole list: 8.5 hours in all for the full library (calculated, M11) | An append that lays out the new photos and the open row only: 0.1 ms a part, whatever is loaded (M18) |
-| The list's memory | It would grow by doubling: a pause of up to 70 ms and 595 MiB at 3 million photos (M18) | The list and its rows are kept in chunks (LD16), so nothing is moved: 0.22 ms at most for a part at 3 million photos, 3.7 at 24 million, and no total is needed first (M26). Without LD16, room is made once the total is known |
-| How parts reach the window | Each would be a queued call of its own | LD18 |
-| Work done once a list (`turned_entries`, `settle_turns`, selection, anchor, placement) | Done at each show, and much of it scans the whole list | Done once, when a list replaces another. An append leaves selection and view alone |
-| `aboutToLoad`, `settling` (`GalleryPage.qml`, `GridRow.qml`) | From `aboutToLoad` to `gridLoaded` the rows keep their old cells and drop clicks | Released at the first part. Not set by an append |
-| The viewer (`Grid::arrive`) | One slot for a waiting list, so only the last part survives (`held_slot_keeps_only_the_last_part`) | LD6. A stream that replaces the list while the viewer is open waits with all its parts |
-| `ListShown`, `ListPositioned` (`gridLoaded`) | Sent at each show. The start ends after the first part (`the_start_gate_opens_after_the_first_part_when_each_part_is_positioned`), the last file is selected at each part (`the_last_file_is_restored_at_each_part_not_once`), and a Reveal is used up by the first | LD7 |
-| Edits (`edited_in`) | The first part takes all noted edits, so later parts show old values (`edits_to_files_in_later_parts_are_consumed_by_the_first_part`) | LD9. Files not shown yet are noted too |
-| A part waiting for its edited files (`reloading`) | One slot: a second part with edits overwrites the first (`a_second_part_with_edits_overwrites_the_waiting_part`), and one without overtakes it (`a_part_with_no_edits_is_shown_before_an_earlier_part_still_waiting`) | Parts wait in a queue and are shown in order |
-| `loading` | False once a list is shown. Edits are then not noted (`an_edit_made_when_loading_is_false_is_not_read_again`), and an empty list reads as "no images" | True until the end |
-| The hidden count (`take_hidden`) | Taken once. A second part would set it to 0 and fail the `debug_assert` in `show_list` | Kept for the whole stream, with the rejects that edits take out of later parts |
-| Border and turn records (`bordered`, `pending`) | Built anew at each show | Extended by an append |
-| Cut and crop | Work on the bordered photos of the list held | Off until the end. 6.0 is needed too: the cut collects its files again at the confirmation, and by then the list may have grown |
-| The viewer's entries | Only the test hook checks the index against `count`. `Command::ShowViewer` and the cell's double click do not | `count` is the number loaded, and every entry keeps to it |
-| The viewer's neighbours (`keys_around`) | Read when the viewer's item or the revision changes, so at the loaded edge they end there | Read again when a part comes after a viewer's item that is within four of the loaded edge |
-| The first layout at the start | The grid's width settles after the list is asked for, while the list is empty | The first part is laid out at the first width and again at the settled one: the rows on screen are made twice, 57 to 114 ms, once (M35). The first part waits for the settled width, or is laid out again without the pause of `Timer::Layout` |
-| The viewer's next step, and End | Both stop at the last photo loaded (`viewer_step`, `GridKey::Last`) | LD8. The wait ends when the viewer closes or the user goes elsewhere |
-| A failure (`apply_failed`) | The list is cleared, and `listingFailed` shows only when `count` is 0 | LD10 |
-| Scroll bar and its label (`GalleryGrid.qml`) | Both span the rows loaded; the label says "of `count`". A held bar jumps when it is moved, because its place is taken of a list that has grown (M24) | The bar spans the rows loaded, and its handle shrinks as they come. While it is held, no rows are added to the view (LD18). The label follows LD4 |
-| Other reads (`reader.rs`) | One thread for all. A tree asked for just after a stream of 3 million photos came in 5.76 s, 0.13 s after the stream's end | LD13 |
-| A refresh during a stream (`enqueue`) | Cancels it | LD12 |
+### The controller
 
-Two things already work: the tree is asked for before the list, at the start and after a scan; and edited files are read again on the
-point lane, which a stream does not hold up. An edit reaches the list only after its write is committed, so a file read again always
-has it.
+- **What the rest of the app is told (LD7):** `ListGrew` for each part; `ListShown` and `ListPositioned` once, at the end. With `ListShown`
+  at each part the start would end after the first, and a Reveal would say that a photo in a later part is gone.
+- **The last session's photo (LD21)** is selected when the part that holds it comes, and never once the user has selected, scrolled, pressed
+  a moving key or opened the viewer. Selected at the list's end, the view jumped there 5 s after the start in the prototype, and would after
+  1.5 to 3 minutes for the real library, whatever the user had done (M35). A Reveal finds its photo the same way; only "it is gone" waits
+  for the end.
+- **End, and the viewer's next step at the last loaded photo, wait (LD8):** the viewer for the next part, End for the list's end. Stopping
+  there passes the loaded part off as the whole list. The wait ends when the viewer closes or the user goes elsewhere. The viewer's step is
+  an event, so a waiting one is noted, and several presses make one step (M34, M35).
+- **A refresh asked for while a list loads waits for its end (LD12, 6.3).** One at most. A change of folder, sort or filter cancels the list,
+  and so does the rejects toggle; the waiting refresh goes with it. A refresh every 2 s let no list finish in 30 s; waiting, five did (M20).
+  Cancelling also loses the selection: `Grid::request` keeps it only when nothing is loading.
+- **The first layout.** A width counts at once while no photo is shown, so the first photos are laid out once, at the settled width. They
+  were laid out twice: the width settled after the first part, behind the 50 ms rest a resize has (M35, M43).
 
-### Steps
+### The window
 
-All six are built (2026-12-20), not committed.
+- **One queue for the parts (LD18),** taken by one call at a time for 4 ms at most: a queued call for each part held the window for a second
+  (M23). The first part waits in the same queue for the grid's width. `settling` ends at the first part, and an append does not set it.
+- **The scroll bar.** It spans the rows loaded, and its handle shrinks as they come; the view stays where it is while rows are added at its
+  end (M21, M24). While the bar is held, the parts stay in the queue and the view is told of them at the release (LD18): a held bar moved by
+  one pixel went from row 9,518 to row 16,222 or 30,535 as rows came in (M24).
+- **Where the view stays when a refresh is put in (LD25):** as at a resize, on the selected photo if its row is on screen, else on the photo
+  at the top. Before, it went to the selected photo however far the user had scrolled from it, and the last session's photo is selected at
+  the start, so a refresh during an import took the view back to it (M40). A row whose photos are still at the top is not placed again; the
+  view would jump to the start of the row.
+- **A stream that fails (LD10, LD22)** keeps the parts shown, with a visible mark that the list is incomplete and a "Try again". They are the
+  right folder's photos; the old message showed only over an empty list. The mark belongs to the list shown, and goes only when a complete
+  one is put in: in the prototype a "Try again" that failed took it away from the same incomplete list (M35). A refresh that fails keeps the
+  old list.
 
-1. **The catalog's read** (`pieces.rs`, `listed_grid_parts`). Test: `a_list_read_in_parts_is_the_whole_list`.
-2. **The reader:** `Session::grid_parts`, and the three threads of LD13 (`Lane`).
-3. **The client's list** (`crates/client/src`). The list in chunks (LD16), the append, the parts that wait in order, the noted edits, and the
-   hidden count kept for the whole stream. The random test of every change against a whole layout (`tests/grid_laws.rs`,
-   `whatever_comes_between_the_view_shows_the_list`) found a fault that the prototype has too: a photo turned near the end of a layout on its
-   way took away the mark that a whole layout was still wanted, so some rows stayed as they were. Now each photo has its own mark.
-4. **The controller.** `ListGrew`; the refresh that waits; the viewer's step and End that wait. The viewer's step is an event now, so the one
-   that waits is noted. Tests: `tests/controller/parts.rs`, 13 traces.
-5. **The model and the page.** `open_listing` asks for parts, which come through one queue (LD18). They are kept back in it while the scroll
-   bar is held, which is simpler than rows the view is not told of. `settling` ends at the first part, and cut and crop are off until the end.
-   Four things came up while it was built:
-   - **The first part waits for the grid's width** in the same queue. The page's own wait for it (`loadPending`) is gone.
-   - **A list waits a little longer than the viewer is open.** At the close the window still has to select the photo the viewer was on, by its
-     number in the list shown. So a list that replaces it waits for that select too.
-   - **A count of pressed turns is dropped only when the read that has them is on screen.** It was dropped when the read came in. A turn pressed
-     between the two began again from the older photo on screen, and the next read could count it twice or not at all.
-   - **A row whose photos are still at the top is not placed again** after a refresh. The view would jump to the start of the row.
-6. **What the window says.** The progress of LD4 and the mark of LD10, with the texts below.
+### The texts (LD20, LD26)
 
-### The texts
-
-Decided (LD20). They stand in the top bar's count, in the words it has already ("97,672,357 files", "1,234 of 97,672,357 files").
+They stand in the top bar's count, in the words it has already ("97,672,357 files", "1,234 of 97,672,357 files").
 
 | When | Text |
 |---|---|
-| Nothing read yet | Loading… (as today) |
+| Nothing read yet | Loading… |
 | Photos shown, the total not read yet | … files · reading |
 | The total is known | 97,672,357 files · reading 12% |
 | Under a filter | 1,234 matches so far · reading 12% |
 | A sorted list on its way, in the empty grid | Reading the list to sort it… 12% |
+| Another list read while the old one is on screen (LD26) | In the top bar: Reading the list to sort it… 12% for a sorted list, Loading… for another |
 | The read failed part of the way | 2,115,500 of 97,672,357 files · the rest couldn't be read, in the colour of a failure, with a button "Try again" |
 | The same, under a filter | 1,234 matches · the rest couldn't be read, with the button |
 | The label of a dragged scroll bar, while loading | file ≈ 1,234 of 5,000,000 so far |
 
 The percentage is the rows examined of the total, rounded down, so it says 100% only at the end. Under a filter it says "so far" and not
 "of up to 97,672,357", which reads as if that many could match. The number of files is the total less the rejects that the list hides, so it
-is the number the count ends at. The button stays in a narrow bar, after the count itself has gone.
+is the number the count ends at. The button stays in a narrow bar, after the count itself has gone. LD26 is for the time the old list stays
+after a change of the sort: 6.7 s at 3 million photos, minutes for the full list.
 
-### Tests
+### L1's tests
 
-- The first part is delivered before the total is read.
-- With a rare filter, a match is shown within 100 ms or so, and the rows examined are counted.
-- The rows after the last append equal those of the whole list laid out at once, for part ends inside a row and between rows.
-- The work of an append does not grow with the photos already shown.
-- The start ends once, after the last part. A Reveal and the last file are found, also in the last part. After a scroll, a selection, a moving
-  key or the viewer's opening, the last file is not selected any more (LD21).
-- A rating, a turn and a reject made during a stream show in the parts that come after it, and parts show in order.
-- A part arriving under the viewer leaves the viewer's photo as it is, and none is lost. The viewer goes on from the last loaded
-  photo when the next part comes.
-- A refresh during a stream does not cancel it, and several make one. A change of folder cancels, and takes a waiting refresh with it.
-- Details are read while a list streams and the filter counts are made.
-- A stream that fails leaves its parts, marked as incomplete.
-- Two thousand parts waiting at once do not hold the window for more than a few milliseconds at a time.
-- A scroll bar held while parts come, and then moved, goes where it would have gone without them.
+- **The catalog:** `a_list_read_in_parts_is_the_whole_list`, 720 lists of every scope, filter, order and size of parts, against the list read
+  whole by one statement; the links examined, the totals once and not first, and nothing of a sorted list before its end.
+- **The reader:** `the_grid_in_parts_is_the_list_then_done`; `the_other_reads_do_not_wait_for_the_list_nor_the_quick_ones_for_the_tree`.
+- **The client:** `tests/grid_laws.rs`, `whatever_comes_between_the_view_shows_the_list`: random changes, each against a whole layout. It found
+  a fault the prototype has too: a photo turned near the end of a layout on its way took away the mark that a whole layout was still wanted,
+  so some rows stayed as they were. Each photo has its own mark now.
+- **The controller:** `tests/controller/parts.rs`, 13 traces, and `a_width_counts_at_once_until_photos_are_shown`.
+- **The QML tests** of the page, the grid and the top bar: the parts, the view's place, the texts, and "Try again" in a narrow bar.
+
+## L4. Whole-list work off the window's thread
+
+Before, the window's thread walked the whole list several times for each list shown: 3.0 to 7.2 s for the full list, in the six runs since
+`2d3e1a0e` (M33). Qt was not the cause: its own share is the same at 440,000 rows and at 24 million (M24). A resize walked the list too, and
+so did each rating (LD19).
+
+### How it works (LD16)
+
+The work on a whole list is done on a worker, from a copy of a list kept in shared chunks; the window only puts the result in. It changes
+how LD5's compare is done, not what it shows. Prototyped and tested against the old `Grid` on random lists (M26), then built with L1.
+
+- **The list is kept in chunks of about 5,000 photos,** each behind a shared pointer, and so are its rows. A copy of the list is then a copy
+  of the pointers, 0.2 to 0.3 ms at 24 million photos. An edit changes its own chunk, and copies it first if a copy of the list is in use.
+- **A refresh** is made by a worker from such a copy: the new list, its rows, the border counts, what changed, and where the selection goes.
+  The window puts it in by exchanging a few pointers. The old list is let go on the worker too, which takes up to 0.4 s.
+- **What did not change is held once.** The worker recognises the chunks of the list shown among the photos read, and uses them again. So a
+  refresh that changes nothing holds no second list: 81 MiB more at 24 million photos, and not 1,912. A change in every chunk still holds
+  two.
+- **An edit made meanwhile** is shown at once and noted. When the result comes, the window sees that it is older than the edit and hands it
+  back with the files to read again. The worker puts those in, and the window tries again. If that has happened three times, the list is put
+  in as it is, so it ends, and the files it is behind in are read again right after and shown. Each layout put in has a number, and a result
+  compared with an older one is compared again (M34).
+- **A resize** lays the list out on the worker. The rows shown stay until the new ones come: 33 to 43 ms at 3 million photos, 0.24 s at 24
+  million, about 1 s for the full list (calculated). Photos that came in meanwhile are laid out after the last row. A list of up to 100,000
+  photos, about a millisecond's work, is laid out at once.
+- **One layout is made at a time, and each is put in,** also when a newer size is wanted by then; the newest is made next. If only the
+  newest were put in, a size slider on the move or a held turn key would show nothing until it stops.
+- **The page places the view when the rows are put in,** and not right after it asks for them (`relayout` in `GalleryPage.qml`).
+- **A turned photo** is laid out near it, at once: from its row until a row begins where one began before. No photo changes its number, so
+  the rows after that stay as they are. In a list of photos all of one shape that may never happen, so it stops after 1,000 rows, and a whole
+  layout follows.
+- **An edit of a file with several links (LD19).** The item edited changes at once, and the worker finds the file's other items: the old
+  `positions_of` read the whole list on the window's thread for each rating, 134 ms at 24 million photos, about 0.5 s for the full list
+  (calculated, M26). The edits of each file are kept in order until its items are known, and one search serves all files that wait. An
+  item always takes the edits it lacks in order, so an older one never replaces a newer. Turns are read again after the search. The items
+  of the last eight files looked for are remembered, so a burst of edits of one file searches once.
+- **A turn pressed and not written yet** is counted in what a refresh read, as `settle_turns` did, for the files pressed only.
+- **What the view is told.** A row is the same when it holds the same photos, also at another number. After one photo more or less, the
+  layout falls into step again within 2 rows (middle) and 16 (most). Only those rows are sent again; the rows after them are told their new
+  number, and the photos on screen do not move.
+- **A row whose photos are the same at another number keeps its cells and takes the number (LD17).** `GridRow.take` made every cell anew
+  whenever a photo was added above the view. In the app, with real pictures, such a refresh took 58 to 80 ms, and 4 with the rule in
+  `take()` itself. When the rows on screen hold other photos than before, it still takes about 70 (M25, M36). Two tests of
+  `tst_gridrow.qml` stated the old rule, and changed with it.
+
+What is left on the window's thread is a few milliseconds, and no part of it grows with the list but the copy of the pointers: about 1 ms
+for the full list (calculated).
+
+**Three threads, and not one.** Layouts, searches, and refreshes with the lists let go each have their own. A resize must not wait for a
+read, nor for a refresh of the full list, about 7 s of work (calculated from M26), nor for the searches of a burst of edits (M40).
+
+### What is left: sorted lists
+
+Today a sorted list's keys are read through the pool, then sorted in one piece on the list's thread, and handed on in parts. The design:
+
+1. Each connection reads its pieces with the sort's key. Put in order, the photos go into chunks, and beside them goes a list of keys and
+   numbers, 16 bytes a photo. A key is a whole number that sorts as the list does, with none last. The extension, the one text key, takes
+   its rank among the extensions.
+2. The keys are sorted by eight threads, with ties in name order.
+3. The first 5,000 photos are shown at once, by L1's append. Nothing of a sorted list goes to the window as one part (M40).
+4. The photos are moved to their places in the memory they are in, and the rest is put in as a refresh is.
+
+At 3 million photos, cold, the first rows came after 3.4 to 3.6 s, and the whole list 0.4 s later, against 19.5 s before (M30). For the full
+list, that is the read, then about 3 s for the sort and 15 s for the moves, at 96 bytes a photo (calculated from M26; 112 before, read). So
+9.4 GB at the most for a list of 7.8.
 
 ## L5. Eight connections
 
 The largest gain in this plan: the read is the wait, and eight connections read five times as fast from the drive.
+
+**Eight (LD2).** The paged plan has eight too (2.3).
 
 | Connections | Cold rows a second, real catalog (M14) | Full list |
 |---|---|---|
@@ -225,125 +274,70 @@ The largest gain in this plan: the read is the wait, and eight connections read 
 | 8, with L6's read-ahead | about 1,000,000 (M28) | 102 s (measured, M29) |
 | 12 | about 620,000 | 2.6 min (calculated) |
 
-What the pool needs:
+### How it works
 
-- **One state.** The first connection begins and takes a snapshot, and the others open it (LD14). The first keeps its read open until the
-  end, so the snapshot stays good, also for a connection that joins late. Without anything, 1,981 of 2,000 starts saw more than one state
-  while another connection wrote (M14). Holding the write gate while they begin also works, but the gate may first have to be waited for.
-- **The commit of LD23** is made by the keeper, the connection that opens first and closes last (`pg_library::open_catalog`). One is enough
-  for as long as it is open (M39).
-- **Pieces of one size.** The list is cut into pieces of about 5,000 photos, also inside a large folder, by reading its name index
-  ahead of the pool. Cut at folders only, up to 2.4 of 3 million rows waited out of their turn.
-- **A limit on how far it reads ahead:** four pieces a connection. Then at most 235,000 rows waited, and the read was as fast.
-- **Order.** Pieces are handed on in the list's order, as L1's parts. The first came after 7 to 29 ms.
-- **The cache** of 256 MiB is shared out among the connections, as in the probe, so eight use no more than one does today.
-- **Cancelling** stops all eight, within 26 ms (M31). The list's thread (LD13) is the pool's.
-- **A failure** keeps its place: the pieces before it are handed on, then the error, and the rest stops. On a damaged copy the pool gave
-  the same parts as the one reader does today, every time (M31).
+- **The pool** (`pg_catalog::ListPool`, `browse/read/pool.rs`) has ten connections: the cutter, the totals' connection and the eight
+  readers. They open at the first list and stay open; each list gives their pages back. The list's thread (LD13) holds the pool, and every
+  list and refresh in parts goes through it. A list asked of another thread is read on that thread's connection.
+- **One state, by SQLite's snapshots (LD14),** and not by holding the write gate while the readers begin: one write transaction, of hiding a
+  folder, held the catalog for 228 s (M33), and the list would wait for it. With nothing, 1,981 of 2,000 starts saw more than one state while
+  another connection wrote (M14). By snapshot none of 4,000 starts was mixed, and no write was held back (M27); 40 lists under a writer had
+  one state each (M37). The cutter begins, reads the first row of the name index, and takes the state (`pg_sqlite::Snapshot`); the readers
+  and the totals' connection begin at it. The cutter keeps its read open until the end, so the state stays good, also for a connection that
+  joins late. A connection must have read the file before it can begin at a state. SQLite is built with the snapshot calls in the project's
+  fork of rusqlite (`14ae822`).
+- **A commit in the log first (LD23).** SQLite gives no state while its log has had no commit since the file was opened, and a clean close
+  leaves the log empty: the real catalog, closed, was refused; after one small commit it was given, and later merges that empty the log do no
+  harm (M27, M39). The commit is the one every start makes: the preparation advances the run (`lifecycle::begin_run`), on the keeper, the
+  connection that opens first and stays open. Without a commit the pool reads the list on the cutter alone, as one connection does, and says
+  so in the log (`catalog.list_pool.no_snapshot`).
+- **Pieces of one size,** about 5,000 photos, also inside a large folder, cut from the name index ahead of the readers. Cut at folders only,
+  up to 2.4 of 3 million rows waited out of their turn (M14). The cutter cuts on the list's own thread, and hands on what is read between
+  two cuts, so the first part does not wait for the cutting.
+- **How far it reads ahead:** four pieces a reader, at most 32 out. Then at most 235,000 rows waited, and the read was as fast (M14).
+- **Order.** Pieces are handed on in the list's order, as L1's parts. The first came after 7 to 29 ms in the probes.
+- **The totals** are read beside the list at the same state, and go with the first part after the first that finds them read, else with a
+  part of their own after the last.
+- **The cache** of 256 MiB is shared out among the eight readers, so they hold no more than one list connection did. The cutter and the
+  totals' connection have 8 MiB each.
+- **Cancelling** stops every connection's statements, and the hand-off itself, which looks at the cancel before each part. The readers still
+  reading are interrupted when the list ends early: a cancel, a failure, or the window asking no more. In the probe all had ended within 26
+  ms (M31).
+- **A failure keeps its place:** the pieces before it are handed on, then the error, and the rest stops. On a damaged copy the pool gave the
+  same parts as one reader, every time (M31). A reader that cannot begin at the state answers the first piece it takes with why; the pieces
+  are taken in order, so the list fails at the first one that has no reader.
+- **Beside an import** (M32) the list is read somewhat slower, with no wait of more than 0.2 s between parts. The import took about twice as
+  long while lists were read without a pause, which cost it about 1 s for each list; with one connection it was about 3 s for each list.
 
-**A sorted list.**
+### L5's tests
 
-1. Each connection reads its pieces with the sort's key. Put in order, the photos go into chunks, and beside them goes a list of keys and
-   numbers, 16 bytes a photo. A key is a whole number that sorts as the list does, with none last. The extension, the one text key, takes
-   its rank among the extensions.
-2. The keys are sorted by eight threads, with ties in name order.
-3. The first 5,000 photos are shown at once, by L1's append. Nothing of a sorted list goes to the window as one part (M40).
-4. The photos are moved to their places in the memory they are in, and the rest is put in as L4 does it.
+In `browse::read::tests`: through the pool, the 720 lists of L1's test are the same parts, on both sizes of read-ahead; files written by the
+keeper while a list is read are not in it, and are in the next; a failure at piece 0, 1, 3 and the last hands on what is before it and
+nothing after; a cancel stops a list by name and a sorted one after their first part, and the next list is whole; a log with no commit is
+read on one connection, and the next list after a commit through the pool. In `pg_app::reader`: the parts on the list's thread through the
+pool, and on another thread on its connection. `list_sort_probe` reads each list both ways and checks they hold the same photos.
 
-At 3 million photos, cold, the first rows come after 3.4 to 3.6 s, and the whole list 0.4 s later, against 19.5 s today (M30). For the full
-list, that is the read, then about 3 s for the sort and 15 s for the moves, at 96 bytes a photo (calculated from M26; 112 today, read). So
-9.4 GB at the most for a list of 7.8.
-
-**Beside an import** (M32). The list is read somewhat slower, with no wait of more than 0.2 s between parts. The import took about twice as
-long while lists were read without a pause, which cost it about 1 s for each list. With one connection it was about 3 s for each list.
-
-**As built** (in the working tree, not committed). The sorted list is not yet as above: its keys are read through the pool, and sorted on
-the list's thread as before (L4's rest).
-
-- **`pg_catalog::ListPool`** (`browse/read/pool.rs`) has ten connections: the cutter, the totals' and the eight readers. They open at the
-  first list and stay open; each list gives their pages back. The list's thread (`pg_app::reader`, LD13) holds the pool, and every list
-  and refresh in parts goes through it (`Session::grid_parts`). A list asked of another thread is read on that thread's connection.
-- **The cutter** begins, reads the first row of the name index, and takes the state (`pg_sqlite::Snapshot`). It keeps its read open until
-  the end, and cuts on the list's own thread: between two cuts it hands on what is read, so the first part does not wait for the cutting.
-  At most 32 pieces are out (four a reader).
-- **The totals** are read beside the list, at the same state, and go with the first part after the first that finds them read; else with
-  a part of their own after the last.
-- **The commit of LD23** was there already: every start of the app advances the run (`lifecycle::begin_run`), a commit made by the keeper,
-  which stays open. Without it the pool reads the list on the cutter alone, as L1 does, and says so in the log
-  (`catalog.list_pool.no_snapshot`).
-- **Cancelling:** the thread's cancel stops every connection's statements, and the hand-off itself, which looks at it before each part.
-  The readers that are still reading are interrupted when the list ends early (a cancel, a failure, or the window asking no more).
-- **A reader that cannot begin at the state** answers the first piece it takes with why. The pieces are taken in order, so the list fails
-  at the first one that has no reader.
-- **Tests** (`browse::read::tests`): through the pool, all 720 lists of the one-connection test are the same parts, on both sizes of
-  read-ahead; files written by the keeper while a list is read are not in it, and are in the next; a failure at piece 0, 1, 3 and the last
-  hands on what is before it and nothing after; a cancel stops a list by name and a sorted one after their first part, and the next list is
-  whole; a log with no commit is read on one connection, and the next list after a commit through the pool. `pg_app::reader`: the parts on
-  the list's thread through the pool and on another thread on its connection.
-
-## L4. Whole-list work off the window's thread
-
-The window's thread now walks the whole list several times for each list shown: 3.0 to 7.2 s for the full list, in the six runs since
-`2d3e1a0e` (M33). Qt is not the cause: its own share is the same at 440,000 rows and at 24 million (M24). A resize walks the list too, and
-so does each rating (LD19).
-
-**The design (LD16).** A prototype, tested against today's `Grid` on random lists (M26).
-
-- **The list is kept in chunks of about 5,000 photos,** each behind a shared pointer, and so are its rows. A copy of the list is then a
-  copy of the pointers, 0.2 to 0.3 ms at 24 million photos. An edit changes its own chunk, and copies it first if a copy of the list is in
-  use.
-- **A refresh** is made by a worker from such a copy: the new list, its rows, the border counts, what changed, and where the selection
-  goes. The window puts it in by exchanging a few pointers. The old list is let go on the worker too, which takes up to 0.4 s.
-- **What did not change is held once.** The worker recognises the chunks of the list shown among the photos read, and uses them again. So a
-  refresh that changes nothing holds no second list: 81 MiB more at 24 million photos, and not 1,912. A change in every chunk still holds
-  two.
-- **An edit made meanwhile** is shown at once and noted. When the result comes, the window sees that it is older than the edit and hands it
-  back with the files to read again. The worker puts those in, and the window tries again. If that has happened three times, the list is put
-  in as it is, so it ends, and the files it is behind in are read again right after and shown. Each layout put in has a number, and a
-  result compared with an older one is compared again (M34).
-- **A resize** lays the list out on the worker. The rows shown stay until the new ones come: 33 to 43 ms at 3 million photos, 0.24 s at 24
-  million, about 1 s for the full list (calculated). Photos that came in meanwhile are laid out after the last row. A list of up to
-  100,000 photos, about a millisecond's work, is laid out at once, as today.
-- **One layout is made at a time, and each is put in,** also when a newer size is wanted by then; the newest is made next. If only the
-  newest were put in, a size slider on the move or a held turn key would show nothing until it stops.
-- **The page places the view when the rows are put in,** and not right after it asks for them (`relayout` in `GalleryPage.qml`).
-- **A turned photo** is laid out near it, at once: from its row until a row begins where one began before. No photo changes its number, so
-  the rows after that stay as they are. In a list of photos all of one shape that may never happen, so it stops after 1,000 rows, and a whole
-  layout follows.
-- **An edit's other items (LD19).** The edits of each file are kept in order until its items are known, and one search serves all files that
-  wait. An item always takes the edits it lacks in order, so an older one never replaces a newer. Turns are read again after the search.
-  The items of the last eight files looked for are remembered, so a burst of edits of one file searches once.
-- **A turn pressed and not written yet** is counted in what a refresh read, as `settle_turns` does today, for the files pressed only.
-- **What the view is told.** A row is the same when it holds the same photos, also at another number. After one photo more or less, the
-  layout falls into step again within 2 rows (middle) and 16 (most). Only those rows are sent again; the rows after them are told their
-  new number (LD17), and the photos on screen do not move.
-
-What is left on the window's thread is a few milliseconds, and no part of it grows with the list but the copy of the pointers: about 1 ms
-for the full list (calculated).
-
-**Three threads, and not one.** Layouts, searches, and refreshes with the lists let go each have their own. A resize must not wait for a
-read, nor for a refresh of the full list, about 7 s of work (calculated from M26), nor for the searches of a burst of edits (M40).
-
-## L6. Read-ahead, or memory mapping
+## L6. Read-ahead
 
 - **The cold read is many small reads** of single pages, mostly in `files` and `analysis`. Their neighbours are wanted soon after.
-- **With a mapping,** Windows brings in more around each page: the real catalog was read 1.5 times as fast with eight connections, and the
-  synthetic one 1.9 times (M28).
-- **Read-ahead does the same without a mapping** (LD15). Before SQLite reads a page, the block of 64 KiB around it is read, unless it was
-  one of the last 64. SQLite then finds the next pages in Windows' cache. What the block holds is not used, so no old page can be taken
-  for a new one, and an error of the drive stays an error of that read.
-- **Where:** a layer over SQLite's own file layer, in `pg_sqlite`, asked for by the list's connections only. `BOUNDED_MEMORY_PLAN` D31 has a
-  layer of the same kind for recording, so the two should be one.
+- **Read-ahead, and not memory mapping (LD15).** With a mapping, Windows brings in more around each page: the real catalog was read 1.5 times
+  as fast with eight connections, and the synthetic one 1.9 times. Read-ahead does the same without one, about 1.6 times on the real catalog
+  (M28). With a mapping an error of the drive ends the app: SQLite guards its log's index against that, not the pages of the database
+  (read in its source). A drive that fails under a mapping was not brought about.
+- **How:** before SQLite reads a page, the block around it is read, unless the thread read that block among its last 64. SQLite then finds
+  the next pages in the system's cache. What the block holds is not used, so no old page can be taken for a new one, and an error of the
+  drive stays an error of that read.
+- **The block (LD24):** 1 MiB on a hard disk, 64 KiB on a solid drive, by the kind the app finds for the catalog's drive; an unknown kind
+  takes 64 KiB. With eight connections on a hard disk: 2.7 times a plain read at 64 KiB, 6.6 at 256 KiB, 7.1 at 1 MiB. On a solid drive,
+  256 KiB is slower than 64 (M38).
+- **Where:** `pg_sqlite::read_ahead`, a file layer registered once for each size, as a copy of SQLite's default layer whose open swaps the
+  main database's read. Only the list's cutter and readers open through it (`Catalog::open_through`); the kind of drive is asked once, on
+  the list's thread (`pg_platform::drive`). `BOUNDED_MEMORY_PLAN` D31 has a layer of the same kind for recording, not built: it is to be
+  added to this one.
 - **What it costs:** when everything is in memory already, eight connections read 1.2 to 1.8 million rows a second with it, against 1.8 to
   2.1 million without (M28). And it reads the whole file for the full list: 45 GB and not 27 (M29).
-
-**As built** (in the working tree, not committed). `pg_sqlite::read_ahead` registers the layer once for each size, 64 KiB and 1 MiB (LD24),
-as a copy of SQLite's default layer whose open swaps the main database's read. A read of 512 bytes or more first reads its block, unless the
-thread read that block among its last 64. The list's pool opens its cutter and its readers through it, by the kind of the catalog's drive
-(`pg_platform::drive`, asked once on the list's thread); a drive whose kind is unknown reads 64 KiB. D31's recording layer is not built: it
-is to be added to this one. The snapshot calls are `pg_sqlite::Snapshot`, with SQLite built with them in the project's fork of rusqlite
-(`14ae822`). Tests: a database read through either size gives what it gives without the layer, and reads fewer blocks than pages; a
-reader opens the state another began at, and a log with no commit has none to give.
+- **Tests** (`pg_sqlite`): a database read through either size gives what it gives without the layer, and reads fewer blocks than pages; a
+  reader opens the state another began at, and a log with no commit has none to give.
 
 ## L3. A smaller kept row
 
@@ -358,10 +352,10 @@ reader opens the state another began at, and a log with no commit has none to gi
   there yet shows its frame, as a row does that waits for its pictures.
 - **Cost:** a second form of a photo, the code that fetches the rest, and edits that must reach both halves.
 
-## L2. Read less for each row (dropped)
+## L2. Read less for each row (dropped, LD11)
 
 Each row is read through eight joins: file, analysis, rating, pending rotation (`file_writes`), border mark, verdict, fix mark, and the
-folder for its volume. The idea was to read some of them only for the cells in view.
+folder for its volume. The idea was to read some of them only for the cells in view. None leaves the full read:
 
 - **The gain is small.** Without ratings, fix marks and the volume, a row costs about 0.2 µs less. Cold, a row takes about 10 µs, so that
   is 2%. Leaving out border marks and verdicts too gave no more on the real catalog (M16).
@@ -371,10 +365,13 @@ folder for its volume. The idea was to read some of them only for the cells in v
 The marks' tables are empty in the user's catalog, apart from 145,200 ratings. If they ever hold much, the joins will cost more and this can
 be measured again.
 
-## L7. An index per sort, for the whole library (dropped)
+## L7. An index per sort, for the whole library (dropped, LD1)
 
-- **The whole list is read in the index's order,** which jumps about in every other table: 62 to 66 s against 6.2 s for today's read
-  and sort, warm, at 3 million photos (M15).
+The first 500 rows come in 25 ms through such an index, but this grid needs the whole list, and the paged grid gives the quick first page
+without it.
+
+- **The whole list is read in the index's order,** which jumps about in every other table: 62 to 66 s against 6.2 s for the read and sort,
+  warm, at 3 million photos (M15).
 - Two of the 14 sorts cannot have an index on one table: the date taken reads two tables, and the borders read their marks.
 - Making one holds the one writer, for about two minutes or more on the real catalog (calculated), and there would be 12.
 - The sort it would save is about 3% of the read (M8).
@@ -384,37 +381,22 @@ better. The gain would still be no more than the sort's 3%.
 
 ## Order of work
 
-1. **6.0, the cut dialog.** Built 2026-12-20, committed (`cdb72099`): the cut takes the files counted when the dialog opened
-   (`ask_cut_borders`).
-2. **LD17, the renumbered row.** Built 2026-12-20, committed (`cdb72099`, `GridRow.take`).
-3. **L1,** in its six steps, with the list in chunks from step 3 on. Built 2026-12-20, committed (`cdb72099`). L4's refreshes, resizes
-   and edits (LD19) came with it, since the list in chunks is made for them.
-4. **L5 with L6.** The pool takes the place of the one read behind L1's parts, with the snapshot and the read-ahead. Both are in `pg_sqlite`.
-   Built 2026-12-20, not committed (M44).
-5. **L4,** what is left of it: sorted lists.
-6. **L3,** only if the paged grid is still far off.
-
-## Where the time goes
-
-| | Figure | Source |
-|---|---|---|
-| Full list, 97,672,357 photos | 17.9 min, 8.4 GB | `PAGED_GRID_PLAN`, goal |
-| The list's read during a start | 20.7 min | `STARTUP_PLAN`, "Measured for this section" |
-| The lists read in full, 11 to 19 December | 7.8 to 22.3 min | The app's logs (`reader.slow`) |
-| The total, for all folders, before the first row | 7.4 s cold, 0.6 s warm | M17 |
-| The window's freeze when the list lands | 3.0 to 7.2 s since `2d3e1a0e` | M33. `STARTUP_PLAN`, "After the window", has 1.7 to 6.5 s |
-
-The read explains the wait: one connection reads about 100,000 rows a second from the drive, or 10 µs a row (M8, M14). The full list then
-takes about 16 to 17 minutes. Sorting adds about 30 s (calculated from M8).
+1. **6.0, the cut dialog,** **LD17, the renumbered row,** and **L1** in its six steps, with the list in chunks and L4's refreshes, resizes and
+   edits (LD19): committed together (`cdb72099`). The six steps: the catalog's read; the reader and its three threads; the client's list;
+   the controller; the model and the page; what the window says.
+2. **L5 with L6,** the pool in place of the one read behind L1's parts, with the snapshot and the read-ahead in `pg_sqlite`: committed
+   (`7b5e4a05`).
+3. **L4's sorted lists.** Next.
+4. **L3,** only if the paged grid is still far off.
 
 ## Measurements
 
 Release builds on Windows, 12 logical cores, 64 GB of memory. **Synthetic catalog:** 3,015,000 links in 17,647 folders, made by
 `first_import_probe`, with random sizes, dates and types from `list_read_probe full-made-up`. It lies in
 `D:\PhotoGallery\synthetic\grid-load-scratch`. **Real catalog:** 44.36 GB, only ever read. Outputs of M1 to M12 are in
-`D:\PhotoGallery\synthetic\`. M13 to M32 and M34 to M41 come from scratch crates, tests and
-a scratch copy of the app that are not in the repository; their figures are kept here only. M43 and M44 are the app as built in the
-repository.
+`D:\PhotoGallery\synthetic\`. M13 to M32 and M34 to M41 come from scratch crates, tests and a scratch copy of the app that are not in the
+repository; their figures are kept here only. M42 to M44 are the code as built in the repository. "Today" in a measurement is the app before
+`cdb72099`.
 
 **Cold and warm.** M2 to M12 did not control the cache. The old probe's "purge" opens the file with `FILE_FLAG_NO_BUFFERING`, which does
 not drop what Windows already holds. From M14 on, the bytes read from the drive were counted (`IOCTL_DISK_PERFORMANCE`), and a cold
@@ -507,7 +489,7 @@ test (`the_stored_counts_are_the_links_after_every_write`) covers the total and 
 
 | Crate | What it shows |
 |---|---|
-| `grid_gaps` (9 tests) | What `Grid` does with a list in parts. Named under [What has to change](#what-has-to-change) |
+| `grid_gaps` (9 tests) | What `Grid` does with a list in parts: the viewer's one slot for a waiting list, the edits the first part takes from later ones, a part waiting for its edits overwritten or overtaken, an edit not noted once a list is shown, and others. Each is what [the client's list](#the-list-in-the-client) changed |
 | `ctl_gaps` (6 tests) | What the controller does when each part is reported as a list |
 | `reader_probe` (`stream_vs_tree`, one run) | The app's reader on 3 million photos in 604 parts. List first: first part 33 ms, done 5.63 s, tree 5.76 s after the start. Tree first: tree 112 ms, first part 148 ms, done 5.80 s |
 | `k_probe.py` (one warm run) | Pages on 200,000 made-up links, with stand-ins for the keys. Row value: 8 ms for the first page, 24 ms in the middle. Two arms: 8 ms in the middle |
@@ -598,8 +580,8 @@ the counts can be read, and the details fail: "cannot start a transaction within
 **M20. The controller's prototype, refreshes and the log (LD3, LD7, LD8, LD12).**
 
 - Five tests pass: the start ends once; the last file and a Reveal wait for the end; five refreshes make one, after the end; a change of
-  the list cancels and takes the waiting refresh with it; the viewer goes on when the next part comes. Of the client's own tests one
-  fails, as step 4 says.
+  the list cancels and takes the waiting refresh with it; the viewer goes on when the next part comes. Of the client's own tests, one
+  fails.
 - A refresh asked for every 2 s, synthetic: cancelling, no list was completed in 30 s; waiting, five were. Every 8 s, both completed all.
 - In the app's logs most runs have one refresh, and none of the long reads that were cut short and looked into (three) was cut by a
   refresh: the app was being closed.
@@ -913,15 +895,13 @@ for (from the process's start).
 
 - **The app on the real library.** M35, M40 and M41 had 3 million synthetic photos, and M29 read the real list without the app. A
   prototype that writes does not belong on the real catalog.
-- **Linux.** Every prototype ran on Windows only, the read-ahead's file layer and the snapshot among them. The built layer and snapshot
-  have tests that are not Windows-only, but they ran on Windows alone.
+- **Linux.** The prototypes ran on Windows only. The built read-ahead layer and snapshot have tests that are not Windows-only, but they
+  ran on Windows alone.
 - **A filtered list through the pool,** in the app. A sorted one was (M44), and the catalog's tests read filtered ones through it.
 - **The pool cold, and on a hard disk** (1 MiB read-ahead), in the app as built. M44 is warm and on a solid drive; M29 and M38 are
   probes.
 - **LD25 in the app.** It is built, and the page's tests place the view as it says, but no run had a refresh while the view was away from
   the selected photo.
-- **The snapshot on the real catalog.** It needs one commit first (LD23), and the real catalog was only to be read.
+- **The snapshot on the real catalog.** It needs a commit first (LD23), and the real catalog was only to be read.
 - **A sort of the whole real library.** It takes 9.4 GB, and 11 GB were free. M26 went to 24 million made-up photos, M30 to 3 million.
 - **The pool beside an import on the real catalog.** M32 used the synthetic one, which fits in memory.
-
-A drive that fails under a mapping was not brought about either. It no longer matters, since LD15 leaves the mapping out.

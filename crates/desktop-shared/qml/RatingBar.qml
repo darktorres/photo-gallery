@@ -131,8 +131,15 @@ Rectangle {
         anchors.centerIn: parent
         spacing: 4
         BarButton {
-            text: "≈"
+            text: ""
             visible: bar.still
+            ColorImage {
+                anchors.centerIn: parent
+                source: Theme.iconPath + "similar.svg"
+                color: Theme.paletteText
+                sourceSize.width: 22
+                sourceSize.height: 22
+            }
             ToolTip.text: words.text("ui-find-similar-tooltip")
             Accessible.name: ToolTip.text
             onClicked: bar.findSimilarRequested()
@@ -140,11 +147,16 @@ Rectangle {
         // Borders found: marked as not a border while ringed. The ring is the query's state, not the button's own: a
         // refused or failed mark leaves the button as the photo is.
         BarButton {
-            text: "▭"
+            text: ""
             visible: bar.hasBorders
             ringed: bar.borderMarked
-            font.family: Theme.symbolFamily
-            font.strikeout: bar.borderMarked
+            ColorImage {
+                anchors.centerIn: parent
+                source: Theme.iconPath + "border.svg"
+                color: Theme.paletteText
+                sourceSize.width: 22
+                sourceSize.height: 22
+            }
             ToolTip.text: bar.borderMarked ? words.text("ui-unmark-not-border") : words.text("ui-not-a-border")
             Accessible.name: ToolTip.text
             Accessible.checkable: true
@@ -152,8 +164,14 @@ Rectangle {
             onClicked: bar.borderMarkRequested()
         }
         BarButton {
-            text: "⟲"
-            font.family: Theme.symbolFamily
+            text: ""
+            ColorImage {
+                anchors.centerIn: parent
+                source: Theme.iconPath + "turn-left.svg"
+                color: Theme.paletteText
+                sourceSize.width: 22
+                sourceSize.height: 22
+            }
             ToolTip.text: words.text("ui-turn-left")
             Accessible.name: ToolTip.text
             onClicked: bar.turnRequested(-1)
@@ -233,8 +251,14 @@ Rectangle {
             onClicked: bar.rateRequested(5)
         }
         BarButton {
-            text: "⟳"
-            font.family: Theme.symbolFamily
+            text: ""
+            ColorImage {
+                anchors.centerIn: parent
+                source: Theme.iconPath + "turn-right.svg"
+                color: Theme.paletteText
+                sourceSize.width: 22
+                sourceSize.height: 22
+            }
             ToolTip.text: words.text("ui-turn-right")
             Accessible.name: ToolTip.text
             onClicked: bar.turnRequested(1)

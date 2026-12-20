@@ -148,9 +148,15 @@ struct Probe {
 }
 
 impl Probe {
-    /// A read-only connection with a page cache of `cache` bytes.
+    /// A read-only connection with a page cache of `cache` bytes. `MMAP_MIB` (when set) gives it a memory map of that many
+    /// MiB (`PRAGMA mmap_size`), so the reads go through the file's mapping: the probe's knob for `GRID_LOAD_PLAN` L6. A
+    /// probe's own input, read like `RANGE_ROWS` (not a registered `PG_*` variable).
     fn open(&self, cache: u64) -> Result<Connection> {
-        Ok(pg_catalog::fixture::open_read_only(&self.file, PathRules::Windows, cache)?)
+        let conn = pg_catalog::fixture::open_read_only(&self.file, PathRules::Windows, cache)?;
+        if let Some(mib) = std::env::var("MMAP_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+            conn.pragma_update(None, "mmap_size", mib * u64::MIB)?;
+        }
+        Ok(conn)
     }
 
     fn places(&self, n: usize, rng: &mut Rng) -> Result<Vec<Place>> {

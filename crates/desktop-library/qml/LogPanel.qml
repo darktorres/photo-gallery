@@ -143,6 +143,16 @@ ModalPanel {
         onTriggered: panel.edges()
     }
 
+    // The view that follows its end is put back at it once the content height has settled (see the list's onContentHeightChanged).
+    Timer {
+        id: followTimer
+        interval: 0
+        onTriggered: {
+            if (panel.following)
+                list.positionViewAtEnd();
+        }
+    }
+
     // Home: the file's first records. End: the newest, which the view follows.
     function goHome() {
         panel.rowPending = false;
@@ -312,11 +322,15 @@ ModalPanel {
                 Layout.fillWidth: true
             }
         }
-        // The level filter (a check box per level) and the snapshot records' toggle (hidden at first).
-        RowLayout {
+        // The level filter (a check box per level) and the snapshot records' toggle (hidden at first). A Flow, so the boxes wrap
+        // onto a second line when the panel is narrower than the row.
+        Flow {
             Layout.fillWidth: true
             spacing: 8
             Label {
+                // The check boxes' height, so the label's text sits on their middle line when the row wraps.
+                height: 24
+                verticalAlignment: Text.AlignVCenter
                 text: words.text("ui-log-levels")
                 color: Theme.hintText
             }
@@ -336,9 +350,6 @@ ModalPanel {
                 text: words.text("ui-log-show-snapshots")
                 checked: false
                 onToggled: panel.snapshotsRequested(checked)
-            }
-            Item {
-                Layout.fillWidth: true
             }
         }
         RowLayout {
@@ -362,20 +373,22 @@ ModalPanel {
                         positionViewAtEnd();
                 }
                 onContentYChanged: panel.refreshTopRow()
+                // The rows are measured as they are first shown, so the content height settles after the count changed, and the
+                // view moves with it. A view that follows the end is put back at it once the height has settled. Deferred: the
+                // view moves its own contentY after the height changes, and a view that is no longer following stays where it is.
+                onContentHeightChanged: followTimer.restart()
                 onMovementEnded: {
                     panel.scrolled();
                     panel.edges();
                 }
                 onWheelScrolled: panel.scrolled()
-                // A wheel up, or down, is the user going away from the end at once: the view stops following before the scroll
-                // (which takes a moment) ends, so a record that comes meanwhile does not snap it back. The window's edge is
-                // checked once the wheel settles.
-                WheelHandler {
-                    onWheel: ev => {
-                        if (ev.angleDelta.y > 0)
-                            panel.following = false;
-                        edgeTimer.restart();
-                    }
+                // A wheel up is the user going away from the end at once: the view stops following before the scroll (which
+                // takes a moment) ends, so a record that comes meanwhile does not snap it back. The window's edge is checked
+                // once the wheel settles.
+                onWheelTurned: towardStart => {
+                    if (towardStart)
+                        panel.following = false;
+                    edgeTimer.restart();
                 }
                 // The keys: Home and End show the file's first and newest records; Up and Down move the current row, and PageUp
                 // and PageDown move it a page (the view follows it); Enter or Space select the current row.

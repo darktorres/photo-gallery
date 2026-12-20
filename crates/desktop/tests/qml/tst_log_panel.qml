@@ -126,6 +126,9 @@ TestCase {
         answer(p);
         dismissedSpy.target = p;
         dismissedSpy.clear();
+        // The layout settles on a frame after the panel opens (its rows are measured, and a row that wraps moves its
+        // items): every test reads the panel after that frame.
+        waitForRendering(tc);
         return p;
     }
 
@@ -197,6 +200,7 @@ TestCase {
         // The wheel, up: away from the end.
         list.wheelBy(1200, 0, Qt.NoScrollPhase);
         tryVerify(() => !p.following, 2000);
+        tryVerify(() => !list.wheelScrolling, 2000, "the wheel's scroll came to rest");
         const at = list.contentY;
         record("while away", "");
         record("while away again", "");

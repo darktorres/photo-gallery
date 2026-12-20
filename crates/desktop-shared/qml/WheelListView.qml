@@ -23,6 +23,14 @@ ListView {
     // for a view that follows its end (LogPanel).
     signal wheelScrolled
 
+    // A wheel event that moves the view, at once, before its scroll eases to rest: `towardStart` when it moves the view up
+    // the list (toward its first row). Every wheel the view takes goes through wheelBy, so a view that follows its end
+    // hears of a scroll away from it at once, and a record that comes meanwhile does not snap it back.
+    signal wheelTurned(towardStart: bool)
+
+    // A wheel's scroll is still easing toward its destination (it ends with wheelScrolled).
+    readonly property bool wheelScrolling: frames.running
+
     // contentY's range, as QQuickFlickable / QQuickItemView compute it (-minYExtent … -maxYExtent). A ListView's
     // contentHeight and originY are estimates that firm up as rows are created, so this is re-read every frame.
     function clampContentY(y: real): real {
@@ -36,12 +44,14 @@ ListView {
     // reach a WheelHandler (a MouseArea's onWheel does), so the routing is checked by the app, not the tests. Typed
     // scalars, not the event object: the QML compiler needs the types to compile this to C++.
     function wheelBy(angleY: real, pixelY: real, phase: int) {
+        const pixels = pixelY !== 0 && phase !== Qt.NoScrollPhase;
+        list.wheelTurned(pixels ? pixelY > 0 : angleY > 0);
         if (!frames.running)
             scroller.destination = list.contentY;
         // Pixel deltas from the platform (touchpads, on some systems): follow them as they come, which is what
         // they are for. Qt takes this path under the same conditions, except that it cannot see the event's
         // source here.
-        if (pixelY !== 0 && phase !== Qt.NoScrollPhase) {
+        if (pixels) {
             frames.stop();
             scroller.moveTo(clampContentY(scroller.destination - pixelY));
             list.wheelScrolled();

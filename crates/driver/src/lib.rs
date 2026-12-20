@@ -300,6 +300,9 @@ impl Headless {
     /// Runs the job's passes over every library folder until it is quiet, with only `passes` in each round, then restores the
     /// setup's passes. Each folder is scanned first. A pass left out owes its work, which a later run does.
     pub fn run(&self, passes: PassMask, timeout: Duration) -> Result<Duration> {
+        // The passes are set before the job starts, so its first round already runs only `passes` (the app's `set_passes`
+        // takes effect at once when the job is running, and is the job's first setting when it is not).
+        self.app.library().set_passes(passes);
         self.start()?;
         // The version recomputes first (D32): a pass whose list waits for one is refused until it lands, so the run takes
         // the steps itself up to its timeout (a step another instance's lease holds is waited for, as the app's own job
@@ -323,7 +326,6 @@ impl Headless {
             std::thread::sleep(Duration::from_millis(100));
         }
         drop(catalog);
-        self.app.library().set_passes(passes);
         self.app.library().rescan()?;
         let result = self.wait_quiet(timeout);
         self.app.library().set_passes(self.default_passes);

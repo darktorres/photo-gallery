@@ -1,8 +1,8 @@
 # Current grid: load time until the paged grid replaces it
 
-> Record: content as of commit `fa11f02b`, 2026-12-20.
-> What is built (6.0, LD17, the six steps of L1 with the list in chunks, and the memory report of `list_sort_probe`) is described as it
-> stands in the working tree, not committed. "Today" in the tables below is the code before it.
+> Record: content as of commit `ec4fc503`, 2026-12-20.
+> 6.0, LD17, the six steps of L1 with the list in chunks, and the memory report of `list_sort_probe` are committed (`cdb72099`). L5 with L6
+> is described as it stands in the working tree, not committed. "Today" in the tables below is the code before all of it.
 
 **Goal.** Shorten the wait on today's whole-list grid, from opening a folder to its first rows, and to the full list. For the
 user's library of 97,672,357 photos the full list takes 17.9 minutes, and nothing shows until it is in.
@@ -15,7 +15,7 @@ leaves the window's thread, so the window does not freeze (L4).
 builds for the whole list is dropped at that switch. Until then the list still grows with the library, which breaks the
 bounded-memory rule (`BOUNDED_MEMORY_PLAN` 1.2). L3 makes each row smaller; only the paged grid ends the growth.
 
-**How sure each claim is.** **Recorded**: from another plan. **Measured**: a probe or an app run, M1 to M43 under
+**How sure each claim is.** **Recorded**: from another plan. **Measured**: a probe or an app run, M1 to M44 under
 [Measurements](#measurements). **Tested**: a test that ran. **Prototype**: built and tested in a scratch copy, not in the app.
 **Read**: the code says so. **Calculated**: arithmetic on the figures named. **Reasoned**: none of these.
 
@@ -29,10 +29,10 @@ A row changes state only when its evidence (a commit, a test or a log) is in the
 
 | ID | Lever | State | Evidence | Next |
 |---|---|---|---|---|
-| L1 | Show name order as it is read | Built, all six steps, not committed | The tests of [the steps](#steps), and the QML tests of the page, the grid and the top bar. In the app as built: the first photos after 0.38 to 0.52 s, at 3 million photos (M43). The prototypes: M18 to M20, M34, M35, M40 and M41 | Commit |
-| L5 | Eight connections | Decided (LD2), designed; not built | The whole real list in 197 s (M29) | Next |
-| L4 | Whole-list work off the window's thread | Built with L1, but for sorted lists, not committed | The window's freeze is 3.0 to 7.2 s for the full list (M33). In the app's prototype, at 3 million photos, a refresh takes 1.3 to 2.1 ms of the window, plus the rows on screen that change (M40) | Sorted lists, after L5 |
-| L6 | Read-ahead, or memory mapping | Read-ahead, decided (LD15); measured (M28) | The whole real list in 102 s (M29) | With L5 |
+| L1 | Show name order as it is read | Built, all six steps, committed (`cdb72099`) | The tests of [the steps](#steps), and the QML tests of the page, the grid and the top bar. In the app as built: the first photos after 0.38 to 0.52 s, at 3 million photos (M43). The prototypes: M18 to M20, M34, M35, M40 and M41 | — |
+| L5 | Eight connections | Built, not committed; the sorted list's sort is still L4's rest | The tests of [L5's build](#l5-eight-connections). In the app at 3 million photos, warm: the whole list by name in 1.9 to 2.4 s against 5.9, by size 3.2 to 3.3 s against 7.0 (M44). The whole real list in 197 s by a probe (M29) | Commit; then the sorted list (L4) |
+| L4 | Whole-list work off the window's thread | Built with L1, but for sorted lists, committed (`cdb72099`) | The window's freeze is 3.0 to 7.2 s for the full list (M33). In the app's prototype, at 3 million photos, a refresh takes 1.3 to 2.1 ms of the window, plus the rows on screen that change (M40) | Sorted lists, next |
+| L6 | Read-ahead, or memory mapping | Read-ahead (LD15), built with L5, not committed | The tests of [L6's build](#l6-read-ahead-or-memory-mapping). M44 is warm, so it shows none of the read-ahead's gain; the whole real list in 102 s by a probe (M29) | Commit with L5 |
 | L3 | A smaller kept row | Measured (M10); designed on paper only | 80 bytes a row, 7.8 GB for the full list | Only if the paged grid is still far off |
 | L2 | Read less for each row | Dropped (LD11) | It would save about 0.2 µs of a row's 10 (M16) | — |
 | L7 | An index per sort, for the whole library | Dropped (LD1) | The whole list takes 10 times as long through the index (M15) | — |
@@ -257,6 +257,30 @@ list, that is the read, then about 3 s for the sort and 15 s for the moves, at 9
 **Beside an import** (M32). The list is read somewhat slower, with no wait of more than 0.2 s between parts. The import took about twice as
 long while lists were read without a pause, which cost it about 1 s for each list. With one connection it was about 3 s for each list.
 
+**As built** (in the working tree, not committed). The sorted list is not yet as above: its keys are read through the pool, and sorted on
+the list's thread as before (L4's rest).
+
+- **`pg_catalog::ListPool`** (`browse/read/pool.rs`) has ten connections: the cutter, the totals' and the eight readers. They open at the
+  first list and stay open; each list gives their pages back. The list's thread (`pg_app::reader`, LD13) holds the pool, and every list
+  and refresh in parts goes through it (`Session::grid_parts`). A list asked of another thread is read on that thread's connection.
+- **The cutter** begins, reads the first row of the name index, and takes the state (`pg_sqlite::Snapshot`). It keeps its read open until
+  the end, and cuts on the list's own thread: between two cuts it hands on what is read, so the first part does not wait for the cutting.
+  At most 32 pieces are out (four a reader).
+- **The totals** are read beside the list, at the same state, and go with the first part after the first that finds them read; else with
+  a part of their own after the last.
+- **The commit of LD23** was there already: every start of the app advances the run (`lifecycle::begin_run`), a commit made by the keeper,
+  which stays open. Without it the pool reads the list on the cutter alone, as L1 does, and says so in the log
+  (`catalog.list_pool.no_snapshot`).
+- **Cancelling:** the thread's cancel stops every connection's statements, and the hand-off itself, which looks at it before each part.
+  The readers that are still reading are interrupted when the list ends early (a cancel, a failure, or the window asking no more).
+- **A reader that cannot begin at the state** answers the first piece it takes with why. The pieces are taken in order, so the list fails
+  at the first one that has no reader.
+- **Tests** (`browse::read::tests`): through the pool, all 720 lists of the one-connection test are the same parts, on both sizes of
+  read-ahead; files written by the keeper while a list is read are not in it, and are in the next; a failure at piece 0, 1, 3 and the last
+  hands on what is before it and nothing after; a cancel stops a list by name and a sorted one after their first part, and the next list is
+  whole; a log with no commit is read on one connection, and the next list after a commit through the pool. `pg_app::reader`: the parts on
+  the list's thread through the pool and on another thread on its connection.
+
 ## L4. Whole-list work off the window's thread
 
 The window's thread now walks the whole list several times for each list shown: 3.0 to 7.2 s for the full list, in the six runs since
@@ -313,6 +337,14 @@ read, nor for a refresh of the full list, about 7 s of work (calculated from M26
 - **What it costs:** when everything is in memory already, eight connections read 1.2 to 1.8 million rows a second with it, against 1.8 to
   2.1 million without (M28). And it reads the whole file for the full list: 45 GB and not 27 (M29).
 
+**As built** (in the working tree, not committed). `pg_sqlite::read_ahead` registers the layer once for each size, 64 KiB and 1 MiB (LD24),
+as a copy of SQLite's default layer whose open swaps the main database's read. A read of 512 bytes or more first reads its block, unless the
+thread read that block among its last 64. The list's pool opens its cutter and its readers through it, by the kind of the catalog's drive
+(`pg_platform::drive`, asked once on the list's thread); a drive whose kind is unknown reads 64 KiB. D31's recording layer is not built: it
+is to be added to this one. The snapshot calls are `pg_sqlite::Snapshot`, with SQLite built with them in the project's fork of rusqlite
+(`14ae822`). Tests: a database read through either size gives what it gives without the layer, and reads fewer blocks than pages; a
+reader opens the state another began at, and a log with no commit has none to give.
+
 ## L3. A smaller kept row
 
 - A row (`Entry`) is 80 bytes, so the full list is 7.8 GB. The paged plan records 8.4 GB, and the difference is not explained.
@@ -352,11 +384,13 @@ better. The gain would still be no more than the sort's 3%.
 
 ## Order of work
 
-1. **6.0, the cut dialog.** Built 2026-12-20, not committed: the cut takes the files counted when the dialog opened (`ask_cut_borders`).
-2. **LD17, the renumbered row.** Built 2026-12-20, not committed (`GridRow.take`).
-3. **L1,** in its six steps, with the list in chunks from step 3 on. Built 2026-12-20, not committed. L4's refreshes, resizes and edits
-   (LD19) came with it, since the list in chunks is made for them.
+1. **6.0, the cut dialog.** Built 2026-12-20, committed (`cdb72099`): the cut takes the files counted when the dialog opened
+   (`ask_cut_borders`).
+2. **LD17, the renumbered row.** Built 2026-12-20, committed (`cdb72099`, `GridRow.take`).
+3. **L1,** in its six steps, with the list in chunks from step 3 on. Built 2026-12-20, committed (`cdb72099`). L4's refreshes, resizes
+   and edits (LD19) came with it, since the list in chunks is made for them.
 4. **L5 with L6.** The pool takes the place of the one read behind L1's parts, with the snapshot and the read-ahead. Both are in `pg_sqlite`.
+   Built 2026-12-20, not committed (M44).
 5. **L4,** what is left of it: sorted lists.
 6. **L3,** only if the paged grid is still far off.
 
@@ -379,7 +413,8 @@ Release builds on Windows, 12 logical cores, 64 GB of memory. **Synthetic catalo
 `first_import_probe`, with random sizes, dates and types from `list_read_probe full-made-up`. It lies in
 `D:\PhotoGallery\synthetic\grid-load-scratch`. **Real catalog:** 44.36 GB, only ever read. Outputs of M1 to M12 are in
 `D:\PhotoGallery\synthetic\`. M13 to M32 and M34 to M41 come from scratch crates, tests and
-a scratch copy of the app that are not in the repository; their figures are kept here only. M43 is the app as built in the repository.
+a scratch copy of the app that are not in the repository; their figures are kept here only. M43 and M44 are the app as built in the
+repository.
 
 **Cold and warm.** M2 to M12 did not control the cache. The old probe's "purge" opens the file with `FILE_FLAG_NO_BUFFERING`, which does
 not drop what Windows already holds. From M14 on, the bytes read from the drive were counted (`IOCTL_DISK_PERFORMANCE`), and a cold
@@ -843,12 +878,46 @@ are from the process's start; the whole list is the reader's own time for it.
   plan.
 - **No error,** and no panic, in any of the eight runs' logs.
 
+**M44. L5 with L6 as built,** synthetic, 3,015,000 photos, on a solid drive (64 KiB read-ahead), warm, nothing else running.
+
+`list_sort_probe` (the catalog's read alone, parts of 500 then 5,000), one connection against the pool:
+
+| | One connection | The pool | First entries, one / the pool | Totals, one / the pool |
+|---|---|---|---|---|
+| By name, the first list | 5.3 s | 3.4 s | 2.4 / 41.7 ms | 24 / 77 ms |
+| By name, two more | 5.4 and 6.3 s | 1.8 and 1.9 s | 1.3 and 1.4 / 3.8 and 4.3 ms | 24 / 62 and 66 ms |
+| By size | 6.4 s | 3.0 s | after the whole list | 31 / 59 ms |
+
+The pool's first list opens its ten connections, about 40 ms. The totals come later than on one connection, on their own connection beside
+the readers, and still with the second part or soon after.
+
+The app, offscreen, `--screenshot` runs one after another, the build before L5 (`cdb72099`) against the pool's. The whole list is the
+reader's own time for it; the first photos are the record's first `ListGrew` (from the controller's start) and the first picture asked
+for (from the process's start).
+
+| | The whole list | First `ListGrew` | First picture asked |
+|---|---|---|---|
+| Before, by name | 5.9 s | 163 ms | 0.46 s |
+| The pool, by name, three runs | 2.2, 1.9 and 2.4 s | 196, 162 and 214 ms | 1.21, 0.43 and 0.60 s |
+| Before, by size | 7.0 s | after the list | 7.2 s |
+| The pool, by size, two runs | 3.2 and 3.3 s | after the list | 3.5 s |
+
+- **The first pool run** was the first start of a binary just copied: its first picture came at 1.21 s. The two after it at 0.43 and
+  0.60 s, as before.
+- **Every run** reached all 3,015,000 photos, and none read on one connection (no `catalog.list_pool.no_snapshot`): the start's commit
+  (LD23) was there.
+- **The warnings** are the same in both builds: pictures whose originals the synthetic library does not have.
+- **A cold list** was not timed: the caches were not cleared.
+
 ## Not checked
 
 - **The app on the real library.** M35, M40 and M41 had 3 million synthetic photos, and M29 read the real list without the app. A
   prototype that writes does not belong on the real catalog.
-- **Linux.** Every prototype ran on Windows only, the read-ahead's file layer and the snapshot among them.
-- **A sorted or filtered list through the pool,** in the app: there it read the whole list by name only. M30 sorted through it, without the app.
+- **Linux.** Every prototype ran on Windows only, the read-ahead's file layer and the snapshot among them. The built layer and snapshot
+  have tests that are not Windows-only, but they ran on Windows alone.
+- **A filtered list through the pool,** in the app. A sorted one was (M44), and the catalog's tests read filtered ones through it.
+- **The pool cold, and on a hard disk** (1 MiB read-ahead), in the app as built. M44 is warm and on a solid drive; M29 and M38 are
+  probes.
 - **LD25 in the app.** It is built, and the page's tests place the view as it says, but no run had a refresh while the view was away from
   the selected photo.
 - **The snapshot on the real catalog.** It needs one commit first (LD23), and the real catalog was only to be read.

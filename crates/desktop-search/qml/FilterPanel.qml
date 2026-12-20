@@ -630,6 +630,46 @@ Pane {
         }
     }
 
+    // One filter's block in the search style: its caption and clear, then its editor (the "tag" look). Shown while `shown`
+    // (the search narrows the filters shown). `takeKeys` gives the keys to its editor's body, as its clear button does.
+    component FilterSection: ColumnLayout {
+        id: section
+        required property int modelData
+        required property bool shown
+        Layout.fillWidth: true
+        spacing: 4
+        visible: section.shown
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+
+            Label {
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                text: panelRoot.captionOf(section.modelData)
+                color: Theme.captionText
+                font.pixelSize: 12
+            }
+            FilterClear {
+                facet: section.modelData
+                onBeforeClear: editor.keepKeys()
+            }
+        }
+        FilterEditor {
+            id: editor
+            Layout.fillWidth: true
+            facet: section.modelData
+            look: "tag"
+        }
+        // Whether this filter is shown and has keys to take (its choices' group, or its field).
+        readonly property bool takesKeys: section.visible && editor.keys !== null
+
+        function takeKeys(): void {
+            editor.keepKeys();
+        }
+    }
+
     component FilterEditor: Item {
         id: editor
         objectName: "filterEditor"
@@ -1319,6 +1359,11 @@ Pane {
             implicitHeight: column.implicitHeight
 
             // Whether a filter matches the search: its name, what it keeps, or one of its choices' words.
+            // Down from the search box: each shown filter, in order, takes the keys if it has them, and the first one does.
+            // `keysTaken` says whether one did.
+            property bool keysTaken: false
+            signal downFromSearch()
+
             function matches(facet: int): bool {
                 const wanted = panelRoot.foldedText(styleRoot.query);
                 if (panelRoot.textMatches(panelRoot.captionOf(facet), wanted))
@@ -1345,6 +1390,12 @@ Pane {
                     selectByMouse: true
                     font.pixelSize: 12
                     onTextEdited: styleRoot.query = search.text
+                    // Down from the box: the keys go to the first shown filter's choices. Tags take no focus (they are NoFocus).
+                    Keys.onDownPressed: event => {
+                        styleRoot.keysTaken = false;
+                        styleRoot.downFromSearch();
+                        event.accepted = styleRoot.keysTaken;
+                    }
                 }
 
                 // The filters in use, each a tag: a click clears its filter, and the keys stay in the search box.
@@ -1376,35 +1427,19 @@ Pane {
                 Repeater {
                     id: sectionRepeater
                     model: panelRoot.order
-                    delegate: ColumnLayout {
-                        id: section
-                        required property int modelData
-                        Layout.fillWidth: true
-                        spacing: 4
+                    delegate: FilterSection {
+                        id: sectionItem
                         // The counts' revision is in it too: a choice's label is read again when the rows change.
-                        visible: panelRoot.countsRevision >= 0 && styleRoot.matches(section.modelData)
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
-
-                            Label {
-                                textFormat: Text.PlainText
-                                Layout.fillWidth: true
-                                text: panelRoot.captionOf(section.modelData)
-                                color: Theme.captionText
-                                font.pixelSize: 12
+                        shown: panelRoot.countsRevision >= 0 && styleRoot.matches(modelData)
+                        // Down from the search box: the first shown filter with keys takes them (the delegates run in order).
+                        Connections {
+                            target: styleRoot
+                            function onDownFromSearch(): void {
+                                if (!styleRoot.keysTaken && sectionItem.takesKeys) {
+                                    styleRoot.keysTaken = true;
+                                    sectionItem.takeKeys();
+                                }
                             }
-                            FilterClear {
-                                facet: section.modelData
-                                onBeforeClear: editor.keepKeys()
-                            }
-                        }
-                        FilterEditor {
-                            id: editor
-                            Layout.fillWidth: true
-                            facet: section.modelData
-                            look: "tag"
                         }
                     }
                 }

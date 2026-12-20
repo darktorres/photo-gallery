@@ -1,7 +1,10 @@
 // The filter panel (FilterPanel) and its seven styles: each style shows the filters, a choice toggles its facet, a clear button
 // clears its facet and keeps the keys in the panel (never on the grid), the extensions past the twelve most common wait for
 // "Show all", the rejected line shows while it filters, a refused one-of-three puts its box back, the name is typed into the
-// query, and the search finds a filter by its choices. Run by `just qmltest`.
+// query, and the search finds a filter by its choices. Also: every list facet chooses and unchooses, the one-of-three facets
+// refuse while their detection is off, a bad range or date shows and Escape puts it back, pending and failed counts show their
+// marks, Clear all works by the keys, the arrows move along a list and Tab leaves it, and Down from the search box takes the
+// first shown filter. Run by `just qmltest`.
 import QtQuick
 import QtQuick.Controls
 import QtTest
@@ -386,5 +389,225 @@ TestCase {
             const bad = overflowing(panel, panel);
             verify(bad === null, "style " + style + ": " + (bad !== null ? (bad.objectName || bad.toString()) : "") + " runs past the panel");
         }
+    }
+
+    // Every list facet: a choice is chosen and unchosen by its click, one toggle each (the icons style shows every list).
+    // `choicesOf` takes the panel's list index; the toggle names the facet the list is for (its FacetChoices.facet).
+    function test_every_list_facet_chooses_and_unchooses() {
+        for (const index of [0, 1, 2, 3, 7]) {
+            const panel = panelWith(2);
+            const facet = panel.choicesOf(index).facet;
+            panel.choicesOf(index).append({
+                key: "k",
+                label: "K",
+                count: 1,
+                chosen: false,
+                pending: false,
+                failed: false
+            });
+            const choice = choiceOf(panel, "k");
+            verify(choice !== null && choice.visible, "facet " + facet + ": its choice is shown");
+            choice.click();
+            panel.choicesOf(index).setProperty(0, "chosen", true);
+            choice.click();
+            compare(panel.filtersModel.calls, ["toggle " + facet + " k", "toggle " + facet + " k"], "list " + index + ": chosen, then unchosen");
+        }
+    }
+
+    // The one-of-three facets: each choice is set, and "any" puts it back. A choice that needs duplicates or borders is refused
+    // while that detection is off, and the box is refused (the signal says so) and nothing is called.
+    function test_one_of_three_facets_set_each_choice_and_refuse_while_detection_is_off() {
+        const panel = panelWith(0);
+        duplicatesBlockedSpy.target = panel;
+        duplicatesBlockedSpy.clear();
+        panel.duplicatesOn = false;
+        compare(panel.chooseOneOf(11, 1), false, "duplicates: refused while detection is off");
+        compare(panel.chooseOneOf(11, 0), true, "duplicates: any is always allowed");
+        panel.duplicatesOn = true;
+        compare(panel.chooseOneOf(11, 2), true, "duplicates: a choice is set once detection is on");
+        compare(duplicatesBlockedSpy.count, 1, "one refusal was reported");
+        compare(panel.filtersModel.calls, ["duplicates 0", "duplicates 2"]);
+
+        panel.filtersModel.calls = [];
+        panel.bordersOn = false;
+        compare(panel.chooseOneOf(14, 1), false, "borders: refused while borders are off");
+        compare(panel.chooseOneOf(14, 0), true, "borders: any is always allowed");
+        panel.bordersOn = true;
+        compare(panel.chooseOneOf(14, 1), true, "borders: a choice is set once borders are on");
+        compare(panel.chooseOneOf(15, 2), true, "fix marks take any choice");
+        compare(panel.filtersModel.calls, ["review 0", "review 1", "fix 2"]);
+    }
+
+    // A range that is not a value is shown in the danger colour, and Escape puts back the bound in force (the stub's bound is "").
+    function test_a_bad_range_is_shown_and_escape_puts_it_back() {
+        const panel = panelWith(2);
+        const low = findItem(panel, item => item.end === 0 && item.owner !== undefined && item.owner.facet === 5);
+        verify(low !== null, "the Size low bound is shown");
+        low.forceActiveFocus(Qt.TabFocusReason);
+        keyClick("b");
+        keyClick("a");
+        keyClick("d");
+        compare(low.text, "bad");
+        compare(low.bad, true, "a value that is not one is bad");
+        compare(low.color, Theme.dangerText, "a bad bound is in the danger colour");
+        verify(panel.filtersModel.calls.indexOf("bound 0 0 bad") >= 0, "the bad text is sent to the query");
+        keyClick(Qt.Key_Escape);
+        compare(low.text, "", "Escape puts the bound in force back");
+        compare(low.bad, false, "the restored bound is not bad");
+    }
+
+    // A choice whose counts are still coming shows a pending mark, and one whose counts failed shows a failed mark, not a count.
+    function test_pending_and_failed_counts_show_their_marks() {
+        const panel = panelWith(2);
+        panel.choicesOf(0).append({
+            key: "waiting",
+            label: "Waiting",
+            count: 0,
+            chosen: false,
+            pending: true,
+            failed: false
+        });
+        panel.choicesOf(0).append({
+            key: "broken",
+            label: "Broken",
+            count: 0,
+            chosen: false,
+            pending: false,
+            failed: true
+        });
+        panel.choicesOf(0).append({
+            key: "counted",
+            label: "Counted",
+            count: 7,
+            chosen: false,
+            pending: false,
+            failed: false
+        });
+        compare(choiceOf(panel, "waiting").countText, "ui-count-pending", "a pending choice shows the pending mark");
+        compare(choiceOf(panel, "broken").countText, "ui-count-failed", "a failed choice shows the failed mark");
+        verify(choiceOf(panel, "counted").countText !== "ui-count-pending" && choiceOf(panel, "counted").countText !== "ui-count-failed", "a counted choice shows its count");
+    }
+
+    // The clear all button, by the keys: Space presses it, and the keys stay in the panel.
+    function test_clear_all_by_the_keys() {
+        const panel = panelWith(3);
+        panel.filtersModel.activeFacets = [0, 2];
+        panel.refreshFacets();
+        const clearAll = findItem(panel, item => item.objectName === "clearAll");
+        const styleBox = findItem(panel, item => item.objectName === "styleBox");
+        verify(clearAll !== null && styleBox !== null);
+        clearAll.forceActiveFocus(Qt.TabFocusReason);
+        keyClick(Qt.Key_Space);
+        compare(panel.filtersModel.calls, ["clearAll"], "Space clears every filter");
+        verify(tc.keysInside(panel), "the keys stay in the panel after a keyboard Clear all");
+    }
+
+    // Down from the search box: the keys go to the first shown filter's choices, not to the grid (the search style).
+    function test_down_from_the_search_box_takes_the_first_shown_filter() {
+        const panel = panelWith(6);
+        panel.choicesOf(0).append({
+            key: "image",
+            label: "Image",
+            count: 3,
+            chosen: false,
+            pending: false,
+            failed: false
+        });
+        panel.refreshFacets();
+        const search = findItem(panel, item => item.placeholderText === "ui-search-filters");
+        verify(search !== null, "the search box is shown");
+        search.forceActiveFocus(Qt.TabFocusReason);
+        keyClick(Qt.Key_Down);
+        verify(!search.activeFocus, "Down leaves the search box");
+        verify(tc.keysInside(panel), "the keys went to a filter in the panel");
+    }
+
+    // The editor of one filter (its body's keys are its `keys`), or null.
+    function editorOf(panel: var, facet: int): var {
+        return findItem(panel, item => item.objectName === "filterEditor" && item.facet === facet);
+    }
+
+    // The arrows move along a list's choices, and stop at its ends (the icons style, the Types list of three).
+    function test_the_arrows_move_along_a_list_and_stop_at_its_ends() {
+        const panel = panelWith(2);
+        for (let i = 0; i < 3; i++)
+            panel.choicesOf(0).append({
+                key: "t" + i,
+                label: "T" + i,
+                count: 3 - i,
+                chosen: false,
+                pending: false,
+                failed: false
+            });
+        const group = editorOf(panel, 0).keys;
+        verify(group !== null, "the Types list has its keys");
+        group.forceActiveFocus(Qt.TabFocusReason);
+        compare(group.focusedLive(), 0, "the first choice has the keys");
+        keyClick(Qt.Key_Right);
+        compare(group.focusedLive(), 1, "Right moves to the next choice");
+        keyClick(Qt.Key_Right);
+        compare(group.focusedLive(), 2, "Right moves to the last choice");
+        keyClick(Qt.Key_Right);
+        compare(group.focusedLive(), 2, "Right at the last choice stays there");
+        keyClick(Qt.Key_Left);
+        compare(group.focusedLive(), 1, "Left moves back");
+        verify(tc.keysInside(panel), "the arrows keep the keys in the panel");
+    }
+
+    // Tab leaves a list's choices for the next control, and the keys stay in the panel.
+    function test_tab_leaves_a_list_and_the_keys_stay_in_the_panel() {
+        const panel = panelWith(2);
+        panel.choicesOf(0).append({
+            key: "t0",
+            label: "T0",
+            count: 1,
+            chosen: false,
+            pending: false,
+            failed: false
+        });
+        const group = editorOf(panel, 0).keys;
+        group.forceActiveFocus(Qt.TabFocusReason);
+        verify(group.activeFocus, "the list has the keys");
+        keyClick(Qt.Key_Tab);
+        verify(!group.activeFocus, "Tab moves the keys off the list");
+        verify(tc.keysInside(panel), "the keys went to another control in the panel");
+    }
+
+    // A date bound that is not a date is shown in the danger colour, and Escape puts back the bound in force (the Date added).
+    function test_a_bad_date_bound_is_shown_and_escape_puts_it_back() {
+        const panel = panelWith(2);
+        const from = findItem(panel, item => item.end === 0 && item.owner !== undefined && item.owner.facet === 8);
+        verify(from !== null, "the first date bound is shown");
+        from.forceActiveFocus(Qt.TabFocusReason);
+        keyClick("b");
+        keyClick("a");
+        keyClick("d");
+        compare(from.bad, true, "a date that is not one is bad");
+        compare(from.color, Theme.dangerText);
+        verify(panel.filtersModel.calls.indexOf("bound 3 0 bad") >= 0, "the bad text goes to the query as the date field");
+        keyClick(Qt.Key_Escape);
+        compare(from.text, "", "Escape puts the date back");
+        compare(from.bad, false);
+    }
+
+    // Escape in a list changes no filter and keeps the keys on the list: the panel does not take Escape, so it goes up to the
+    // page, which closes its top layer (tst_gallery_page).
+    function test_escape_in_a_list_changes_no_filter_and_keeps_the_keys() {
+        const panel = panelWith(2);
+        panel.choicesOf(0).append({
+            key: "t0",
+            label: "T0",
+            count: 1,
+            chosen: false,
+            pending: false,
+            failed: false
+        });
+        const group = editorOf(panel, 0).keys;
+        group.forceActiveFocus(Qt.TabFocusReason);
+        verify(group.activeFocus, "the list has the keys");
+        keyClick(Qt.Key_Escape);
+        verify(group.activeFocus, "Escape leaves the keys on the list");
+        verify(tc.keysInside(panel), "the keys stay in the panel");
+        compare(panel.filtersModel.calls, [], "Escape changes no filter");
     }
 }

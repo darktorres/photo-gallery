@@ -92,6 +92,11 @@ QtObject {
     }
     function runLibraryHooks() {
     }
+    // How many times the page asked to flip the hide of the rejected files ("Show rejected too").
+    property int rejectedFlips: 0
+    function showRejected() {
+        rejectedFlips++;
+    }
     function setPanelShown(kind, shown) {
     }
     function setViewerOpen(open) {

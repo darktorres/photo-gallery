@@ -288,4 +288,45 @@ TestCase {
         tryVerify(() => !page.logOpen, 5000, "a second Escape closes the log");
         tryVerify(() => gridView().activeFocus, 5000, "closing the log gives the keys back to the grid");
     }
+
+    // "Show rejected too" asks the shell to flip the hide each time: the page's part of the rejected flag (the shell owns the query).
+    function test_show_rejected_asks_the_shell_to_flip_the_hide() {
+        page.showRejected();
+        compare(page.shellCore.rejectedFlips, 1, "the first press shows the rejected files");
+        page.showRejected();
+        compare(page.shellCore.rejectedFlips, 2, "the second press hides them again");
+    }
+
+    // The first shown item under `root` that reaches past `bounds`' edges, or null (positions in `bounds`' coordinates).
+    function firstPast(root: var, bounds: var): var {
+        for (let i = 0; i < root.children.length; i++) {
+            const child = root.children[i];
+            if (!child.visible)
+                continue;
+            const at = child.mapToItem(bounds, 0, 0);
+            if (at.x < -0.5 || at.x + child.width > bounds.width + 0.5)
+                return child;
+            const found = firstPast(child, bounds);
+            if (found !== null)
+                return found;
+        }
+        return null;
+    }
+
+    // At the window's minimum, 760 by 480, no top bar control runs past the window's edges.
+    function test_the_top_bar_fits_the_window_at_its_minimum() {
+        win.width = 760;
+        win.height = 480;
+        try {
+            tryVerify(() => page.width === 760 && page.height === 480, 5000, "the page is at 760 by 480");
+            const bar = findChild(page, "topBar");
+            verify(bar !== null, "the top bar is shown");
+            const past = firstPast(bar, page);
+            verify(past === null, "a top bar control runs past the window: " + (past !== null ? (past.objectName || past.toString()) : ""));
+        } finally {
+            win.width = 900;
+            win.height = 700;
+            tryVerify(() => page.width === 900 && page.height === 700, 5000, "the page is back at 900 by 700");
+        }
+    }
 }

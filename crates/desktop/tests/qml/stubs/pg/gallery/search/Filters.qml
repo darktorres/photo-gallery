@@ -77,7 +77,7 @@ QtObject {
         calls.push("bound " + field + " " + end + " " + text);
     }
     function boundValid(field: int, text: string): bool {
-        return true;
+        return text.indexOf("bad") < 0;
     }
     // As the Rust object folds and matches a search (filters.rs: fold_text, contains_folded).
     function folded(text: string): string {

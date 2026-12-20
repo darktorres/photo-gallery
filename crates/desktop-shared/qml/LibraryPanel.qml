@@ -69,132 +69,133 @@ ModalPanel {
     signal detectDuplicatesToggled(bool on)
     signal thumbCacheToggled(bool on)
 
-    Pane {
+    PanelFrame {
         anchors.centerIn: parent
-        width: 720
-        height: 640
-        padding: 16
-        MouseArea {
-            anchors.fill: parent
+        // At most the window less 32 px (plan 5): 720 by 640 where there is room for it.
+        width: Math.min(720, parent.width - 32)
+        height: Math.min(640, parent.height - 32)
+        title: words.text("ui-library-folders")
+        bodySpacing: 10
+        // Close is at the top right, with its tooltip (plan 5).
+        actions: [
+            KeyButton {
+                objectName: "libraryClose"
+                text: words.text("ui-close")
+                ToolTip.visible: hovered
+                ToolTip.text: words.text("ui-close-tooltip")
+                onClicked: panel.dismissed()
+            }
+        ]
+
+        Label {
+            text: words.text("ui-library-intro")
+            color: Theme.captionText
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
         }
-        ColumnLayout {
-            anchors.fill: parent
-            spacing: 10
-            // The title row: Close is at the top right, with its tooltip (plan 5).
-            RowLayout {
-                Layout.fillWidth: true
-                Label {
-                    text: words.text("ui-library-folders")
-                    font.bold: true
-                    font.pixelSize: 16
-                    Layout.fillWidth: true
+        // The folders sit in an inset pane, the list's own (plan 5): the rows and the edge of the pane are the list's.
+        ListPane {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            // The folders: one Tab stop and the panel's home (F43). Up and Down move the current row, and the view follows it;
+            // Tab goes on to the current row's two buttons, and no other row's are stops.
+            WheelListView {
+                id: rootList
+                objectName: "rootList"
+                anchors.fill: parent
+                clip: true
+                model: rootRows
+                activeFocusOnTab: true
+                focusPolicy: Qt.ClickFocus
+                currentIndex: 0
+                onCountChanged: currentIndex = Math.max(0, Math.min(count - 1, currentIndex))
+                // The list has the keys before its row moves, so the button that had them leaves the Tab order (the row's
+                // buttons are stops only in the current row).
+                Keys.onPressed: event => {
+                    if ((event.modifiers & ~Qt.KeypadModifier) !== Qt.NoModifier || rootList.count === 0)
+                        return;
+                    if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
+                        return;
+                    rootList.forceActiveFocus();
+                    rootList.currentIndex = event.key === Qt.Key_Up ? Math.max(0, rootList.currentIndex - 1) : Math.min(rootList.count - 1, rootList.currentIndex + 1);
+                    rootList.positionViewAtIndex(rootList.currentIndex, ListView.Contain);
+                    event.accepted = true;
                 }
-                KeyButton {
-                    objectName: "libraryClose"
-                    text: words.text("ui-close")
-                    ToolTip.visible: hovered
-                    ToolTip.text: words.text("ui-close-tooltip")
-                    onClicked: panel.dismissed()
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Item {
+                    id: rootRow
+                    required property string path
+                    required property int index
+                    readonly property bool current: rootRow.ListView.isCurrentItem
+                    width: ListView.view.width
+                    // Plan 5: a folder row is 40 px.
+                    implicitHeight: 40
+                    // The current row, while the list has the keys.
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: rootList.activeFocus && rootRow.current
+                        color: Theme.currentRow
+                    }
+                    // A click on the row makes it current and gives the list the keys.
+                    TapHandler {
+                        onTapped: {
+                            rootList.currentIndex = rootRow.index;
+                            rootList.forceActiveFocus();
+                        }
+                    }
+                    RowLayout {
+                        id: rootLine
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        Label {
+                            text: rootRow.path
+                            textFormat: Text.PlainText
+                            elide: Text.ElideMiddle
+                            Layout.fillWidth: true
+                        }
+                        // Tab stops only in the current row: the list's Tab goes to them, in order, then on to the next control.
+                        // Other rows' buttons take no focus, and a click does not take the keys from the list.
+                        KeyButton {
+                            objectName: "rescanRoot"
+                            text: words.text("ui-rescan-folder")
+                            flat: true
+                            focusPolicy: rootList.currentIndex === rootRow.index ? Qt.TabFocus : Qt.NoFocus
+                            onClicked: panel.rescanRootRequested(rootRow.index)
+                        }
+                        KeyButton {
+                            objectName: "removeRoot"
+                            text: words.text("ui-remove")
+                            flat: true
+                            focusPolicy: rootList.currentIndex === rootRow.index ? Qt.TabFocus : Qt.NoFocus
+                            onClicked: panel.removeRequested(rootRow.index)
+                        }
+                    }
                 }
             }
+            // Beside the list, not in it: a child of the list is placed in its content, which is not centred.
             Label {
-                text: words.text("ui-library-intro")
-                color: Theme.captionText
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
+                anchors.centerIn: parent
+                visible: !panel.hasRoots
+                text: words.text("ui-no-folders-yet")
+                color: Theme.hintText
             }
-            // The folders sit in an inset pane, the list's own (plan 5): the rows and the edge of the pane are the list's.
-            ListPane {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                // The folders: one Tab stop and the panel's home (F43). Up and Down move the current row, and the view follows it;
-                // Tab goes on to the current row's two buttons, and no other row's are stops.
-                WheelListView {
-                    id: rootList
-                    objectName: "rootList"
-                    anchors.fill: parent
-                    clip: true
-                    model: rootRows
-                    activeFocusOnTab: true
-                    focusPolicy: Qt.ClickFocus
-                    currentIndex: 0
-                    onCountChanged: currentIndex = Math.max(0, Math.min(count - 1, currentIndex))
-                    // The list has the keys before its row moves, so the button that had them leaves the Tab order (the row's
-                    // buttons are stops only in the current row).
-                    Keys.onPressed: event => {
-                        if ((event.modifiers & ~Qt.KeypadModifier) !== Qt.NoModifier || rootList.count === 0)
-                            return;
-                        if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
-                            return;
-                        rootList.forceActiveFocus();
-                        rootList.currentIndex = event.key === Qt.Key_Up ? Math.max(0, rootList.currentIndex - 1) : Math.min(rootList.count - 1, rootList.currentIndex + 1);
-                        rootList.positionViewAtIndex(rootList.currentIndex, ListView.Contain);
-                        event.accepted = true;
-                    }
-                    ScrollBar.vertical: ScrollBar {}
-                    delegate: Item {
-                        id: rootRow
-                        required property string path
-                        required property int index
-                        readonly property bool current: rootRow.ListView.isCurrentItem
-                        width: ListView.view.width
-                        // Plan 5: a folder row is 40 px.
-                        implicitHeight: 40
-                        // The current row, while the list has the keys.
-                        Rectangle {
-                            anchors.fill: parent
-                            visible: rootList.activeFocus && rootRow.current
-                            color: Theme.currentRow
-                        }
-                        // A click on the row makes it current and gives the list the keys.
-                        TapHandler {
-                            onTapped: {
-                                rootList.currentIndex = rootRow.index;
-                                rootList.forceActiveFocus();
-                            }
-                        }
-                        RowLayout {
-                            id: rootLine
-                            anchors.fill: parent
-                            anchors.leftMargin: 8
-                            anchors.rightMargin: 8
-                            Label {
-                                text: rootRow.path
-                                textFormat: Text.PlainText
-                                elide: Text.ElideMiddle
-                                Layout.fillWidth: true
-                            }
-                            // Tab stops only in the current row: the list's Tab goes to them, in order, then on to the next control.
-                            // Other rows' buttons take no focus, and a click does not take the keys from the list.
-                            KeyButton {
-                                objectName: "rescanRoot"
-                                text: words.text("ui-rescan-folder")
-                                flat: true
-                                focusPolicy: rootList.currentIndex === rootRow.index ? Qt.TabFocus : Qt.NoFocus
-                                onClicked: panel.rescanRootRequested(rootRow.index)
-                            }
-                            KeyButton {
-                                objectName: "removeRoot"
-                                text: words.text("ui-remove")
-                                flat: true
-                                focusPolicy: rootList.currentIndex === rootRow.index ? Qt.TabFocus : Qt.NoFocus
-                                onClicked: panel.removeRequested(rootRow.index)
-                            }
-                        }
-                    }
-                }
-                // Beside the list, not in it: a child of the list is placed in its content, which is not centred.
-                Label {
-                    anchors.centerIn: parent
-                    visible: !panel.hasRoots
-                    text: words.text("ui-no-folders-yet")
-                    color: Theme.hintText
-                }
-            }
-            // The folders being removed for good (their files are going, or kept for a write not yet finished).
+        }
+        // The folders being removed for good (their files are going, or kept for a write not yet finished). They sit in a scroll
+        // area of their own, so that a focused Discard can be scrolled to (plan 5): at most 120 px high, the rest is scrolled to.
+        WheelFlickable {
+            id: removalsFlick
+            objectName: "removalsFlick"
+            visible: panel.hasRemovals
+            Layout.fillWidth: true
+            Layout.preferredHeight: Math.min(120, removalsColumn.implicitHeight)
+            clip: true
+            contentWidth: width
+            contentHeight: removalsColumn.implicitHeight
+            ScrollBar.vertical: SlimScrollBar {}
             ColumnLayout {
-                Layout.fillWidth: true
-                visible: panel.hasRemovals
+                id: removalsColumn
+                width: removalsFlick.width
                 Label {
                     text: words.text("ui-removal-heading") + " (" + (keptRepeater.count + removingRepeater.count) + ")"
                     textFormat: Text.PlainText
@@ -222,9 +223,15 @@ ModalPanel {
                             color: Theme.captionText
                         }
                         KeyButton {
+                            id: discardButton
                             text: words.text("ui-discard-removal")
                             flat: true
                             onClicked: panel.discardRequested(keptRow.index)
+                            // A focused Discard is scrolled to: its row is shown in the removals' scroll area (plan 5).
+                            onActiveFocusChanged: {
+                                if (activeFocus)
+                                    removalsFlick.showItem(discardButton);
+                            }
                         }
                     }
                 }
@@ -250,59 +257,59 @@ ModalPanel {
                     }
                 }
             }
-            Label {
-                text: words.text("ui-settings-heading")
-                color: Theme.captionText
-                font.bold: true
+        }
+        Label {
+            text: words.text("ui-settings-heading")
+            color: Theme.captionText
+            font.bold: true
+        }
+        KeyCheckBox {
+            text: words.text("ui-write-files")
+            checked: panel.writeBack
+            onToggled: panel.writeBackToggled(checked)
+            ToolTip.visible: hovered
+            ToolTip.text: words.text("ui-write-files-tooltip")
+        }
+        KeyCheckBox {
+            text: words.text("ui-detect-borders")
+            checked: panel.detectBorders
+            onToggled: panel.detectBordersToggled(checked)
+            ToolTip.visible: hovered
+            ToolTip.text: words.text("ui-detect-borders-tooltip")
+        }
+        KeyCheckBox {
+            text: words.text("ui-detect-duplicates")
+            checked: panel.detectDuplicates
+            onToggled: panel.detectDuplicatesToggled(checked)
+            ToolTip.visible: hovered
+            ToolTip.text: words.text("ui-detect-duplicates-tooltip")
+        }
+        KeyCheckBox {
+            text: words.text("ui-thumb-cache")
+            checked: panel.thumbCache
+            onToggled: panel.thumbCacheToggled(checked)
+            ToolTip.visible: hovered
+            ToolTip.text: words.text("ui-thumb-cache-tooltip")
+        }
+        RowLayout {
+            KeyButton {
+                objectName: "addFolder"
+                text: words.text("ui-add-folder")
+                primary: true
+                onClicked: panel.addRequested()
             }
-            KeyCheckBox {
-                text: words.text("ui-write-files")
-                checked: panel.writeBack
-                onToggled: panel.writeBackToggled(checked)
-                ToolTip.visible: hovered
-                ToolTip.text: words.text("ui-write-files-tooltip")
+            KeyButton {
+                text: words.text("ui-rescan-all")
+                enabled: panel.hasRoots
+                onClicked: panel.rescanRequested()
             }
-            KeyCheckBox {
-                text: words.text("ui-detect-borders")
-                checked: panel.detectBorders
-                onToggled: panel.detectBordersToggled(checked)
-                ToolTip.visible: hovered
-                ToolTip.text: words.text("ui-detect-borders-tooltip")
+            KeyButton {
+                text: words.text("ui-open-unavailable-folder")
+                visible: panel.yandexMarkCount > 0
+                onClicked: panel.openUnavailableFolderRequested()
             }
-            KeyCheckBox {
-                text: words.text("ui-detect-duplicates")
-                checked: panel.detectDuplicates
-                onToggled: panel.detectDuplicatesToggled(checked)
-                ToolTip.visible: hovered
-                ToolTip.text: words.text("ui-detect-duplicates-tooltip")
-            }
-            KeyCheckBox {
-                text: words.text("ui-thumb-cache")
-                checked: panel.thumbCache
-                onToggled: panel.thumbCacheToggled(checked)
-                ToolTip.visible: hovered
-                ToolTip.text: words.text("ui-thumb-cache-tooltip")
-            }
-            RowLayout {
-                KeyButton {
-                    objectName: "addFolder"
-                    text: words.text("ui-add-folder")
-                    primary: true
-                    onClicked: panel.addRequested()
-                }
-                KeyButton {
-                    text: words.text("ui-rescan-all")
-                    enabled: panel.hasRoots
-                    onClicked: panel.rescanRequested()
-                }
-                KeyButton {
-                    text: words.text("ui-open-unavailable-folder")
-                    visible: panel.yandexMarkCount > 0
-                    onClicked: panel.openUnavailableFolderRequested()
-                }
-                Item {
-                    Layout.fillWidth: true
-                }
+            Item {
+                Layout.fillWidth: true
             }
         }
     }

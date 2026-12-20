@@ -1007,27 +1007,27 @@ Item {
                 // box: a Popup takes no attached Accessible.
                 featureBox.Accessible.announce(text);
             }
-            Pane {
+            // A PanelFrame like the other dialogs: the message is the body, and Close is the footer's one answer.
+            PanelFrame {
                 id: featureBox
                 anchors.centerIn: parent
-                width: Math.min(400, page.width - 48)
-                padding: 16
-                ColumnLayout {
-                    width: featureBox.availableWidth
-                    spacing: 12
-                    Label {
-                        text: featurePopup.message
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
+                width: Math.min(400, page.width - 32)
+                Label {
+                    text: featurePopup.message
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+                footer: [
+                    Item {
                         Layout.fillWidth: true
-                    }
+                    },
                     KeyButton {
                         id: featureClose
-                        Layout.alignment: Qt.AlignRight
                         text: words.text("ui-close")
                         onClicked: featurePopup.shown = false
                     }
-                }
+                ]
             }
         }
         Connections {

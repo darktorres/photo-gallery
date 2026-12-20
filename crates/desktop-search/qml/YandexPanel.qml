@@ -285,194 +285,176 @@ ModalPanel {
         onFailed: message => yandex.showFailure(message)
     }
 
-    Pane {
+    PanelFrame {
         anchors.centerIn: parent
         // Most of the window, not all of it, as a modal is: it follows the window's size.
         width: Math.round(parent.width * 0.9)
         height: Math.round(parent.height * 0.9)
-        padding: 16
-        // Clicks inside the panel don't reach the dimmed background.
-        MouseArea {
-            anchors.fill: parent
+        bodySpacing: 10
+        title: words.text("ui-find-similar-yandex")
+        // The header's actions: the search's busy sign, the results' page on Yandex in the browser (the same search, to look at
+        // it there), Save picked (primary), and Close with its tooltip.
+        actions: [
+            BusyIndicator {
+                running: yandex.busy
+                visible: running
+                implicitWidth: 28
+                implicitHeight: 28
+            },
+            KeyButton {
+                text: words.text("ui-open-in-browser")
+                enabled: yandex.searchPageUrl !== ""
+                onClicked: Qt.openUrlExternally(yandex.searchPageUrl)
+            },
+            KeyButton {
+                primary: true
+                text: words.phrase("ui-save-picked", yandex.pickedCount, words.count(yandex.pickedCount), "")
+                enabled: yandex.pickedCount > 0
+                busy: yandex.busy
+                onClicked: {
+                    // The picker opens in the folder saved into last, or the photo's.
+                    savePicking.pick();
+                }
+            },
+            KeyButton {
+                text: words.text("ui-close")
+                ToolTip.visible: hovered
+                ToolTip.text: words.text("ui-close-tooltip")
+                onClicked: panel.close()
+            }
+        ]
+
+        // How to see a result at full size, shown while there are results to see.
+        Label {
+            Layout.fillWidth: true
+            visible: yandex.otherCount + yandex.similarCount > 0
+            text: words.text("ui-yandex-hint")
+            color: Theme.hintText
+            font.pixelSize: 13
         }
 
-        ColumnLayout {
-            anchors.fill: parent
-            spacing: 10
+        // The status in full: wrapped, so nothing is cut off, and selectable, so it can be copied.
+        KeyTextEdit {
+            Layout.fillWidth: true
+            visible: yandex.status !== ""
+            text: yandex.status
+            color: Theme.paletteText
+            font.pixelSize: 13
+            wrapMode: TextEdit.Wrap
+            readOnly: true
+            selectByMouse: true
+        }
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-                Label {
-                    text: words.text("ui-find-similar-yandex")
-                    font.bold: true
-                    font.pixelSize: 16
+        WheelFlickable {
+            id: resultsFlick
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            contentWidth: width
+            contentHeight: sections.height
+            ScrollBar.vertical: ScrollBar {}
+
+            ColumnLayout {
+                id: sections
+                width: parent.width
+                spacing: 12
+
+                GroupHeader {
+                    title: words.text("ui-other-sizes")
+                    count: yandex.otherCount
+                    picked: yandex.otherPicked
                 }
-                BusyIndicator {
-                    running: yandex.busy
-                    visible: running
-                    implicitWidth: 28
-                    implicitHeight: 28
+                // The group's block: its results at their frames, which YandexSearch lays out in the panel's width.
+                // The group is one Tab stop: it holds the keys on the current result (`panel.current`) when that is its own.
+                Item {
+                    id: otherBlock
+                    objectName: "otherGroup"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: yandex.otherHeight
+                    activeFocusOnTab: true
+                    Keys.onPressed: e => panel.blockKey(e)
+                    onActiveFocusChanged: {
+                        if (activeFocus)
+                            panel.groupTook(0, yandex.otherCount);
+                    }
+                    Repeater {
+                        id: otherRepeater
+                        objectName: "otherRepeater"
+                        model: yandex
+                        ResultTile {
+                            visible: isOther
+                            keyed: otherBlock.activeFocus && index === panel.current
+                            // Animations play only while the list is at rest and the preview is closed.
+                            mayPlay: !resultsFlick.moving && !preview.shown
+                            blockY: otherBlock.y
+                            viewTop: resultsFlick.contentY
+                            viewHeight: resultsFlick.height
+                            onToggled: chosen => {
+                                panel.focusResult(chosen);
+                                yandex.togglePick(chosen);
+                            }
+                            onRangeTo: chosen => {
+                                panel.focusResult(chosen);
+                                yandex.pickTo(chosen);
+                            }
+                            onPreviewRequested: chosen => {
+                                panel.focusResult(chosen);
+                                preview.open(chosen);
+                            }
+                            onMarkRequested: chosen => panel.markTile(chosen)
+                        }
+                    }
+                }
+
+                GroupHeader {
+                    title: words.text("ui-similar-images")
+                    first: yandex.otherCount
+                    count: yandex.similarCount
+                    picked: yandex.similarPicked
                 }
                 Item {
+                    id: similarBlock
+                    objectName: "similarGroup"
                     Layout.fillWidth: true
-                }
-                // The search's results page on Yandex, in the browser: the same search, to look at it there.
-                KeyButton {
-                    text: words.text("ui-open-in-browser")
-                    enabled: yandex.searchPageUrl !== ""
-                    onClicked: Qt.openUrlExternally(yandex.searchPageUrl)
-                }
-                KeyButton {
-                    primary: true
-                    text: words.phrase("ui-save-picked", yandex.pickedCount, words.count(yandex.pickedCount), "")
-                    enabled: yandex.pickedCount > 0
-                    busy: yandex.busy
-                    onClicked: {
-                        // The picker opens in the folder saved into last, or the photo's.
-                        savePicking.pick();
+                    Layout.preferredHeight: yandex.similarHeight
+                    activeFocusOnTab: true
+                    Keys.onPressed: e => panel.blockKey(e)
+                    onActiveFocusChanged: {
+                        if (activeFocus)
+                            panel.groupTook(yandex.otherCount, yandex.similarCount);
                     }
-                }
-                KeyButton {
-                    text: words.text("ui-close")
-                    ToolTip.visible: hovered
-                    ToolTip.text: words.text("ui-close-tooltip")
-                    onClicked: panel.close()
-                }
-            }
-
-            // How to see a result at full size, shown while there are results to see.
-            Label {
-                Layout.fillWidth: true
-                visible: yandex.otherCount + yandex.similarCount > 0
-                text: words.text("ui-yandex-hint")
-                color: Theme.hintText
-                font.pixelSize: 13
-            }
-
-            // The status in full: wrapped, so nothing is cut off, and selectable, so it can be copied.
-            KeyTextEdit {
-                Layout.fillWidth: true
-                visible: yandex.status !== ""
-                text: yandex.status
-                color: Theme.paletteText
-                font.pixelSize: 13
-                wrapMode: TextEdit.Wrap
-                readOnly: true
-                selectByMouse: true
-            }
-
-            WheelFlickable {
-                id: resultsFlick
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                contentWidth: width
-                contentHeight: sections.height
-                ScrollBar.vertical: ScrollBar {}
-
-                ColumnLayout {
-                    id: sections
-                    width: parent.width
-                    spacing: 12
-
-                    GroupHeader {
-                        title: words.text("ui-other-sizes")
-                        count: yandex.otherCount
-                        picked: yandex.otherPicked
-                    }
-                    // The group's block: its results at their frames, which YandexSearch lays out in the panel's width.
-                    // The group is one Tab stop: it holds the keys on the current result (`panel.current`) when that is its own.
-                    Item {
-                        id: otherBlock
-                        objectName: "otherGroup"
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: yandex.otherHeight
-                        activeFocusOnTab: true
-                        Keys.onPressed: e => panel.blockKey(e)
-                        onActiveFocusChanged: {
-                            if (activeFocus)
-                                panel.groupTook(0, yandex.otherCount);
-                        }
-                        Repeater {
-                            id: otherRepeater
-                            objectName: "otherRepeater"
-                            model: yandex
-                            ResultTile {
-                                visible: isOther
-                                keyed: otherBlock.activeFocus && index === panel.current
-                                // Animations play only while the list is at rest and the preview is closed.
-                                mayPlay: !resultsFlick.moving && !preview.shown
-                                blockY: otherBlock.y
-                                viewTop: resultsFlick.contentY
-                                viewHeight: resultsFlick.height
-                                onToggled: chosen => {
-                                    panel.focusResult(chosen);
-                                    yandex.togglePick(chosen);
-                                }
-                                onRangeTo: chosen => {
-                                    panel.focusResult(chosen);
-                                    yandex.pickTo(chosen);
-                                }
-                                onPreviewRequested: chosen => {
-                                    panel.focusResult(chosen);
-                                    preview.open(chosen);
-                                }
-                                onMarkRequested: chosen => panel.markTile(chosen)
+                    Repeater {
+                        id: similarRepeater
+                        objectName: "similarRepeater"
+                        model: yandex
+                        ResultTile {
+                            visible: !isOther
+                            keyed: similarBlock.activeFocus && index === panel.current
+                            mayPlay: !resultsFlick.moving && !preview.shown
+                            blockY: similarBlock.y
+                            viewTop: resultsFlick.contentY
+                            viewHeight: resultsFlick.height
+                            onToggled: chosen => {
+                                panel.focusResult(chosen);
+                                yandex.togglePick(chosen);
                             }
-                        }
-                    }
-
-                    GroupHeader {
-                        title: words.text("ui-similar-images")
-                        first: yandex.otherCount
-                        count: yandex.similarCount
-                        picked: yandex.similarPicked
-                    }
-                    Item {
-                        id: similarBlock
-                        objectName: "similarGroup"
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: yandex.similarHeight
-                        activeFocusOnTab: true
-                        Keys.onPressed: e => panel.blockKey(e)
-                        onActiveFocusChanged: {
-                            if (activeFocus)
-                                panel.groupTook(yandex.otherCount, yandex.similarCount);
-                        }
-                        Repeater {
-                            id: similarRepeater
-                            objectName: "similarRepeater"
-                            model: yandex
-                            ResultTile {
-                                visible: !isOther
-                                keyed: similarBlock.activeFocus && index === panel.current
-                                mayPlay: !resultsFlick.moving && !preview.shown
-                                blockY: similarBlock.y
-                                viewTop: resultsFlick.contentY
-                                viewHeight: resultsFlick.height
-                                onToggled: chosen => {
-                                    panel.focusResult(chosen);
-                                    yandex.togglePick(chosen);
-                                }
-                                onRangeTo: chosen => {
-                                    panel.focusResult(chosen);
-                                    yandex.pickTo(chosen);
-                                }
-                                onPreviewRequested: chosen => {
-                                    panel.focusResult(chosen);
-                                    preview.open(chosen);
-                                }
-                                onMarkRequested: chosen => panel.markTile(chosen)
+                            onRangeTo: chosen => {
+                                panel.focusResult(chosen);
+                                yandex.pickTo(chosen);
                             }
+                            onPreviewRequested: chosen => {
+                                panel.focusResult(chosen);
+                                preview.open(chosen);
+                            }
+                            onMarkRequested: chosen => panel.markTile(chosen)
                         }
                     }
+                }
 
-                    Label {
-                        text: words.text("ui-no-results")
-                        color: Theme.hintText
-                        visible: !yandex.busy && yandex.otherCount === 0 && yandex.similarCount === 0 && yandex.status === ""
-                    }
+                Label {
+                    text: words.text("ui-no-results")
+                    color: Theme.hintText
+                    visible: !yandex.busy && yandex.otherCount === 0 && yandex.similarCount === 0 && yandex.status === ""
                 }
             }
         }

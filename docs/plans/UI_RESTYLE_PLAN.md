@@ -3,6 +3,14 @@
 > Record: content as of commit `b7552d42`, 2026-12-19.
 > Stages 0 to 7 are built and committed (stage 3 is the commit after `5f2c7bb1`, stage 4 the commit after `ca293256`, stage 5 the commit after `5d12adc7`, stage 6 the commit after `800d681d`; see `git log`). The owner settled the look on 2026-12-19, from the pictures linked below.
 
+> **Pending batch, written and not validated (2026-12-20):** the owner asked for everything pending to be done at once, with no build, test, lint or validation run. These are edits only, uncommitted:
+> - Filter panel (`FilterPanel.qml`): several lines open at once in the one-line style (the controls of each open filter, in order); Down from the search box goes to the first filter's choices; the crop and cut footer shows only while a listed file has borders to cut. Risks to check: `order.length` on the `list<int>`; every line toggle rebuilds the open controls, so their focus is lost; Down may be consumed by the text field.
+> - Dialogs: `ConfirmDialog`, `SaveViewDialog`, `FolderPickerDialog`, `OpenFailed`, `Preparing` and the refused-action dialog in `GalleryPage.qml` are `PanelFrame`s, at most the window less 32 px. Titles are `PanelFrame`'s 15 px bold, so the opening's heading (was 20) and the picker's (was 16) changed. Check: the picker's clicks do not dismiss it.
+> - Panels: `LibraryPanel`, `InboxPanel`, `LogPanel` and `YandexPanel` are `PanelFrame`s, with Close (tooltip) top right. The Library removals scroll, and a focused Discard is scrolled into view. Their `MouseArea` scrims are gone: check that a click in a panel's margin does not dismiss it.
+> - Top bar and status bar: the narrow-window order of section 4 (`TopBar.qml`: the steps in the spec's order, the path at 120 px; `StatusBar.qml`: selection, write status and toast shrink to 120 px in order, the indicator as before). The top bar also changed beyond the spec: the path reserves 120 px, Clear filters always keeps its words (its icon-only fallback is gone), and the count's width is measured from `countTotalText`. Those three need the owner's word.
+> - Still open, not done: the progress bar height (the plan says 22 px, the code 24 px) is the owner's decision. The bell is decided: the emoji 🔔 (the owner, 2026-12-20; `inbox.svg` is unused). The section 6 copies outside the repo need commands and were not run.
+> - Tests that probably depend on the changes: `tst_top_bar.qml` (the step widths), `tst_library_panel.qml`, `tst_folder_picker_dialog.qml`, `tst_preparing.qml`, `tst_filter_panel.qml` (Down and several lines), `tst_dialog_placement.qml`.
+
 ## Status
 
 | Stage (section 6) | State |

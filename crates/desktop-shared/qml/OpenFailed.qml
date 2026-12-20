@@ -1,9 +1,10 @@
 // The window's content when the app did not open: why, and what can be done about it (Try again, the catalog's folder, Quit). The
-// reason can be selected and copied. Try again has the focus, so Enter tries.
+// reason can be selected and copied. Try again has the focus, so Enter tries. The root fills the window (OpeningView anchors it);
+// the frame is a PanelFrame centred in it, 560 px wide at most: the heading, the reason as the body, and the answers in the footer.
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Controls.Fusion
+import QtQuick.Layouts
 import pg.gallery
 
 FocusScope {
@@ -35,31 +36,27 @@ FocusScope {
     onVisibleChanged: takeFocus()
     Component.onCompleted: takeFocus()
 
-    Column {
+    PanelFrame {
+        id: box
         anchors.centerIn: parent
-        width: Math.min(560, failed.width - 64)
-        spacing: 16
-
-        Label {
-            width: parent.width
-            wrapMode: Text.WordWrap
-            font.pixelSize: 20
-            text: words.text("ui-open-failed")
-        }
+        // At most 560 px, and the window less 32 px.
+        width: Math.min(560, failed.width - 32)
+        title: words.text("ui-open-failed")
+        bodySpacing: 16
 
         KeyTextArea {
             id: reasonItem
-            width: parent.width
+            Layout.fillWidth: true
             readOnly: true
             wrapMode: TextEdit.Wrap
             textFormat: TextEdit.PlainText
             text: failed.reason
         }
 
-        Row {
-            anchors.right: parent.right
-            spacing: 8
-
+        footer: [
+            Item {
+                Layout.fillWidth: true
+            },
             KeyButton {
                 id: retryItem
                 primary: true
@@ -68,18 +65,18 @@ FocusScope {
                 Keys.onReturnPressed: clicked()
                 Keys.onEnterPressed: clicked()
                 onClicked: failed.retryRequested()
-            }
+            },
             KeyButton {
                 id: folderItem
                 visible: failed.hasFolder
                 text: words.text("ui-open-folder")
                 onClicked: failed.folderRequested()
-            }
+            },
             KeyButton {
                 id: quitItem
                 text: words.text("ui-quit")
                 onClicked: failed.quitRequested()
             }
-        }
+        ]
     }
 }

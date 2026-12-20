@@ -1,10 +1,13 @@
 // The window's content while the app opens, when that takes a while (OpeningView shows it after a moment): the step in plain
 // words, a bar (moving without a share when the step can't tell how far it is), the count, the time so far, and that closing the window
 // is safe. Once the window was closed it says only that it is closing. Display only: the values are the opening's (Startup).
+// The root fills the window (OpeningView anchors it); the frame is a PanelFrame centred in it, 560 px wide at most, with the
+// step, the bar and the notes as its body and no title or footer.
 pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Fusion
+import QtQuick.Layouts
 import pg.gallery
 
 Item {
@@ -31,14 +34,16 @@ Item {
     property alias elapsedLabel: elapsedItem
     property alias safeLabel: safeItem
 
-    Column {
+    PanelFrame {
+        id: box
         anchors.centerIn: parent
-        width: Math.min(560, preparing.width - 64)
-        spacing: 14
+        // At most 560 px, and the window less 32 px.
+        width: Math.min(560, preparing.width - 32)
+        bodySpacing: 14
 
         Label {
             id: stepItem
-            width: parent.width
+            Layout.fillWidth: true
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
@@ -49,14 +54,14 @@ Item {
 
         ProgressBar {
             id: barItem
-            width: parent.width
+            Layout.fillWidth: true
             indeterminate: preparing.closing || preparing.fraction < 0
             value: Math.max(0, preparing.fraction)
         }
 
         Item {
-            width: parent.width
-            height: Math.max(countItem.implicitHeight, elapsedItem.implicitHeight)
+            Layout.fillWidth: true
+            Layout.preferredHeight: Math.max(countItem.implicitHeight, elapsedItem.implicitHeight)
             visible: !preparing.closing
 
             Label {
@@ -77,7 +82,7 @@ Item {
 
         Label {
             id: safeItem
-            width: parent.width
+            Layout.fillWidth: true
             visible: !preparing.closing
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap

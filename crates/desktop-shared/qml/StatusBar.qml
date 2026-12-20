@@ -1,7 +1,8 @@
 // The status bar at the bottom, one line: the selected file's info and rating (or the key hints), the write-back status, the
 // inbox's toast (a click opens the inbox; an info goes by itself), the background work (TaskIndicator: one line of words, and
 // its card with each lane's row), the inbox's button with its unread count, and in dev mode the log view's button. The
-// selection, the write-back status and the toast give way first when the window is short; the inbox and the log never move.
+// selection, the write-back status and the toast give way first when the window is short, in that order, each to 120 px; the inbox
+// and the log never move.
 // The library calls are signals: the page makes them. A name, a path or an error is plain text: one holding markup (`<b>`)
 // is shown as written, never as rich text.
 pragma ComponentBehavior: Bound
@@ -55,6 +56,28 @@ ToolBar {
     anchors.right: parent.right
     anchors.bottom: parent.bottom
 
+    // The row's gap (12 px), and the room the selection, the write-back status and the toast share: the row less its margins
+    // (8 px each side), the Inbox, the Log and the indicator (when they show), and the gaps between the shown items.
+    readonly property real rowSpacing: 12
+    // The indicator is 300 px; 160 px in a window under 1200 px.
+    readonly property real indicatorWidth: bar.width < 1200 ? 160 : 300
+    readonly property bool writeShown: bar.writeStatus.length > 0
+    readonly property bool toastShown: bar.toast.length > 0
+    readonly property bool indicatorShown: bar.laneSummary.length > 0
+    readonly property bool logShown: bar.devMode
+    readonly property int shownCount: 2 + (writeShown ? 1 : 0) + (toastShown ? 1 : 0) + (indicatorShown ? 1 : 0) + (logShown ? 1 : 0)
+    readonly property real shareRoom: bar.availableWidth - 16 - (indicatorShown ? indicatorWidth : 0) - inboxButton.implicitWidth - (logShown ? logButton.implicitWidth : 0) - rowSpacing * (shownCount - 1)
+    // What each takes in words (the write status and the toast at most 500 px, their maximum).
+    readonly property real selectionNatural: selectionLabel.implicitWidth
+    readonly property real writeNatural: writeShown ? Math.min(writeLabel.implicitWidth, 500) : 0
+    readonly property real toastNatural: toastShown ? Math.min(toastRow.implicitWidth, 500) : 0
+    // The window is short by `deficit`. The selection gives way first, then the write status, then the toast, each down to 120 px
+    // (or to its words, when they are shorter); what is left of the deficit goes on to the next.
+    readonly property real deficit: Math.max(0, selectionNatural + writeNatural + toastNatural - shareRoom)
+    readonly property real selectionGives: Math.min(deficit, Math.max(0, selectionNatural - 120))
+    readonly property real writeGives: Math.min(deficit - selectionGives, Math.max(0, writeNatural - 120))
+    readonly property real toastGives: Math.min(deficit - selectionGives - writeGives, Math.max(0, toastNatural - 120))
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -65,20 +88,26 @@ ToolBar {
             Layout.rightMargin: 8
             spacing: 12
             Label {
+                id: selectionLabel
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: bar.selectionNatural - bar.selectionGives
                 elide: Text.ElideMiddle
                 color: Theme.captionText
                 text: bar.selection
                 textFormat: Text.PlainText
             }
-            // Ratings and turns on their way into the files, or why they aren't. Short windows give it 120 px.
+            // Ratings and turns on their way into the files, or why they aren't. Short windows give it 120 px, after the selection.
             Label {
+                id: writeLabel
                 visible: bar.writeStatus.length > 0
                 text: bar.writeStatus
                 textFormat: Text.PlainText
                 color: bar.writeFailed ? Theme.statusWarning : Theme.captionText
                 elide: Text.ElideMiddle
-                Layout.maximumWidth: bar.width < 1000 ? 120 : 500
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: bar.writeNatural - bar.writeGives
+                Layout.maximumWidth: 500
             }
             // The newest notice, as a toast: a warning or an error stays until it is dismissed or replaced. A click, or Enter or
             // Space on it, opens the inbox: the message is a Tab stop while it shows (F50).
@@ -86,6 +115,8 @@ ToolBar {
                 id: toastRow
                 objectName: "toastRow"
                 visible: bar.toast.length > 0
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: bar.toastNatural - bar.toastGives
                 Layout.maximumWidth: 500
                 implicitWidth: messageRow.implicitWidth
                 implicitHeight: messageRow.implicitHeight
@@ -120,6 +151,7 @@ ToolBar {
                         color: bar.toastLevel > 0 ? Theme.statusWarning : Theme.captionText
                         elide: Text.ElideMiddle
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         Layout.maximumWidth: implicitWidth
                     }
                     TapHandler {
@@ -135,7 +167,7 @@ ToolBar {
                 summary: bar.laneSummary
                 summaryKind: bar.laneSummaryKind
                 inboxPasses: bar.inboxPasses
-                Layout.preferredWidth: bar.width < 1200 ? 160 : 300
+                Layout.preferredWidth: bar.indicatorWidth
                 onPauseRequested: (number, paused) => bar.lanePauseRequested(number, paused)
                 onFailedRequested: pass => bar.laneFailedRequested(pass)
             }
@@ -186,6 +218,7 @@ ToolBar {
                 }
             }
             KeyButton {
+                id: logButton
                 visible: bar.devMode
                 text: words.text("ui-log")
                 flat: true

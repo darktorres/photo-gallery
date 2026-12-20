@@ -88,7 +88,7 @@ ToolBar {
     }
     Wide {
         id: countWide
-        text: countLabel.text
+        text: bar.countTotalText
     }
     Wide {
         id: clearWide
@@ -134,18 +134,13 @@ ToolBar {
     readonly property string hiddenText: words.phrase("ui-rejected-hidden", bar.hidden, words.count(bar.hidden), "")
     // A button with an icon: its padding and icon (22 + 20 + 6) round the words.
     readonly property real iconOnly: 20 + 22
-    // The path's room: its own width, up to 320, while the bar only drops what is there twice (the number box) or shrinks; then 120.
-    TextMetrics {
-        id: pathWide
-        font.pixelSize: Theme.titleText
-        font.bold: true
-        text: pathLabel.text
-    }
-    function pathRoom(step: int): real {
-        return step < 3 ? Math.max(120, Math.min(320, Math.ceil(pathWide.advanceWidth) + 2)) : 120;
-    }
+    // The count's widest text: the folder's total, not the count shown (the count changes with the filters, the width must not).
+    readonly property string countTotalText: bar.filterActive > 0 ? words.phrase("ui-files-of", 0, words.count(bar.filterTotal), words.count(bar.filterTotal)) : words.phrase("ui-files", bar.filterTotal, words.count(bar.filterTotal), "")
 
-    // The width the bar needs at each step of giving way (0 gives nothing up).
+    // The width the bar needs at each step of giving way (0 gives nothing up). The steps, in order: the number box (1), the
+    // slider's width (2), the rejected link's words (3), the Views' and Library's words (4), the subfolders' words (5), the
+    // slider (6), the sort's width (7), the Filters' word (8), the count (9). The path keeps 120 px at every step; Clear filters
+    // is not one of the steps, so it keeps its words.
     function need(step: int): real {
         const gap = step >= 2 ? 8 : 12;
         const hiddenWidth = bar.hidden === 0 ? 0 : gap + (step >= 3 ? bar.iconOnly + 6 + hiddenShort.advanceWidth : Math.min(240, hiddenWide.advanceWidth + 8));
@@ -159,8 +154,8 @@ ToolBar {
         const filters = bar.iconOnly + (step >= 8 ? (bar.filterActive > 0 ? 6 + filtersShort.advanceWidth : 0) : 6 + filtersWide.advanceWidth);
         // The count is measured at the width of the folder's total, so the bar does not move as the count changes.
         const count = step >= 9 ? 0 : countWide.advanceWidth + gap;
-        const clear = bar.filterActive === 0 ? 0 : gap + (step >= 3 ? 30 : clearWide.advanceWidth + 8);
-        return 2 * Theme.panelPadding + clear + bar.pathRoom(step) + gap + count + hiddenWidth + 20 + gap + subfolders + gap + sort + gap + Theme.controlHeight + gap + iconic + gap + size + keyed + gap + filters + gap;
+        const clear = bar.filterActive === 0 ? 0 : gap + clearWide.advanceWidth + 8;
+        return 2 * Theme.panelPadding + clear + 120 + gap + count + hiddenWidth + 20 + gap + subfolders + gap + sort + gap + Theme.controlHeight + gap + iconic + gap + size + keyed + gap + filters + gap;
     }
     readonly property int step: {
         for (let i = 0; i < 9; i++) {
@@ -190,7 +185,7 @@ ToolBar {
             font.pixelSize: Theme.titleText
             elide: Text.ElideLeft
             Layout.fillWidth: true
-            Layout.minimumWidth: bar.pathRoom(bar.step)
+            Layout.minimumWidth: 120
             Layout.maximumWidth: implicitWidth + 1
         }
         Label {
@@ -205,11 +200,7 @@ ToolBar {
             objectName: "clearFromBar"
             visible: bar.filterActive > 0
             link: true
-            text: bar.step < 3 ? words.text("ui-clear-filters") : ""
-            icon.source: bar.step < 3 ? "" : Theme.iconPath + "close.svg"
-            Layout.preferredWidth: bar.step < 3 ? implicitWidth : 30
-            ToolTip.visible: bar.step >= 3 && (hovered || visualFocus)
-            ToolTip.text: words.text("ui-clear-filters")
+            text: words.text("ui-clear-filters")
             Accessible.name: words.text("ui-clear-filters")
             onClicked: bar.clearRequested()
         }

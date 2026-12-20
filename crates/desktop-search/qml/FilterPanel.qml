@@ -952,8 +952,17 @@ Pane {
             objectName: "filterStyle"
 
             // The panel (FilterPanel) the style shows.
-            // The facet whose controls are open below the lines (a QueryFacet index), -1 for none.
-            property int openFacet: -1
+            // The facets whose controls are open below the lines, as a bit per QueryFacet index (bit 3 is facet 3); several can
+            // be open at once. A bit set, not an array: a JS array is not stored in a non-sequence property.
+            property int openMask: 0
+
+            function isOpen(facet: int): bool {
+                return ((openMask >> facet) & 1) === 1;
+            }
+
+            function toggleOpen(facet: int): void {
+                openMask = openMask ^ (1 << facet);
+            }
 
             implicitHeight: column.implicitHeight
 
@@ -977,8 +986,8 @@ Pane {
                                 FilterHead {
                                     id: head
                                     fullWidth: lines.width
-                                    open: styleRoot.openFacet === head.facet
-                                    onClicked: styleRoot.openFacet = styleRoot.openFacet === head.facet ? -1 : head.facet
+                                    open: styleRoot.isOpen(head.facet)
+                                    onClicked: styleRoot.toggleOpen(head.facet)
                                 }
                             }
                             DelegateChoice {
@@ -991,21 +1000,31 @@ Pane {
                     }
                 }
 
-                Loader {
-                    Layout.fillWidth: true
-                    active: styleRoot.openFacet >= 0
-                    sourceComponent: controls
+                // One controls block per facet, in the panel's order: each shown while its line is open. The blocks stay alive
+                // while hidden, so an open block keeps its focus when another line opens or closes.
+                Repeater {
+                    model: panelRoot.pairRows
+                    delegate: DelegateChooser {
+                        role: "clear"
+                        DelegateChoice {
+                            roleValue: false
+                            FilterEditor {
+                                visible: styleRoot.isOpen(facet)
+                                look: "chip"
+                                width: column.width
+                                Layout.fillWidth: true
+                            }
+                        }
+                        DelegateChoice {
+                            roleValue: true
+                            Item {
+                                visible: false
+                            }
+                        }
+                    }
                 }
             }
 
-            Component {
-                id: controls
-                FilterEditor {
-                    facet: styleRoot.openFacet
-                    look: "chip"
-                    width: column.width
-                }
-            }
         }
     }
 
@@ -1355,6 +1374,7 @@ Pane {
                 }
 
                 Repeater {
+                    id: sectionRepeater
                     model: panelRoot.order
                     delegate: ColumnLayout {
                         id: section
@@ -1521,10 +1541,11 @@ Pane {
         }
 
         // The crop buttons: they act on the listed files (the window asks first, for the ones that change the originals). Stacked,
-        // each the panel's width, so a long name fits the panel.
+        // each the panel's width, so a long name fits the panel. The footer is shown only while a listed file has borders to cut.
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 6
+            visible: panelRoot.croppable > 0
 
             KeyButton {
                 Layout.fillWidth: true

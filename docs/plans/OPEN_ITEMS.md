@@ -162,7 +162,7 @@ Found while reading the background job's round (`crates/library/src/runner.rs`).
 
 ## UI: the inbox button shows a bell icon, not text (added 2026-11-17)
 
-- **Bell icon in place of the inbox's text.** **Partly done** in stage 4 of the UI restyle (`5d12adc7`): the status bar's inbox button (`crates/desktop-shared/qml/StatusBar.qml`, `inboxButton`) shows the emoji bell 🔔 in the emoji font, with the unread count beside it and no text, and its accessible name is `ui-inbox-title`. The `ui-inbox` string is not used for the button now. **Still open:** the bell is an emoji, not an SVG. The `inbox.svg` icon (added in stage 1, `5ca007f5`) is unused; choosing between the emoji and that icon, and checking the dark theme and the status bar's height, is not decided.
+- **Bell icon in place of the inbox's text.** **Partly done** in stage 4 of the UI restyle (`5d12adc7`): the status bar's inbox button (`crates/desktop-shared/qml/StatusBar.qml`, `inboxButton`) shows the emoji bell 🔔 in the emoji font, with the unread count beside it and no text, and its accessible name is `ui-inbox-title`. The `ui-inbox` string is not used for the button now. **Decided (2026-12-20, the owner):** keep the emoji bell 🔔 (yellow), not the SVG. The `inbox.svg` icon (added in stage 1, `5ca007f5`) is unused and can be removed. **Still open:** checking the dark theme and the status bar's height for the emoji.
 
 ## UI: progress on the taskbar (added 2026-11-18)
 

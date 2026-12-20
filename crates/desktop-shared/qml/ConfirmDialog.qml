@@ -2,7 +2,8 @@
 // (`title`, `subject`, `question`, `confirmText`). Each asks before something is lost for good. Cancel has the focus when the
 // dialog opens, so Enter does not confirm; Escape, a click on the scrim and Cancel close it without a choice. Only the confirm
 // button accepts, and `confirmed()` follows that press, once. The dialog is a ModalPanel (a popup over the window, centred on
-// it), so its owner opens it by setting `shown`, and the dialog clears `shown` itself on any choice.
+// it), so its owner opens it by setting `shown`, and the dialog clears `shown` itself on any choice. Its box is a PanelFrame:
+// the title, the subject and question as the body, and the two answers in the footer.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -29,7 +30,7 @@ ModalPanel {
     signal confirmed
 
     // The texts and the buttons, for the tests; the box is what is centred on the window.
-    property alias titleText: titleItem.text
+    property alias titleText: box.title
     property alias subjectText: subjectItem.text
     property alias subjectLabelItem: subjectItem
     property alias questionText: questionItem.text
@@ -44,69 +45,53 @@ ModalPanel {
     // Escape and a click on the scrim: no choice.
     onDismissed: dialog.shown = false
 
-    Pane {
+    PanelFrame {
         id: box
         anchors.centerIn: parent
-        width: 420
-        padding: 16
+        // At most the window less 32 px.
+        width: Math.min(420, dialog.width - 32)
+        title: dialog.title
+        bodySpacing: 8
 
-        ColumnLayout {
-            width: box.availableWidth
-            spacing: 8
-
-            Label {
-                id: titleItem
-                visible: dialog.title !== ""
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-                textFormat: Text.PlainText
-                font.bold: true
-                text: dialog.title
-            }
-
-            // A column, so the question sits under the subject: the dialog sizes to its content, and labels laid over each other at
-            // the top would leave the question's lines outside it. An empty subject takes no room (a layout skips what is hidden).
-            // The whole path: it wraps, where it can, and is not cut.
-            Label {
-                id: subjectItem
-                visible: dialog.subject !== ""
-                Layout.fillWidth: true
-                wrapMode: Text.WrapAnywhere
-                textFormat: Text.PlainText
-                font.bold: true
-                text: dialog.subject
-            }
-
-            Label {
-                id: questionItem
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                textFormat: Text.PlainText
-                text: dialog.question
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-
-                Item {
-                    Layout.fillWidth: true
-                }
-                KeyButton {
-                    id: cancelBtn
-                    text: words.text("ui-cancel")
-                    onClicked: dialog.shown = false
-                }
-                KeyButton {
-                    id: confirmBtn
-                    primary: true
-                    text: dialog.confirmText
-                    onClicked: {
-                        dialog.shown = false;
-                        dialog.confirmed();
-                    }
-                }
-            }
+        // A column, so the question sits under the subject: the dialog sizes to its content, and labels laid over each other at
+        // the top would leave the question's lines outside it. An empty subject takes no room (a layout skips what is hidden).
+        // The whole path: it wraps, where it can, and is not cut.
+        Label {
+            id: subjectItem
+            visible: dialog.subject !== ""
+            Layout.fillWidth: true
+            wrapMode: Text.WrapAnywhere
+            textFormat: Text.PlainText
+            font.bold: true
+            text: dialog.subject
         }
+
+        Label {
+            id: questionItem
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: dialog.question
+        }
+
+        footer: [
+            Item {
+                Layout.fillWidth: true
+            },
+            KeyButton {
+                id: cancelBtn
+                text: words.text("ui-cancel")
+                onClicked: dialog.shown = false
+            },
+            KeyButton {
+                id: confirmBtn
+                primary: true
+                text: dialog.confirmText
+                onClicked: {
+                    dialog.shown = false;
+                    dialog.confirmed();
+                }
+            }
+        ]
     }
 }

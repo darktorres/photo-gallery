@@ -72,7 +72,8 @@ TestCase {
     // The name filter sits behind its line in the one-line style (the default): the line is opened, and its field is the one.
     function openNameLine() {
         tryVerify(() => findChild(page, "filterStyle") !== null, 5000, "the filter style is shown");
-        findChild(page, "filterStyle").openFacet = 16;
+        // The open lines are a bit set (bit 16 is the name filter); only the name line is open.
+        findChild(page, "filterStyle").openMask = 1 << 16;
     }
 
     // F19: a press outside the name field, with the field holding the keys, gives the keys to the grid.

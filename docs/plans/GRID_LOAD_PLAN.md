@@ -41,6 +41,27 @@ A row changes state only when its evidence (a commit, a test or a log) is in the
 | L2 | Read less for each row | Dropped (LD11) | It would save about 0.2 µs of a row's 10 (M16) | — |
 | L7 | An index per sort, for the whole library | Dropped (LD1) | The whole list takes 10 times as long through the index (M15) | — |
 
+## What remains
+
+Everything this plan has still to do or to check, in the order it is to be done. Nothing else is open.
+
+| # | What | Kind | Where it is described | State |
+|---|---|---|---|---|
+| R1 | **Sorted lists through the pool:** keys of 16 bytes beside the chunks, sorted by eight threads, the first 5,000 shown at once, the photos moved in place. Today the keys are read through the pool but sorted in one piece on the list's thread, and the first sorted photos wait for the whole sort | Build | [L4, what is left](#what-is-left-sorted-lists) | Next |
+| R2 | **`just lint` and `check-linux`** on the committed work (`cdb72099`, `7b5e4a05`): neither was run | Check | — | Not run; the owner asks for them |
+| R3 | **The pool cold, and on a hard disk (1 MiB read-ahead), in the app.** M44 is warm on a solid drive, so the read-ahead's gain has been measured only by probes (M29, M38) | Measure | [L6](#l6-read-ahead) | Not run |
+| R4 | **A filtered list through the pool, in the app.** The catalog's tests read filtered lists through it; no app run did | Measure | [L5](#l5-eight-connections) | Not run |
+| R5 | **LD25 in the app:** a refresh while the view is away from the selected photo. The page's tests place the view as LD25 says | Measure | [The window](#the-window) | Not run |
+| R6 | **Linux.** The read-ahead layer and the snapshot have tests that are not Windows-only, but they ran on Windows alone | Check | [L6](#l6-read-ahead) | Not run |
+| R7 | **The real library:** the app on it, the snapshot on the real catalog (it needs the start's commit, LD23), the pool beside an import on it, and the memory of a sort of the whole library (9.4 GB at most, calculated; 11 GB were free) | Measure | [Not checked](#not-checked) | Not run: the real catalog was only to be read, and a run of the app writes to it |
+| R8 | **L3, a smaller kept row** (40 bytes and not 80). Also open there: the paged plan's 8.4 GB for the full list against 7.8 here, not explained | Build, if needed | [L3](#l3-a-smaller-kept-row) | Only if the paged grid is still far off once R1 is done |
+
+Found on the way and left to other plans:
+
+- **A window with a photo selected two million rows down never settles** (M43): something draws all the time. The build before this work
+  does the same. Not looked into.
+- **`BOUNDED_MEMORY_PLAN` D31's recording layer** is to be added to L6's read-ahead layer when D31 is built, not made as a second layer.
+
 ## Where the time goes
 
 What the wait was before this plan's work.
@@ -386,8 +407,9 @@ better. The gain would still be no more than the sort's 3%.
    the controller; the model and the page; what the window says.
 2. **L5 with L6,** the pool in place of the one read behind L1's parts, with the snapshot and the read-ahead in `pg_sqlite`: committed
    (`7b5e4a05`).
-3. **L4's sorted lists.** Next.
-4. **L3,** only if the paged grid is still far off.
+3. **L4's sorted lists** (R1). Next.
+4. **The checks and measurements** R2 to R7.
+5. **L3** (R8), only if the paged grid is still far off.
 
 ## Measurements
 

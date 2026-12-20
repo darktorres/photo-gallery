@@ -33,6 +33,17 @@ const ROLE_RETRIED: i32 = 261;
 const ROLE_ROOT: i32 = 262;
 const ROLE_REASON: i32 = 263;
 const ROLE_IS_FOLDER: i32 = 264;
+const ROLE_NAME: i32 = 265;
+const ROLE_FOLDER: i32 = 266;
+
+/// Splits a shown path into its last part (the name) and the folder it is in ("" when there is none): the name is what
+/// follows the last separator, Windows or other.
+fn split_name(shown: &str) -> (&str, &str) {
+    match shown.rsplit_once(['\\', '/']) {
+        Some((folder, name)) => (name, folder),
+        None => (shown, ""),
+    }
+}
 
 thread_local! {
     /// The folders the list shows, row for row (none while it shows files): what a folder's Reveal opens the parent of
@@ -94,6 +105,16 @@ impl qobject::FailedFiles {
                 let reason = pg_wording::Message::FailedFolderReason { reason: folder.failure.key().to_string() };
                 QVariant::from(&QString::from(&pg_wording::render(&reason)))
             }
+            // A file's name and its folder (the folder's shown path, without the name); a scan's folder is named by its own
+            // path, and has no folder of its own.
+            (Shown::File(file), ROLE_NAME) => {
+                QVariant::from(&QString::from(split_name(&places.show(&file.location)).0))
+            }
+            (Shown::File(file), ROLE_FOLDER) => {
+                QVariant::from(&QString::from(split_name(&places.show(&file.location)).1))
+            }
+            (Shown::Folder(folder), ROLE_NAME) => QVariant::from(&QString::from(&places.show(&folder.location))),
+            (Shown::Folder(_), ROLE_FOLDER) => QVariant::from(&QString::default()),
             (row, ROLE_IS_FOLDER) => QVariant::from(&matches!(row, Shown::Folder(_))),
             _ => QVariant::default(),
         }
@@ -112,6 +133,8 @@ impl qobject::FailedFiles {
             (ROLE_ROOT, "root"),
             (ROLE_REASON, "reason"),
             (ROLE_IS_FOLDER, "isFolder"),
+            (ROLE_NAME, "name"),
+            (ROLE_FOLDER, "folder"),
         ] {
             roles.insert(role, QByteArray::from(name));
         }
@@ -233,5 +256,17 @@ impl qobject::FailedFiles {
             self.as_mut().rust_mut().total = total;
             self.total_changed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_name;
+
+    #[test]
+    fn a_files_name_and_its_folder_are_two_parts() {
+        assert_eq!(split_name("D:\\Photos\\2024\\IMG_1.jpg"), ("IMG_1.jpg", "D:\\Photos\\2024"));
+        assert_eq!(split_name("/home/me/IMG_1.jpg"), ("IMG_1.jpg", "/home/me"));
+        assert_eq!(split_name("IMG_1.jpg"), ("IMG_1.jpg", ""));
     }
 }

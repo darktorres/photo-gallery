@@ -117,10 +117,10 @@ TestCase {
             picked: false
         });
         verify(t !== null);
-        compare(t.Accessible.name, "4×4", "an unpicked result says its size");
+        compare(t.Accessible.name, "4 × 4", "an unpicked result says its size");
         compare(t.Accessible.checked, false);
         t.picked = true;
-        compare(t.Accessible.name, "4×4, ui-picked", "a picked result says it is picked");
+        compare(t.Accessible.name, "4 × 4, ui-picked", "a picked result says it is picked");
         compare(t.Accessible.checked, true);
         t.imageWidth = 0;
         t.imageHeight = 0;

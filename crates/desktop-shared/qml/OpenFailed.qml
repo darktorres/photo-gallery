@@ -37,7 +37,7 @@ FocusScope {
 
     Column {
         anchors.centerIn: parent
-        width: Math.min(640, failed.width - 64)
+        width: Math.min(560, failed.width - 64)
         spacing: 16
 
         Label {
@@ -62,6 +62,7 @@ FocusScope {
 
             KeyButton {
                 id: retryItem
+                primary: true
                 text: words.text("ui-try-again")
                 focus: true
                 Keys.onReturnPressed: clicked()

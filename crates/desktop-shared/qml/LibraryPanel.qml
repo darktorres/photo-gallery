@@ -71,8 +71,8 @@ ModalPanel {
 
     Pane {
         anchors.centerIn: parent
-        width: 680
-        height: 540
+        width: 720
+        height: 640
         padding: 16
         MouseArea {
             anchors.fill: parent
@@ -80,10 +80,22 @@ ModalPanel {
         ColumnLayout {
             anchors.fill: parent
             spacing: 10
-            Label {
-                text: words.text("ui-library-folders")
-                font.bold: true
-                font.pixelSize: 16
+            // The title row: Close is at the top right, with its tooltip (plan 5).
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: words.text("ui-library-folders")
+                    font.bold: true
+                    font.pixelSize: 16
+                    Layout.fillWidth: true
+                }
+                KeyButton {
+                    objectName: "libraryClose"
+                    text: words.text("ui-close")
+                    ToolTip.visible: hovered
+                    ToolTip.text: words.text("ui-close-tooltip")
+                    onClicked: panel.dismissed()
+                }
             }
             Label {
                 text: words.text("ui-library-intro")
@@ -91,7 +103,8 @@ ModalPanel {
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }
-            Item {
+            // The folders sit in an inset pane, the list's own (plan 5): the rows and the edge of the pane are the list's.
+            ListPane {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 // The folders: one Tab stop and the panel's home (F43). Up and Down move the current row, and the view follows it;
@@ -125,7 +138,8 @@ ModalPanel {
                         required property int index
                         readonly property bool current: rootRow.ListView.isCurrentItem
                         width: ListView.view.width
-                        implicitHeight: rootLine.implicitHeight
+                        // Plan 5: a folder row is 40 px.
+                        implicitHeight: 40
                         // The current row, while the list has the keys.
                         Rectangle {
                             anchors.fill: parent
@@ -142,6 +156,8 @@ ModalPanel {
                         RowLayout {
                             id: rootLine
                             anchors.fill: parent
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 8
                             Label {
                                 text: rootRow.path
                                 textFormat: Text.PlainText
@@ -180,11 +196,13 @@ ModalPanel {
                 Layout.fillWidth: true
                 visible: panel.hasRemovals
                 Label {
-                    text: words.text("ui-removal-heading")
+                    text: words.text("ui-removal-heading") + " (" + (keptRepeater.count + removingRepeater.count) + ")"
+                    textFormat: Text.PlainText
                     color: Theme.captionText
                     font.bold: true
                 }
                 Repeater {
+                    id: keptRepeater
                     objectName: "keptRemovals"
                     model: keptRows
                     delegate: RowLayout {
@@ -211,6 +229,7 @@ ModalPanel {
                     }
                 }
                 Repeater {
+                    id: removingRepeater
                     objectName: "removingRemovals"
                     model: removingRows
                     delegate: RowLayout {
@@ -230,6 +249,11 @@ ModalPanel {
                         }
                     }
                 }
+            }
+            Label {
+                text: words.text("ui-settings-heading")
+                color: Theme.captionText
+                font.bold: true
             }
             KeyCheckBox {
                 text: words.text("ui-write-files")
@@ -263,6 +287,7 @@ ModalPanel {
                 KeyButton {
                     objectName: "addFolder"
                     text: words.text("ui-add-folder")
+                    primary: true
                     onClicked: panel.addRequested()
                 }
                 KeyButton {
@@ -277,10 +302,6 @@ ModalPanel {
                 }
                 Item {
                     Layout.fillWidth: true
-                }
-                KeyButton {
-                    text: words.text("ui-close")
-                    onClicked: panel.dismissed()
                 }
             }
         }

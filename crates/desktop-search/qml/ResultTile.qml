@@ -61,7 +61,7 @@ Item {
     // read; a click toggles the pick, which is what the state says.
     readonly property string resultName: tile.nameOf()
     function nameOf(): string {
-        const size = tile.imageWidth > 0 ? tile.imageWidth + "×" + tile.imageHeight : "";
+        const size = tile.imageWidth > 0 ? tile.imageWidth + " × " + tile.imageHeight : "";
         const picked = tile.picked ? words.text("ui-picked") : "";
         // The size and the state, comma-separated where both are said.
         return size !== "" && picked !== "" ? size + ", " + picked : size + picked;
@@ -174,7 +174,7 @@ Item {
             id: caption
             textFormat: Text.PlainText
             anchors.centerIn: parent
-            text: tile.imageWidth > 0 ? tile.imageWidth + "×" + tile.imageHeight : ""
+            text: tile.imageWidth > 0 ? tile.imageWidth + " × " + tile.imageHeight : ""
             color: Theme.tileCaption
             font.pixelSize: 11
         }

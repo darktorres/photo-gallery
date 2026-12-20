@@ -49,6 +49,14 @@ pub mod qobject {
         #[qproperty(QString, selected_key, cxx_name = "selectedKey", READ, NOTIFY, FINAL)]
         /// The selected entry's body (its details), empty when none is selected.
         #[qproperty(QString, selected_text, cxx_name = "selectedText", READ, NOTIFY, FINAL)]
+        /// The selected entry's title (its header in the details), empty when none is selected.
+        #[qproperty(QString, selected_title, cxx_name = "selectedTitle", READ, NOTIFY, FINAL)]
+        /// The selected entry's source, as the list shows it, empty when none is selected.
+        #[qproperty(QString, selected_source, cxx_name = "selectedSource", READ, NOTIFY, FINAL)]
+        /// The selected entry's level (its `level` role; -1 when none is selected).
+        #[qproperty(i32, selected_level, cxx_name = "selectedLevel", READ, NOTIFY, FINAL)]
+        /// The selected entry's last posting, in Unix seconds (0 when none is selected).
+        #[qproperty(f64, selected_updated, cxx_name = "selectedUpdated", READ, NOTIFY, FINAL)]
         /// The selected entry's pass (a ledger's; -1 for a kept notice).
         #[qproperty(i32, selected_pass, cxx_name = "selectedPass", READ, NOTIFY, FINAL)]
         /// The selected ledger's newest failure as listed (0 for a kept notice).

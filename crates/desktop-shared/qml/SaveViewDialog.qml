@@ -101,6 +101,7 @@ ModalPanel {
                 }
                 KeyButton {
                     id: saveBtn
+                    primary: true
                     text: words.text("ui-save")
                     // A view needs a name: with none the dialog stays open.
                     enabled: viewName.text.length > 0

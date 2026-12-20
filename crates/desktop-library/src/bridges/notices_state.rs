@@ -32,6 +32,14 @@ pub struct NoticesRust {
     pub selected_row: i32,
     /// The selected entry's body (its details), empty when none is selected.
     pub selected_text: QString,
+    /// The selected entry's title (the details' header; empty for none).
+    pub selected_title: QString,
+    /// The selected entry's source, as the list shows it (empty for none).
+    pub selected_source: QString,
+    /// The selected entry's level (-1 for none).
+    pub selected_level: i32,
+    /// The selected entry's last posting, in Unix seconds (0 for none).
+    pub selected_updated: f64,
     /// The selected entry's pass (a ledger's; -1 for a kept notice).
     pub selected_pass: i32,
     /// The selected ledger's newest failure as listed (0 for a kept notice).
@@ -67,6 +75,10 @@ impl Default for NoticesRust {
             details_open: false,
             selected_row: -1,
             selected_text: QString::default(),
+            selected_title: QString::default(),
+            selected_source: QString::default(),
+            selected_level: -1,
+            selected_updated: 0.0,
             selected_pass: -1,
             selected_serial: 0.0,
             selected_can_retry: false,

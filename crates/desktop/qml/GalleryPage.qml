@@ -1131,6 +1131,10 @@ Item {
                     selected: inboxModel.selectedRow
                     selectedKey: inboxModel.selectedKey
                     selectedText: inboxModel.selectedText
+                    selectedTitle: inboxModel.selectedTitle
+                    selectedSource: inboxModel.selectedSource
+                    selectedLevel: inboxModel.selectedLevel
+                    selectedUpdated: inboxModel.selectedUpdated
                     selectedPass: inboxModel.selectedPass
                     selectedSerial: inboxModel.selectedSerial
                     selectedCanRetry: inboxModel.selectedCanRetry

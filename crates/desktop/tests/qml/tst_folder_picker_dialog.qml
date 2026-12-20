@@ -166,15 +166,18 @@ TestCase {
         compare(d.shown, true, "opening a folder does not close the dialog");
     }
 
-    // Tab goes from the list to "Choose this folder"; the rows' own buttons are not Tab stops.
-    function test_tab_goes_to_choose_here_and_the_rows_buttons_are_not_tab_stops() {
+    // Tab goes from the list to Cancel, the first of the two buttons (plan 5); the rows' own buttons are not Tab stops. Choose
+    // this folder, the primary, is the next stop.
+    function test_tab_goes_to_cancel_and_the_rows_buttons_are_not_tab_stops() {
         const d = shown();
         tryVerify(() => onList(d), 2000);
         const row = find(d, "folders").itemAtIndex(0);
         compare(find(row, "choose").focusPolicy, Qt.NoFocus);
         compare(find(row, "open").focusPolicy, Qt.NoFocus);
         keyClick(Qt.Key_Tab);
-        tryVerify(() => find(d, "chooseHere").activeFocus, 2000, "Tab goes to Choose this folder");
+        tryVerify(() => find(d, "cancel").activeFocus, 2000, "Tab goes to Cancel");
+        keyClick(Qt.Key_Tab);
+        tryVerify(() => find(d, "chooseHere").activeFocus, 2000, "and then to Choose this folder");
     }
 
     function test_backspace_goes_up() {

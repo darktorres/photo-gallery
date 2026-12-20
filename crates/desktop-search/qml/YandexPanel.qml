@@ -317,7 +317,14 @@ ModalPanel {
                 Item {
                     Layout.fillWidth: true
                 }
+                // The search's results page on Yandex, in the browser: the same search, to look at it there.
                 KeyButton {
+                    text: words.text("ui-open-in-browser")
+                    enabled: yandex.searchPageUrl !== ""
+                    onClicked: Qt.openUrlExternally(yandex.searchPageUrl)
+                }
+                KeyButton {
+                    primary: true
                     text: words.phrase("ui-save-picked", yandex.pickedCount, words.count(yandex.pickedCount), "")
                     enabled: yandex.pickedCount > 0
                     busy: yandex.busy
@@ -326,14 +333,10 @@ ModalPanel {
                         savePicking.pick();
                     }
                 }
-                // The search's results page on Yandex, in the browser: the same search, to look at it there.
-                KeyButton {
-                    text: words.text("ui-open-in-browser")
-                    enabled: yandex.searchPageUrl !== ""
-                    onClicked: Qt.openUrlExternally(yandex.searchPageUrl)
-                }
                 KeyButton {
                     text: words.text("ui-close")
+                    ToolTip.visible: hovered
+                    ToolTip.text: words.text("ui-close-tooltip")
                     onClicked: panel.close()
                 }
             }

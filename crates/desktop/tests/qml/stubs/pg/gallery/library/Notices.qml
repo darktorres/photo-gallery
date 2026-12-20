@@ -13,6 +13,10 @@ ListModel {
     property int selectedRow: -1
     property string selectedKey: ""
     property string selectedText: ""
+    property string selectedTitle: ""
+    property string selectedSource: ""
+    property int selectedLevel: -1
+    property real selectedUpdated: 0
     property int selectedPass: -1
     property real selectedSerial: 0
     property real selectedCount: 0

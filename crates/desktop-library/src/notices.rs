@@ -732,6 +732,31 @@ impl qobject::Notices {
         self.as_mut().selected_row_changed();
         self.as_mut().rust_mut().selected_text = text;
         self.as_mut().selected_text_changed();
+        // The details' header: the title, where it comes from, its level and when it was last posted (-1 and 0 for none).
+        let header = match row.and_then(|at| self.rows.get(at)) {
+            Some(entry) => {
+                let notice = &entry.notice;
+                (
+                    QString::from(&pg_wording::render(&Message::NoticeTitle {
+                        notice: notice.clone(),
+                        places: app::places(),
+                        plain: false,
+                    })),
+                    QString::from(&pg_wording::render(&Message::SourceLabel { source: notice.source() })),
+                    notice.level().code(),
+                    pg_model::num::signed(entry.updated),
+                )
+            }
+            None => (QString::default(), QString::default(), -1, 0.0),
+        };
+        self.as_mut().rust_mut().selected_title = header.0;
+        self.as_mut().selected_title_changed();
+        self.as_mut().rust_mut().selected_source = header.1;
+        self.as_mut().selected_source_changed();
+        self.as_mut().rust_mut().selected_level = header.2;
+        self.as_mut().selected_level_changed();
+        self.as_mut().rust_mut().selected_updated = header.3;
+        self.as_mut().selected_updated_changed();
         self.as_mut().rust_mut().selected_pass = pass;
         self.as_mut().selected_pass_changed();
         self.as_mut().rust_mut().selected_serial = serial;

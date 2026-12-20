@@ -40,6 +40,13 @@ ModalPanel {
     readonly property list<string> verbosityDirectives: ["", "debug", "trace"]
     // The level letters, by level code.
     readonly property list<string> levelWords: [words.text("ui-log-level-error"), words.text("ui-log-level-warn"), words.text("ui-log-level-info"), words.text("ui-log-level-debug"), words.text("ui-log-level-trace")]
+    // The level's full name, for the check boxes (the records show its letter).
+    readonly property list<string> levelNames: [words.text("ui-log-level-name-error"), words.text("ui-log-level-name-warn"), words.text("ui-log-level-name-info"), words.text("ui-log-level-name-debug"), words.text("ui-log-level-name-trace")]
+    // A level's colour, for its check box and its letter alike: the table's colours (Theme.levelColor, by the level's code: 0 info, 1
+    // warning, 2 error, the reverse of the log's index), and the placeholder colour for debug and trace.
+    function levelInk(index: int): color {
+        return index <= 2 ? Theme.levelColor(2 - index) : Theme.palettePlaceholderText;
+    }
     // The verbosity choices' names, in the verbosity combo box's order.
     readonly property list<string> verbosityNames: [words.text("ui-log-verbosity-default"), words.text("ui-log-verbosity-debug"), words.text("ui-log-verbosity-trace")]
     // The last verbosity change's error: empty when it took.
@@ -226,6 +233,7 @@ ModalPanel {
     }
 
     Pane {
+        id: pane
         anchors.centerIn: parent
         width: Math.min(parent.width - 80, 1200)
         height: Math.min(parent.height - 80, 760)
@@ -238,10 +246,24 @@ ModalPanel {
         ColumnLayout {
             anchors.fill: parent
             spacing: 10
-            Label {
-                text: words.text("ui-log")
-                font.bold: true
-                font.pixelSize: 16
+            // The title row: Close is at the top right, with its tooltip (plan 5).
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: words.text("ui-log")
+                    font.bold: true
+                    font.pixelSize: 16
+                    Layout.fillWidth: true
+                }
+                KeyButton {
+                    id: closeButton
+                    objectName: "logClose"
+                    text: words.text("ui-close")
+                    activeFocusOnTab: true
+                    ToolTip.visible: hovered
+                    ToolTip.text: words.text("ui-close-tooltip")
+                    onClicked: panel.dismissed()
+                }
             }
             // The run selector, and the deletion of the older dead runs (asked twice).
             RowLayout {
@@ -315,7 +337,8 @@ ModalPanel {
                     KeyCheckBox {
                         required property int index
                         objectName: "logLevel" + index
-                        text: panel.levelWords[index]
+                        text: panel.levelNames[index]
+                        ink: panel.levelInk(index)
                         checked: true
                         onToggled: panel.setLevel(index, checked)
                     }
@@ -414,19 +437,23 @@ ModalPanel {
                                 textFormat: Text.PlainText
                                 color: Theme.hintText
                                 font.family: "monospace"
+                                elide: Text.ElideRight
+                                // Fixed widths: the columns line up from row to row, whatever the words.
+                                Layout.preferredWidth: 170
                             }
                             Label {
                                 text: panel.levelWords[row.level]
                                 textFormat: Text.PlainText
-                                color: row.level === 0 ? Theme.dangerText : (row.level === 1 ? Theme.statusWarning : (row.level >= 3 ? Theme.palettePlaceholderText : Theme.hintText))
+                                color: panel.levelInk(row.level)
                                 font.bold: true
+                                Layout.preferredWidth: 28
                             }
                             Label {
                                 text: row.target
                                 textFormat: Text.PlainText
                                 color: Theme.captionText
                                 elide: Text.ElideRight
-                                Layout.preferredWidth: 90
+                                Layout.preferredWidth: 130
                             }
                             Label {
                                 text: row.message
@@ -440,6 +467,8 @@ ModalPanel {
                             onTapped: {
                                 list.currentIndex = row.index;
                                 list.forceActiveFocus();
+                                // A click stops following the newest record, unless the record is the newest.
+                                panel.following = row.index === list.count - 1;
                                 panel.selectRecord(row.offset);
                             }
                         }
@@ -480,7 +509,8 @@ ModalPanel {
             // The row clicked, whole: its message and its detail (a backtrace), selectable to copy.
             ScrollView {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 160
+                // At most 160 px, and at most 22% of the panel's height.
+                Layout.preferredHeight: Math.min(160, Math.round(pane.height * 0.22))
                 visible: panel.log.selectedOffset >= 0
                 KeyTextArea {
                     text: panel.log.selectedText
@@ -505,13 +535,6 @@ ModalPanel {
                 }
                 Item {
                     Layout.fillWidth: true
-                }
-                KeyButton {
-                    id: closeButton
-                    objectName: "logClose"
-                    text: words.text("ui-close")
-                    activeFocusOnTab: true
-                    onClicked: panel.dismissed()
                 }
             }
         }

@@ -108,6 +108,8 @@ TestCase {
         compare(screen.elapsedLabel.text, "ui-preparing-elapsed:1:05");
         verify(!screen.bar.indeterminate);
         compare(screen.bar.value, 0.25);
+        // Plan 5 says the bar keeps today's height, "22 px"; the bar as it is measures 24 px (the style's own), and it keeps that.
+        compare(screen.bar.height, 24, "the progress bar keeps its height");
         verify(screen.safeLabel.visible);
         // How far it is is read again while it is shown.
         const read = view.startup.refreshes;

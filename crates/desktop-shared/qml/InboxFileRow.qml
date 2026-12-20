@@ -13,7 +13,9 @@ Item {
 
     // The row's data: the ledger's FailedFiles roles.
     final required property int index
-    final required property string path
+    // The file's name, and its folder (the model cuts neither in QML): a scan's folder is named by its path, with no folder.
+    final required property string name
+    final required property string folder
     final required property string error
     final required property real fileId
     final required property bool isNew
@@ -31,7 +33,7 @@ Item {
 
     height: 40
     Accessible.role: Accessible.ListItem
-    Accessible.name: file.path
+    Accessible.name: file.name
 
     // The current row, while the list has the keys.
     Rectangle {
@@ -47,19 +49,32 @@ Item {
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 0
+            // The name first, then the reason and the folder: two labels of their own.
             Label {
-                text: file.path
+                text: file.name
                 textFormat: Text.PlainText
                 font.bold: file.isNew
-                elide: Text.ElideMiddle
-                Layout.fillWidth: true
-            }
-            Label {
-                text: file.isFolder ? file.reason + ": " + file.error : file.error
-                textFormat: Text.PlainText
-                color: Theme.captionText
                 elide: Text.ElideRight
                 Layout.fillWidth: true
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Label {
+                    text: file.isFolder ? file.reason + ": " + file.error : file.error
+                    textFormat: Text.PlainText
+                    color: Theme.captionText
+                    elide: Text.ElideRight
+                    Layout.maximumWidth: parent.width * 0.5
+                }
+                Label {
+                    visible: file.folder.length > 0
+                    text: file.folder
+                    textFormat: Text.PlainText
+                    color: Theme.hintText
+                    elide: Text.ElideMiddle
+                    Layout.fillWidth: true
+                }
             }
         }
         KeyButton {

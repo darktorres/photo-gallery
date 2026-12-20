@@ -66,11 +66,12 @@ ModalPanel {
 
             // A column, so the question sits under the subject: the dialog sizes to its content, and labels laid over each other at
             // the top would leave the question's lines outside it. An empty subject takes no room (a layout skips what is hidden).
+            // The whole path: it wraps, where it can, and is not cut.
             Label {
                 id: subjectItem
                 visible: dialog.subject !== ""
                 Layout.fillWidth: true
-                elide: Text.ElideMiddle
+                wrapMode: Text.WrapAnywhere
                 textFormat: Text.PlainText
                 font.bold: true
                 text: dialog.subject
@@ -98,6 +99,7 @@ ModalPanel {
                 }
                 KeyButton {
                     id: confirmBtn
+                    primary: true
                     text: dialog.confirmText
                     onClicked: {
                         dialog.shown = false;

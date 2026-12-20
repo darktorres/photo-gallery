@@ -6,6 +6,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Fusion
+import QtQuick.Controls.impl
 import QtQuick.Layouts
 import pg.gallery
 
@@ -92,7 +93,7 @@ ModalPanel {
             overlay.goUp();
             break;
         case Qt.Key_Tab:
-            chooseHereButton.forceActiveFocus();
+            cancelButton.forceActiveFocus();
             break;
         default:
             return;
@@ -102,8 +103,8 @@ ModalPanel {
 
     Pane {
         anchors.centerIn: parent
-        width: 560
-        height: 460
+        width: 600
+        height: 540
         padding: 16
         // Clicks inside the dialog don't reach the dimmed background.
         MouseArea {
@@ -118,8 +119,10 @@ ModalPanel {
                 font.bold: true
                 font.pixelSize: 16
             }
+            // The path strip: Up, and the folder the list shows.
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 8
                 KeyButton {
                     objectName: "up"
                     text: words.text("ui-folder-up")
@@ -142,59 +145,100 @@ ModalPanel {
                 wrapMode: Text.WordWrap
                 color: Theme.dangerText
             }
-            WheelListView {
-                id: folderList
-                objectName: "folders"
+            // The list, and beside it (not in it, which would not centre it) the line for a folder with no folders.
+            Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
-                model: overlay.names
-                // The list is the Tab stop for the rows; its keys are `listKey`'s.
-                activeFocusOnTab: true
-                Keys.onPressed: event => overlay.listKey(event)
-                ScrollBar.vertical: ScrollBar {}
-                delegate: RowLayout {
-                    id: folderRow
-                    required property string modelData
-                    required property int index
-                    width: ListView.view.width
-                    // A click opens the folder; Choose takes it. Neither is a Tab stop: the list has the keys.
-                    KeyItemDelegate {
-                        objectName: "open"
-                        focusPolicy: Qt.NoFocus
-                        Layout.fillWidth: true
-                        text: folderRow.modelData
-                        onClicked: {
-                            if (!openSettle.running) {
-                                openSettle.restart();
-                                overlay.openRow(folderRow.index);
+                WheelListView {
+                    id: folderList
+                    objectName: "folders"
+                    anchors.fill: parent
+                    clip: true
+                    model: overlay.names
+                    // The list is the Tab stop for the rows; its keys are `listKey`'s.
+                    activeFocusOnTab: true
+                    Keys.onPressed: event => overlay.listKey(event)
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: Item {
+                        id: folderRow
+                        required property string modelData
+                        required property int index
+                        // The row the keys are on, marked while the list has them (plan 5: the keys' row is marked).
+                        readonly property bool current: folderRow.ListView.isCurrentItem
+                        width: folderList.width
+                        height: 40
+                        Rectangle {
+                            anchors.fill: parent
+                            visible: folderList.activeFocus && folderRow.current
+                            color: Theme.currentRow
+                        }
+                        RowLayout {
+                            anchors.fill: parent
+                            spacing: 8
+                            // A folder's mark, then its name: a click on the name opens the folder.
+                            ColorImage {
+                                source: Theme.iconPath + "library.svg"
+                                color: Theme.captionText
+                                sourceSize.width: 18
+                                sourceSize.height: 18
+                                Layout.leftMargin: 8
+                            }
+                            KeyItemDelegate {
+                                objectName: "open"
+                                focusPolicy: Qt.NoFocus
+                                Layout.fillWidth: true
+                                text: folderRow.modelData
+                                onClicked: {
+                                    if (!openSettle.running) {
+                                        openSettle.restart();
+                                        overlay.openRow(folderRow.index);
+                                    }
+                                }
+                            }
+                            // A click or Tab does not reach these: Choose takes the folder, the chevron says the row opens.
+                            KeyButton {
+                                objectName: "choose"
+                                focusPolicy: Qt.NoFocus
+                                text: words.text("ui-choose")
+                                flat: true
+                                onClicked: overlay.chooseRow(folderRow.index)
+                            }
+                            ColorImage {
+                                source: Theme.iconPath + "chevron-right.svg"
+                                color: Theme.captionText
+                                sourceSize.width: 16
+                                sourceSize.height: 16
+                                Layout.rightMargin: 8
                             }
                         }
                     }
-                    KeyButton {
-                        objectName: "choose"
-                        focusPolicy: Qt.NoFocus
-                        text: words.text("ui-choose")
-                        flat: true
-                        onClicked: overlay.chooseRow(folderRow.index)
-                    }
+                }
+                Label {
+                    objectName: "noFolders"
+                    anchors.centerIn: parent
+                    visible: folderList.count === 0 && overlay.failure === ""
+                    text: words.text("ui-folder-picker-empty")
+                    color: Theme.hintText
                 }
             }
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 8
                 Item {
                     Layout.fillWidth: true
                 }
                 KeyButton {
-                    id: chooseHereButton
-                    objectName: "chooseHere"
-                    text: words.text("ui-choose-here")
-                    onClicked: overlay.chooseHere()
-                }
-                KeyButton {
+                    id: cancelButton
                     objectName: "cancel"
                     text: words.text("ui-cancel")
                     onClicked: overlay.dismissed()
+                }
+                KeyButton {
+                    id: chooseHereButton
+                    objectName: "chooseHere"
+                    primary: true
+                    text: words.text("ui-choose-here")
+                    onClicked: overlay.chooseHere()
                 }
             }
         }

@@ -76,7 +76,8 @@ TestCase {
     ListModel {
         id: files
         ListElement {
-            path: "D:/photos/a.jpg"
+            name: "a.jpg"
+            folder: "D:/photos"
             error: "not a JPEG"
             fileId: 7
             firstSeen: 1762790200
@@ -239,7 +240,25 @@ TestCase {
         mouseClick(findChild(p.contentItem, "inboxDismiss"));
         compare(dismissSelectedSpy.count, 1);
         mouseClick(findChild(p.contentItem, "inboxClear"));
+        compare(clearSpy.count, 0, "Clear all asks first");
+        verify(p.clearAsked);
+        mouseClick(findChild(p.contentItem, "inboxClearConfirm"));
         compare(clearSpy.count, 1);
+    }
+
+    // Clear all asks first: Keep answers the question without clearing, and the question is asked afresh when the panel opens.
+    function test_clear_all_asks_first_and_keep_leaves_the_notices() {
+        clearSpy.clear();
+        const p = panel();
+        mouseClick(findChild(p.contentItem, "inboxClear"));
+        verify(findChild(p.contentItem, "inboxClearQuestion").visible);
+        verify(!findChild(p.contentItem, "inboxClear").visible, "the question takes the button's place");
+        // The row reflows when the question appears: the click waits for its place.
+        waitForRendering(p.contentItem);
+        mouseClick(findChild(p.contentItem, "inboxClearKeep"));
+        compare(clearSpy.count, 0, "Keep clears nothing");
+        verify(!p.clearAsked);
+        verify(findChild(p.contentItem, "inboxClear").visible);
     }
 
     // The keys move the selection and stop at the ends; Enter and Space open and close the details.
@@ -321,7 +340,8 @@ TestCase {
     function test_the_failed_files_are_one_tab_stop_and_the_keys_reveal_the_current_one() {
         for (const [index, id] of [[1, 8], [2, 9]])
             files.append({
-                path: "D:/photos/" + id + ".jpg",
+                name: id + ".jpg",
+                folder: "D:/photos",
                 error: "not a JPEG",
                 fileId: id,
                 firstSeen: 1762790200,

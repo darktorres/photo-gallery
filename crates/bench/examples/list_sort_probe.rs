@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use pg_catalog::{Catalog, Role};
+use pg_model::bytes::ByteUnits;
 use pg_model::query::{Query, Sort, SortKey};
 use pg_model::rules::{Merged, PathRules};
 
@@ -31,12 +32,11 @@ fn main() -> Result<()> {
     let (folder, recursive) = match scope {
         "all" => (Merged::default(), true),
         "largest" => {
-            let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 64 * 1024 * 1024)?;
-            let (path, present): (Vec<u8>, i64) = conn.query_row(
-                "SELECT path, present FROM folders ORDER BY present DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 64 * u64::MIB)?;
+            let (path, present): (Vec<u8>, i64) =
+                conn.query_row("SELECT path, present FROM folders ORDER BY present DESC LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             writeln!(out, "largest folder: {present} present links")?;
             let folder = PathRules::Windows.parse_merged(&path).ok_or("the folder's stored path does not parse")?;
             (folder, false)
@@ -51,7 +51,13 @@ fn main() -> Result<()> {
         let started = Instant::now();
         let entries = catalog.list_grid(&folder, recursive, &Query::default(), sort)?;
         let ms = started.elapsed().as_secs_f64() * 1e3;
-        writeln!(out, "{name:<10} {ms:>10.0} ms  {:>10} entries  {:>6.2} us a row", entries.len(), ms * 1e3 / entries.len().max(1) as f64)?;
+        let rows = u32::try_from(entries.len().max(1))?;
+        writeln!(
+            out,
+            "{name:<10} {ms:>10.0} ms  {:>10} entries  {:>6.2} us a row",
+            entries.len(),
+            ms * 1e3 / f64::from(rows)
+        )?;
         drop(entries);
     }
     Ok(())

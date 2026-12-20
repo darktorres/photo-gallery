@@ -241,6 +241,10 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
 /// a rebuild carries the number, so the next prepare advances it once more. Nothing else is written. The row is the v5
 /// migration's seed: a catalog below v5 has none, and this advances nothing there, rather than adding a row its layout
 /// does not have (which would make the file differ from its own version's layout).
+///
+/// It is also the commit a list's pool needs (GRID_LOAD_PLAN LD23): a log with no commit since the file was opened has no
+/// state SQLite can name for other connections to read at (`ListPool`), and a clean close leaves the log empty. The keeper
+/// that made it stays open as long as the app, so the log keeps one.
 pub(crate) fn begin_run(conn: &Connection) -> Result<()> {
     conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'run'", [])?;
     Ok(())

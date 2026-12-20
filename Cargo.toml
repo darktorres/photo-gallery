@@ -158,7 +158,7 @@ incremental = true
 # turbojpeg-sys with libjpeg-turbo on the dynamic C runtime, as the rest of the app; cxx-qt-build, qt-build-utils and
 # cxx-qt-gen from the cxx-qt fork (vendor/README.md; cxx-qt-gen's copy is the fork's, so cxx-qt-macro uses it too): qt-build-utils gives the QML compiler the module's types, and cxx-qt-build's
 # content_key_env lets pg-desktop's build script rerun on a content key instead of file mtimes; rusqlite whose statement cache doesn't copy the SQL on every hit, and whose bundled SQLite
-# has the photo-gallery-defaults feature; thumbhash with a
+# has the photo-gallery-defaults feature, with the snapshot calls compiled in (the grid's list over several connections); thumbhash with a
 # reusable encoder that reads RGB; fast_image_resize whose resizer keeps its coefficients; quick-xml whose reader
 # reuses its buffers; png, fdeflate, image-webp, gif and zune-jpeg whose decoders keep their buffers and tables; tiff
 # and zune-core that read small values without allocating.
@@ -172,7 +172,7 @@ cxx-qt-build = { git = "https://github.com/darktorres/cxx-qt", rev = "427a4e65da
 cxx-qt-gen = { git = "https://github.com/darktorres/cxx-qt", rev = "427a4e65da1a848084f129e2c57c8b31c5a86552" }
 qt-build-utils = { git = "https://github.com/darktorres/cxx-qt", rev = "427a4e65da1a848084f129e2c57c8b31c5a86552" }
 quick-xml = { git = "https://github.com/darktorres/quick-xml", rev = "eb2fa71d72e974bbd9e7fa6723326a8933b62dbd" }
-rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "5fc63db15abf03df2a9a8a9894800cc8b4a9a7e8" }
+rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "14ae82268f546f731fbce40e3fc131a7258bd0e8" }
 thumbhash = { git = "https://github.com/darktorres/thumbhash", rev = "a7bc11b868583c513ab3a5f0a1a37b93668adcbf" }
 tiff = { git = "https://github.com/darktorres/image-tiff", rev = "7157618eaabddd2245223d5ec1899a624e005476" }
 turbojpeg-sys = { git = "https://github.com/darktorres/rust-turbojpeg", rev = "28b8b86af795d5e6f1402c978e62facd61952da2" }

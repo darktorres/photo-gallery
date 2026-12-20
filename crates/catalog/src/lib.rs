@@ -79,6 +79,7 @@ mod schema;
 
 pub use self::core::{BoundedCache, Catalog, Reader};
 pub use batch::WriteBatch;
+pub use browse::read::pool::ListPool;
 pub use cursors::{Cursor, PAGE_ROWS, Page, PlaceholderMark};
 pub use open::Prepare;
 pub use role::Role;

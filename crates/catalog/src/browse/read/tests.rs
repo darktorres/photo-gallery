@@ -11,6 +11,7 @@ use pg_query::{Counted, condition, condition_without, key_sql};
 use rusqlite::types::Value;
 
 use super::pieces::{PieceSql, cut_sql};
+use super::pool::ListPool;
 use super::scope::{SCOPE_FROM, scope};
 use crate::Role;
 use crate::core::Catalog;
@@ -20,6 +21,7 @@ use pg_model::bytes::ByteUnits;
 use pg_model::date::Day;
 use pg_model::detection;
 use pg_model::grid::{Borders, Entry, GridSplit, GridTotals};
+use pg_model::grid::{GridPart, ListedGrid};
 use pg_model::ids::{FileId, FolderId, LinkId};
 use pg_model::media::Ext;
 use pg_model::media::MediaType;
@@ -33,8 +35,11 @@ use pg_model::tree::{FolderTree, TreeBuilder};
 use pg_model::turns::Turns;
 use pg_model::verdict::Verdict;
 use pg_model::view::{Listing, SavedView};
+use pg_platform::drive::Kind;
 use pg_testrng::Rng;
 use rusqlite::params_from_iter;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A folder given as its Windows path text, merged: the spelling the Windows-only tests use.
 fn folder(text: &str) -> Merged {
@@ -734,21 +739,32 @@ fn library_of_many_places(rules: PathRules) -> Catalog {
         fixture::state::add_folder(&c, id, &spelled(rules, path)).unwrap();
     }
     let second = if rules == PathRules::Windows { 2 } else { 11 };
-    let places = [(1, "same.jpg"), (second, "same.jpg"), (10, "a.jpg"), (10, "b.jpg"), (11, "b.jpg"), (12, "a.jpg"), (12, "Z.jpg")];
+    let places = [
+        (1, "same.jpg"),
+        (second, "same.jpg"),
+        (10, "a.jpg"),
+        (10, "b.jpg"),
+        (11, "b.jpg"),
+        (12, "a.jpg"),
+        (12, "Z.jpg"),
+    ];
     for (id, (folder, name)) in (100..).zip(places) {
         fixture::insert(&c, &[fixture::File::new(FileId::new(id), FolderId::new(folder), name, 7, id)]).unwrap();
     }
-    let gone = fixture::File { missing: true, ..fixture::File::new(FileId::new(120), FolderId::new(1), "gone.jpg", 7, 1) };
+    let gone =
+        fixture::File { missing: true, ..fixture::File::new(FileId::new(120), FolderId::new(1), "gone.jpg", 7, 1) };
     fixture::insert(&c, &[gone]).unwrap();
     c.set_verdict(FileId::new(102), Some(Verdict::Reject)).unwrap();
     c
 }
 
-/// A list read in parts is the list read whole, by one statement, for every scope, filter, order and size of parts. The links
-/// examined rise by each part's size to the scope's present links, whatever the filters leave; the totals come once, and not
-/// with the first part that shows something while more is to come; and nothing of a sorted list comes before all is read.
-fn a_list_read_in_parts_is_the_whole_list(rules: PathRules) {
-    let c = library_of_many_places(rules);
+/// The lists the parts are checked on: every scope, filter and order of [`library_of_many_places`], read whole by one statement,
+/// and each size of parts. `read` reads one in parts; each is checked by [`check_parts`].
+fn for_every_list_in_parts(
+    c: &Catalog,
+    rules: PathRules,
+    mut read: impl FnMut(&Merged, bool, &Query, Sort, GridSplit) -> Vec<GridPart>,
+) -> usize {
     let queries = [
         Query::default(),
         all_files(),
@@ -759,44 +775,63 @@ fn a_list_read_in_parts_is_the_whole_list(rules: PathRules) {
     let sorts = [Sort::default(), by(SortKey::Name, true), by(SortKey::Size, true), by(SortKey::Extension, false)];
     let mut lists = 0;
     for (text, recursive) in [("", true), ("", false), ("p", true), ("p", false), (r"p\sub", true), ("nowhere", true)] {
-        let folder = folder_of(&c, &text.replace('\\', if rules == PathRules::Windows { "\\" } else { "/" }));
+        let folder = folder_of(c, &text.replace('\\', if rules == PathRules::Windows { "\\" } else { "/" }));
         let links = c.list_grid(&folder, recursive, &all_files(), Sort::default()).unwrap().len();
         for query in &queries {
             for sort in sorts {
                 let whole = c.listed_grid(&folder, recursive, query, sort).unwrap();
                 for (first, rest) in [(1, 1), (1, 2), (2, 3), (3, 1), (5, 4), (100, 100)] {
                     let at = format!("{text:?} {recursive} {query:?} {sort:?} {first} then {rest}");
-                    let mut parts = Vec::new();
-                    c.listed_grid_parts(&folder, recursive, query, sort, GridSplit { first, rest }, |part| {
-                        parts.push(part);
-                        true
-                    })
-                    .unwrap();
-                    let joined: Vec<Entry> = parts.iter().flat_map(|p| p.entries.clone()).collect();
-                    assert_eq!(joined, whole.entries, "{at}: the parts, in order, are the list");
-                    let totals: Vec<_> = parts.iter().filter_map(|p| p.totals).collect();
-                    assert_eq!(totals, [GridTotals { links, hidden: whole.hidden }], "{at}: the totals, once");
-                    assert!(links == 0 || parts[0].totals.is_none(), "{at}: the first part waits for no total");
-                    let (mut before, mut shown) = (0, 0);
-                    for (i, part) in parts.iter().enumerate() {
-                        let read = part.examined - before;
-                        let size = if i == 0 { first } else { rest };
-                        assert!(read == size || part.examined == links, "{at}: part {i} was read from {read} links");
-                        // A sorted list's entries start anew, after its last link is read.
-                        let size = if i == 0 || (sort.key != SortKey::Name && shown == 0) { first } else { rest };
-                        assert!(part.entries.len() <= size, "{at}: part {i} holds {}", part.entries.len());
-                        before = part.examined;
-                        shown += part.entries.len();
-                    }
-                    assert_eq!(before, links, "{at}: every link was examined");
-                    if sort.key != SortKey::Name {
-                        assert!(parts.iter().all(|p| p.entries.is_empty() || p.examined == links), "{at}: shown too early");
-                    }
+                    let parts = read(&folder, recursive, query, sort, GridSplit { first, rest });
+                    check_parts(&at, &parts, &whole, links, GridSplit { first, rest }, sort);
                     lists += 1;
                 }
             }
         }
     }
+    lists
+}
+
+/// The parts of a list, as [`a_list_read_in_parts_is_the_whole_list`] states them: `whole` read in parts of `split`'s sizes,
+/// from a scope of `links` present links, ordered by `sort`.
+fn check_parts(at: &str, parts: &[GridPart], whole: &ListedGrid, links: usize, split: GridSplit, sort: Sort) {
+    let GridSplit { first, rest } = split;
+    let joined: Vec<Entry> = parts.iter().flat_map(|p| p.entries.clone()).collect();
+    assert_eq!(joined, whole.entries, "{at}: the parts, in order, are the list");
+    let totals: Vec<_> = parts.iter().filter_map(|p| p.totals).collect();
+    assert_eq!(totals, [GridTotals { links, hidden: whole.hidden }], "{at}: the totals, once");
+    assert!(links == 0 || parts[0].totals.is_none(), "{at}: the first part waits for no total");
+    let (mut before, mut shown) = (0, 0);
+    for (i, part) in parts.iter().enumerate() {
+        let read = part.examined - before;
+        let size = if i == 0 { first } else { rest };
+        assert!(read == size || part.examined == links, "{at}: part {i} was read from {read} links");
+        // A sorted list's entries start anew, after its last link is read.
+        let size = if i == 0 || (sort.key != SortKey::Name && shown == 0) { first } else { rest };
+        assert!(part.entries.len() <= size, "{at}: part {i} holds {}", part.entries.len());
+        before = part.examined;
+        shown += part.entries.len();
+    }
+    assert_eq!(before, links, "{at}: every link was examined");
+    if sort.key != SortKey::Name {
+        assert!(parts.iter().all(|p| p.entries.is_empty() || p.examined == links), "{at}: shown too early");
+    }
+}
+
+/// A list read in parts is the list read whole, by one statement, for every scope, filter, order and size of parts. The links
+/// examined rise by each part's size to the scope's present links, whatever the filters leave; the totals come once, and not
+/// with the first part that shows something while more is to come; and nothing of a sorted list comes before all is read.
+fn a_list_read_in_parts_is_the_whole_list(rules: PathRules) {
+    let c = library_of_many_places(rules);
+    let lists = for_every_list_in_parts(&c, rules, |folder, recursive, query, sort, split| {
+        let mut parts = Vec::new();
+        c.listed_grid_parts(folder, recursive, query, sort, split, |part| {
+            parts.push(part);
+            true
+        })
+        .unwrap();
+        parts
+    });
     assert_eq!(lists, 720);
     // A false from `emit` stops the read after the part it came from.
     let mut calls = 0;
@@ -814,6 +849,202 @@ under_both_rules!(
     a_list_read_in_parts_is_the_whole_list_windows,
     a_list_read_in_parts_is_the_whole_list_posix
 );
+
+/// `c` copied to a file in a test folder, opened by a keeper as the app opens it, which has made the commit the app's
+/// preparation makes (`lifecycle::begin_run`, LD23) when `commit`. The folder, the file and the keeper, which stays open as the
+/// app's does: its close would empty the log.
+fn on_disk(
+    c: &Catalog,
+    rules: PathRules,
+    name: &str,
+    commit: bool,
+) -> (std::path::PathBuf, std::path::PathBuf, Catalog) {
+    let dir = pg_testkit::run_folder("scratch_catalog", name).unwrap();
+    let path = dir.join("catalog.sqlite");
+    c.conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+    let keeper = Catalog::open(&path, rules, Role::Keeper).unwrap();
+    if commit {
+        crate::lifecycle::begin_run(&keeper.conn).unwrap();
+    }
+    (dir, path, keeper)
+}
+
+/// `pool`'s parts of a list.
+fn pool_parts(
+    pool: &mut ListPool,
+    folder: &Merged,
+    query: &Query,
+    sort: Sort,
+    split: GridSplit,
+) -> Result<Vec<GridPart>> {
+    let mut parts = Vec::new();
+    pool.listed_grid_parts(folder, true, query, sort, split, |part| {
+        parts.push(part);
+        true
+    })?;
+    Ok(parts)
+}
+
+/// Through the pool a list is the list one connection reads, in the same parts, on either size of read-ahead.
+fn a_list_read_through_the_pool_is_the_list(rules: PathRules) {
+    let c = library_of_many_places(rules);
+    let (dir, path, keeper) = on_disk(&c, rules, "list-pool", true);
+    for drive in [Kind::Solid, Kind::Rotational] {
+        let mut pool = ListPool::new(&path, rules, drive);
+        let lists = for_every_list_in_parts(&c, rules, |folder, recursive, query, sort, split| {
+            let mut parts = Vec::new();
+            pool.listed_grid_parts(folder, recursive, query, sort, split, |part| {
+                parts.push(part);
+                true
+            })
+            .unwrap();
+            assert!(pool.shared(), "read through the pool");
+            parts
+        });
+        assert_eq!(lists, 720);
+        let mut calls = 0;
+        let split = GridSplit { first: 2, rest: 3 };
+        pool.listed_grid_parts(&folder_of(&c, ""), true, &all_files(), Sort::default(), split, |_| {
+            calls += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(calls, 1, "a false from `emit` stops the read at once");
+        pool.release_memory().unwrap();
+    }
+    drop(keeper);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+under_both_rules!(
+    a_list_read_through_the_pool_is_the_list,
+    a_list_read_through_the_pool_is_the_list_windows,
+    a_list_read_through_the_pool_is_the_list_posix
+);
+
+/// The pool reads one state: files written while the list is read are not in it, whichever connection reads which piece, and
+/// the next list has them.
+#[test]
+fn the_pool_reads_one_state_while_the_keeper_writes() {
+    let rules = PathRules::Windows;
+    let c = library_of_many_places(rules);
+    let (dir, path, keeper) = on_disk(&c, rules, "list-pool-writes", true);
+    let all = folder_of(&c, "");
+    let before = c.listed_grid(&all, true, &all_files(), Sort::default()).unwrap();
+    let mut pool = ListPool::new(&path, rules, Kind::Solid);
+    let split = GridSplit { first: 1, rest: 1 };
+    let mut written = 0;
+    let mut parts = Vec::new();
+    pool.listed_grid_parts(&all, true, &all_files(), Sort::default(), split, |part| {
+        let id = 200 + written;
+        // A fixture's name is static: each of these few is kept for the test's run.
+        let name: &'static str = format!("{id}.jpg").leak();
+        let file = fixture::File::new(FileId::new(id), FolderId::new(1), name, 7, id);
+        fixture::insert(&keeper, &[file]).unwrap();
+        written += 1;
+        parts.push(part);
+        true
+    })
+    .unwrap();
+    assert!(pool.shared(), "read through the pool");
+    check_parts("under a writer", &parts, &before, before.entries.len(), split, Sort::default());
+    let after = pool_parts(&mut pool, &all, &all_files(), Sort::default(), split).unwrap();
+    let listed: usize = after.iter().map(|p| p.entries.len()).sum();
+    assert_eq!(listed, before.entries.len() + usize::try_from(written).unwrap(), "the next list has the files written");
+    drop(pool);
+    drop(keeper);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A piece that fails keeps its place: the parts before it are handed on, then its error, and nothing after it. The next list
+/// is read whole.
+#[test]
+fn a_failure_in_the_pool_keeps_its_place() {
+    let rules = PathRules::Windows;
+    let c = library_of_many_places(rules);
+    let (dir, path, keeper) = on_disk(&c, rules, "list-pool-failure", true);
+    let all = folder_of(&c, "");
+    let whole = c.listed_grid(&all, true, &all_files(), Sort::default()).unwrap();
+    let mut pool = ListPool::new(&path, rules, Kind::Solid);
+    let split = GridSplit { first: 1, rest: 1 };
+    for at in [0, 1, 3, whole.entries.len() - 1] {
+        pool.fail_at = Some(at);
+        let mut parts = Vec::new();
+        let error = pool
+            .listed_grid_parts(&all, true, &all_files(), Sort::default(), split, |part| {
+                parts.push(part);
+                true
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("a test's failure"), "{error:#}");
+        let joined: Vec<Entry> = parts.iter().flat_map(|p| p.entries.clone()).collect();
+        assert_eq!(joined, whole.entries[..at], "piece {at}: the pieces before it, and none after");
+    }
+    pool.fail_at = None;
+    let parts = pool_parts(&mut pool, &all, &all_files(), Sort::default(), split).unwrap();
+    check_parts("after the failures", &parts, &whole, whole.entries.len(), split, Sort::default());
+    drop(pool);
+    drop(keeper);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancel stops the list with the interrupt, and the pool reads the next list once it is cleared.
+#[test]
+fn a_cancel_stops_the_pools_list() {
+    let rules = PathRules::Windows;
+    let c = library_of_many_places(rules);
+    let (dir, path, keeper) = on_disk(&c, rules, "list-pool-cancel", true);
+    let all = folder_of(&c, "");
+    let whole = c.listed_grid(&all, true, &all_files(), Sort::default()).unwrap();
+    let mut pool = ListPool::new(&path, rules, Kind::Solid);
+    let cancel = Arc::new(AtomicBool::new(false));
+    pool.cancel_when(cancel.clone()).unwrap();
+    let split = GridSplit { first: 1, rest: 1 };
+    for sort in [Sort::default(), by(SortKey::Size, true)] {
+        let mut parts = 0;
+        let error = pool
+            .listed_grid_parts(&all, true, &all_files(), sort, split, |_| {
+                parts += 1;
+                cancel.store(true, Ordering::SeqCst);
+                true
+            })
+            .unwrap_err();
+        assert!(matches!(error, crate::Error::Interrupted), "{sort:?}: {error:#}");
+        assert_eq!(parts, 1, "{sort:?}: nothing is handed on after the cancel");
+        cancel.store(false, Ordering::SeqCst);
+        let parts = pool_parts(&mut pool, &all, &all_files(), sort, split).unwrap();
+        let sorted = c.listed_grid(&all, true, &all_files(), sort).unwrap();
+        check_parts("after the cancel", &parts, &sorted, whole.entries.len(), split, sort);
+    }
+    drop(pool);
+    drop(keeper);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A catalog whose log has had no commit since it was opened has no state to share (LD23): the list is read on one connection,
+/// and is the same list.
+#[test]
+fn without_a_commit_in_the_log_the_list_is_read_on_one_connection() {
+    let rules = PathRules::Windows;
+    let c = library_of_many_places(rules);
+    let (dir, path, keeper) = on_disk(&c, rules, "list-pool-no-commit", false);
+    let all = folder_of(&c, "");
+    let whole = c.listed_grid(&all, true, &Query::default(), Sort::default()).unwrap();
+    let links = c.list_grid(&all, true, &all_files(), Sort::default()).unwrap().len();
+    let mut pool = ListPool::new(&path, rules, Kind::Solid);
+    let split = GridSplit { first: 2, rest: 3 };
+    let parts = pool_parts(&mut pool, &all, &Query::default(), Sort::default(), split).unwrap();
+    assert!(!pool.shared(), "no state to share");
+    check_parts("one connection", &parts, &whole, links, split, Sort::default());
+    // Once the keeper has committed, the pool shares its state.
+    crate::lifecycle::begin_run(&keeper.conn).unwrap();
+    let parts = pool_parts(&mut pool, &all, &Query::default(), Sort::default(), split).unwrap();
+    assert!(pool.shared(), "the state is shared after a commit");
+    check_parts("the pool", &parts, &whole, links, split, Sort::default());
+    drop(pool);
+    drop(keeper);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 /// The hidden count R is the rejected links the list leaves out: under the same scope and other filters, a hard-linked
 /// file counted at each of its links, and 0 while the hide is off, a verdict filter is set, or no file is rejected.
@@ -1000,7 +1231,8 @@ fn lists_read_the_order_index(rules: PathRules) {
                 let pieces = PieceSql::new((&scope, values.clone()), (&cond.sql, cond.params), key_sql(sort), down);
                 for (sql, values) in pieces.all() {
                     let plan = raw::query_plan(&c, sql, params_from_iter(values));
-                    let seeks = plan.contains("links_mn (mid=? AND missing=? AND <expr>") || sql.contains("mf.key >")
+                    let seeks = plan.contains("links_mn (mid=? AND missing=? AND <expr>")
+                        || sql.contains("mf.key >")
                         || sql.contains("mf.key <");
                     assert!(seeks && plan.contains("USING INDEX links_mn"), "{sql}: {plan}");
                     assert!(!plan.contains("TEMP B-TREE") && !plan.contains("SCAN"), "{sql}: {plan}");

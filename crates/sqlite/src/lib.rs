@@ -1,15 +1,23 @@
 //! The SQLite calls the safe `rusqlite` API lacks: the flush of a connection's dirty pages, the count of pages its cache has
-//! written, and the WAL's frame count. They are the only `unsafe` for SQLite in the workspace, so each block says why it is
-//! sound, and the catalog's write batches reach them through this crate alone.
+//! written, the WAL's frame count, a state of the database other connections can read too ([`Snapshot`]), and a file layer
+//! that reads ahead ([`read_ahead`]). They are the only `unsafe` for SQLite in the workspace, so each block says why it is
+//! sound, and the catalog reaches them through this crate alone.
 
 #![expect(
     unsafe_code,
-    reason = "FFI: the SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame count)"
+    reason = "FFI: the SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame \
+              count, the snapshots, the read-ahead file layer)"
 )]
 
 use std::ffi::c_int;
 
 use rusqlite::{Connection, ffi};
+
+mod ahead;
+mod snapshot;
+
+pub use ahead::{ReadAhead, read_ahead};
+pub use snapshot::Snapshot;
 
 /// Flushes the dirty pages of `conn`'s cache to its file (`sqlite3_db_cacheflush`). Inside a write transaction the pages go
 /// to the WAL, uncommitted: the transaction's frames are then counted by [`cache_writes`].

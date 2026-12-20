@@ -7,6 +7,7 @@ pub(crate) use details::border_sides_on;
 pub mod facets;
 pub(crate) mod grid;
 mod pieces;
+pub mod pool;
 mod scope;
 mod state;
 mod tree;

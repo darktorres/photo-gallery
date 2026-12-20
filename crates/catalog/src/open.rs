@@ -95,6 +95,19 @@ impl Catalog {
     /// [`Catalog::open`], with `caller` (the code that opens it: `app.pool`, `lane`, `coordinator.route`) as the
     /// `caller` field of its span `catalog.open`, so a run's opens can be told apart by more than their role.
     pub fn open_for(path: &Path, rules: PathRules, role: Role, caller: &str) -> Result<Catalog> {
+        Catalog::open_through(path, rules, role, caller, None)
+    }
+
+    /// [`Catalog::open_for`], through the file layer that reads `ahead` around each page (`pg_sqlite::read_ahead`), or
+    /// SQLite's own with `None`: a list's connections read most of the file, page by page, and take the layer
+    /// (GRID_LOAD_PLAN L6).
+    pub(crate) fn open_through(
+        path: &Path,
+        rules: PathRules,
+        role: Role,
+        caller: &str,
+        ahead: Option<pg_sqlite::ReadAhead>,
+    ) -> Result<Catalog> {
         let _open =
             pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "open", role = role.key(), caller = caller)
                 .entered();
@@ -113,8 +126,15 @@ impl Catalog {
         let access = if role.writes() { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
         let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE - OpenFlags::SQLITE_OPEN_READ_WRITE) | access;
         pg_dbfile::configure_sqlite();
-        let mut conn = Connection::open_with_flags(db_file(path)?, flags)
-            .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+        let file = db_file(path)?;
+        let mut conn = match ahead {
+            None => Connection::open_with_flags(file, flags),
+            // The layer is registered after SQLite is configured (above): finding the default layer starts SQLite.
+            Some(ahead) => {
+                pg_sqlite::read_ahead(ahead).and_then(|layer| Connection::open_with_flags_and_vfs(file, flags, layer))
+            }
+        }
+        .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         pg_dbfile::install_progress(&mut conn, None)?;
         // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
         #[cfg(not(test))]

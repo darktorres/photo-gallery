@@ -2,8 +2,9 @@
 //! and entries, and the inbox's own reads: a ledger entry's files (or folders) when it is expanded, what Copy puts on the
 //! clipboard, and the folder a Reveal opens, so the inbox reads nothing on the window's thread. Three threads run them, each
 //! with its own catalog connection (`Lane`): the grid's list, which can take minutes; the tree and the counts, which can
-//! take seconds; and the quick reads, which wait behind neither. Each thread runs its requests one at a time, oldest first,
-//! and each has a kind of its own, so none cancels another.
+//! take seconds; and the quick reads, which wait behind neither. The list's thread reads a list in parts through a pool of
+//! connections of its own besides (`ListPool`, GRID_LOAD_PLAN L5), which it opens at its first list. Each thread runs its
+//! requests one at a time, oldest first, and each has a kind of its own, so none cancels another.
 //!
 //! A `Session` is one client's end of it (the desktop has one). Each of its kinds keeps only its newest request: a
 //! request replaces that kind's request not yet started (and goes to the back), so typing in a filter or clicking
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use pg_catalog::{Catalog, Role};
+use pg_catalog::{Catalog, ListPool, Role};
 use pg_model::details::Details;
 use pg_model::facets::Facets;
 use pg_model::grid::{Entry, GridPart, GridSplit, ListedGrid};
@@ -34,6 +35,7 @@ use pg_model::notice::LedgerKind;
 use pg_model::query::{Query, Sort};
 use pg_model::rules::Merged;
 use pg_model::tree::FolderTree;
+use pg_platform::drive::{Drives as _, Kind as DriveKind, SystemDrives};
 
 use crate::catalogs::Catalogs;
 use crate::error::{Error, ReadError, Result};
@@ -198,8 +200,15 @@ fn record(kind: Kind, how: &str, took: std::time::Duration) {
     }
 }
 
-/// A request, given the reader's connection (or why there is none).
-type Job = Box<dyn FnOnce(pg_catalog::Result<&Catalog, &pg_catalog::Error>) + Send>;
+/// What a request reads with: its thread's connection (or why there is none), and on the list's thread the connections a list
+/// is read through (`ListPool`, GRID_LOAD_PLAN L5), which open at its first list.
+pub(crate) struct Reach<'a> {
+    catalog: pg_catalog::Result<&'a Catalog, &'a pg_catalog::Error>,
+    pool: Option<&'a mut ListPool>,
+}
+
+/// A request, given what it reads with.
+type Job = Box<dyn FnOnce(Reach<'_>) + Send>;
 
 #[derive(Default)]
 struct Slots {
@@ -217,6 +226,7 @@ pub(crate) struct Reader {
     /// Set to cancel the running request; cleared, under `slots`, when the next one is taken.
     cancel: Arc<AtomicBool>,
     catalog_path: PathBuf,
+    lane: Lane,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -228,6 +238,7 @@ impl Reader {
             wake: Condvar::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             catalog_path,
+            lane,
             thread: Mutex::new(None),
         });
         // The requests waiting (a gauge read on each snapshot): at most one per session and kind, so a count that stays up
@@ -268,6 +279,7 @@ impl Reader {
 
     fn run(&self) {
         let mut catalog: Option<Catalog> = None;
+        let mut pool = (self.lane == Lane::List).then(|| self.pool());
         loop {
             let (key, job) = {
                 let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
@@ -298,7 +310,7 @@ impl Reader {
                     })
                 }
             };
-            job(opened.as_ref());
+            job(Reach { catalog: opened.as_ref(), pool: pool.as_mut() });
             // The pages a job read aren't kept for the next: listing the whole library (189,518 files) fills the page cache
             // with 120 MB, which the connection would otherwise hold for as long as the app runs, a second copy of what the
             // file cache holds. Listing it again then takes ~100 ms more (360-430 ms against 210-310 ms, measured on the
@@ -306,12 +318,25 @@ impl Reader {
             if let Ok(c) = &opened {
                 let _ = c.release_memory();
             }
+            if let Some(pool) = &pool {
+                let _ = pool.release_memory();
+            }
             catalog = opened.ok();
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             if slots.running == Some(key) {
                 slots.running = None;
             }
         }
+    }
+
+    /// The list's pool, stopped by this thread's cancel. Its read-ahead is by the kind of the catalog's drive (LD24), asked
+    /// here, off the window's thread: a drive whose kind can't be told reads as a solid one.
+    fn pool(&self) -> ListPool {
+        let kind = SystemDrives.of(&self.catalog_path).map_or(DriveKind::Unknown, |drive| drive.kind);
+        let mut pool = ListPool::new(&self.catalog_path, pg_platform::native::PATH_RULES, kind);
+        // Nothing is open yet, so the cancel is only kept: it cannot fail.
+        let _ = pool.cancel_when(self.cancel.clone());
+        pool
     }
 }
 
@@ -377,9 +402,9 @@ impl Session {
         read: impl FnOnce(&Catalog) -> pg_catalog::Result<T> + Send + 'static,
         deliver: impl FnOnce(Result<T, ReadError>) + Send + 'static,
     ) {
-        let job: Job = Box::new(move |catalog| {
+        let job: Job = Box::new(move |reach| {
             let started = std::time::Instant::now();
-            let result = match catalog {
+            let result = match reach.catalog {
                 // A panic is logged by the panic hook and reported here; the thread goes on serving the others.
                 Ok(c) => pg_jobs::panics::catch(AssertUnwindSafe(|| read(c)))
                     .map_err(|_| ReadError::Panicked)
@@ -436,9 +461,10 @@ impl Session {
         );
     }
 
-    /// `grid`, in parts: each part of the list is delivered as it is read (`Catalog::listed_grid_parts`), then `Done`. A
-    /// newer grid request cuts this one short, and nothing more is delivered for it. A part already delivered by a cut
-    /// request stays with its window's generation, which the window drops as stale.
+    /// `grid`, in parts: each part of the list is delivered as it is read, then `Done`. On the list's thread the list is read
+    /// through its pool of connections (`ListPool::listed_grid_parts`), elsewhere on the thread's connection
+    /// (`Catalog::listed_grid_parts`): the same parts. A newer grid request cuts this one short, and nothing more is delivered
+    /// for it. A part already delivered by a cut request stays with its window's generation, which the window drops as stale.
     pub fn grid_parts(
         &self,
         folder: Merged,
@@ -448,16 +474,20 @@ impl Session {
         split: GridSplit,
         mut deliver: impl FnMut(Result<GridStep, ReadError>) + Send + 'static,
     ) {
-        let job: Job = Box::new(move |catalog| {
+        let job: Job = Box::new(move |reach| {
             let started = std::time::Instant::now();
-            let result = match catalog {
+            let result = match reach.catalog {
                 // A panic is caught here (the thread goes on serving the others); a part's delivery that panics is
                 // caught with the read, as a read is.
                 Ok(c) => pg_jobs::panics::catch(AssertUnwindSafe(|| {
-                    c.listed_grid_parts(&folder, recursive, &query, sort, split, |part| {
+                    let emit = |part| {
                         deliver(Ok(GridStep::Part(part)));
                         true
-                    })
+                    };
+                    match reach.pool {
+                        Some(pool) => pool.listed_grid_parts(&folder, recursive, &query, sort, split, emit),
+                        None => c.listed_grid_parts(&folder, recursive, &query, sort, split, emit),
+                    }
                 }))
                 .map_err(|_| ReadError::Panicked)
                 .and_then(|read| read.map_err(ReadError::from)),
@@ -592,6 +622,14 @@ mod tests {
 
     /// A catalog in a test folder holding files 1 and 2, both with a thumbnail failure, and the folder's path.
     fn catalog(name: &str) -> (PathBuf, PathBuf) {
+        let (path, dir, keeper) = catalog_kept(name);
+        drop(keeper);
+        (path, dir)
+    }
+
+    /// `catalog`, with the connection that prepared it kept open, as the app keeps its own: its close would empty the log,
+    /// and a list would have no state to share among its connections (LD23).
+    fn catalog_kept(name: &str) -> (PathBuf, PathBuf, Catalog) {
         let (dir, layout) = crate::test_support::catalog_home(name);
         let mounts = std::sync::Arc::new(pg_platform::mounts::MountTable::empty(pg_platform::native::PATH_RULES));
         let c = pg_library::open_catalog(&layout, &mounts, &pg_model::progress::Unwatched).unwrap();
@@ -612,8 +650,7 @@ mod tests {
             retry: false,
         };
         c.record_failures(FilePass::Thumbs, &[failure(1), failure(2)], 1).unwrap();
-        drop(c);
-        (layout.catalog_path(), dir)
+        (layout.catalog_path(), dir, c)
     }
 
     /// Hold the reader's thread until the sender is dropped (or sends), so the requests made meanwhile wait.
@@ -687,35 +724,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // The grid in parts: the parts, in order, are the list the one-shot read gives, the totals come after the first part,
-    // and `Done` is last.
+    // The grid in parts: the parts, in order, are the list the one-shot read gives, the totals come once and not with the
+    // first part, and `Done` is last. On the list's thread through its pool, and on another thread on its connection.
     #[test]
     fn the_grid_in_parts_is_the_list_then_done() {
-        let (path, dir) = catalog("reader-grid-parts");
-        let reader = Reader::start(path, Lane::List).unwrap();
-        let session = Session::on_one(1, reader.clone());
-        let (whole, whole_got) = channel();
-        session.grid(Merged::default(), true, Query::default(), Sort::default(), move |r| whole.send(r).unwrap());
-        let whole = got(&whole_got).unwrap();
-        let (deliver, steps) = channel();
-        let split = GridSplit { first: 1, rest: 1 };
-        session.grid_parts(Merged::default(), true, Query::default(), Sort::default(), split, move |r| {
-            deliver.send(r).unwrap();
-        });
-        let mut entries = Vec::new();
-        let mut totals = Vec::new();
-        loop {
-            match got(&steps).unwrap() {
-                GridStep::Part(part) => {
-                    entries.extend(part.entries);
-                    totals.push(part.totals);
+        let (path, dir, keeper) = catalog_kept("reader-grid-parts");
+        for lane in [Lane::List, Lane::Quick] {
+            let reader = Reader::start(path.clone(), lane).unwrap();
+            let session = Session::on_one(1, reader.clone());
+            let (whole, whole_got) = channel();
+            session.grid(Merged::default(), true, Query::default(), Sort::default(), move |r| whole.send(r).unwrap());
+            let whole = got(&whole_got).unwrap();
+            let (deliver, steps) = channel();
+            let split = GridSplit { first: 1, rest: 1 };
+            session.grid_parts(Merged::default(), true, Query::default(), Sort::default(), split, move |r| {
+                deliver.send(r).unwrap();
+            });
+            let mut entries = Vec::new();
+            let mut parts = 0;
+            let mut totals = Vec::new();
+            loop {
+                match got(&steps).unwrap() {
+                    GridStep::Part(part) => {
+                        entries.extend(part.entries);
+                        totals.extend(part.totals.map(|t| (parts, t)));
+                        parts += 1;
+                    }
+                    GridStep::Done => break,
                 }
-                GridStep::Done => break,
             }
+            assert_eq!(entries, whole.entries, "{lane:?}: the parts, in order, are the list");
+            let told = GridTotals { links: 2, hidden: whole.hidden };
+            assert!(
+                matches!(totals[..], [(at, t)] if at > 0 && t == told),
+                "{lane:?}: the totals once, not first: {totals:?}"
+            );
+            reader.stop();
         }
-        assert_eq!(entries, whole.entries, "the parts, in order, are the list");
-        assert_eq!(totals, [None, Some(GridTotals { links: 2, hidden: whole.hidden })], "one part a link, the totals second");
-        reader.stop();
+        drop(keeper);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

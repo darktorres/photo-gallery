@@ -1,10 +1,12 @@
 //! The whole list's read as the app does it (`Catalog::list_grid`, the grid's own statement and sort), per sort key: its
 //! time and entry count. A name sort reads in SQL order with no sort in RAM; the other keys sort the entries in RAM
 //! (`crates/catalog/src/browse/read/grid.rs`), so the difference from name is the sort's share. Each list is then read in
-//! parts (`Catalog::listed_grid_parts`), as the window asks for it.
+//! parts (`Catalog::listed_grid_parts`), as the window asks for it, and in parts through the list's pool of connections
+//! (`ListPool`, GRID_LOAD_PLAN L5), as the app reads it.
 //!
-//! It opens the catalog with `Catalog::open`, the app's own open. That can recover the log, take the catalog's lock, or
-//! migrate the file, so it is run on a synthetic catalog only. The real catalog is not opened by it.
+//! It prepares the catalog as the app does (`Catalog::preparing`, whose commit the pool needs: LD23) and keeps it open, then
+//! opens it with `Catalog::open`. A preparation can recover the log, take the catalog's lock, or migrate the file, so it is
+//! run on a synthetic catalog only. The real catalog is not opened by it.
 //!
 //! `cargo run --release -p pg-bench --example list_sort_probe -- <catalog.sqlite> <all|largest> [key,key,...]`
 //! `all`: every folder, recursively. `largest`: the folder with the most present links, not recursive. Keys are the
@@ -15,11 +17,12 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use pg_catalog::{Catalog, Role};
+use pg_catalog::{Catalog, ListPool, Role, Versions};
 use pg_model::bytes::ByteUnits;
 use pg_model::grid::{Entry, GridSplit};
 use pg_model::query::{Query, Sort, SortKey};
 use pg_model::rules::{Merged, PathRules};
+use pg_platform::drive::{Drives as _, Kind, SystemDrives};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -72,7 +75,11 @@ fn main() -> Result<()> {
         _ => return Err(usage.into()),
     };
 
+    let keeper = Catalog::preparing(Path::new(db), Versions::current(), PathRules::Windows).run()?;
     let catalog = Catalog::open(Path::new(db), PathRules::Windows, Role::Grid)?;
+    let drive = SystemDrives.of(Path::new(db)).map_or(Kind::Unknown, |drive| drive.kind);
+    writeln!(out, "the catalog's drive: {drive:?}")?;
+    let mut pool = ListPool::new(Path::new(db), PathRules::Windows, drive);
     for name in keys.split(',') {
         let key = SortKey::from_key(name).ok_or_else(|| format!("not a sort key: {name}"))?;
         let sort = Sort { key, descending: false };
@@ -128,6 +135,35 @@ fn main() -> Result<()> {
             shown_at.unwrap_or(ms),
             totals_at.unwrap_or(ms)
         )?;
+        // The same through the pool.
+        let started = Instant::now();
+        let (mut shown_at, mut totals_at, mut in_parts, mut parts) = (None, None, 0, 0_usize);
+        pool.listed_grid_parts(&folder, recursive, &Query::default(), sort, split, |part| {
+            let now = started.elapsed().as_secs_f64() * 1e3;
+            if !part.entries.is_empty() {
+                shown_at.get_or_insert(now);
+            }
+            if part.totals.is_some() {
+                totals_at.get_or_insert(now);
+            }
+            in_parts += part.entries.len();
+            parts += 1;
+            true
+        })?;
+        let ms = started.elapsed().as_secs_f64() * 1e3;
+        if in_parts != listed {
+            return Err(format!("{name}: {in_parts} entries through the pool, {listed} in one read").into());
+        }
+        let how = if pool.shared() { "the pool" } else { "the pool, on one connection" };
+        writeln!(
+            out,
+            "{:<10} {ms:>10.0} ms  in {parts} parts through {how}; the first entries at {:.1} ms, the totals at {:.1} ms",
+            "",
+            shown_at.unwrap_or(ms),
+            totals_at.unwrap_or(ms)
+        )?;
+        pool.release_memory()?;
     }
+    drop(keeper);
     Ok(())
 }

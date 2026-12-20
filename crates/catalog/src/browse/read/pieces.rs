@@ -168,7 +168,12 @@ impl PieceSql {
     }
 
     /// Reads a piece: `take` is given each row the filters keep, in the list's order.
-    pub(super) fn read(&self, conn: &Connection, piece: &Piece, mut take: impl FnMut(&Row) -> Result<()>) -> Result<()> {
+    pub(super) fn read(
+        &self,
+        conn: &Connection,
+        piece: &Piece,
+        mut take: impl FnMut(&Row) -> Result<()>,
+    ) -> Result<()> {
         for (sql, values) in self.arms(piece) {
             let mut stmt = conn.prepare_cached(sql)?;
             let mut rows = stmt.query(params_from_iter(values))?;

@@ -34,7 +34,7 @@ macro_rules! entry_columns {
 pub(super) const ENTRY_COLUMNS: &str = entry_columns!();
 
 /// The column after `ENTRY_COLUMNS`: a sort key (`list_grid`). `ENTRY_COLUMNS` ends with the link's folder's volume (index 22).
-const SORT_COLUMN: usize = 23;
+pub(super) const SORT_COLUMN: usize = 23;
 
 /// The link's library folder, joined for its volume (`Entry::volume`). A `CROSS JOIN` so the planner keeps it after the link
 /// and the file: a plain `JOIN` could place it first. The inner join drops a link whose folder row is missing, which a
@@ -94,7 +94,7 @@ pub(crate) const ENTRIES_SQL: &str = concat!(
     " WHERE l.file_id IN (SELECT value FROM json_each(?1)) AND l.missing = 0"
 );
 
-fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
+pub(super) fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
     let sides: [Option<u32>; 4] = [r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?];
     let cut = sides.map(Option::unwrap_or_default);
     let cut_found = sides[0].map(|_| cut.iter().any(|&c| c > 0));
@@ -136,7 +136,7 @@ fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
 
 /// The order of two sort keys (`key_sql`'s values): numbers, or text by its bytes (SQLite's order), reversed when
 /// `descending`. No key (NULL) comes last either way.
-fn compare_keys(a: &Value, b: &Value, descending: bool) -> Ordering {
+pub(super) fn compare_keys(a: &Value, b: &Value, descending: bool) -> Ordering {
     let by_value = match (a, b) {
         (Value::Null, Value::Null) => return Ordering::Equal,
         (Value::Null, _) => return Ordering::Greater,
@@ -302,7 +302,7 @@ impl Catalog {
 
 /// The hidden count R: the rejected links the list leaves out, under the same scope and its other filters. Zero while the hide
 /// is off or a verdict filter is set (the list then shows the rejects, or narrows to them anyway).
-fn hidden_count(conn: &Connection, scope: &str, values: &[Value], query: &Query) -> Result<usize> {
+pub(super) fn hidden_count(conn: &Connection, scope: &str, values: &[Value], query: &Query) -> Result<usize> {
     if !query.hide_rejected || !query.verdicts.is_empty() {
         return Ok(0);
     }

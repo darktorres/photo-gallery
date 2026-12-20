@@ -1296,7 +1296,7 @@ dependencies = [
 [[package]]
 name = "libsqlite3-sys"
 version = "0.41.0"
-source = "git+https://github.com/darktorres/rusqlite?rev=5fc63db15abf03df2a9a8a9894800cc8b4a9a7e8#5fc63db15abf03df2a9a8a9894800cc8b4a9a7e8"
+source = "git+https://github.com/darktorres/rusqlite?rev=14ae82268f546f731fbce40e3fc131a7258bd0e8#14ae82268f546f731fbce40e3fc131a7258bd0e8"
 dependencies = [
  "cc",
  "pkg-config",
@@ -2192,6 +2192,7 @@ dependencies = [
 name = "pg-sqlite"
 version = "0.1.0-dev"
 dependencies = [
+ "pg-testkit",
  "rusqlite",
 ]
 
@@ -2567,7 +2568,7 @@ dependencies = [
 [[package]]
 name = "rusqlite"
 version = "0.44.0"
-source = "git+https://github.com/darktorres/rusqlite?rev=5fc63db15abf03df2a9a8a9894800cc8b4a9a7e8#5fc63db15abf03df2a9a8a9894800cc8b4a9a7e8"
+source = "git+https://github.com/darktorres/rusqlite?rev=14ae82268f546f731fbce40e3fc131a7258bd0e8#14ae82268f546f731fbce40e3fc131a7258bd0e8"
 dependencies = [
  "bitflags",
  "fallible-iterator",

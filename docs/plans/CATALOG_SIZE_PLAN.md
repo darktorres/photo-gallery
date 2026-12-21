@@ -542,3 +542,214 @@ thumbnail cache's production path no longer attaches the catalog. Line cites wer
 **Not validated (needs the code or the gates):** the Rust key function's cost (G1), NTFS's real behaviour on this machine (G2),
 the full files side under B (G3), the carry conversions and the new tests, a real `rarray` plan pin, tier 2 on a second real
 volume, insert and update cost with the composite foreign key, the Linux pass, and the cites inside the other plans' documents.
+
+## Re-analysis at 97.7M files (2026-12-20)
+
+Everything above was measured on 715,152 files. This section measures the user's catalog as it is now, against commit
+`9f8085c3`, read-only (`sqlite3 -readonly`, `mode=ro`; the app was not running and there was no `-wal`). Where it
+disagrees with the text above, this section is the current figure.
+
+### The catalog now
+
+- `D:\PhotoGallery\home\catalog\catalog.sqlite`: **47,631,020,032 B (45,425 MiB)**, 11,628,667 pages of 4 KiB, freelist 0,
+  14,183 pointer-map pages (`auto_vacuum = incremental`). Read with the sqlite3 shell 3.55.0.
+- **97,672,357 files**, every one present and analyzed (`counts`: pending 0, analyzed 97,656,681, failed 15,676).
+  586,454 folders and 586,453 merged folders on 2 volumes (volume 1, "Exos", holds the library). **One link per
+  file:** `links_mn` and `files_identity` each hold exactly 97,672,357 entries (dbstat, below), and in a sample of
+  100,000 links every one has `file_id = id`.
+- **487 B per file** (dbstat objects 45,369 MiB). Before the passes that come after the import (counted, `count(*)`):
+  - No row has `file_hash` set.
+  - `hashes_owed` holds 97,656,681 rows: every analyzed file (a failure owes none).
+  - `borders_due` = 96,997,792.
+  - `placeholders`, `pairs_owed`, `border_sides`, `pdq_pairs` and `hash_runs` are empty.
+- **Widths** (the same sample of 40 runs of 2,500 rows):
+  - Names: mean 44.3 B, against the ~12–20 B of the probes.
+  - `mtime` and `created`: FILETIME ticks (1.29–1.34e17, 8 B each), in `files` and again in `links`.
+  - `file_ref`: 8 B.
+  - Kinds: 97.4% images, 2.6% videos.
+
+### Where the bytes are (dbstat, MiB)
+
+| Object | MiB | B/file | Unused MiB | Note |
+|---|---|---|---|---|
+| `links` | 8,860.0 | 95.1 | 110.8 | name 44 B, size/mtime/created copied from `files` (all equal in the sample) |
+| `files` | 6,253.8 | 67.1 | 738.4 | |
+| `links_mn` | 6,245.8 | 67.1 | 752.3 | the name, second copy (as its key) |
+| `analysis` | 6,177.4 | 66.3 | 1,009.2 | no hashes yet |
+| `links_name` | 6,145.7 | 66.0 | 745.6 | the name, third copy. No `INDEXED BY` names it (`FIRST_IMPORT_FOLLOWUPS_PLAN.md` W10) |
+| `files_identity` | 2,303.6 | 24.7 | 535.0 | |
+| `links_fm` | 1,865.0 | 20.0 | 230.7 | |
+| `links_file` | 1,586.2 | 17.0 | 200.5 | |
+| `files_borders_due` | 1,562.2 | 16.8 | 185.8 | transient: empties as the borders pass runs |
+| `files_seq` | 1,478.6 | 15.9 | 182.3 | |
+| `files_present_order` | 1,388.0 | 14.9 | 2.7 | (volume, file_ref masked) over present files: nearly every row of `files_identity` again |
+| `hashes_owed` | 1,098.1 | 11.8 | 257.2 | transient queue |
+| folders side (`folders`, `mfolders`, `directories`, `folder_roots` and their 7 indexes) | 397.7 | 4.1 | 113.6 | the folder path is stored 5 times (~55 B each) |
+| everything else | ~6 | — | — | ratings 145,776 rows; failures 15,676 |
+| **Total** | **45,369** | **487** | **5,066** | 11.2% of the pages' bytes unused |
+
+By side: links 24,703 MiB (265 B/file), files 12,986 (139), analysis and its queue 7,276 (78), folders 398 (4).
+**Names are about 27% of the file:** 44 B stored three times (`links`, `links_mn`, `links_name`).
+
+### What the passes still to run will add (measured on samples)
+
+**Two samples of E:**, each run by the release `pg-driver` (`9f8085c3`'s build) in a scratch home. The live catalog was
+not opened by it.
+
+- **Folder sample:** 119 leaf folders, picked by random file (so by size), each under 2,000 files: 41,128 files.
+  - It ran every pass.
+  - It was also imported a second time with no later pass, so each object's growth is measured on the same files.
+- **Random sample:** 40,000 files picked uniformly from the catalog and copied to a scratch folder. It ran scans,
+  import, hashes and pairing.
+
+The 1M-row simulation of the hashes pass (random hashes) agreed with the folder sample within 3–8% on each object.
+
+| Object (folder sample, after against before) | Per file | At 97.7M |
+|---|---|---|
+| `analysis` (the hashes in the row) | +193.8 B | +18.9 GB |
+| `hash_runs` | +77.9 B | +7.6 GB |
+| `analysis_file_hash` | +45.0 B | +4.4 GB |
+| `analysis_pixel_hash` | +26.5 B | +2.6 GB |
+| `placeholders` (ThumbHash mean 21.4 B; only while the thumbnail cache is on, below) | +51.9 B | +5.1 GB |
+| `border_sides` and `border_sides_class` (26.6% of images have sides, 1.86 each) | +19.6 B | +1.9 GB |
+| `pdq_pairs` and `pdq_pairs_b`, pairs inside the sampled folders only | +23.7 B | +2.3 GB |
+| `hashes_owed`, `files_borders_due` emptied (`pairs_owed` fills and empties within the run) | −23.9 B | −2.3 GB |
+| **Net, without the pairs across folders** | **+415 B** | **+40.6 GB** |
+
+**The pairs across folders are the largest item, and a folder sample can't see them.** In the random sample:
+- 239 pairs among 40,000 files. 218 of them (91%) are between byte-identical files (same `file_hash`), the files the
+  hash runs (tier 0) already group.
+- They come from a few files copied thousands of times by the crawls. One is an 8,633-B imagevenue "image removed"
+  placeholder: 20 copies in the sample, and **46,141 files of that size in the catalog**. The next are 16,815 files of
+  13,729 B, 4,303 of 38,785 B and 1,766 of 11,026 B.
+- The pairs pass stores every pair inside such a cluster (C(k, 2)). In the folder sample, one 169-file Pixiv variant
+  folder holds 14,196 pairs, exactly C(169, 2). **The four clusters alone come to 1.22 billion pairs**, if every
+  same-size copy is identical and of quality ≥ 50. The 20 sampled copies of the first were both, and were paired.
+- At the measured 25.7 B a pair (both indexes), that is **~31 GB**. Scaling the sample's 239 pairs by (N/n)² gives
+  ~1.4 billion pairs, ~36 GB. The 21 pairs that are not byte-identical scale to ~125M pairs, ~3 GB.
+- The pass would write those rows, and its WAL, in one run. Its time at that count is not measured.
+
+**So the catalog heads for about 115–122 GB** after every pass with today's design (~47.6 + 38 + 31–36), or about 5 GB
+less while the thumbnail cache stays off. The pages the queues free are reused; the file does not shrink.
+
+**Placeholders depend on a setting.** The Placeholders pass is skipped while the thumbnail cache is off
+(`passes::Placeholders`, `crates/library/src/passes.rs`, reason `cache_off`), and the cache is off in the user's
+preferences (`STARTUP_PLAN.md`, Measured, 2026-12-16).
+
+**The grid pays too, not only the disk.** The grid's list joins `analysis` for every entry (`file_joins!`,
+`crates/catalog/src/browse/read/entry.rs`; `grid_sql` in `grid.rs`).
+
+The folder sample was imported again with no hashes. The sample's real hashes were then written in disk order, as the
+pass writes them, into two copies: once into the `analysis` row, and once into a table of their own. The bytes the
+grid's tables (`links`, `links_mn`, `files`, `analysis`, `folders`, `mfolders` and the file joins) occupy, and how much
+a 64 KiB read-ahead of them reads:
+
+| Copy | File | The grid's pages | 64 KiB read-ahead reads |
+|---|---|---|---|
+| Imported, no hashes | 18.7 MB | 11.5 MB | 18.5 MB (the whole file, as M29 found on the live file) |
+| Hashes in `analysis` (today) | 32.8 MB | 19.5 MB (+70%) | 32.7 MB (+77%, still the whole file) |
+| Hashes in their own table (B1) | 33.6 MB | 11.5 MB | **18.5 MB** (unchanged) |
+| B1, with `links_name` dropped first (A1) | 31.1 MB | 11.5 MB | 18.5 MB |
+
+On the live file, the cold full list read 27,342 MiB (28.7 GB) plainly in 197 s, and the whole 46,041 MiB in 102 s with
+read-ahead (`GRID_LOAD_PLAN.md` M29). With the hashes in the row, the sample's ratios put those reads at about 49 GB and
+about 85 GB (estimate).
+
+### Levers, ranked (GB at 97.7M; 1 GB = 10^9 B)
+
+**Before the hashes and pairs passes run on E:** these change what the passes write. After they have run, each one
+rewrites a table or index of 5–36 GB.
+
+| # | Lever | Saves | Cost and risk |
+|---|---|---|---|
+| B6 | No tier-1 pairs inside a hash run: pair one picture per `pixel_hash` run, and read the run's members through `hash_runs` | **~31–36 GB** (the 91% of pairs between identical files), and the pairs pass's write of ~1.2 billion rows | The members of a run must inherit its representative's pairs where the pairs are read: the Duplicates filter, `present_pdq_pairs`, the grouping (`pg_dedup::union_find`). A run whose representative leaves must hand its pairs on. Not designed; new since the 2026-12-20 version of this section |
+| B2 | One PDQ hash per image, not four (`pdq_dihedral` 128 → 32 B) | **~10 GB** (96 B of payload per image), and the join's in-memory store shrinks by the same factor (`pg_dedup::join` holds every picture's 4 stored orientations) | The three mirrors cannot be made from the stored hash: they come from the DCT coefficients (`crates/analysis/src/pdq.rs`), and a mirror's hash is not a bit permutation of the original's. The join compares a query's 8 orientations with the stored 4 (`join.rs` module doc). Keeping one changes which distances are seen, so recall must be measured first (`docs/eval/VERIFIER.md`: mirrors and 90° rotations are found only with the dihedral query). A re-pair could no longer use the mirrors without decoding again |
+| B3 | `hash_runs` holds only the hashes that two or more analyses hold | **~6–7 GB**. 11.3% of files have a byte-identical copy (34 of 300 random files; 95% interval ~8–16%), so ~89% of kind-0 rows go. Kind 1 (pixels) has more duplicates: in the folder sample, 1.4 times kind 0's | The Duplicates filter already reads "no row" as "no duplicate". The insert triggers find the first holder through `analysis_file_hash` / `analysis_pixel_hash`, which stay. The rebuild's derive writes only `total > 1` |
+| B4 | `file_hash` as BLAKE3 truncated to 16 B | ≥ 4.7 GB (16 B of payload in each of 3 copies: column, index, run; more with page overhead) | Collision odds over 10^8 files: about 10^-23. Every writer must truncate the same way: the hashes pass (`store_hashes`) and the metadata-only rewrite that sets `file_hash` (`queue.rs`, `UPDATE analysis SET ... file_hash = CASE ...`). `FileHash` is 32 B in the model. The web client's content key is already a truncated BLAKE3 (`docs/webclient/WEB_CLIENT.md`) |
+| B1 | The hashes and PDQ in their own table (`file_id` key), not in `analysis` | Size: +2.4% of the file (measured on the sample: +0.8 MB, ~19 B per file; 184.6 against 180.4 MiB at 715k), ~+1.9 GB here. **The grid's reads stay as they are**: measured above, plain and with read-ahead | A join for the hash readers: the duplicate filter, `dups.rs`, the pairs load and its guard (`writers.rs` `GUARD`), the `hash_runs_*` triggers, the rebuild's derive |
+| B5 | `placeholders` without its stale triple | ~1.3 GB, only once the cache is on | Against D4 (staleness by value in every store). Listed, not proposed |
+
+**On today's data:**
+
+| # | Lever | Saves | Cost and risk |
+|---|---|---|---|
+| A1 | Drop `links_name` (W10) | **6.4 GB** now, and ~66 B of every new file's WAL and pages | Plans checked, on empty copies of the live schema (the catalog has no `sqlite_stat1`, so the planner's choice does not depend on the rows): all seven folder reads W10 lists move from `links_name (folder_id=?)` to `links_fm (folder_id=?)`. The name lookups (`known`, `take_names`, `TAKE_PLACE`) seek `links_file` with or without it. Freed pages go to the freelist and the passes' growth reuses them: no compaction |
+| A3 | `links.size`, `mtime`, `created` NULL when equal to the file's | ~2.0 GB (~20 B a link; all equal in the sample) | The `links_file_*` triggers derive the file's values from its links: they would read `coalesce(l.x, f.x)` |
+| A4 | Compaction (`VACUUM`) | **5.06 GB** (measured: a `VACUUM INTO` copy is 42,571,231,232 B, 10.6% less) | Measured: `VACUUM INTO` took **1,977 s (33 min)**, reading the live file and writing a copy on the same NVMe drive, partly while other measurements ran. It needs `path_name_key` registered to prepare, but never calls it (index records are copied as they are). A real `VACUUM` also writes the result back through the WAL. Not worth it before the passes have run |
+| A2 | One index for identity and disk order: `files_identity` as `UNIQUE (volume, file_ref masked to 48 bits, file_ref)`, `files_present_order` dropped | ~0.5 GB net (1.46 GB dropped; each identity entry grows by the 6-B masked value and a header byte, ~+0.9 GB in pages) | **Rejected, plans checked.** Each identity probe (`lookup`'s, `writers`' `UNKNOWN_IDENTITIES` and `identity_row`, tier 2's `MOVED`) becomes `files_identity (volume=?)`, a range over the whole volume, unless it also binds `file_ref & mask = ?`. The disk-order readers (`pending_hashes`, the keyset walks) gain `USE TEMP B-TREE FOR LAST TERM OF ORDER BY` unless their order ends in `file_ref`, not `id`. And `files_present_order` is deferrable during a first import (`deferred_ddl.rs`); the identity index is not |
+
+With A1, B1–B4 and B6, the projection is roughly 120 − 31 − 10 − 6.5 − 4.7 − 6.4 + 1.9 ≈ **63 GB** (estimate; B2
+depends on its recall evaluation, and B6 is not designed).
+
+### What no longer holds at this size
+
+- **Expected result (~200 MiB) and G3** describe the 715k library; the figures here replace them. The per-file layout
+  goals were met: no `order_key`, integer kinds and extensions, interned volumes. What grew is the per-file count:
+  wider real names and FILETIMEs, and indexes added since (`links_name`, `links_file`, `files_present_order`,
+  `files_borders_due`).
+- **D6 (compaction at the start)** does not fire on this catalog.
+  - `vacuum_if_owed` runs a full `VACUUM` on a start only when `meta.vacuum_owed` is set.
+  - `bring_to` sets it only for a file made without incremental auto-vacuum (`baseline.sql` header, `schema.rs`). This
+    file has incremental auto-vacuum, and a rebuild's copy keeps the new file's own mark (`rebuild.rs`).
+  - If it ever did fire, the rewrite alone took 33 min at 47.6 GB (A4), before the WAL's write-back, and it needs twice
+    the file's size free with the temp folder on the same volume (`VACUUM_ROOM` + `VACUUM_TEMP_ROOM`).
+  - The only page-returning step is `Catalog::shrink`'s `incremental_vacuum(4096)` after removals (`removal.rs`).
+    There is no idle compaction pass. Before the growth above there is nothing to reclaim, since freed pages are reused.
+- **D5 (layout changes carried by the rebuild)** costs a pass over the whole file, and so does any change that copies
+  the catalog:
+  - A migration that keeps a copy needs `MIGRATION_ROOM` = 2 times the file free: the copy aside and the WAL. That is
+    95 GB now, and ~230–245 GB after every pass with today's design. D: had 219.8 GiB free on 2026-12-20.
+    `STARTUP_PLAN.md` step 4: one copy-and-migrate run died after about 14 minutes.
+  - A rebuild carry rewrites every row into a new file.
+  - So layout changes on this catalog are migrations that keep no copy, by preference index-only (A1) or additive (B1
+    adds a table before the pass fills it).
+- **"Coming growth" (Context).** It projected, on 715k files:
+  - `analysis` from 43 to 180 MiB, ~200 B per file.
+  - About 45 MiB of hash indexes, ~66 B per file.
+  - 30 MiB of placeholders, ~44 B per file.
+
+  That makes ~267 B of hashes per file. Measured now, the hashes add ~343 B per file: most of the difference is
+  `hash_runs` (78 B), which did not exist then. The pairs were not projected at all.
+
+### Recommended order
+
+1. **Before the pairs pass runs on E:**, design B6. Without it, the pass writes ~1.2 billion rows (~31–36 GB) for
+   copies the hash runs already group.
+2. **Before the hashes pass runs on E:**, decide B1–B4 (B2 needs its recall evaluation first). Each is cheap now and a
+   rewrite of 5–27 GB later.
+3. A1 (W10) as a protected migration. Its 6.4 GB is reused by the growth, with no compaction.
+4. Re-measure with dbstat after the passes (step 4 of Verification, at this size), and only then weigh A3, A4 and B5.
+   A2 is rejected.
+
+### Evidence (2026-12-20 and 21)
+
+- **dbstat** over the live file, read-only: `SELECT * FROM dbstat('main', 1)` (25 min, on NVMe). Plus `counts`,
+  `meta`, `sqlite_sequence`, `count(*)` of the queues and pass tables, and samples of 40 × 2,500 rows of `links`,
+  `files` and `analysis` at spread-out ids.
+- **The 1M-row simulation:** `analysis` rows copied from the live file by `ATTACH ... mode=ro` into a scratch file with
+  this schema's `analysis`, both partial hash indexes, `hash_runs` and `placeholders`. Random hashes, written in two
+  orders, with no triggers.
+- **The folder sample:** `pg-driver run`, every pass, 41,128 files, 403 s. The same folders imported again with
+  `--passes scans,import` give the before state of each object.
+- **The random sample:** 40,000 files picked uniformly by file id and copied (6 that had left E: since the last scan
+  were skipped). Then `pg-driver run --passes scans,import,hashes,pairing`, 96 s.
+- **The page-placement test:** both copies built from the imported folder sample with its real hashes. Page numbers
+  from `dbstat`, counted in aligned 16-page (64 KiB) blocks.
+- **The duplicate rate:** 300 random files (`dup_sample.py`).
+  - Every file of the same size was found by one scan of a `VACUUM INTO` copy.
+  - Only 0.48% of files have a size no other file has; a random file shares its size with ~305 others (median).
+  - Each file and each same-size peer was compared on its first 4 KiB, then by SHA-256 of the whole file where the
+    heads matched (75,497 heads read, 68 whole files), read-only from E:.
+  - 47 of the peers were on volume 2 (C:), were looked for on E:, and so counted as different. These were 0.08% of
+    the library: the rate may be very slightly low.
+- **Same-size groups:** `count(*) ... GROUP BY size` over all 97,672,357 files (1,527,172 distinct sizes; the largest
+  group has 46,141).
+- **The plans:** EXPLAIN QUERY PLAN on in-memory copies of the live schema, with `rarray` read as `json_each`.
+- **Not measured:**
+  - B2's recall.
+  - Whether every copy in the large same-size groups is identical, beyond the sampled ones.
+  - The pairs pass's time and memory at ~1.2 billion pairs.
+  - The share of duplicates by pixels across the whole library.
+  - A real `VACUUM` (only `VACUUM INTO`).
+- Checked against the committed tree (`9f8085c3`), not the working tree, which had uncommitted edits to
+  `browse/read/grid.rs` and `pool.rs` that day. Code is cited by symbol where line numbers differ between the two.

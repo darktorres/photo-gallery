@@ -285,3 +285,58 @@ Only when the owner asks: commits, a new shot reference, full `just lint`, Linux
 - Opening the filter panel re-lays out the grid once, with a short fade. At about 100 million files that takes up to half a second, as any
   resize does today.
 - With several background jobs, the closed indicator shows counts, not each one's time left.
+
+## 9. Artifact comparison (2026-12-20)
+
+The owner's pictures (`Photo gallery: today and new`, artifact `QwR9gkfHjh9ehWSiL1o48q`) were compared with this plan claim by claim: 45 claims about the screens, plus the seven styles' names. Claims about the code were checked in the code, behaviours with the QML tests, and the progress bars were measured in pixels. The pictures were checked for each claim that depends on them, except the older "before" pictures of inbox, save, similar, failed and picker, which are only the reference. The app was not run live for this section.
+
+Result: 25 match, 9 partly match, 7 are not in this plan, 4 conflict.
+
+### Conflicts (the owner decides)
+
+- **Close on the panels.** The artifact's Library, Inbox and Log pictures show × at the top right. This plan says "Close" with a tooltip, and the code (`ui-close`) does the same in every panel. The owner picks a word or an ×.
+- **The viewer's rating bar.** The Context section's owner decisions say "as they are"; the artifact says "clearer icons". Commit `96801da8` draws find-similar, the border mark and the two turns with the line icons already in `resources/icons` (`similar`, `border`, `turn-left`, `turn-right`). The verdict, fix and 5-star emoji are unchanged, as the owner decided. The owner confirms the icons change.
+- **The progress bar.** Section 5 says "today's height, 22 px". Today is 24 px: the old reference picture (`cmp-old-prep.png`) measures 24 px, the code measures 24 px, and `tst_preparing` checks 24. The artifact's new bar is 22 px (`cmp-new-prep.png`), so it is 2 px thinner than today, though the artifact calls it "as thick as today's". Its fill is brighter (`#4a90e2`, against today's `#3770ad`), which the plan does not mention. The owner picks 22 or 24, and says whether the fill changes.
+- **Clear filters in a narrow window.** The artifact's narrow picture shows Clear filters as a bare ×. Section 4 and commit `957eb1fb` keep its words with no icon fallback, and the code uses the `ui-clear-filters` text. The artifact's note says that picture uses the prototype's older style, so the owner decides which one stands.
+
+### Partly matching
+
+- **Row heights.** The artifact says the Library, the inbox and the folder picker share rows. They share the `RowFill` styling, but the Library and picker rows are 40 px and the inbox rows 56 px.
+- **Folder highlight.** The chosen folder has the blue row with a bar at its left (section 5's `RowFill`). The artifact's readable file count is not stated in the plan.
+- **The style switch.** The artifact's "pick any of the seven styles above the picture" describes its own page. In the app, the switch is a menu in the filter panel's header.
+- **Inbox dot.** The plan puts a dot on unread messages only. The artifact also puts one on unread files, which the code does not do (see the code checks).
+- **Log table.** The artifact puts the table in a pane with a thin scroll bar. The plan has the slim scroll bar but no pane.
+- **Yandex.** The plan's primary button is "Save picked"; the artifact's is "Save 2 images…".
+- **Similar results.** A picked result's check mark is a white tick on the accent (section 5). Its size is not stated.
+- **Save view.** Save is grey until a name is typed, then blue. The rule for disabled primary buttons (section 3) gives this; Save is not named.
+
+### Not in this plan
+
+The artifact shows these; the plan does not. Each needs a decision before it is built or dropped.
+
+- **Main window top bar.** Taller, with line icons and bigger click areas. The code's top bar is 46 px tall.
+- **Log, newest line.** The artifact keeps the newest line in view when the details open. The plan says only that a click stops following. The code follows the end while it is on, and the details case is not tested.
+- **Video.** Clearer play, sound and seek controls, and the same strips as for photos. `VideoTransport.qml` has these controls, but its file has uncommitted changes from other work.
+- **Similar images.** Sizes readable on any image. The result tiles show their "W × H" labels (`ResultTile.qml`, line 64).
+- **Save view.** A clear edge on the name field. The blue edge is the focus state; no rule in the code or the plan sets it.
+- **Can't open.** The reason in its own box. The code also has Quit and Open folder buttons, which the plan does not name (it names only Try again).
+
+### In the plan, not in the artifact
+
+- **The log font.** Section 2 asks for `monoFamily` (Consolas, Menlo, `monospace`). It is not in the code, so the log uses the default font. It was not listed as open before this section.
+- **The empty library's "Add folder…" button and the resize rule** (section 4). The button is in the code (`GalleryGrid.qml`, line 311). The resize rule is covered in the code checks below.
+- **The filter styles.** The seven names match the code (`filter_style.rs`, lines 42–48). The keys, switching, clearing and the "Rejected shown too" line are covered by the QML tests (see the verification status), not by the artifact, which shows layouts only.
+- **The colour, size, gap and corner tables** (section 2). The colour values in `Theme.qml` match the table.
+
+### Code checks
+
+- **Log scroll bar (section 2).** `LogPanel.qml` (line 497) draws its own thin bar. Section 2 says `SlimScrollBar` everywhere but the grid. Either the log moves to `SlimScrollBar`, or section 2 gets an exception.
+- **Inbox file dots.** The code puts an unread dot on entries only (`InboxPanel.qml`, line 331). The artifact also shows one on file rows. The owner decides whether files get one.
+- **Resize relayout (section 4).** Section 4 says `GalleryModel::relayout(width, height, held)` takes the held photo. The code has `relayout(width, row_height)` (`gallery_bridge.rs`, line 286; `rows.rs`, line 65). The hold is done in QML (`GalleryPage.relayout`). Either section 4 is changed to match the code, or the code takes the parameter.
+
+### Verification status
+
+- **QML suite.** 497 of 497 tests pass on the current tree (one run). Three earlier failures were the test harness's module-install flake, and they did not come back.
+- **Behaviours covered by passing tests, not checked in the running app:** the filter keys in every style (`tst_filter_panel.qml`); the log following the end until the user scrolls away (`tst_log_panel.qml`); the resize hold keeping one photo until the view is scrolled (`tst_gallery_page.qml`).
+- **Not covered by a test:** the log keeping the newest line in view when the details open.
+- **Screenshot reference.** Recorded at HEAD `80d5e0812a` with `--wait 30`: 28 scenarios and a `manifest.json`, in `tools/shots/reference/80d5e0812a/`. It is not committed. Section 7 of this plan names 32 scenarios for stage 0; the difference is not yet explained. The first recording without the longer wait failed on `viewer-one-to-one`, which does not settle reliably.

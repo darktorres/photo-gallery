@@ -1349,22 +1349,33 @@ impl<'a> Keeping<'a> {
 /// What the table gives one kind: the accessors of [`Notice`] each read one of its fields.
 struct Facts<'a> {
     code: &'static str,
+    title: &'static str,
+    body: &'static str,
     level: Level,
     source: Source,
     lifecycle: Lifecycle<'a>,
     root: Option<&'a Location>,
 }
 
+/// The pattern of a row: `Variant { a, b }` binds the fields the row lists. A `..` is written only where the row leaves
+/// fields out; a row that lists every field has none, so the pattern is exhaustive and the compiler checks that the row
+/// names the variant's fields.
+macro_rules! kind_pat {
+    ($p:path; $($f:ident,)* ..) => { $p { $($f,)* .. } };
+    ($p:path; $($f:ident),* $(,)?) => { $p { $($f),* } };
+}
+
 /// The kinds, one row each: the code (the stored tag, and the words' ids are built from it), the fields its cells read,
 /// and its cells, each an expression over those fields: its level, source, lifecycle and folder. The table expands to
-/// one exhaustive match (`Notice::facts`) and the id matches, so a kind without a row doesn't compile. `retired:` lists
+/// one exhaustive match (`Notice::facts`), whose result also gives the id strings, so a kind without a row doesn't compile.
+/// `retired:` lists
 /// the codes of the kinds a build stored before they were removed: never used again, and a row of one reads as
 /// [`Notice::Unknown`] (it has no variant to read into).
 macro_rules! kinds {
     (
         retired: $($retired:literal),* ;
         $(
-            $variant:ident { $($field:ident),* } => $code:literal,
+            $variant:ident { $($body:tt)* } => $code:literal,
             level: $level:expr,
             source: $source:expr,
             lifecycle: $lifecycle:expr,
@@ -1378,11 +1389,14 @@ macro_rules! kinds {
             /// The codes of the kinds this build has (each kind's [`Notice::code`]).
             pub const CODES: &'static [&'static str] = &[$($code),*];
 
-            /// Every cell of the kind's row, by one exhaustive match. A row names only the fields its cells read.
+            /// Every cell of the kind's row, by one exhaustive match. A row names the fields its cells read, and writes `..`
+            /// where it leaves other fields out.
             fn facts(&self) -> Facts<'_> {
                 match self {
-                    $(Notice::$variant { $($field,)* .. } => Facts {
+                    $(kind_pat!(Notice::$variant; $($body)*) => Facts {
                         code: $code,
+                        title: concat!("msg-notice-", $code, "-title"),
+                        body: concat!("msg-notice-", $code, "-body"),
                         level: $level,
                         source: $source,
                         lifecycle: $lifecycle.under($code),
@@ -1393,16 +1407,12 @@ macro_rules! kinds {
 
             /// The id of the kind's title, in the words.
             pub fn title_id(&self) -> &'static str {
-                match self {
-                    $(Notice::$variant { .. } => concat!("msg-notice-", $code, "-title"),)*
-                }
+                self.facts().title
             }
 
             /// The id of the kind's body, in the words.
             pub fn body_id(&self) -> &'static str {
-                match self {
-                    $(Notice::$variant { .. } => concat!("msg-notice-", $code, "-body"),)*
-                }
+                self.facts().body
             }
         }
     };
@@ -1413,7 +1423,7 @@ kinds! {
     retired: "scan-unreadable", "mount-refused", "root-refused";
     // A failed walk is a condition of its folder, as the scan notes are: a complete walk of the library folder replaces
     // it. What follows a walk is an event.
-    ScanFailed { root, walk } => "scan-failed",
+    ScanFailed { root, walk, .. } => "scan-failed",
     level: Level::Error,
     source: Source::Scan,
     lifecycle: if *walk { Keeping::State(Some(root), None, Resolver::RootWalk) } else { Keeping::Event },
@@ -1425,7 +1435,7 @@ kinds! {
     source: Source::Scan,
     lifecycle: Keeping::Event,
     root: Some(root);
-    ScanNote { root, note } => "scan-note",
+    ScanNote { root, note, .. } => "scan-note",
     level: if note.is_warning() { Level::Warning } else { Level::Info },
     source: Source::Scan,
     lifecycle: match note.lifecycle() {
@@ -1434,37 +1444,37 @@ kinds! {
     },
     root: Some(root);
     // A lane's failed or panicked round is a state of the job, cleared by its next round that runs to its end.
-    RoundFailed {} => "round-failed",
+    RoundFailed { .. } => "round-failed",
     level: Level::Error,
     source: Source::Library,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Round)),
     root: None;
-    RoundPanicked {} => "round-panicked",
+    RoundPanicked { .. } => "round-panicked",
     level: Level::Error,
     source: Source::Library,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Round)),
     root: None;
-    CacheFull {} => "cache-full",
+    CacheFull { .. } => "cache-full",
     level: Level::Warning,
     source: Source::Thumbs,
     lifecycle: Keeping::State(None, None, Resolver::CompletePass(FilePass::Thumbs)),
     root: None;
-    Cropped { failed } => "cropped",
+    Cropped { failed, .. } => "cropped",
     level: if *failed == 0 { Level::Info } else { Level::Warning },
     source: Source::Crop,
     lifecycle: Keeping::Event,
     root: None;
-    CropFailed {} => "crop-failed",
+    CropFailed { .. } => "crop-failed",
     level: Level::Error,
     source: Source::Crop,
     lifecycle: Keeping::Event,
     root: None;
-    BordersCut { failed } => "borders-cut",
+    BordersCut { failed, .. } => "borders-cut",
     level: if *failed == 0 { Level::Info } else { Level::Warning },
     source: Source::Crop,
     lifecycle: Keeping::Event,
     root: None;
-    CutFailed {} => "cut-failed",
+    CutFailed { .. } => "cut-failed",
     level: Level::Error,
     source: Source::Crop,
     lifecycle: Keeping::Event,
@@ -1478,77 +1488,77 @@ kinds! {
     },
     lifecycle: Keeping::Transient,
     root: None;
-    CatalogRebuilt {} => "catalog-rebuilt",
+    CatalogRebuilt { .. } => "catalog-rebuilt",
     level: Level::Warning,
     source: Source::Catalog,
     lifecycle: Keeping::Event,
     root: None;
-    CatalogNotClosed {} => "catalog-not-closed",
+    CatalogNotClosed { .. } => "catalog-not-closed",
     level: Level::Warning,
     source: Source::Catalog,
     lifecycle: Keeping::Event,
     root: None;
-    PrefsUnreadable {} => "prefs-unreadable",
+    PrefsUnreadable { .. } => "prefs-unreadable",
     level: Level::Warning,
     source: Source::Prefs,
     lifecycle: Keeping::Event,
     root: None;
-    PrefsNotRead {} => "prefs-not-read",
+    PrefsNotRead { .. } => "prefs-not-read",
     level: Level::Warning,
     source: Source::Prefs,
     lifecycle: Keeping::Event,
     root: None;
-    PrefsNotSaved {} => "prefs-not-saved",
+    PrefsNotSaved { .. } => "prefs-not-saved",
     level: Level::Warning,
     source: Source::Prefs,
     lifecycle: Keeping::State(None, None, Resolver::NextSave),
     root: None;
-    CacheTotalsFixed {} => "cache-totals-fixed",
+    CacheTotalsFixed { .. } => "cache-totals-fixed",
     level: Level::Info,
     source: Source::Cache,
     lifecycle: Keeping::Event,
     root: None;
-    CacheTouchesNotWritten {} => "cache-touches-not-written",
+    CacheTouchesNotWritten { .. } => "cache-touches-not-written",
     level: Level::Warning,
     source: Source::Cache,
     lifecycle: Keeping::State(None, None, Resolver::TouchesRecovered),
     root: None;
-    CacheNotStored {} => "cache-not-stored",
+    CacheNotStored { .. } => "cache-not-stored",
     level: Level::Warning,
     source: Source::Cache,
     lifecycle: Keeping::State(None, None, Resolver::StoreRecovered),
     root: None;
-    CacheNotSwept {} => "cache-not-swept",
+    CacheNotSwept { .. } => "cache-not-swept",
     level: Level::Warning,
     source: Source::Cache,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Sweep)),
     root: None;
-    CacheNotRead {} => "cache-not-read",
+    CacheNotRead { .. } => "cache-not-read",
     level: Level::Warning,
     source: Source::Cache,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::CacheRead)),
     root: None;
-    CacheWalNotMerged {} => "cache-wal-not-merged",
+    CacheWalNotMerged { .. } => "cache-wal-not-merged",
     level: Level::Warning,
     source: Source::Cache,
     lifecycle: Keeping::Event,
     root: None;
-    CacheStartedOver {} => "cache-started-over",
+    CacheStartedOver { .. } => "cache-started-over",
     level: Level::Warning,
     source: Source::Cache,
     lifecycle: Keeping::Event,
     root: None;
-    CacheDisabled {} => "cache-disabled",
+    CacheDisabled { .. } => "cache-disabled",
     level: Level::Warning,
     source: Source::Cache,
     lifecycle: Keeping::Event,
     root: None;
-    ThumbnailForgetFailed {} => "thumbnail-forget-failed",
+    ThumbnailForgetFailed { .. } => "thumbnail-forget-failed",
     level: Level::Warning,
     source: Source::Thumbs,
     lifecycle: Keeping::Event,
     root: None;
-    WriteFailed {} => "write-failed",
+    WriteFailed { .. } => "write-failed",
     level: Level::Error,
     source: Source::Writeback,
     lifecycle: Keeping::State(None, None, Resolver::StatusPoll),
@@ -1558,171 +1568,171 @@ kinds! {
     source: Source::Writeback,
     lifecycle: Keeping::State(None, None, Resolver::StatusPoll),
     root: None;
-    WriteDropped {} => "write-dropped",
+    WriteDropped { .. } => "write-dropped",
     level: Level::Error,
     source: Source::Writeback,
     lifecycle: Keeping::Event,
     root: None;
-    WriteCopyLost {} => "write-copy-lost",
+    WriteCopyLost { .. } => "write-copy-lost",
     level: Level::Error,
     source: Source::Writeback,
     lifecycle: Keeping::Event,
     root: None;
     // The folder rows name no root: a folder being added, or one removed, is not yet or no longer one of the library's.
-    FolderAlreadyAdded {} => "folder-already-added",
+    FolderAlreadyAdded { .. } => "folder-already-added",
     level: Level::Info,
     source: Source::Folders,
     lifecycle: Keeping::Transient,
     root: None;
-    FolderRefused {} => "folder-refused",
+    FolderRefused { .. } => "folder-refused",
     level: Level::Error,
     source: Source::Folders,
     lifecycle: Keeping::Event,
     root: None;
-    FolderNotAdded {} => "folder-not-added",
+    FolderNotAdded { .. } => "folder-not-added",
     level: Level::Error,
     source: Source::Folders,
     lifecycle: Keeping::Event,
     root: None;
-    FolderNotRemoved {} => "folder-not-removed",
+    FolderNotRemoved { .. } => "folder-not-removed",
     level: Level::Error,
     source: Source::Folders,
     lifecycle: Keeping::Event,
     root: None;
-    DiscardFailed {} => "discard-failed",
+    DiscardFailed { .. } => "discard-failed",
     level: Level::Error,
     source: Source::Folders,
     lifecycle: Keeping::Event,
     root: None;
-    FolderRemovalUnfinished {} => "folder-removal-unfinished",
+    FolderRemovalUnfinished { .. } => "folder-removal-unfinished",
     level: Level::Error,
     source: Source::Folders,
     lifecycle: Keeping::Event,
     root: None;
-    TempLeftBehind {} => "temp-left-behind",
+    TempLeftBehind { .. } => "temp-left-behind",
     level: Level::Warning,
     source: Source::Writeback,
     lifecycle: Keeping::Event,
     root: None;
-    TempWaits {} => "temp-waits",
+    TempWaits { .. } => "temp-waits",
     level: Level::Warning,
     source: Source::Writeback,
     lifecycle: Keeping::Event,
     root: None;
-    RevealRefusedRoot {} => "reveal-refused-root",
+    RevealRefusedRoot { .. } => "reveal-refused-root",
     level: Level::Warning,
     source: Source::Folders,
     lifecycle: Keeping::Transient,
     root: None;
-    RescanFailed {} => "rescan-failed",
+    RescanFailed { .. } => "rescan-failed",
     level: Level::Error,
     source: Source::Library,
     lifecycle: Keeping::Event,
     root: None;
-    LibraryUnavailable {} => "library-unavailable",
+    LibraryUnavailable { .. } => "library-unavailable",
     level: Level::Error,
     source: Source::Library,
     lifecycle: Keeping::Event,
     root: None;
-    MountsUnreadable {} => "mounts-unreadable",
+    MountsUnreadable { .. } => "mounts-unreadable",
     level: Level::Warning,
     source: Source::Library,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Mounts)),
     root: None;
-    ChangesUnseen {} => "changes-unseen",
+    ChangesUnseen { .. } => "changes-unseen",
     level: Level::Error,
     source: Source::Library,
     lifecycle: Keeping::Event,
     root: None;
-    FoldersUnreadable {} => "folders-unreadable",
+    FoldersUnreadable { .. } => "folders-unreadable",
     level: Level::Error,
     source: Source::Folders,
     lifecycle: Keeping::Event,
     root: None;
-    PickerFailed {} => "picker-failed",
+    PickerFailed { .. } => "picker-failed",
     level: Level::Error,
     source: Source::Folders,
     lifecycle: Keeping::Event,
     root: None;
-    ListingFailed {} => "listing-failed",
+    ListingFailed { .. } => "listing-failed",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Listing)),
     root: None;
-    RowReadFailed {} => "row-read-failed",
+    RowReadFailed { .. } => "row-read-failed",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::RowRead)),
     root: None;
-    ReloadFailed {} => "reload-failed",
+    ReloadFailed { .. } => "reload-failed",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Reload)),
     root: None;
-    FacetsFailed {} => "facets-failed",
+    FacetsFailed { .. } => "facets-failed",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Facets)),
     root: None;
-    TreeFailed {} => "tree-failed",
+    TreeFailed { .. } => "tree-failed",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Tree)),
     root: None;
-    ViewsFailed { op } => "views-failed",
+    ViewsFailed { op, .. } => "views-failed",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::State(None, Some(Part::Code(op.key())), Resolver::NextSuccess(Op::Views(*op))),
     root: None;
     // Either session row is resolved by the next session save that succeeds: it replaces the row that was read or
     // not read.
-    SessionNotSaved {} => "session-not-saved",
+    SessionNotSaved { .. } => "session-not-saved",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Session)),
     root: None;
-    SessionNotRead {} => "session-not-read",
+    SessionNotRead { .. } => "session-not-read",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Session)),
     root: None;
-    EditFailed { op } => "edit-failed",
+    EditFailed { op, .. } => "edit-failed",
     level: Level::Error,
     source: Source::Edit,
     lifecycle: Keeping::State(None, Some(Part::Code(op.key())), Resolver::NextSuccess(Op::Edit(*op))),
     root: None;
-    ThumbsFailed {} => "thumbs-failed",
+    ThumbsFailed { .. } => "thumbs-failed",
     level: Level::Warning,
     source: FilePass::Thumbs.source(),
     lifecycle: Keeping::Ledger(LedgerKind::File(FilePass::Thumbs)),
     root: None;
-    BordersFailed {} => "borders-failed",
+    BordersFailed { .. } => "borders-failed",
     level: Level::Warning,
     source: FilePass::Borders.source(),
     lifecycle: Keeping::Ledger(LedgerKind::File(FilePass::Borders)),
     root: None;
-    ImportFailed {} => "import-failed",
+    ImportFailed { .. } => "import-failed",
     level: Level::Warning,
     source: FilePass::Import.source(),
     lifecycle: Keeping::Ledger(LedgerKind::File(FilePass::Import)),
     root: None;
     // The folder ledger's entry is about every library folder, so it has no one root.
-    ScanFoldersFailed {} => "scan-folders-failed",
+    ScanFoldersFailed { .. } => "scan-folders-failed",
     level: Level::Warning,
     source: Source::Scan,
     lifecycle: Keeping::Ledger(LedgerKind::ScanFolders),
     root: None;
-    UnreadableFiles { pass } => "unreadable-files",
+    UnreadableFiles { pass, .. } => "unreadable-files",
     level: Level::Warning,
     source: pass.source(),
     lifecycle: Keeping::State(None, Some(Part::Code(pass.key())), Resolver::CompletePass(*pass)),
     root: None;
-    LedgerNotWritten {} => "ledger-not-written",
+    LedgerNotWritten { .. } => "ledger-not-written",
     level: Level::Warning,
     source: Source::Thumbs,
     lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::LedgerWrite(FilePass::Thumbs))),
     root: None;
-    NoticesLost {} => "notices-lost",
+    NoticesLost { .. } => "notices-lost",
     level: Level::Warning,
     source: Source::App,
     lifecycle: Keeping::Event,
@@ -1732,27 +1742,27 @@ kinds! {
     source: Source::App,
     lifecycle: Keeping::Transient,
     root: None;
-    UpdateAvailable {} => "update-available",
+    UpdateAvailable { .. } => "update-available",
     level: Level::Info,
     source: Source::Update,
     lifecycle: Keeping::Event,
     root: None;
-    InboxWriteFailed {} => "inbox-write-failed",
+    InboxWriteFailed { .. } => "inbox-write-failed",
     level: Level::Error,
     source: Source::Catalog,
     lifecycle: Keeping::Transient,
     root: None;
-    YandexSaveUnfinished {} => "yandex-save-unfinished",
+    YandexSaveUnfinished { .. } => "yandex-save-unfinished",
     level: Level::Warning,
     source: Source::App,
     lifecycle: Keeping::Event,
     root: None;
-    YandexResultsDropped {} => "yandex-results-dropped",
+    YandexResultsDropped { .. } => "yandex-results-dropped",
     level: Level::Warning,
     source: Source::App,
     lifecycle: Keeping::Event,
     root: None;
-    CopyTruncated {} => "copy-truncated",
+    CopyTruncated { .. } => "copy-truncated",
     level: Level::Info,
     source: Source::App,
     lifecycle: Keeping::Transient,
@@ -1767,7 +1777,7 @@ kinds! {
     source: Source::App,
     lifecycle: Keeping::Event,
     root: None;
-    Unknown {} => "unknown",
+    Unknown { .. } => "unknown",
     level: Level::Warning,
     source: Source::App,
     lifecycle: Keeping::Transient,

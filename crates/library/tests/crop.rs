@@ -7,7 +7,7 @@
 //!
 //! Files are made in a scratch folder (`PG_TEST_DIR`, or the temp folder's `scratch_rate`), never in a dataset.
 
-#[expect(dead_code, reason = "this file takes only the options from the shared setup, not the scanned folder")]
+#[path = "common/roots_location.rs"]
 mod common;
 mod crop_setup;
 
@@ -188,20 +188,16 @@ fn a_cut_of_originals_on_an_offline_drive_counts_them_offline() -> Result<()> {
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut-offline", &["images/sub"]).unwrap();
-    let files = make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-offline", &["images/sub"])?;
+    let files = make_files(&dir)?;
     let (c, found) = library_with_borders(&dir)?;
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
-    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
-    let none = MountTable::empty(common::mounts().rules());
-    let s = pg_crop::cut(&c, &none, &all, true, &opts(), &Control::new(), &|_: FileId| Ok(true)).unwrap();
+    let originals: Vec<Vec<u8>> = files.iter().map(std::fs::read).collect::<std::io::Result<_>>()?;
+    let none = MountTable::empty(common::mounts().path_rules());
+    let s = pg_crop::cut(&c, &none, &all, true, &opts(), &Control::new(), &|_: FileId| Ok(true))?;
     assert_eq!((s.saved, s.skipped, s.offline, s.failed), (0, 0, all.len(), 0), "{:?}", s.failures);
     for (path, original) in files.iter().zip(&originals) {
-        assert_eq!(
-            &std::fs::read(path).unwrap(),
-            original,
-            "{path}: an original on an offline drive is left as it was"
-        );
+        assert_eq!(&std::fs::read(path)?, original, "{path}: an original on an offline drive is left as it was");
     }
     Ok(())
 }
@@ -212,14 +208,14 @@ fn a_save_of_files_on_an_offline_drive_copies_nothing_and_counts_them_offline() 
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "save-offline", &["images/sub"]).unwrap();
-    make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "save-offline", &["images/sub"])?;
+    make_files(&dir)?;
     let (c, found) = library_with_borders(&dir)?;
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let out = dir.join("out");
     std::fs::create_dir_all(&out)?;
-    let none = MountTable::empty(common::mounts().rules());
-    let s = pg_crop::save(&c, &none, &all, &out, &opts(), &Control::new()).unwrap();
+    let none = MountTable::empty(common::mounts().path_rules());
+    let s = pg_crop::save(&c, &none, &all, &out, &opts(), &Control::new())?;
     assert_eq!((s.saved, s.skipped, s.missing, s.offline), (0, 0, 0, all.len()), "{:?}", s.failures);
     assert_eq!(std::fs::read_dir(&out)?.count(), 0, "no copy is made from an offline drive");
     Ok(())
@@ -261,38 +257,38 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut", &["images/sub"]).unwrap();
-    let files = make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut", &["images/sub"])?;
+    let files = make_files(&dir)?;
     tag(&dir.join("images").join("a.jpg"), "pg cut test")?;
     tag(&dir.join("images").join("d.tif"), "pg cut test")?;
     let (mut c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
     let opts = opts();
-    let root = common::location(&dir.join("images")).unwrap();
+    let root = common::location(&dir.join("images"))?;
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
-    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let originals: Vec<Vec<u8>> = files.iter().map(std::fs::read).collect::<std::io::Result<_>>()?;
     let mut cuts = std::collections::BTreeMap::new();
     for (id, name) in &found {
-        if let Some(source) = c.crop_source(FileId::new(*id), &mut PathArena::default()).unwrap() {
+        if let Some(source) = c.crop_source(FileId::new(*id), &mut PathArena::default())? {
             cuts.insert(name.clone(), source.cut);
         }
     }
 
-    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &|_| Ok(true))?;
     assert_eq!((s.saved, s.skipped, s.failed), (5, 0, 0), "{:?}", s.failures);
     assert_eq!(s.cut.len(), 5);
     assert!(s.remaining.is_empty());
 
     for (i, path) in files.iter().enumerate() {
-        let bytes = std::fs::read(path).unwrap();
-        let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(path)?;
+        let name = Path::new(path).file_name().ok_or("a file has a name")?.to_string_lossy().into_owned();
         assert_ne!(bytes, originals[i], "{name}: not replaced");
-        let d = pg_render::display::decode(&mut Decoder::new().unwrap(), &bytes, MinSize::Full, Turns::NONE).unwrap();
+        let d = pg_render::display::decode(&mut Decoder::new()?, &bytes, MinSize::Full, Turns::NONE)?;
         // The same frame as the copy keeps: the width is the stored one, and the cut heights add up. Exact: the top
         // is cut where the borders are, for the JPEG too.
         let [_, top, _, bottom] = cuts[&name];
-        assert_eq!(u32::try_from(d.image.width).unwrap(), W, "{name}");
-        let cut_top = H - bottom - u32::try_from(d.image.height).unwrap();
+        assert_eq!(u32::try_from(d.image.width)?, W, "{name}");
+        let cut_top = H - bottom - u32::try_from(d.image.height)?;
         assert_eq!(cut_top, top, "{name}: the cut is exact");
         assert_eq!(Format::sniff(&bytes), Format::sniff(&originals[i]), "{name}: the format stays");
     }
@@ -304,8 +300,8 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
         c.list_grid(&pg_model::rules::Merged::default(), true, &q, Sort::default()).unwrap()
     };
     for (id, name) in &found {
-        assert!(c.crop_source(FileId::new(*id), &mut PathArena::default()).unwrap().is_none(), "{name}: still to cut");
-        assert!(c.border_sides(FileId::new(*id)).unwrap().is_empty(), "{name}: sides stored");
+        assert!(c.crop_source(FileId::new(*id), &mut PathArena::default())?.is_none(), "{name}: still to cut");
+        assert!(c.border_sides(FileId::new(*id))?.is_empty(), "{name}: sides stored");
     }
     let shown = all_entries(&c, Query::default());
     assert_eq!(shown.len(), 5);
@@ -313,17 +309,17 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
     assert!(all_entries(&c, Query { border_marked: Some(true), ..Query::default() }).is_empty(), "no mark");
 
     // The next scan sees them as they are: unchanged, not missing, not replaced.
-    c.add_root(&root).unwrap();
-    let s = pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    c.add_root(&root)?;
+    let s = pg_scan::scan(&mut c, &root, &common::mounts(), &ctl)?;
     assert_eq!((s.changed, s.missing, s.pairing.replaced), (0, 0, 0));
 
     // The next import analyzes the cut files, and the border pass looks at them: it finds no border in any.
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
-    pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl)?;
+    pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl)?;
     for (id, name) in &found {
-        assert!(c.border_sides(FileId::new(*id)).unwrap().is_empty(), "{name}: a border found in the cut");
-        assert!(c.crop_source(FileId::new(*id), &mut PathArena::default()).unwrap().is_none(), "{name}: cut again");
+        assert!(c.border_sides(FileId::new(*id))?.is_empty(), "{name}: a border found in the cut");
+        assert!(c.crop_source(FileId::new(*id), &mut PathArena::default())?.is_none(), "{name}: cut again");
     }
     Ok(())
 }
@@ -336,13 +332,13 @@ fn a_stop_during_a_cut_records_every_original_it_rewrote() -> Result<()> {
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut-stop", &["images/sub"]).unwrap();
-    let files = make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-stop", &["images/sub"])?;
+    let files = make_files(&dir)?;
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
     let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
-    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let originals: Vec<Vec<u8>> = files.iter().map(std::fs::read).collect::<std::io::Result<_>>()?;
 
     let asked = std::sync::atomic::AtomicBool::new(false);
     let present = |_: FileId| -> pg_catalog::Result<bool> {
@@ -351,7 +347,7 @@ fn a_stop_during_a_cut_records_every_original_it_rewrote() -> Result<()> {
         }
         Ok(true)
     };
-    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &present).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &present)?;
 
     let rewritten: Vec<&(i64, String)> = found
         .iter()
@@ -366,7 +362,7 @@ fn a_stop_during_a_cut_records_every_original_it_rewrote() -> Result<()> {
     assert!(!rewritten.is_empty(), "the first original was written past the stop");
     for (id, name) in rewritten {
         assert!(s.cut.contains(&FileId::new(*id)), "{name}: rewritten, but not recorded as cut");
-        assert!(c.crop_source(FileId::new(*id), &mut PathArena::default()).unwrap().is_none(), "{name}: still to cut");
+        assert!(c.crop_source(FileId::new(*id), &mut PathArena::default())?.is_none(), "{name}: still to cut");
     }
     assert_eq!(s.cut.len(), s.saved, "every saved original is recorded");
     assert!(s.remaining.iter().all(|id| !s.cut.contains(id)), "no file is both cut and remaining");
@@ -381,21 +377,20 @@ fn a_file_removed_before_its_cut_is_not_written() -> Result<()> {
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut-removed", &["images/sub"]).unwrap();
-    let files = make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-removed", &["images/sub"])?;
+    let files = make_files(&dir)?;
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
     let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let (gone_id, gone_name) = found[0].clone();
-    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let originals: Vec<Vec<u8>> = files.iter().map(std::fs::read).collect::<std::io::Result<_>>()?;
 
-    let s =
-        pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &|id: FileId| Ok(id.get() != gone_id)).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &|id: FileId| Ok(id.get() != gone_id))?;
     assert_eq!((s.saved, s.skipped, s.failed), (all.len() - 1, 1, 0), "{:?}", s.failures);
     for (path, original) in files.iter().zip(&originals) {
-        let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
-        let unchanged = std::fs::read(path).unwrap() == *original;
+        let name = Path::new(path).file_name().ok_or("a file has a name")?.to_string_lossy().into_owned();
+        let unchanged = std::fs::read(path)? == *original;
         assert_eq!(unchanged, name == gone_name, "{name}: the removed file is left as it was, the others are cut");
     }
     Ok(())
@@ -408,14 +403,14 @@ fn a_failed_presence_check_fails_its_file_and_writes_nothing() -> Result<()> {
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut-check-fails", &["images/sub"]).unwrap();
-    let files = make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-check-fails", &["images/sub"])?;
+    let files = make_files(&dir)?;
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
     let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let (failing_id, failing_name) = found[0].clone();
-    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let originals: Vec<Vec<u8>> = files.iter().map(std::fs::read).collect::<std::io::Result<_>>()?;
 
     let check = |id: FileId| -> pg_catalog::Result<bool> {
         if id.get() == failing_id {
@@ -423,13 +418,13 @@ fn a_failed_presence_check_fails_its_file_and_writes_nothing() -> Result<()> {
         }
         Ok(true)
     };
-    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &check).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &check)?;
     assert_eq!((s.saved, s.skipped, s.failed), (all.len() - 1, 0, 1), "{:?}", s.failures);
     assert!(!s.cut.contains(&FileId::new(failing_id)), "no replace was attempted, so nothing is forgotten for it");
     assert!(s.remaining.is_empty(), "the failed file is not left to do");
     for (path, original) in files.iter().zip(&originals) {
-        let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
-        let unchanged = std::fs::read(path).unwrap() == *original;
+        let name = Path::new(path).file_name().ok_or("a file has a name")?.to_string_lossy().into_owned();
+        let unchanged = std::fs::read(path)? == *original;
         assert_eq!(unchanged, name == failing_name, "{name}: only the file whose check failed is left as it was");
     }
     Ok(())
@@ -438,23 +433,23 @@ fn a_failed_presence_check_fails_its_file_and_writes_nothing() -> Result<()> {
 /// Refused without the user's confirmation: nothing is written, and the catalog still has the borders to cut.
 #[test]
 fn an_unconfirmed_cut_writes_nothing() -> Result<()> {
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut-unconfirmed", &["images/sub"]).unwrap();
-    let files = make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-unconfirmed", &["images/sub"])?;
+    let files = make_files(&dir)?;
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
     let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
-    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let originals: Vec<Vec<u8>> = files.iter().map(std::fs::read).collect::<std::io::Result<_>>()?;
 
     assert!(
         pg_crop::cut(&c, &common::mounts(), &all, false, &opts, &ctl, &|_| Ok(true)).is_err(),
         "a cut without the confirmation was not refused"
     );
     for (path, original) in files.iter().zip(&originals) {
-        assert_eq!(&std::fs::read(path).unwrap(), original, "{path} changed");
+        assert_eq!(&std::fs::read(path)?, original, "{path} changed");
     }
-    let a = found.iter().find(|(_, n)| n == "a.jpg").unwrap().0;
-    assert!(c.crop_source(FileId::new(a), &mut PathArena::default()).unwrap().is_some());
+    let a = found.iter().find(|(_, n)| n == "a.jpg").ok_or("a.jpg is in the library")?.0;
+    assert!(c.crop_source(FileId::new(a), &mut PathArena::default())?.is_some());
     assert!(!dir.join("images").join(".a.jpg.cut.pg-write").exists());
     Ok(())
 }
@@ -466,34 +461,28 @@ fn a_tiff_is_cut_and_keeps_its_metadata() -> Result<()> {
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut-tiff", &["images/sub"]).unwrap();
-    let files = make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-tiff", &["images/sub"])?;
+    let files = make_files(&dir)?;
     tag(Path::new(&files[3]), "pg tiff tag")?;
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
     let opts = opts();
-    let tiff = found.iter().find(|(_, n)| n == "d.tif").unwrap().0;
-    let [_, top, _, bottom] = c.crop_source(FileId::new(tiff), &mut PathArena::default()).unwrap().unwrap().cut;
-    let before = std::fs::read(&files[3]).unwrap();
+    let tiff = found.iter().find(|(_, n)| n == "d.tif").ok_or("d.tif is in the library")?.0;
+    let [_, top, _, bottom] =
+        c.crop_source(FileId::new(tiff), &mut PathArena::default())?.ok_or("d.tif has borders to cut")?.cut;
+    let before = std::fs::read(&files[3])?;
 
-    let s = pg_crop::cut(&c, &common::mounts(), &[FileId::new(tiff)], true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(), &[FileId::new(tiff)], true, &opts, &ctl, &|_| Ok(true))?;
     assert_eq!((s.saved, s.failed), (1, 0), "{:?}", s.failures);
     assert_eq!(s.cut, [FileId::new(tiff)]);
-    let bytes = std::fs::read(&files[3]).unwrap();
+    let bytes = std::fs::read(&files[3])?;
     assert_ne!(bytes, before);
     assert_eq!(Format::sniff(&bytes), Some(Format::Tiff));
-    let d = pg_render::display::decode(&mut Decoder::new().unwrap(), &bytes, MinSize::Full, Turns::NONE).unwrap();
-    assert_eq!(
-        (u32::try_from(d.image.width).unwrap(), H - bottom - u32::try_from(d.image.height).unwrap()),
-        (W, top),
-        "exact"
-    );
+    let d = pg_render::display::decode(&mut Decoder::new()?, &bytes, MinSize::Full, Turns::NONE)?;
+    assert_eq!((u32::try_from(d.image.width)?, H - bottom - u32::try_from(d.image.height)?), (W, top), "exact");
     assert_eq!(description(Path::new(&files[3]))?, "pg tiff tag", "the metadata is copied over");
     assert!(
-        std::fs::read_dir(dir.join("images"))
-            .unwrap()
-            .flatten()
-            .all(|e| !e.file_name().to_string_lossy().contains("cut")),
+        std::fs::read_dir(dir.join("images"))?.flatten().all(|e| !e.file_name().to_string_lossy().contains("cut")),
         "no temporary is left beside the original"
     );
     Ok(())
@@ -509,25 +498,25 @@ fn a_failure_mid_write_leaves_the_original_intact_and_the_rest_go_on() -> Result
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut-held", &["images/sub"]).unwrap();
-    let files = make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-held", &["images/sub"])?;
+    let files = make_files(&dir)?;
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
     let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
-    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let originals: Vec<Vec<u8>> = files.iter().map(std::fs::read).collect::<std::io::Result<_>>()?;
 
     // FILE_SHARE_READ only: no other handle may write the file while this one is open.
-    let holder = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&files[0]).unwrap();
-    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    let holder = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&files[0])?;
+    let s = pg_crop::cut(&c, &common::mounts(), &all, true, &opts, &ctl, &|_| Ok(true))?;
     drop(holder);
 
     assert_eq!((s.saved, s.failed), (4, 1), "{:?}", s.failures);
     let shown = pg_model::location::ShowLocation::show(&*common::mounts(), &s.failures[0].path);
     assert!(shown.ends_with("a.jpg"), "{:?}", s.failures);
-    assert_eq!(std::fs::read(&files[0]).unwrap(), originals[0], "the held original is intact");
+    assert_eq!(std::fs::read(&files[0])?, originals[0], "the held original is intact");
     assert!(!dir.join("images").join(".a.jpg.cut.pg-write").exists(), "the temp is removed");
-    assert_ne!(std::fs::read(&files[1]).unwrap(), originals[1], "the rest are cut");
+    assert_ne!(std::fs::read(&files[1])?, originals[1], "the rest are cut");
     Ok(())
 }
 
@@ -539,8 +528,8 @@ fn a_cut_is_covered_by_its_steps_and_its_flows_balance() -> Result<()> {
     if !pg_testkit::require_exiftool() {
         return Ok(());
     }
-    let dir = pg_testkit::run_folder_with("scratch_library", "cut-coverage", &["images/sub"]).unwrap();
-    make_files(&dir).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-coverage", &["images/sub"])?;
+    make_files(&dir)?;
     let (c, found) = library_with_borders(&dir)?;
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let (cut, records) = pg_testkit::capture_records(|| {

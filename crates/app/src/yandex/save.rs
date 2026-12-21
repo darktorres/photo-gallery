@@ -131,7 +131,7 @@ mod tests {
         let stem = saved_stem(OsStr::new("IMG_1234"), "yandex 1920x1080");
         // A folder where the temporary goes: the write to it fails.
         let temp = temp_path(&folder, &stem, "jpg");
-        std::fs::create_dir(&temp).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
         let (at, _) = write_new(&folder, &stem, "jpg", b"bytes").unwrap_err();
         assert_eq!(at, temp, "the error names where it failed");
         assert!(!folder.join("IMG_1234 (yandex 1920x1080).jpg").exists(), "no partial or empty file at the name");

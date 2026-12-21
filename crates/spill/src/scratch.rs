@@ -128,7 +128,10 @@ fn make_folder(root: &Path, owner: Owner) -> Result<PathBuf> {
     loop {
         let n = CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
         let folder = dir.join(format!("{}-{n}", std::process::id()));
-        match fs::create_dir(&folder) {
+        // `create_dir` on purpose: AlreadyExists is the signal to take the next number.
+        #[expect(clippy::create_dir, reason = "AlreadyExists picks the next number; create_dir_all accepts it")]
+        let made = fs::create_dir(&folder);
+        match made {
             Ok(()) => return Ok(folder),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),

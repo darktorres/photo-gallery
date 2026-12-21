@@ -65,9 +65,10 @@ fn for_join(owed_every: usize) -> (Vec<[Hash; ORIENTATIONS]>, Vec<bool>) {
 )]
 #[bench::all(args = (1), setup = for_join)]
 #[bench::few(args = (FEW_EVERY), setup = for_join)]
-fn join((hashes, owed): (Vec<[Hash; ORIENTATIONS]>, Vec<bool>)) -> Option<Joined> {
+fn join((hashes, owed): (Vec<[Hash; ORIENTATIONS]>, Vec<bool>)) -> Joined {
     let joiner = or_stop(Joiner::new(black_box(&hashes), &owed), "the join's store");
-    black_box(joiner.join(0..hashes.len(), 1, &|| {}, &|| true, &|| {}))
+    // The control never stops the join, so a run without a result is a broken bench: it panics with the reason.
+    black_box(or_stop(joiner.join(0..hashes.len(), 1, &|| {}, &|| true, &|| {}).ok_or("the join stopped"), "the join's run"))
 }
 
 library_benchmark_group!(name = pairing, benchmarks = [join]);

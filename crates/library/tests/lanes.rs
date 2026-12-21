@@ -378,9 +378,9 @@ fn removing_a_drives_last_folder_retires_its_lane() -> Result<()> {
     let (runner, _quiet) = start(&dir, &catalog_path, drives, Features::ALL)?;
     runner.scan(vec![a.clone(), b.clone()]);
     pg_testkit::wait_until(WAIT, || "two lanes", || runner.lanes() == 2);
-    let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
-    let id = c.roots().unwrap().into_iter().find(|root| root.location == b).unwrap().id;
-    c.remove_root(id).unwrap();
+    let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
+    let id = c.roots()?.into_iter().find(|root| root.location == b).ok_or("b's root is in the catalog")?.id;
+    c.remove_root(id)?;
     runner.wake();
     pg_testkit::wait_until(WAIT, || "the lane of the removed folder to retire", || runner.lanes() == 1);
     assert!(runner.stop(WAIT));

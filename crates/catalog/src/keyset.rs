@@ -26,9 +26,6 @@
 //! walk's key columns are `files.volume` and `files.file_ref`, which are nullable (a displaced row has neither, and
 //! `files_identity` allows NULLs), so a row with a NULL key is a row the row-value form must leave out, as it does.
 
-// The callers (the work lists, step 4.1, and the walk's ends) come in later steps.
-#![allow(dead_code)]
-
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row, params_from_iter};
 
@@ -40,6 +37,13 @@ pub(crate) enum Dir {
     /// Ascending: the NULLs first.
     Asc,
     /// Descending: the NULLs last.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no product list is read in descending order yet; only the seek's tests build a descending key"
+        )
+    )]
     Desc,
 }
 

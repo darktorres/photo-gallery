@@ -406,6 +406,8 @@ impl qobject::LogModel {
 
     /// The records the reader followed, from the pump (on the Qt thread): each joins the window when it is the one that ends
     /// where the record was read from, and was read for this view.
+    // The record's generation is compared with the view's, and its `from` with the window's end: each pair is what it names.
+    #[expect(clippy::suspicious_operation_groupings, reason = "the two comparisons pair different fields on purpose")]
     fn follow_pending(mut self: Pin<&mut Self>, pending: Arc<Mutex<Pending<Vec<Follow>>>>) {
         for item in Pending::take(&pending) {
             if item.generation == self.generation && item.from == self.win_end {

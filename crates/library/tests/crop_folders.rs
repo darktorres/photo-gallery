@@ -3,7 +3,7 @@
 //! the plain path names) is neither read nor written. Windows only: the names are normalized there alone.
 #![cfg(windows)]
 
-#[expect(dead_code, reason = "this file takes only the options from the shared setup, not the scanned folder")]
+#[path = "common/crop_setup_parts.rs"]
 mod common;
 mod crop_setup;
 

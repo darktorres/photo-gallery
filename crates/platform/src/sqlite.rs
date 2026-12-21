@@ -461,7 +461,7 @@ mod windows {
             let root = dir.join("aliases");
             let link = alias_under(&root, &folder).unwrap();
             std::fs::remove_dir(&link).unwrap();
-            std::fs::create_dir(&link).unwrap();
+            std::fs::create_dir_all(&link).unwrap();
             assert_eq!(alias_under(&root, &folder).unwrap(), link, "the leftover is made into the alias");
             std::fs::write(link.join("made.txt"), b"x").unwrap();
             assert!(folder.join("made.txt").exists());

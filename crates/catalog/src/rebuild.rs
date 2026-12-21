@@ -137,8 +137,8 @@ pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64, watch: &dyn 
     checkpoint_truncate(conn)?;
     watch.phase(PreparePhase::Backup);
     let partial = beside(&backup, PARTIAL);
-    let copied = copy_flushed(&db_file(path)?, &partial, watch).and_then(|()| Ok(std::fs::rename(&partial, &backup)?));
-    if let Err(Error::Cancelled) = copied {
+    let copied = copy_flushed(&db_file(path), &partial, watch).and_then(|()| Ok(std::fs::rename(&partial, &backup)?));
+    if matches!(copied, Err(Error::Cancelled)) {
         // It is no copy of anything. The next start would remove it too, but its room is the size of the catalog.
         if let Err(error) = std::fs::remove_file(&partial) {
             tracing::warn!(copy = %partial.display(), %error, "the copy that was stopped stays until the next start");
@@ -238,8 +238,8 @@ fn copy_flushed(from: &Path, to: &Path, watch: &dyn PrepareWatch) -> Result<()> 
 
 /// The file SQLite opens for the catalog at `path`: the path itself, which the caller gave in a folder SQLite can open
 /// (`pg_platform::sqlite::openable_folder`).
-pub(crate) fn db_file(path: &Path) -> Result<PathBuf> {
-    Ok(path.to_path_buf())
+pub(crate) fn db_file(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 /// Whether a rebuild of the catalog at `path` is under way: its manifest is there. `Catalog::prepare` resumes it
@@ -2660,7 +2660,7 @@ mod tests {
 
     /// Rebuilds the catalog at `path` in place, from its old connection, as `Catalog::prepare` does.
     fn rebuild_in_place(path: &Path, batch: i64) -> Result<Rebuilt> {
-        let old = Connection::open(path).unwrap();
+        let old = Connection::open(path)?;
         let mut run = test_run(path);
         run.batch = batch;
         run.rebuild(old, "a test's difference".to_string(), true)

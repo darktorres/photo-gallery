@@ -1543,7 +1543,7 @@ impl<'tx> LedgerWriter<'tx> {
     }
 
     /// `record_failures_on`: whether a row changed. Refused (`false`, nothing written) when the catalog's mark for the pass
-    /// is not this build's: a failure of this build's pass is for its own version only ([`pass_mark_is_ours`]).
+    /// is not this build's: a failure of this build's pass is for its own version only (`pass_mark_is_ours`).
     pub fn record(&mut self, pass: FilePass, failures: &[Failure], now: i64) -> Result<bool> {
         if !pass_mark_is_ours(self.conn, pass)? {
             return Ok(false);
@@ -2724,7 +2724,7 @@ mod tests {
             drift: Some(0.5),
             rejected: None,
         };
-        let sides = [top].into_iter().collect();
+        let sides = std::iter::once(top).collect();
         let found = Detection { width: 400, height: 300, content: [0, 41, 400, 300], sides };
         let tx = c.tx().unwrap();
         tx.borders_writer().unwrap().store_borders(&item, Some((400, 300)), Some(&found)).unwrap();
@@ -3014,7 +3014,7 @@ mod tests {
         "m.jpg",
     ];
 
-    /// Files 1 to `n` (at most 12) in D:\x, each analysed as [`picture`]`([id; 32], 100)`: picture `id - 1` of the load.
+    /// Files 1 to `n` (at most 12) in D:\x, each analysed as `picture([id; 32], 100)` ([`picture`]): picture `id - 1` of the load.
     fn pictures(rules: PathRules, n: u8) -> Catalog {
         let (mut c, _) = one_file(rules);
         for (id, name) in (2..=i64::from(n)).zip(NAMES.iter().skip(1)) {
@@ -3230,8 +3230,8 @@ mod tests {
                  WHERE file_id = ?1 AND (SELECT pdq_dihedral FROM analysis WHERE file_id = ?1) IS ?2",
             )
             .unwrap();
-        let id = |i: usize| work.ids.get(i).unwrap().get();
-        let blob = |i: usize| pg_model::pdq::to_blob(work.hashes.get(i).unwrap());
+        let id = |i: usize| work.ids[i].get();
+        let blob = |i: usize| pg_model::pdq::to_blob(&work.hashes[i]);
         for &(a, b, distance) in pairs {
             let (lo, hi) = if id(a) < id(b) { (a, b) } else { (b, a) };
             pair.execute(params![id(lo), id(hi), distance, &blob(lo)[..], &blob(hi)[..]]).unwrap();

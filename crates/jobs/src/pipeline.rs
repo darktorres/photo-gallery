@@ -1345,8 +1345,8 @@ fn ms(ns: u64) -> f64 {
 /// so two lanes' pipelines are told apart in the records (the OS keeps the first 15 bytes of a Linux thread's name; the
 /// records keep the whole). A thread the OS refuses to start is the same failure a `Scope::spawn` is, so it resumes the
 /// unwinding with the OS error.
-fn spawn_named<'scope, 'env, T: Send + 'scope>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
+fn spawn_named<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
     name: String,
     span: &'scope tracing::Span,
     work: impl FnOnce() -> T + Send + 'scope,
@@ -3694,6 +3694,10 @@ mod batched_tests {
     }
 
     /// Each item's result: the item itself.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the pass's callback must return a `Result`, and an item's result is its own value"
+    )]
     fn itself(_: &mut (), i: &usize, _: &[u8]) -> Result<usize, ItemError<Failed>> {
         Ok(*i)
     }
@@ -4210,10 +4214,18 @@ mod feed_tests {
             if self.pages == 1 {
                 return Ok(Some((0..want.min(8)).collect()));
             }
-            *self.fetched_on.lock().unwrap() = std::thread::current().name().map(str::to_string);
+            *self
+                .fetched_on
+                .lock()
+                .map_err(|_| FeedError::other("the feed's record lock is poisoned".to_string()))? =
+                std::thread::current().name().map(str::to_string);
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
-                let readers = self.readers.lock().unwrap().clone();
+                let readers = self
+                    .readers
+                    .lock()
+                    .map_err(|_| FeedError::other("the feed's reader lock is poisoned".to_string()))?
+                    .clone();
                 let waiting = pg_span::snapshot()
                     .iter()
                     .filter(|pulse| readers.contains(&pulse.tid()))

@@ -110,7 +110,7 @@ impl Catalog {
             return Ok(false);
         }
         let tx = write_transaction(&self.conn)?;
-        let kept = upsert(self.rules, &tx, notice, times, now)?.is_some();
+        let kept = !matches!(upsert(self.rules, &tx, notice, times, now)?, Upserted::Skipped);
         tx.commit()?;
         Ok(kept)
     }
@@ -144,9 +144,13 @@ impl Catalog {
             if key.code != scope.code {
                 continue;
             }
-            if let Some(key) = upsert(self.rules, &tx, notice, 1, now)? {
-                changed = true;
-                posted.extend(key);
+            match upsert(self.rules, &tx, notice, 1, now)? {
+                Upserted::Skipped => {}
+                Upserted::Event => changed = true,
+                Upserted::State(key) => {
+                    changed = true;
+                    posted.push(key);
+                }
             }
         }
         for key in stale(&tx)? {
@@ -384,14 +388,23 @@ impl Catalog {
     }
 }
 
-/// Write `notice` in `tx`: a row, or a kept state's row replaced (its revision rising when its data changed). `None`
-/// when it is about a folder no longer in the library (nothing is written); else the state's key, or `None` for an
-/// event. A state's count starts at, or rises by, `times`.
-fn upsert(rules: PathRules, tx: &Connection, notice: &Notice, times: u64, now: i64) -> Result<Option<Option<String>>> {
+/// What [`upsert`] did with a notice.
+enum Upserted {
+    /// Nothing was written: the notice is about a folder no longer in the library.
+    Skipped,
+    /// An event was kept (events have no key).
+    Event,
+    /// A state was kept, under this key.
+    State(String),
+}
+
+/// Write `notice` in `tx`: a row, or a kept state's row replaced (its revision rising when its data changed). A state's
+/// count starts at, or rises by, `times`.
+fn upsert(rules: PathRules, tx: &Connection, notice: &Notice, times: u64, now: i64) -> Result<Upserted> {
     let root = match notice.root() {
         Some(path) => match covering_root(tx, rules, path)? {
             Some(root) => Some(root.id.get()),
-            None => return Ok(None),
+            None => return Ok(Upserted::Skipped),
         },
         None => None,
     };
@@ -429,7 +442,10 @@ fn upsert(rules: PathRules, tx: &Connection, notice: &Notice, times: u64, now: i
         now,
         times
     ])?;
-    Ok(Some(key))
+    Ok(match key {
+        Some(key) => Upserted::State(key),
+        None => Upserted::Event,
+    })
 }
 
 /// A state's key: its kind's code, its folder's id and its part, apart by a character no code holds.

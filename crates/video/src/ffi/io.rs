@@ -61,7 +61,7 @@ pub(super) unsafe extern "C" fn read_source(opaque: *mut c_void, buf: *mut u8, s
             match source.reader.read(out) {
                 Ok(0) => return AVERROR_EOF,
                 Ok(n) => return c_int::try_from(n).unwrap_or(AVERROR_EIO),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     source.fail(error);
                     return AVERROR_EIO;

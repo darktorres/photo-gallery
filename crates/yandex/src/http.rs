@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn ipv4_loopback_127_8_is_refused() {
-        assert!(refused(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(refused(Ipv4Addr::LOCALHOST));
         assert!(refused(Ipv4Addr::new(127, 255, 255, 255)));
         assert!(!refused(Ipv4Addr::new(128, 0, 0, 0)));
     }
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn ipv4_reserved_240_4_is_refused() {
         assert!(refused(Ipv4Addr::new(240, 0, 0, 1)));
-        assert!(refused(Ipv4Addr::new(255, 255, 255, 255)));
+        assert!(refused(Ipv4Addr::BROADCAST));
     }
 
     #[test]

@@ -92,6 +92,7 @@ mod yandex_folder {
     use pg_model::rules::Path as RulePath;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+    #[expect(clippy::ref_option, reason = "serde's `with` passes the field by reference")]
     pub(crate) fn serialize<S: Serializer>(folder: &Option<RulePath>, serializer: S) -> Result<S::Ok, S::Error> {
         match folder {
             None => serializer.serialize_str(""),
@@ -158,6 +159,7 @@ mod last_file {
         }
     }
 
+    #[expect(clippy::ref_option, reason = "serde's `with` passes the field by reference")]
     pub(crate) fn serialize<S: Serializer>(file: &Option<FileStamp>, serializer: S) -> Result<S::Ok, S::Error> {
         file.map(stored).serialize(serializer)
     }

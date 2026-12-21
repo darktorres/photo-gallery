@@ -1298,7 +1298,9 @@ mod tests {
                  VALUES (1, 1, 1, 1, 0, 0, 0, x'0A', 1), (2, 1, 1, 1, 0, 0, 0, x'0A', 1);",
         )
         .unwrap();
-        assert_eq!(run(), Some((2, 2, 1 ^ 2)), "two present files share the hash");
+        // `present_xor` is the XOR of the ids of the files that hold the hash: files 1 and 2.
+        let (first_id, second_id) = (1_i64, 2_i64);
+        assert_eq!(run(), Some((2, 2, first_id ^ second_id)), "two present files share the hash");
         conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         assert_eq!(run(), Some((2, 1, 1)), "a file that goes missing leaves the present count");
         conn.execute(

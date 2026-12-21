@@ -47,7 +47,7 @@ impl<'a> Qml<'a> {
     /// a string.
     pub(crate) fn strings(&self) -> Vec<(usize, &'a str)> {
         let mut out = Vec::new();
-        self.visit(self.tree.root_node(), &mut |node| {
+        Self::visit(self.tree.root_node(), &mut |node| {
             if node.kind() == "string" {
                 let text = self.source(node);
                 out.push((node.start_position().row + 1, text.get(1..text.len() - 1).unwrap_or_default()));
@@ -60,7 +60,7 @@ impl<'a> Qml<'a> {
     /// string literal, in order.
     pub(crate) fn calls(&self, callee: &str) -> Vec<Option<&'a str>> {
         let mut out = Vec::new();
-        self.visit(self.tree.root_node(), &mut |node| {
+        Self::visit(self.tree.root_node(), &mut |node| {
             if node.kind() != "call_expression" {
                 return;
             }
@@ -81,7 +81,7 @@ impl<'a> Qml<'a> {
     /// enum.
     pub(crate) fn enum_members(&self, name: &str) -> Option<Vec<&'a str>> {
         let mut found = None;
-        self.visit(self.tree.root_node(), &mut |node| {
+        Self::visit(self.tree.root_node(), &mut |node| {
             if found.is_some() || node.kind() != "enum_declaration" {
                 return;
             }
@@ -110,7 +110,7 @@ impl<'a> Qml<'a> {
     /// object (`ToolTip.text`) or in a comment is not one of its bindings.
     pub(crate) fn text_objects(&self, kinds: &[&str]) -> Vec<TextObject> {
         let mut out = Vec::new();
-        self.visit(self.tree.root_node(), &mut |node| {
+        Self::visit(self.tree.root_node(), &mut |node| {
             if node.kind() != "ui_object_definition" {
                 return;
             }
@@ -143,7 +143,7 @@ impl<'a> Qml<'a> {
     /// whose object definition is the component's own).
     pub(crate) fn object_types(&self) -> Vec<(usize, &'a str)> {
         let mut out = Vec::new();
-        self.visit(self.tree.root_node(), &mut |node| {
+        Self::visit(self.tree.root_node(), &mut |node| {
             if node.kind() != "ui_object_definition" {
                 return;
             }
@@ -155,11 +155,11 @@ impl<'a> Qml<'a> {
     }
 
     /// Calls `f` on every node of the tree, parents first, in order.
-    fn visit(&self, node: Node<'_>, f: &mut impl FnMut(Node<'_>)) {
+    fn visit(node: Node<'_>, f: &mut impl FnMut(Node<'_>)) {
         f(node);
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            self.visit(child, f);
+            Self::visit(child, f);
         }
     }
 }

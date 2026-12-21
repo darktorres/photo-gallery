@@ -266,7 +266,7 @@ mod tests {
     fn an_unreadable_file_is_left_in_place_and_never_overwritten() {
         let dir = scratch("unread");
         let path = dir.join("sample.json");
-        std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
 
         let (store, unreadable) = JsonStore::<Sample>::open(path.clone());
         let unreadable = unreadable.expect("the file couldn't be read");

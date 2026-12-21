@@ -584,7 +584,7 @@ fn restart_pass(logs: &Path, current: &Path) -> Vec<(String, Value)> {
             .and_then(|fields| fields.get("spans"))
             .cloned()
             .unwrap_or(Value::Null);
-        if let Ok(true) = install::session_end_died(&path) {
+        if matches!(install::session_end_died(&path), Ok(true)) {
             claimed.push((name.clone(), spans));
         }
     }
@@ -662,6 +662,11 @@ pub(crate) fn start() {
 }
 
 /// Spawns the watchdog thread. `start` calls it once per process.
+#[expect(
+    clippy::infinite_loop,
+    reason = "the watchdog is the process's clock for its snapshots: it runs until the process ends, as `start` says, and \
+              has no shutdown to leave by"
+)]
 fn spawn_watchdog() {
     let spawned = std::thread::Builder::new().name("pg-watchdog".to_string()).spawn(|| {
         let clock = SystemClock;

@@ -98,11 +98,11 @@ fn refused(what: &str, value: f64) {
     tracing::warn!("{what} {value} isn't a valid value; ignored");
 }
 
-/// The verdict the window sent as a number: 0 is none (a clear, `Some(None)`), 1 to 3 are the verdicts (reject, maybe,
-/// pick), and another number is no verdict (`None`).
-fn verdict_arg(code: i32) -> Option<Option<Verdict>> {
-    let code = u8::try_from(code).ok()?;
-    if code == 0 { Some(None) } else { Verdict::from_code(code).map(Some) }
+/// The verdict the window sent as a number: 0 is a clear (`Ok(None)`), 1 to 3 are the verdicts (reject, maybe, pick), and
+/// another number is no verdict (`Err`, and nothing is set).
+fn verdict_arg(code: i32) -> Result<Option<Verdict>, ()> {
+    let code = u8::try_from(code).map_err(|_| ())?;
+    if code == 0 { Ok(None) } else { Verdict::from_code(code).map(Some).ok_or(()) }
 }
 
 /// Find similar's gate for a photo whose volume is in `state` (`None`: the photo is not in the list, and is searched as it
@@ -456,7 +456,7 @@ impl qobject::Shell {
     /// The viewer's verdict set without moving on (a clear, `verdict` 0, and the lit button's). An item that is not in the
     /// list, or a verdict number that is not one, is nothing to set.
     pub(crate) fn set_verdict(self: Pin<&mut Self>, item: i32, verdict: i32) {
-        if let (Some(item), Some(verdict)) = (pg_desktop_core::rows::row_of(item), verdict_arg(verdict)) {
+        if let (Some(item), Ok(verdict)) = (pg_desktop_core::rows::row_of(item), verdict_arg(verdict)) {
             self.dispatch(Event::SetVerdict { item, verdict });
         }
     }
@@ -464,7 +464,7 @@ impl qobject::Shell {
     /// A verdict set in the viewer (a pick, a reject or a maybe), which moves on to the next picture; `verdict` is read
     /// as in `set_verdict`.
     pub(crate) fn set_verdict_in_viewer(self: Pin<&mut Self>, item: i32, verdict: i32) {
-        if let (Some(item), Some(verdict)) = (pg_desktop_core::rows::row_of(item), verdict_arg(verdict)) {
+        if let (Some(item), Ok(verdict)) = (pg_desktop_core::rows::row_of(item), verdict_arg(verdict)) {
             self.dispatch(Event::SetVerdictInViewer { item, verdict });
         }
     }

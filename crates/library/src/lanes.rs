@@ -275,34 +275,38 @@ mod tests {
         Location::new(1, vec![pg_model::name::Name::from(name)])
     }
 
-    fn mounted(volume: u64, numbers: &[u64]) -> Option<Place> {
-        Some(Place::Mounted { volume, drive: disks(numbers) })
+    fn mounted(volume: u64, numbers: &[u64]) -> Place {
+        Place::Mounted { volume, drive: disks(numbers) }
     }
 
     #[test]
     fn a_plan_has_one_lane_per_drive_in_the_order_of_their_roots() {
-        let roots = [(root("/a"), mounted(1, &[1])), (root("/b"), mounted(2, &[2])), (root("/c"), mounted(3, &[1]))];
+        let roots = [
+            (root("/a"), Some(mounted(1, &[1]))),
+            (root("/b"), Some(mounted(2, &[2]))),
+            (root("/c"), Some(mounted(3, &[1]))),
+        ];
         assert_eq!(plan_of(&roots), vec![vec![root("/a"), root("/c")], vec![root("/b")]]);
     }
 
     #[test]
     fn an_unplugged_root_has_no_lane_and_the_others_keep_theirs() {
-        let roots = [(root("/a"), mounted(1, &[1])), (root("/b"), Some(Place::Unplugged))];
+        let roots = [(root("/a"), Some(mounted(1, &[1]))), (root("/b"), Some(Place::Unplugged))];
         assert_eq!(plan_of(&roots), vec![vec![root("/a")]]);
     }
 
     #[test]
     fn a_root_not_probed_yet_has_no_lane_until_it_is() {
-        let roots = [(root("/a"), mounted(1, &[1])), (root("/b"), None)];
+        let roots = [(root("/a"), Some(mounted(1, &[1]))), (root("/b"), None)];
         assert_eq!(plan_of(&roots), vec![vec![root("/a")]]);
     }
 
     #[test]
     fn an_unknown_root_forms_no_lane_and_merges_with_nothing() {
         let roots = [
-            (root("/a"), mounted(1, &[1])),
+            (root("/a"), Some(mounted(1, &[1]))),
             (root("/b"), Some(Place::Unknown { error: "no answer".into() })),
-            (root("/c"), mounted(3, &[2])),
+            (root("/c"), Some(mounted(3, &[2]))),
             (root("/d"), Some(Place::Unplugged)),
             (root("/e"), None),
         ];
@@ -312,7 +316,7 @@ mod tests {
     #[test]
     fn a_folder_missing_or_unsupported_root_forms_no_lane() {
         let roots = [
-            (root("/a"), mounted(1, &[1])),
+            (root("/a"), Some(mounted(1, &[1]))),
             (root("/b"), Some(Place::FolderMissing { reason: RefusedReason::NetworkPath })),
             (root("/c"), Some(Place::Unsupported { reason: RefusedReason::NetworkDrive })),
         ];
@@ -335,7 +339,7 @@ mod tests {
     /// both disks, so a lane still on disk 1 is that group's lane (admission and matching use the key).
     #[test]
     fn a_group_holds_the_disks_of_all_its_roots() {
-        let roots = [(root("a"), mounted(1, &[1, 2])), (root("b"), mounted(2, &[2]))];
+        let roots = [(root("a"), Some(mounted(1, &[1, 2]))), (root("b"), Some(mounted(2, &[2])))];
         let groups = plan(&roots);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].roots, vec![root("a"), root("b")]);

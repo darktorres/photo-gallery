@@ -567,7 +567,7 @@ impl Hint {
 /// The labels of the grid's hint line (shown when nothing is selected). The border keys (B, N) are named only while border
 /// detection is on (`detection`): with it off they open the "Border detection is off" popup, which is no key to advertise.
 pub fn grid_hint(detection: bool) -> Vec<Hint> {
-    use Hint::*;
+    use Hint::{Arrows, Borders, Filters, NotBorder, Rate, Resize, Select, Turn, View};
     let mut parts = vec![Select, View, Rate, Turn, Arrows, Filters];
     if detection {
         parts.extend([Borders, NotBorder]);
@@ -578,7 +578,10 @@ pub fn grid_hint(detection: bool) -> Vec<Hint> {
 
 /// The labels of the viewer's hint line for what it shows.
 pub fn viewer_hint(media: Media, shown: Shown) -> Vec<Hint> {
-    use Hint::*;
+    use Hint::{
+        Borders, Close, FindSimilar, Hide, Loupe, Mute, NotBorder, OneToOne, Pick, Play, Rate, RealSize, Reject, Seek,
+        Step, TurnBack, TurnOn, Volume, Zoom,
+    };
     let mut parts = vec![Step];
     match media {
         Media::Video => parts.extend([Play, Mute, Seek, Volume]),

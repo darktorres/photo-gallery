@@ -421,14 +421,14 @@ mod tests {
         type Arrivals = ();
 
         fn arrivals(&self, wake: Wake) -> io::Result<()> {
-            self.0.lock().unwrap().wake = Some(wake);
+            self.0.lock().map_err(|_| io::Error::other("the fake's lock is poisoned"))?.wake = Some(wake);
             Ok(())
         }
 
         fn end_arrivals(&self, _: ()) {}
 
         fn present(&self) -> io::Result<Vec<String>> {
-            let mut w = self.0.lock().unwrap();
+            let mut w = self.0.lock().map_err(|_| io::Error::other("the fake's lock is poisoned"))?;
             w.present_calls += 1;
             if w.listing_fails {
                 return Err(io::Error::other("the listing failed"));
@@ -437,7 +437,7 @@ mod tests {
         }
 
         fn register(&self, link: &str, hit: Hit) -> io::Result<String> {
-            let mut w = self.0.lock().unwrap();
+            let mut w = self.0.lock().map_err(|_| io::Error::other("the fake's lock is poisoned"))?;
             *w.register_calls.entry(link.to_string()).or_insert(0) += 1;
             if let Some(code) = w.fail_once.remove(link) {
                 return Err(io::Error::from_raw_os_error(code));

@@ -453,8 +453,8 @@ fn write_slice(
 /// Spawns a scoped thread named `name` (a Linux thread name holds 15 bytes), which adopts `span` before its work: the
 /// thread's records and movement belong to the pass that spawned it. A thread the OS refuses to start is the same
 /// failure a `Scope::spawn` is, so it resumes the unwinding with the OS error.
-fn spawn_named<'scope, 'env, T: Send + 'scope>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
+fn spawn_named<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
     name: String,
     span: tracing::Span,
     work: impl FnOnce() -> T + Send + 'scope,

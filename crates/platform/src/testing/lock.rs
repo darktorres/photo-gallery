@@ -138,7 +138,7 @@ pub(crate) fn create_held(path: &Path) -> io::Result<HeldLock> {
         match linked {
             Ok(()) => return Ok(HeldLock { file, path: path.to_path_buf() }),
             // A cleanup took the hidden name before the lock: this claim starts over with the next number.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
     }

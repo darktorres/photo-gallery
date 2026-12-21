@@ -111,7 +111,12 @@ impl Sampler {
     /// A sampler of this process's threads. Fails with `Unsupported` on a platform without one (only Windows on x86-64 and
     /// Linux have one), and on Linux when the sampling signal already has another handler (`AlreadyExists`).
     pub fn new() -> io::Result<Sampler> {
-        imp::Inner::new().map(|inner| Sampler { inner })
+        // Windows's sampler starts without a failure to report, so its constructor cannot fail; the others' can.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let sampler = Sampler { inner: imp::Inner::new() };
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let sampler = imp::Inner::new().map(|inner| Sampler { inner })?;
+        Ok(sampler)
     }
 
     /// A sampler of process `pid`'s threads. This process's own id gives [`Sampler::new`]'s sampler. Another process is

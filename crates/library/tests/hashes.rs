@@ -1,6 +1,7 @@
 //! The Hashes pass on real files: an import with duplicates off stores no hashes and owes them (`hashes_owed`), and makes
 //! no pairs; the pass then makes the hashes an import with duplicates on stores, and the pairing finds the same pairs.
 
+#[path = "common/scanned_parts.rs"]
 mod common;
 
 use std::path::PathBuf;
@@ -28,27 +29,27 @@ fn pictures(prefix: &str) -> Result<(Catalog, Control, PathBuf)> {
 fn the_hashes_pass_makes_what_an_import_with_them_would_have() -> Result<()> {
     let (mut with, ctl, _with_dir) = pictures("with")?;
     let roots = common::roots(&with);
-    pg_import::import(&mut with, &common::mounts(), &opts(), &roots, &ctl).unwrap();
-    pg_import::hashes::hash(&mut with, &common::mounts(), &opts(), &roots, &|| true, &ctl).unwrap();
-    pg_import::pairs::pair(&mut with, &opts(), &ctl).unwrap();
+    pg_import::import(&mut with, &common::mounts(), &opts(), &roots, &ctl)?;
+    pg_import::hashes::hash(&mut with, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
+    pg_import::pairs::pair(&mut with, &opts(), &ctl)?;
 
     let (mut without, ctl, _without_dir) = pictures("without")?;
     let roots = common::roots(&without);
-    pg_import::import_while(&mut without, &common::mounts(), &opts(), &roots, &|| true, &ctl).unwrap();
-    assert_eq!(without.owed_hashes().unwrap(), 3, "every picture owes its hashes");
-    assert!(state::stored_hashes(&without).unwrap().iter().all(|(_, file, pixel)| file.is_none() && pixel.is_none()));
-    assert!(state::pairs(&without).unwrap().is_empty(), "no hashes, no pairs");
+    pg_import::import_while(&mut without, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
+    assert_eq!(without.owed_hashes()?, 3, "every picture owes its hashes");
+    assert!(state::stored_hashes(&without)?.iter().all(|(_, file, pixel)| file.is_none() && pixel.is_none()));
+    assert!(state::pairs(&without)?.is_empty(), "no hashes, no pairs");
 
-    let stats = pg_import::hashes::hash(&mut without, &common::mounts(), &opts(), &roots, &|| true, &ctl).unwrap();
+    let stats = pg_import::hashes::hash(&mut without, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
     assert_eq!(stats.stored, 3);
     assert_eq!(stats.failed, 0);
-    assert_eq!(without.owed_hashes().unwrap(), 0, "the pass cleared what it owed");
-    pg_import::pairs::pair(&mut without, &opts(), &ctl).unwrap();
+    assert_eq!(without.owed_hashes()?, 0, "the pass cleared what it owed");
+    pg_import::pairs::pair(&mut without, &opts(), &ctl)?;
 
-    assert_eq!(state::stored_hashes(&without).unwrap(), state::stored_hashes(&with).unwrap());
-    let pairs = state::pairs(&with).unwrap();
+    assert_eq!(state::stored_hashes(&without)?, state::stored_hashes(&with)?);
+    let pairs = state::pairs(&with)?;
     assert!(!pairs.is_empty(), "the same picture twice is a pair");
-    assert_eq!(state::pairs(&without).unwrap(), pairs);
+    assert_eq!(state::pairs(&without)?, pairs);
     Ok(())
 }
 
@@ -58,16 +59,16 @@ fn the_hashes_pass_makes_what_an_import_with_them_would_have() -> Result<()> {
 fn an_unreadable_file_stays_owed_and_an_undecodable_one_fails_at_once() -> Result<()> {
     let (mut c, ctl, dir) = pictures("failures")?;
     let roots = common::roots(&c);
-    pg_import::import_while(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl).unwrap();
+    pg_import::import_while(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
     // a.png is gone from the disk (the catalog does not know yet): it can't be read, so it stays owed.
-    std::fs::remove_file(dir.join("images").join("a.png")).unwrap();
+    std::fs::remove_file(dir.join("images").join("a.png"))?;
     // b.png is read, but it is no picture: its hashes fail, and it is an import failure at once.
-    std::fs::write(dir.join("images").join("b.png"), b"not a picture").unwrap();
-    let stats = pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl).unwrap();
+    std::fs::write(dir.join("images").join("b.png"), b"not a picture")?;
+    let stats = pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
     // `failed` counts the unreadable file too (`Stats`: `unreadable` is the part of `failed` that couldn't be read).
     assert_eq!((stats.stored, stats.unreadable, stats.failed), (1, 1, 2));
-    assert_eq!(c.owed_hashes().unwrap(), 1, "only the unreadable file is owed");
-    let failures = c.failed_files(FilePass::Import, 10).unwrap();
+    assert_eq!(c.owed_hashes()?, 1, "only the unreadable file is owed");
+    let failures = c.failed_files(FilePass::Import, 10)?;
     assert_eq!(failures.len(), 1, "the undecodable file is an import failure; the unreadable one is in no ledger");
     Ok(())
 }

@@ -380,6 +380,11 @@ fn start_writer(run: &'static Run) {
 
 /// The writer thread's loop: takes what is queued, serialises each record once into a buffer, and writes the buffer in
 /// calls of up to [`BATCH_BYTES`], then marks the records done.
+#[expect(
+    clippy::infinite_loop,
+    reason = "the writer thread serves the queue until the process ends: `take_all` waits for the next record, and nothing \
+              tells it to stop (a shutdown waits on `finish`, not on the thread)"
+)]
 fn writer_loop(run: &Run, pipe: &Pipe<Record>) {
     let mut buf: Vec<u8> = Vec::with_capacity(BATCH_BYTES);
     loop {

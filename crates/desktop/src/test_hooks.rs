@@ -78,8 +78,8 @@ fn window(kind: Kind, index: i32, value: f64, text: &str) -> Hook {
     Hook::Window { kind, index, value, text: text.to_owned() }
 }
 
-fn plain(kind: Kind, index: i32) -> Option<Hook> {
-    Some(window(kind, index, 0.0, ""))
+fn plain(kind: Kind, index: i32) -> Hook {
+    window(kind, index, 0.0, "")
 }
 
 /// The hooks that run once the first list is shown, in order. `find_similar` is whether `--find-similar` is given.
@@ -150,26 +150,26 @@ fn grid_key(key: &str) -> Option<Hook> {
 /// (index -1: the window's current one).
 fn viewer_key(key: &str) -> Option<Hook> {
     match key {
-        "L" => plain(Kind::ViewerLoupe, 0),
-        "B" => plain(Kind::Borders, 0),
-        "N" => plain(Kind::BorderMark, -1),
-        "H" => plain(Kind::ViewerZen, 0),
-        "K" => plain(Kind::ViewerPlay, 0),
-        "+" => plain(Kind::ZoomIn, 0),
-        "1" => plain(Kind::ZoomOne, 0),
-        "<" => plain(Kind::Turn, -1),
-        ">" => plain(Kind::Turn, 1),
-        "r0" => plain(Kind::Rate, 0),
-        "r1" => plain(Kind::Rate, 1),
-        "r2" => plain(Kind::Rate, 2),
-        "r3" => plain(Kind::Rate, 3),
-        "r4" => plain(Kind::Rate, 4),
-        "r5" => plain(Kind::Rate, 5),
-        "v0" => plain(Kind::Verdict, 0),
-        "v1" => plain(Kind::Verdict, 1),
-        "v2" => plain(Kind::Verdict, 2),
-        "v3" => plain(Kind::Verdict, 3),
-        "e" => plain(Kind::Fix, 0),
+        "L" => Some(plain(Kind::ViewerLoupe, 0)),
+        "B" => Some(plain(Kind::Borders, 0)),
+        "N" => Some(plain(Kind::BorderMark, -1)),
+        "H" => Some(plain(Kind::ViewerZen, 0)),
+        "K" => Some(plain(Kind::ViewerPlay, 0)),
+        "+" => Some(plain(Kind::ZoomIn, 0)),
+        "1" => Some(plain(Kind::ZoomOne, 0)),
+        "<" => Some(plain(Kind::Turn, -1)),
+        ">" => Some(plain(Kind::Turn, 1)),
+        "r0" => Some(plain(Kind::Rate, 0)),
+        "r1" => Some(plain(Kind::Rate, 1)),
+        "r2" => Some(plain(Kind::Rate, 2)),
+        "r3" => Some(plain(Kind::Rate, 3)),
+        "r4" => Some(plain(Kind::Rate, 4)),
+        "r5" => Some(plain(Kind::Rate, 5)),
+        "v0" => Some(plain(Kind::Verdict, 0)),
+        "v1" => Some(plain(Kind::Verdict, 1)),
+        "v2" => Some(plain(Kind::Verdict, 2)),
+        "v3" => Some(plain(Kind::Verdict, 3)),
+        "e" => Some(plain(Kind::Fix, 0)),
         _ => None,
     }
 }

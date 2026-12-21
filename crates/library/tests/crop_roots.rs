@@ -1,6 +1,6 @@
 //! Cropped copies of two library folders that have the same last name: each copy is kept, none overwritten.
 
-#[expect(dead_code, reason = "this file takes only the options and the mounts from the shared setup")]
+#[path = "common/crop_setup_parts.rs"]
 mod common;
 mod crop_setup;
 

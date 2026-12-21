@@ -7,7 +7,7 @@
 //! run and on every build. The orientation is taken as upright (no EXIF read): the decode's work depends on the size it
 //! scales to, not on the rotation.
 //!
-//! `cargo run --release -p pg-codec --example jpeg_hash_decode_bench -- <folder> [count] [rounds]`
+//! `cargo run --release -p pg-codec --example jpeg_hash_decode_bench -- <folder> [count] [rounds]`.
 
 use std::error::Error;
 use std::fs;

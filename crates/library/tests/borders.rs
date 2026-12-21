@@ -50,46 +50,46 @@ fn damage(a: &Path, len: usize) -> Result<()> {
 #[test]
 fn an_unreadable_file_stays_due_for_the_next_pass() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-    let dir = pg_testkit::run_folder("scratch_library", "borders").unwrap();
+    let dir = pg_testkit::run_folder("scratch_library", "borders")?;
     let images = dir.join("images");
-    std::fs::create_dir_all(&images).unwrap();
+    std::fs::create_dir_all(&images)?;
     // A channel wraps past 255.
     for name in ["a.png", "b.png"] {
-        std::fs::write(images.join(name), gradient_png()?).unwrap();
+        std::fs::write(images.join(name), gradient_png()?)?;
     }
     let catalog_path = dir.join("catalog.sqlite");
-    let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
+    let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES)?;
     let ctl = Control::new();
-    let root = common::location(&images).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    let root = common::location(&images)?;
+    c.add_root(&root)?;
+    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl)?;
     let opts = opts();
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
-    assert_eq!((state::borders_due(&c, "a.png").unwrap(), state::borders_due(&c, "b.png").unwrap()), (1, 1));
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl)?;
+    assert_eq!((state::borders_due(&c, "a.png")?, state::borders_due(&c, "b.png")?), (1, 1));
 
     // a.png is held: the pass can't read it. Where the permissions don't stop this process (root), there is nothing to
     // test.
-    let Some(lock) = hold(&images.join("a.png"), Access::Read).unwrap() else {
+    let Some(lock) = hold(&images.join("a.png"), Access::Read)? else {
         pg_platform::testing::skip("the permissions don't stop this process from reading (root)");
         return Ok(());
     };
-    let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl)?;
     // Both looked at; the unreadable one stored nothing and is counted in `failed`, but records no failure of the file's.
     assert_eq!((stats.files, stats.failed, stats.unreadable, stats.stored), (2, 1, 1, 1));
-    assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
-    assert_eq!(state::borders_due(&c, "a.png").unwrap(), 1, "an unreadable file must stay due");
-    assert_eq!(state::borders_due(&c, "b.png").unwrap(), 0, "the readable one is done");
+    assert!(c.recorded_failures(FilePass::Borders)?.is_empty());
+    assert_eq!(state::borders_due(&c, "a.png")?, 1, "an unreadable file must stay due");
+    assert_eq!(state::borders_due(&c, "b.png")?, 0, "the readable one is done");
 
     // Readable again. A file marked unreadable in a run is skipped by the list until the run ends (D11: a run is one app
     // start, and `Catalog::prepare` advances it), so the next pass that looks at it is the next run's: the catalog is
     // prepared again, as an app start does, before the pass.
     drop(lock);
     drop(c);
-    let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
-    let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES)?;
+    let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl)?;
     assert_eq!((stats.files, stats.failed, stats.stored), (1, 0, 1));
-    assert_eq!(state::borders_due(&c, "a.png").unwrap(), 0);
+    assert_eq!(state::borders_due(&c, "a.png")?, 0);
 
     drop(c);
     let _ = std::fs::remove_dir_all(Path::new(&images));
@@ -106,7 +106,7 @@ fn the_borders_pass_is_covered_by_its_steps_and_its_flows_balance() -> Result<()
     let roots = common::roots(&c);
     let (found, records) =
         pg_testkit::capture_records(|| pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new()));
-    let stats = found.unwrap();
+    let stats = found?;
     assert_eq!((stats.files, stats.stored, stats.complete), (1, 1, true));
     pg_testkit::assert_coverage(&records, "borders.find", 0.8);
     let text: Vec<String> = records.iter().map(ToString::to_string).collect();
@@ -122,39 +122,34 @@ fn the_borders_pass_is_covered_by_its_steps_and_its_flows_balance() -> Result<()
 #[test]
 fn a_file_that_doesnt_decode_is_recorded_until_its_borders_are_found() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
-    let dir = pg_testkit::run_folder("scratch_library", "borders-ledger").unwrap();
+    let dir = pg_testkit::run_folder("scratch_library", "borders-ledger")?;
     let images = dir.join("images");
-    std::fs::create_dir_all(&images).unwrap();
+    std::fs::create_dir_all(&images)?;
     let a = images.join("a.png");
-    std::fs::write(&a, gradient_png()?).unwrap();
-    let good = std::fs::read(&a).unwrap();
+    std::fs::write(&a, gradient_png()?)?;
+    let good = std::fs::read(&a)?;
     let catalog_path = dir.join("catalog.sqlite");
-    let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
+    let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES)?;
     let ctl = Control::new();
-    let root = common::location(&images).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    let root = common::location(&images)?;
+    c.add_root(&root)?;
+    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl)?;
     let opts = opts();
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl)?;
     // Damaged in place after the import, at the same size and time: the catalog has the file as it was.
-    let mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
-    let rewrite = |bytes: &[u8]| {
-        std::fs::write(&a, bytes).unwrap();
-        std::fs::File::options().write(true).open(&a).unwrap().set_modified(mtime).unwrap();
-    };
-    rewrite(&vec![0; good.len()]);
-    let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    damage(&a, good.len())?;
+    let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl)?;
     assert_eq!((stats.files, stats.failed, stats.unreadable, stats.stored), (1, 1, 0, 1));
-    let [failed] = &c.failed_files(FilePass::Borders, 10).unwrap()[..] else { panic!("one failure") };
-    assert_eq!((failed.file_id, failed.retry), (state::file_id(&c, "a.png").unwrap(), false));
-    assert_eq!(state::borders_due(&c, "a.png").unwrap(), 0, "not looked at again");
+    let [failed] = &c.failed_files(FilePass::Borders, 10)?[..] else { panic!("one failure") };
+    assert_eq!((failed.file_id, failed.retry), (state::file_id(&c, "a.png")?, false));
+    assert_eq!(state::borders_due(&c, "a.png")?, 0, "not looked at again");
     // Mended, and due again: found, and gone from the ledger.
-    rewrite(&good);
-    state::make_borders_due(&c, "a.png").unwrap();
-    let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    rewrite(&a, &good)?;
+    state::make_borders_due(&c, "a.png")?;
+    let stats = pg_borders::find(&mut c, &common::mounts(), &opts, &roots, &ctl)?;
     assert_eq!((stats.files, stats.failed), (1, 0));
-    assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
+    assert!(c.recorded_failures(FilePass::Borders)?.is_empty());
     drop(c);
     let _ = std::fs::remove_dir_all(Path::new(&dir));
     Ok(())
@@ -167,16 +162,16 @@ fn a_detector_panic_records_the_file() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (_a, _good, mut c) = imported("borders-panic")?;
     let roots = common::roots(&c);
-    let id = state::file_id(&c, "a.png").unwrap();
+    let id = state::file_id(&c, "a.png")?;
     pg_borders::fault::panic_on(Some(id));
     let stats = pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new());
     pg_borders::fault::panic_on(None);
-    let stats = stats.unwrap();
+    let stats = stats?;
     assert_eq!((stats.files, stats.failed, stats.unreadable, stats.stored), (1, 1, 0, 1));
-    let [failed] = &c.failed_files(FilePass::Borders, 10).unwrap()[..] else { panic!("one failure") };
+    let [failed] = &c.failed_files(FilePass::Borders, 10)?[..] else { panic!("one failure") };
     assert_eq!((failed.file_id, failed.retry), (id, false));
     assert!(failed.error.contains("a fault"), "{}", failed.error);
-    assert_eq!(state::borders_due(&c, "a.png").unwrap(), 0, "not looked at again");
+    assert_eq!(state::borders_due(&c, "a.png")?, 0, "not looked at again");
     Ok(())
 }
 
@@ -188,14 +183,14 @@ fn a_file_that_fails_again_keeps_its_row() -> Result<()> {
     let (a, good, mut c) = imported("borders-again")?;
     let roots = common::roots(&c);
     damage(&a, good.len())?;
-    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new()).unwrap();
-    let entries = c.ledger_entries(false).unwrap();
+    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new())?;
+    let entries = c.ledger_entries(false)?;
     assert_eq!(entries.len(), 1, "the borders' entry");
-    state::make_borders_due(&c, "a.png").unwrap();
-    let stats = pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new()).unwrap();
+    state::make_borders_due(&c, "a.png")?;
+    let stats = pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new())?;
     assert_eq!((stats.files, stats.failed), (1, 1));
-    assert_eq!(c.recorded_failures(FilePass::Borders).unwrap().len(), 1);
-    assert_eq!(c.ledger_entries(false).unwrap(), entries, "the row and its serial are as they were");
+    assert_eq!(c.recorded_failures(FilePass::Borders)?.len(), 1);
+    assert_eq!(c.ledger_entries(false)?, entries, "the row and its serial are as they were");
     Ok(())
 }
 
@@ -211,8 +206,8 @@ fn a_batch_that_cant_be_written_stores_nothing_and_leaves_its_files_due() -> Res
     let found = pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &Control::new());
     drop(failing);
     assert!(found.is_err(), "the batch couldn't be written");
-    assert_eq!(state::borders_due(&c, "a.png").unwrap(), 1, "the file stays due");
-    assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty(), "nor is its failure recorded");
+    assert_eq!(state::borders_due(&c, "a.png")?, 1, "the file stays due");
+    assert!(c.recorded_failures(FilePass::Borders)?.is_empty(), "nor is its failure recorded");
     Ok(())
 }
 
@@ -233,13 +228,13 @@ fn the_ledgers_changes_are_announced() -> Result<()> {
         counted.fetch_add(1, Ordering::SeqCst);
     });
     damage(&a, good.len())?;
-    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
     assert_eq!(announced.load(Ordering::SeqCst), 1);
     rewrite(&a, &good)?;
-    state::make_borders_due(&c, "a.png").unwrap();
-    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    state::make_borders_due(&c, "a.png")?;
+    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
     assert_eq!(announced.load(Ordering::SeqCst), 2);
-    assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
+    assert!(c.recorded_failures(FilePass::Borders)?.is_empty());
     Ok(())
 }
 
@@ -260,18 +255,18 @@ fn a_found_file_the_ledger_does_not_hold_is_not_written() -> Result<()> {
         counted.fetch_add(1, Ordering::SeqCst);
     });
     // Due from the import and not in the ledger: found, and the ledger is not written.
-    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
-    assert_eq!(state::borders_due(&c, "a.png").unwrap(), 0);
+    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
+    assert_eq!(state::borders_due(&c, "a.png")?, 0);
     assert_eq!(announced.load(Ordering::SeqCst), 0, "no ledger change for a file it does not hold");
     // Held: it fails and is recorded, then it is mended and due again, found, and its row goes.
     damage(&a, good.len())?;
-    state::make_borders_due(&c, "a.png").unwrap();
-    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    state::make_borders_due(&c, "a.png")?;
+    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
     assert_eq!(announced.load(Ordering::SeqCst), 1);
     rewrite(&a, &good)?;
-    state::make_borders_due(&c, "a.png").unwrap();
-    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    state::make_borders_due(&c, "a.png")?;
+    pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
     assert_eq!(announced.load(Ordering::SeqCst), 2);
-    assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
+    assert!(c.recorded_failures(FilePass::Borders)?.is_empty());
     Ok(())
 }

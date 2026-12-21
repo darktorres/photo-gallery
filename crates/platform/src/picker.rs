@@ -377,7 +377,7 @@ mod start_tests {
     #[test]
     fn a_start_folder_is_given_in_its_real_form() {
         let tree = crate::testing::run_folder("scratch_platform", "start-real").unwrap();
-        std::fs::create_dir(tree.join("inner")).unwrap();
+        std::fs::create_dir_all(tree.join("inner")).unwrap();
         let got = super::start_folder(Some(tree.join("inner").join("..")), |_| None).expect("the start folder");
         assert_eq!(got, std::fs::canonicalize(&tree).unwrap());
         assert!(!got.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)));

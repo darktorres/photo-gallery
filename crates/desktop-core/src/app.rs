@@ -28,7 +28,7 @@ pub fn is_open() -> bool {
 
 /// Tell the user `notice`: the inbox keeps it (and logs it) as its kind says.
 pub fn post(notice: Notice) {
-    get().inbox().post(notice);
+    get().inbox().post_notice(notice);
 }
 
 /// The outcome of the operation `op`: a failure is posted (`failure` words it, for the error), and a success is the
@@ -64,11 +64,11 @@ pub fn observe_result_in<T, E>(
 ) -> Result<T, E> {
     match result {
         Ok(value) => {
-            inbox.resolve(Trigger::Op(op));
+            inbox.clear_resolved_by(Trigger::Op(op));
             Ok(value)
         }
         Err(e) => {
-            inbox.post(failure(&e));
+            inbox.post_notice(failure(&e));
             Err(e)
         }
     }

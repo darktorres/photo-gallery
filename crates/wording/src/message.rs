@@ -96,6 +96,12 @@ macro_rules! messages {
 
         impl Message {
             /// The entry this message is worded by in `locales/en/text.ftl`.
+            #[expect(
+                clippy::unneeded_field_pattern,
+                reason = "the macro matches each struct variant's fields by name, with `_`: a `{ .. }` pattern on every variant \
+                          trips `unnecessary_rest_pattern` on the unit variants, and a `{ .. }` on the fields' group does not compile \
+                          in the macro's repetition"
+            )]
             pub fn id(&self) -> &'static str {
                 match self {
                     $( Message::$variant $({ $($field: _),* })? => $id, )*

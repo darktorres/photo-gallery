@@ -1392,9 +1392,7 @@ mod tests {
         let starts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counter = starts.clone();
         hooks.on_round(move |_| {
-            if counter.fetch_add(1, Ordering::SeqCst) < DEMOTE_AFTER {
-                panic!("the test's failing round");
-            }
+            assert!(counter.fetch_add(1, Ordering::SeqCst) >= DEMOTE_AFTER, "the test's failing round");
         });
         let (runner, records) = pg_testkit::capture(|| {
             let runner = Runner::start_hooked(

@@ -738,7 +738,7 @@ impl Search {
                     // Recorded before `busy` is cleared, so the close (which waits for the save) lands it in the inbox.
                     if unfinished > 0 {
                         let written = u64::try_from(saved.written).unwrap_or(u64::MAX);
-                        inbox.post(Notice::YandexSaveUnfinished { written, unfinished });
+                        inbox.post_notice(Notice::YandexSaveUnfinished { written, unfinished });
                     }
                     YandexStatus::Saved(saved)
                 }

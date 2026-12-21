@@ -95,9 +95,13 @@ pub use types::{
 };
 pub use upgrade::{Need, Progress};
 pub use work::{CandidateRead, ThumbCandidate, WalkCandidate};
-// The writers are reached through `Tx`'s accessors, which name them in their signatures. Two of their argument types are
-// re-exported because callers outside the crate build them (the import's hashes and pairs passes).
-pub use writers::{OwedHashes, PairsBatch};
+// The writers are reached through `Tx`'s accessors, which other crates call (the scan, the import, the borders and the
+// thumbnails), and which name them in their signatures, so a caller can only name them if they are re-exported. Two of
+// their argument types are re-exported because callers outside the crate build them (the import's hashes and pairs passes).
+pub use writers::{
+    AnalysisWriter, BordersWriter, LedgerWriter, OwedHashes, PairsBatch, PairsWriter, PairsWritten, PlaceholderWriter,
+    ScanWriter,
+};
 
 #[cfg(test)]
 mod missing_writes;

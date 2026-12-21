@@ -312,7 +312,7 @@ impl Registrar for Cm {
     }
 
     fn end_arrivals(&self, arrivals: Arrivals) {
-        // SAFETY: each handle was returned by the matching call and is unregistered once; the boxes are freed after the
+        // Each handle was returned by the matching call and is unregistered once; the boxes are freed after the
         // system has stopped calling (the unregisters wait for calls in flight), unless an unregister failed, in which case
         // they are leaked: a callback could still reach them.
         let mut freed = true;
@@ -387,7 +387,7 @@ impl Registrar for Cm {
             FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE,
             ..Default::default()
         };
-        // SAFETY: the handle arm is the one this filter type reads.
+        // The handle arm is the one this filter type reads.
         filter.u.DeviceHandle.hTarget = handle;
         let mut notify: HCMNOTIFICATION = std::ptr::null_mut();
         // SAFETY: the filter names the open handle; `ctx` lives until `unregister` frees it; `notify` is writable.

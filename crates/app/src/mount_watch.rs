@@ -556,8 +556,8 @@ impl Shared {
 
 fn apply_note(inbox: &Inbox, note: Note) {
     match note {
-        Note::Post(notice) => inbox.post(notice),
-        Note::Resolve(trigger) => inbox.resolve(trigger),
+        Note::Post(notice) => inbox.post_notice(notice),
+        Note::Resolve(trigger) => inbox.clear_resolved_by(trigger),
     }
 }
 
@@ -1578,8 +1578,8 @@ mod tests {
         let rules = pg_model::rules::PathRules::Windows;
         let records =
             Arc::new(VolumeRecords::new(vec![record(1, 7, "Photos"), record(2, 9, "Backup"), record(4, 11, "Locked")]));
-        let names: BTreeMap<u64, String> = [(9, "Backup".to_string())].into_iter().collect();
-        let unavailable: BTreeSet<u64> = [11].into_iter().collect();
+        let names: BTreeMap<u64, String> = std::iter::once((9, "Backup".to_string())).collect();
+        let unavailable: BTreeSet<u64> = std::iter::once(11).collect();
         let table = MountTable::new(rules, vec![mounted_at(7, "D:")]).with_overlay(&unavailable, &names);
         let legend = Legend::of(&Snapshot { table: Arc::new(table), records });
         assert_eq!(legend.state(1), VolumeState::Online);

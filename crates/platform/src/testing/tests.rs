@@ -55,7 +55,7 @@ fn a_held_name_is_taken_only_once_its_lock_has_dropped() {
 fn a_leftover_folder_is_removed_with_its_lock() {
     let base = fixture("leftover");
     let folder = base.join("left-999999999-0");
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("file.txt"), b"x").unwrap();
     fs::write(base.join("left-999999999-0.owner"), b"").unwrap();
     sweep(&base, "left");
@@ -67,7 +67,7 @@ fn a_leftover_folder_is_removed_with_its_lock() {
 fn a_folder_with_no_lock_is_removed_with_the_lock_the_cleanup_made() {
     let base = fixture("unlocked");
     let folder = base.join("unlocked-999999999-0");
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
     sweep(&base, "unlocked");
     assert!(!folder.exists());
     assert!(!base.join("unlocked-999999999-0.owner").exists());
@@ -98,7 +98,7 @@ fn a_lock_whose_folder_cannot_be_checked_is_kept() {
 fn a_folder_its_lock_holds_is_kept_until_the_lock_is_released() {
     let base = fixture("held-folder");
     let folder = base.join("kept-999999999-0");
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
     let lock = lock::create_held(&base.join("kept-999999999-0.owner")).unwrap();
     sweep(&base, "kept");
     assert!(folder.is_dir(), "a folder whose lock is held is kept");
@@ -111,7 +111,7 @@ fn a_folder_its_lock_holds_is_kept_until_the_lock_is_released() {
 fn a_folder_of_another_prefix_is_not_swept() {
     let base = fixture("other-prefix");
     let other = base.join("shared-roots-7");
-    fs::create_dir(&other).unwrap();
+    fs::create_dir_all(&other).unwrap();
     sweep(&base, "shared");
     assert!(other.is_dir());
 }
@@ -120,7 +120,7 @@ fn a_folder_of_another_prefix_is_not_swept() {
 fn an_earlier_builds_folder_is_kept_while_its_owner_file_is_locked() {
     let base = fixture("old-format");
     let folder = base.join("old-999999999");
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join(".owner"), b"").unwrap();
     let owner = fs::OpenOptions::new().read(true).write(true).open(folder.join(".owner")).unwrap();
     owner.lock().unwrap();
@@ -135,7 +135,7 @@ fn an_earlier_builds_folder_is_kept_while_its_owner_file_is_locked() {
 fn an_earlier_builds_folder_is_removed_only_under_its_lock() {
     let base = fixture("old-seam");
     let folder = base.join("oldseam-999999999");
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join(".owner"), b"").unwrap();
     let lock_path = base.join("oldseam-999999999.owner");
     let refused: Rc<RefCell<Option<io::ErrorKind>>> = Rc::new(RefCell::new(None));
@@ -155,7 +155,7 @@ fn an_earlier_builds_folder_is_removed_only_under_its_lock() {
 fn a_claim_made_between_a_cleanups_look_and_its_lock_keeps_the_folder() {
     let base = fixture("race-look");
     let folder = base.join("race-999999999-0");
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
     let lock_path = base.join("race-999999999-0.owner");
     let claimed: Rc<RefCell<Option<HeldLock>>> = Rc::new(RefCell::new(None));
     let kept = claimed.clone();
@@ -230,7 +230,7 @@ fn a_lock_whose_name_was_made_again_is_not_taken() {
 fn a_claim_made_in_a_cleanups_delete_window_survives() {
     let base = fixture("window");
     let folder = base.join("window-999999999-0");
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
     let fresh: Rc<RefCell<Option<HeldLock>>> = Rc::new(RefCell::new(None));
     let kept = fresh.clone();
     let root = base.clone();
@@ -239,6 +239,11 @@ fn a_claim_made_in_a_cleanups_delete_window_survives() {
         if matches!(step, Step::BeforeClose(_)) {
             // The cleanup has removed the folder and the lock's name: a claim of the same name, then a cleanup of its own.
             let lock = lock::create_held(&root.join("window-999999999-0.owner")).unwrap();
+            // The cleanup removed this folder, so the claim makes it new: a folder left there is the bug this test is for.
+            #[expect(
+                clippy::create_dir,
+                reason = "the folder must be absent here: create_dir_all would accept one left behind"
+            )]
             fs::create_dir(&claim_folder).unwrap();
             *kept.borrow_mut() = Some(lock);
             sweep(&root, "window");
@@ -295,6 +300,8 @@ fn child_holds_a_run_folder() {
 fn run_folders_made_at_once_in_one_process_are_distinct() {
     let root = fixture("threads");
     let folders: Vec<PathBuf> = std::thread::scope(|s| {
+        // Every thread is spawned before the first is joined: the folders are made at once, as the test needs.
+        #[expect(clippy::needless_collect, reason = "all 16 are spawned before any is joined, so they overlap")]
         let handles: Vec<_> = (0..16).map(|_| s.spawn(|| run_in(&root, "threads").unwrap())).collect();
         handles.into_iter().map(|handle| handle.join().unwrap()).collect()
     });

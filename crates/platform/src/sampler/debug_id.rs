@@ -68,10 +68,15 @@ pub(super) fn pe(read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<String>
 /// A CodeView `RSDS` record's id: the GUID (bytes 4 to 20) and the age (bytes 20 to 24), spelt as [`pe`] says.
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 fn pdb_id(record: &[u8; 24]) -> Option<String> {
+    use std::fmt::Write as _;
     let first = u32_at(record, 4)?;
     let second = u16_at(record, 8)?;
     let third = u16_at(record, 10)?;
-    let rest: String = record.get(12..20)?.iter().map(|byte| format!("{byte:02X}")).collect();
+    // Writing to a String cannot fail.
+    let rest = record.get(12..20)?.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02X}");
+        out
+    });
     let age = u32_at(record, 20)?;
     Some(format!("{first:08X}{second:04X}{third:04X}{rest}{age:X}"))
 }
@@ -80,6 +85,7 @@ fn pdb_id(record: &[u8; 24]) -> Option<String> {
 /// none of them is one. Notes are in the object's byte order, which on the platforms sampled is this machine's.
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 pub(super) fn elf_build_id(notes: &[u8]) -> Option<String> {
+    use std::fmt::Write as _;
     /// `NT_GNU_BUILD_ID`.
     const BUILD_ID: u32 = 3;
     let aligned = |length: usize| length.checked_add(3).map(|length| length & !3);
@@ -93,7 +99,13 @@ pub(super) fn elf_build_id(notes: &[u8]) -> Option<String> {
         let next = data_at.checked_add(aligned(data_length)?)?;
         if kind == BUILD_ID && notes.get(name_at..name_at.checked_add(name_length)?)? == b"GNU\0" {
             let data = notes.get(data_at..data_at.checked_add(data_length)?)?;
-            return (!data.is_empty()).then(|| data.iter().map(|byte| format!("{byte:02x}")).collect());
+            // Writing to a String cannot fail.
+            return (!data.is_empty()).then(|| {
+                data.iter().fold(String::new(), |mut out, byte| {
+                    let _ = write!(out, "{byte:02x}");
+                    out
+                })
+            });
         }
         at = next;
     }

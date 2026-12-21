@@ -19,7 +19,9 @@ use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
 use pg_model::media::Ext;
 use pg_platform::file::ReadHint;
-use read_bench::{Counted, open, report, run, whole};
+use read_bench::counted::{Counted, open, whole};
+use read_bench::report::report;
+use read_bench::run::run;
 
 static WHOLE: AtomicU64 = AtomicU64::new(0);
 
@@ -65,9 +67,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads: usize = pg_testkit::inputs::argument("threads", args.get(3).map(String::as_str))?.unwrap_or(8);
     let every: usize = pg_testkit::inputs::argument("every", args.get(4).map(String::as_str))?.unwrap_or(1).max(1);
     let prefix_kb: u64 = pg_testkit::inputs::number(pg_testkit::inputs::PREFIX_KB)?.unwrap_or(256);
-    let hint = read_bench::hint_from_flags()?;
+    let hint = read_bench::counted::hint_from_flags()?;
     let jpeg = |path: &Path| format_of(path) == Some(Format::Jpeg);
-    let files = read_bench::files(Path::new(root), &jpeg, every)?;
+    let files = read_bench::walk::files(Path::new(root), &jpeg, every)?;
     let (failed, secs) = run(&files, threads, |path| one(strategy, hint, prefix_kb, path));
     report(strategy, threads, files.len(), secs, &format!("read whole {}, failed {failed}", WHOLE.load(Relaxed)));
     Ok(())

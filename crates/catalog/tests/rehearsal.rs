@@ -95,23 +95,24 @@ fn the_upgrade_and_a_removal_keep_every_row_and_leave_the_catalog_clean() -> Res
         panic!("PG_REHEARSAL_CATALOG names the catalog to rehearse on");
     };
     let source = PathBuf::from(source);
-    let dir = pg_testkit::run_folder("scratch_catalog", "upgrade").unwrap();
+    let dir = pg_testkit::run_folder("scratch_catalog", "upgrade")?;
     let copy = dir.join("catalog.sqlite");
-    std::fs::copy(&source, &copy).unwrap();
+    std::fs::copy(&source, &copy)?;
     eprintln!("rehearsal copy: {} ({} MiB)", copy.display(), mebibytes(&copy));
 
     let before = counts(&copy)?;
     let sequences_before = sequences(&copy)?;
     eprintln!("tables before: {}", before.len());
-    let source_version: i64 = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap()
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
+    let source_version: i64 = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_row(
+        "PRAGMA user_version",
+        [],
+        |r| r.get(0),
+    )?;
 
     let started = Instant::now();
-    let catalog =
-        Catalog::prepare(&copy, Versions::current(), pg_platform::native::PATH_RULES).expect("the upgrade runs");
-    eprintln!("upgrade: {:.2?}, file now {} MiB", started.elapsed(), mebibytes(&copy));
+    let catalog = Catalog::prepare(&copy, Versions::current(), pg_platform::native::PATH_RULES)
+        .map_err(|e| format!("the upgrade runs: {e}"))?;
+    eprintln!("upgrade:{:.2?}, file now {} MiB", started.elapsed(), mebibytes(&copy));
     if let Some(rebuilt) = catalog.rebuilt() {
         eprintln!("REBUILT: first difference: {}", rebuilt.why);
         match &rebuilt.carried {
@@ -156,10 +157,11 @@ fn the_upgrade_and_a_removal_keep_every_row_and_leave_the_catalog_clean() -> Res
 
     // A catalog already at this build's schema is not upgraded, so no copy of the old file is made for it.
     // Compared with the version the upgrade left, not with a number written here: the test outlives each schema change.
-    let now_version: i64 = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap()
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
+    let now_version: i64 = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_row(
+        "PRAGMA user_version",
+        [],
+        |r| r.get(0),
+    )?;
     let kept = kept_copies(&dir)?;
     assert!(!rebuilt || !kept.is_empty(), "a rebuild keeps the old file beside the catalog");
     if source_version < now_version {
@@ -172,21 +174,21 @@ fn the_upgrade_and_a_removal_keep_every_row_and_leave_the_catalog_clean() -> Res
     }
 
     // A folder's removal on the upgraded copy: the library's first folder goes, for good.
-    let catalog = Catalog::prepare(&copy, Versions::current(), pg_platform::native::PATH_RULES).unwrap();
+    let catalog = Catalog::prepare(&copy, Versions::current(), pg_platform::native::PATH_RULES)?;
     // The hidden folders no library folder covers (an older build's removals) get their markers, as the app does on start.
     let started = Instant::now();
-    let adopted = catalog.adopt_hidden_folders().unwrap();
+    let adopted = catalog.adopt_hidden_folders()?;
     eprintln!("adopted {adopted} hidden folders in {:.2?}", started.elapsed());
-    let roots = catalog.roots().unwrap();
+    let roots = catalog.roots()?;
     eprintln!("library folders: {}", roots.len());
     let Some(root) = roots.first() else {
         panic!("the catalog has no library folder, so the removal cannot be rehearsed");
     };
-    let files_before = counts(&copy)?.into_iter().find(|(t, _)| t == "files").unwrap().1;
+    let files_before = counts(&copy)?.into_iter().find(|(t, _)| t == "files").ok_or("the files table is counted")?.1;
     let started = Instant::now();
-    catalog.begin_removal(root.id, &root.location).unwrap();
-    catalog.hide_pages(&root.location).unwrap();
-    let driven = catalog.drive_removals(&mut |_| true).unwrap();
+    catalog.begin_removal(root.id, &root.location)?;
+    catalog.hide_pages(&root.location)?;
+    let driven = catalog.drive_removals(&mut |_| true)?;
     let folder = pg_platform::native::PATH_RULES.display_location(&root.location);
     eprintln!(
         "removal of {folder}: {} files deleted, {} deferred, in {:.2?}",
@@ -195,14 +197,14 @@ fn the_upgrade_and_a_removal_keep_every_row_and_leave_the_catalog_clean() -> Res
         started.elapsed()
     );
     let started = Instant::now();
-    catalog.shrink().unwrap();
+    catalog.shrink()?;
     eprintln!("shrink: {:.2?}, file now {} MiB", started.elapsed(), mebibytes(&copy));
     drop(catalog);
 
     check(&copy, "after the removal")?;
-    let files_after = counts(&copy)?.into_iter().find(|(t, _)| t == "files").unwrap().1;
+    let files_after = counts(&copy)?.into_iter().find(|(t, _)| t == "files").ok_or("the files table is counted")?.1;
     assert_eq!(
-        u64::try_from(files_before - files_after).unwrap(),
+        u64::try_from(files_before - files_after)?,
         driven.files,
         "the rows that went are the rows the removal counted"
     );

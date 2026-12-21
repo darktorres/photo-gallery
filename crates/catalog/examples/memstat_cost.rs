@@ -43,6 +43,10 @@ fn main() {
 
     let start = Instant::now();
     let results: Vec<Run> = std::thread::scope(|scope| {
+        #[expect(
+            clippy::needless_collect,
+            reason = "every thread is spawned before the first join, so they run at once"
+        )]
         let handles: Vec<_> = files.iter().map(|file| scope.spawn(move || write_and_read(file))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });

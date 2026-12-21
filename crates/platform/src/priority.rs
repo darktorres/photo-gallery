@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn normal_leaves_the_thread_as_it_was() -> Result<(), Box<dyn std::error::Error>> {
-        let before = std::thread::spawn(nice_of_current_thread).join().unwrap();
+        let before = std::thread::spawn(nice_of_current_thread).join().map_err(|_| "the thread panicked")?;
         assert_eq!(nice_after(Priority::Normal)?, before);
         Ok(())
     }

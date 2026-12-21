@@ -2,7 +2,7 @@
 //! output, nor a temporary beside it; a cut whose tags can't be copied leaves its original as it was. The program that
 //! can't run is given to the crop (`save_with`, `cut_with`), so no test reads or sets the environment for it.
 
-#[expect(dead_code, reason = "this file takes only the options from the shared setup, not the scanned folder")]
+#[path = "common/crop_setup_parts.rs"]
 mod common;
 mod crop_setup;
 
@@ -28,14 +28,14 @@ fn classes_of<'a>(records: &'a [pg_testkit::Captured], message: &str) -> Vec<&'a
 
 #[test]
 fn a_copy_that_cannot_be_tagged_fails_and_leaves_nothing_behind() -> Result<()> {
-    let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags", &["images"]).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags", &["images"])?;
     // A TIFF: the copy has no metadata of its own, so the crop copies the tags with ExifTool.
-    std::fs::write(dir.join("images").join("d.tif"), letterboxed_tiff()?).unwrap();
+    std::fs::write(dir.join("images").join("d.tif"), letterboxed_tiff()?)?;
 
     let c = with_borders(&dir, &[dir.join("images")])?;
     let ctl = Control::new();
     let opts = opts();
-    let id = state::file_id(&c, "d.tif").unwrap();
+    let id = state::file_id(&c, "d.tif")?;
 
     // ExifTool can't run: the copy is published, then its tags can't be copied into it.
     let missing = dir.join("no-such-exiftool");
@@ -54,16 +54,16 @@ fn a_copy_that_cannot_be_tagged_fails_and_leaves_nothing_behind() -> Result<()> 
 /// temporary beside it, and the catalog still has its borders to cut.
 #[test]
 fn a_cut_that_cannot_be_tagged_leaves_the_original_as_it_was() -> Result<()> {
-    let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags-cut", &["images"]).unwrap();
+    let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags-cut", &["images"])?;
     let images = dir.join("images");
     let path = images.join("d.tif");
-    std::fs::write(&path, letterboxed_tiff()?).unwrap();
+    std::fs::write(&path, letterboxed_tiff()?)?;
 
     let c = with_borders(&dir, std::slice::from_ref(&images))?;
     let ctl = Control::new();
     let opts = opts();
-    let id = state::file_id(&c, "d.tif").unwrap();
-    let before = std::fs::read(&path).unwrap();
+    let id = state::file_id(&c, "d.tif")?;
+    let before = std::fs::read(&path)?;
 
     let missing = dir.join("no-such-exiftool");
     let mounts = common::mounts();
@@ -72,11 +72,8 @@ fn a_cut_that_cannot_be_tagged_leaves_the_original_as_it_was() -> Result<()> {
     });
     assert_eq!((stats.saved, stats.failed), (0, 1), "the tags could not be copied: a failure ({:?})", stats.failures);
     assert_eq!(classes_of(&records, "crop.cut.failed"), ["exiftool"], "counted under the step that failed");
-    assert_eq!(std::fs::read(&path).unwrap(), before, "the original is as it was");
+    assert_eq!(std::fs::read(&path)?, before, "the original is as it was");
     assert_eq!(files_under(&images), vec![path.clone()], "no temporary is left beside it");
-    assert!(
-        c.crop_source(id, &mut PathArena::default()).unwrap().is_some(),
-        "the catalog still has the borders to cut"
-    );
+    assert!(c.crop_source(id, &mut PathArena::default())?.is_some(), "the catalog still has the borders to cut");
     Ok(())
 }

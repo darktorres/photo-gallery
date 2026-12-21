@@ -248,7 +248,7 @@ mod tests {
             let mut sorted = sorter(&keys, descending, chunk);
             sorted.sort();
             let first = rng.below(keys.len() + 3);
-            assert_eq!(sorted.first(first), meant.get(..first.min(meant.len())).unwrap());
+            assert_eq!(sorted.first(first), &meant[..first.min(meant.len())]);
             let chunks = sorted.finish();
             assert_eq!(chunks.concat(), meant, "{keys:?} {descending} {chunk}");
             let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
@@ -279,7 +279,7 @@ mod tests {
                 assert_eq!(joined, meant, "{at}");
             } else {
                 assert_eq!(parts.len(), stop, "{at}");
-                assert_eq!(joined, meant.get(..joined.len()).unwrap(), "{at}");
+                assert_eq!(joined, &meant[..joined.len()], "{at}");
             }
             if let Some(first) = parts.first() {
                 assert_eq!(first.entries.len(), split.first.max(1).min(meant.len()), "{at}");
@@ -300,7 +300,7 @@ mod tests {
         sorted.sort();
         let chunks = sorted.finish();
         let full = memory.len() - 1;
-        assert_eq!(chunks.iter().take(full).map(|c| c.as_ptr()).collect::<Vec<_>>(), memory.get(..full).unwrap());
+        assert_eq!(chunks.iter().take(full).map(|c| c.as_ptr()).collect::<Vec<_>>(), &memory[..full]);
         assert_eq!(chunks.last().map(|c| (c.len(), c.capacity())), Some((1000 % 64, 1000 % 64)));
         assert_eq!(chunks.concat(), meant(&keys, false));
     }

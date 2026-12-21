@@ -1,6 +1,6 @@
 //! The name order, measured before deciding whether the folder tree and the grid sort by the user's Windows locale
 //! (`docs/plans/CATALOG_SIZE_PLAN.md`, D1: the stored key is the upcase order today).
-//! `cargo run --release -p pg-bench --example name_order_probe -- <names> <run folder> [locale=NAME]...`
+//! `cargo run --release -p pg-bench --example name_order_probe -- <names> <run folder> [locale=NAME]...`.
 //!
 //! The names are synthetic and deterministic: a word and a number (`img9`, `Holiday 12.jpg`), two words, or random
 //! characters from letters, digits, `_`, `-`, space, `.` and accents. Measured on this machine:
@@ -71,8 +71,8 @@ mod windows_probe {
     const KEY_FLAGS: u32 = LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS;
     const COMPARE_FLAGS: u32 = NORM_IGNORECASE | SORT_DIGITSASNUMBERS;
 
-    fn locale_of(name: &str) -> Locale {
-        Some(name.encode_utf16().chain([0]).collect())
+    fn locale_of(name: &str) -> Vec<u16> {
+        name.encode_utf16().chain([0]).collect()
     }
 
     fn locale_ptr(locale: &Locale) -> *const u16 {
@@ -273,7 +273,7 @@ mod windows_probe {
         let mut locales: Vec<(String, Locale)> = vec![(format!("user default ({})", user_locale()), None)];
         for arg in args.iter().skip(2) {
             let name = arg.strip_prefix("locale=").ok_or("a later argument must be locale=NAME")?;
-            locales.push((name.to_string(), locale_of(name)));
+            locales.push((name.to_string(), Some(locale_of(name))));
         }
 
         let names = names(count)?;

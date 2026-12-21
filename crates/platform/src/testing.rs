@@ -306,11 +306,16 @@ fn run_in(base: &Path, prefix: &str) -> io::Result<PathBuf> {
             Err(err) => return Err(in_folder(base, err)),
         };
         seam(Step::ClaimLocked(&lock_path));
-        match fs::create_dir(&folder) {
+        // `create_dir` on purpose: its AlreadyExists is the leftover case below; `create_dir_all` would accept it.
+        #[expect(clippy::create_dir, reason = "AlreadyExists is the leftover signal; create_dir_all would accept it")]
+        let made = fs::create_dir(&folder);
+        match made {
             Ok(()) => {}
             // A folder with no lock is a leftover. The lock is ours, so the leftover is replaced.
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 fs::remove_dir_all(&folder).map_err(|err| in_folder(base, err))?;
+                // The leftover is gone and the lock is ours: a folder that is there now is an error, not a reuse.
+                #[expect(clippy::create_dir, reason = "the folder was just removed under our lock; it must be new")]
                 fs::create_dir(&folder).map_err(|err| in_folder(base, err))?;
             }
             Err(err) => return Err(in_folder(base, err)),

@@ -611,12 +611,15 @@ pub fn sweep_staged(folder: &Path) -> io::Result<usize> {
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        if !is_staged_name(&name) || !entry.file_type()?.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if no_handle_open(&path) && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
+        // Only a regular file is a temp: a folder, a link or a device with the name is left alone. `is_file` is the
+        // predicate on purpose, since `!is_dir()` would admit the links and devices.
+        #[expect(clippy::filetype_is_file, reason = "is_file is the regular-file test; !is_dir would admit links")]
+        let is_temp = is_staged_name(&name) && entry.file_type()?.is_file();
+        if is_temp {
+            let path = entry.path();
+            if no_handle_open(&path) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
         }
     }
     Ok(removed)

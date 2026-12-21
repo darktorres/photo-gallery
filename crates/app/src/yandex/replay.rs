@@ -141,16 +141,18 @@ impl Fetch for ReplayFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::yandex::images::{Images, Picture};
+    use crate::yandex::images::{Check, Images, Picture};
     use crate::yandex::{Hit, Label, find_similar, number, save_all};
     use pg_jobs::events::Bus;
     use pg_model::orientation::Orientation;
     use pg_model::yandex::{RequestError, Saved, SimilarNote};
     use std::sync::Mutex;
 
-    /// Every file decodes, to this size: not the 714×320 the recorded page states.
-    fn accept(_: &[u8]) -> Result<Picture, &'static str> {
-        Ok(Picture { grid: Vec::new(), size: (120, 90), animated: false, orientation: Orientation::UPRIGHT })
+    /// Every file decodes, to this size (120×90, not the 714×320 the recorded page states): the check the images take.
+    fn accepting() -> Check {
+        Arc::new(|_| {
+            Ok(Picture { grid: Vec::new(), size: (120, 90), animated: false, orientation: Orientation::UPRIGHT })
+        })
     }
 
     /// A source that records the order of its calls, to check the search's.
@@ -223,7 +225,7 @@ mod tests {
         // The save path writes the recorded bytes of the results, from the search's images. The other size's name says
         // the size its file decodes to.
         let files = Arc::new(ReplayFiles::new(recording, Gate::new(pg_yandex::PER_SERVER)));
-        let pictures = Images::new(files, Arc::new(accept), changes.clone(), Arc::default());
+        let pictures = Images::new(files, accepting(), changes.clone(), Arc::default());
         let folder = dir.join("saved");
         std::fs::create_dir_all(&folder).unwrap();
         let hits: Vec<Hit> = found.other.into_iter().chain(found.similar.into_iter().take(1)).collect();

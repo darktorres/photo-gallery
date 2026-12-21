@@ -88,8 +88,10 @@ missing_docs = "warn"
 # Unsafe code is denied everywhere: a crate with none `forbid`s it at its root, and an unsafe item says why with
 # `#[expect(unsafe_code, reason = "...")]` where it is declared (CU-005).
 unsafe_code = "deny"
-# Phase 5 of docs/plans/CLIPPY_LEDGER.md: rustc lints with no hits in the current tree.
+# Phase 5 of docs/plans/CLIPPY_LEDGER.md: rustc lints, enabled with their hits fixed in the tree.
 unsafe_op_in_unsafe_fn = "deny"
+unnameable_types = "warn"
+single_use_lifetimes = "warn"
 redundant_lifetimes = "warn"
 impl_trait_redundant_captures = "warn"
 trivial_casts = "warn"
@@ -133,15 +135,18 @@ cast_precision_loss = "deny"
 # Every `as` is replaced by a conversion that says what it does: `From`, `try_from`, or a named helper.
 as_conversions = "deny"
 
-# Phase 5 of docs/plans/CLIPPY_LEDGER.md: clippy lints with no hits in the current tree. The warn ones fail the gate
-# too (`-D warnings`), so a new hit in them is caught the same way.
+# Phase 5 of docs/plans/CLIPPY_LEDGER.md: clippy lints, enabled with their hits fixed in the tree. The warn ones fail the
+# gate too (`-D warnings`), so a new hit in them is caught the same way.
 try_err = "deny"
+allow_attributes_without_reason = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+unneeded_field_pattern = "warn"
 # The cargo group. Priority -1 applies the group before the lints below it, so the override of
 # multiple_crate_versions wins; that lint has hits and is decided in Phase 12.
 cargo = { level = "warn", priority = -1 }
 multiple_crate_versions = "allow"
-# The Phase 5 names that the toolchain's lint list recognises, at deny, with zero hits in the tree. The names with hits
-# are not enabled yet: docs/plans/CLIPPY_LEDGER.md, Phase 5, lists them with their counts.
+# The Phase 5 names that the toolchain's lint list recognises, at deny. Those with hits in the tree had them fixed
+# where they occurred (docs/plans/CLIPPY_LEDGER.md, Phase 5, lists the counts).
 alloc_instead_of_core = "deny"
 as_pointer_underscore = "deny"
 as_ptr_cast_mut = "deny"
@@ -265,6 +270,46 @@ volatile_composites = "deny"
 while_float = "deny"
 with_capacity_zero = "deny"
 zero_sized_map_values = "deny"
+unwrap_in_result = "deny"
+definition_in_module_root = "deny"
+inline_always = "deny"
+create_dir = "deny"
+iter_on_single_items = "deny"
+unnecessary_wraps = "deny"
+rc_buffer = "deny"
+manual_assert = "deny"
+cfg_not_test = "deny"
+same_name_method = "deny"
+get_unwrap = "deny"
+needless_collect = "deny"
+unnecessary_rest_pattern = "deny"
+doc_paragraphs_missing_punctuation = "deny"
+needless_continue = "deny"
+format_collect = "deny"
+doc_link_code = "deny"
+option_option = "deny"
+equatable_if_let = "deny"
+infinite_loop = "deny"
+large_stack_arrays = "deny"
+unnecessary_safety_comment = "deny"
+elidable_lifetime_names = "deny"
+enum_glob_use = "deny"
+ref_option = "deny"
+ip_constant = "deny"
+cloned_instead_of_copied = "deny"
+filetype_is_file = "deny"
+mutex_atomic = "deny"
+verbose_bit_mask = "deny"
+tuple_array_conversions = "deny"
+inconsistent_struct_constructor = "deny"
+collection_is_never_read = "deny"
+manual_let_else = "deny"
+suspicious_operation_groupings = "deny"
+iter_filter_is_ok = "deny"
+self_only_used_in_recursion = "deny"
+manual_string_new = "deny"
+useless_let_if_seq = "deny"
+suspicious_xor_used_as_pow = "deny"
 
 # Debug builds (and `cargo test`) with the dependencies optimized: decoding, resizing and hashing are all in
 # them (libjpeg-turbo too: its CMake build follows the opt-level), and unoptimized they are many times slower.

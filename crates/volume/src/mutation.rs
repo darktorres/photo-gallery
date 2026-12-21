@@ -97,5 +97,5 @@ proptest! {
 fn the_unmutated_record_parses() {
     let mut rec = file_record();
     let header = record::parse(&mut rec).unwrap();
-    assert_eq!(record::attributes(&rec, &header).filter(Result::is_ok).count(), 5);
+    assert_eq!(record::attributes(&rec, &header).filter_map(Result::ok).count(), 5);
 }

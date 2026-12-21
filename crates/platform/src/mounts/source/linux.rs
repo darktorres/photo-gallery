@@ -240,7 +240,7 @@ mod tests {
         }
         let dir = crate::testing::run_folder("scratch_platform", "mount-ns").expect("a scratch folder");
         let target = dir.join("mnt");
-        std::fs::create_dir(&target).expect("the mount point");
+        std::fs::create_dir_all(&target).expect("the mount point");
         let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
         child.args(["--exact", NAMESPACE_TEST, "--nocapture", "--test-threads=1"]).env(CHILD_TARGET, &target);
         // The outer ids are read here, and the map lines are formatted here, so the closure below allocates nothing.

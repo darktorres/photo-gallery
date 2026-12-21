@@ -213,12 +213,9 @@ impl qobject::ResultAnimationPlayer {
         if url.is_empty() || self.sink.is_none() {
             return;
         }
-        let id = match ImageRequest::from_url(&url) {
-            Some(ImageRequest::Yandex { id, original: true }) => id,
-            _ => {
-                self.as_mut().set_error_text("it is not a search result's original");
-                return;
-            }
+        let Some(ImageRequest::Yandex { id, original: true }) = ImageRequest::from_url(&url) else {
+            self.as_mut().set_error_text("it is not a search result's original");
+            return;
         };
         let Some(sink) = &self.sink else { return };
         let player = self.qt_thread();

@@ -149,7 +149,7 @@ impl TreeBuilder {
     /// parent's key is a prefix of its descendants', and a component's end (0x01) sorts below every other byte, so
     /// sorted keys are the tree's pre-order with children in key order: `p`, `p\sub`, `p-x`.
     pub fn build(self) -> FolderTree {
-        let TreeBuilder { mut tree, mut rows, interned, .. } = self;
+        let TreeBuilder { mut tree, mut rows, interned } = self;
         let sep = tree.rules.sep_byte();
         // Every row's range was cut from `keys` when it was added.
         let key = |k: (u32, u32)| tree.keys.get(num::index(k.0)..num::index(k.1)).unwrap_or_default();

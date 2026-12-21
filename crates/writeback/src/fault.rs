@@ -111,18 +111,14 @@ pub(crate) fn in_copy(fault: Option<Fault>, file: FileId) -> std::io::Result<()>
     Ok(())
 }
 
-#[expect(clippy::panic, reason = "the fault asked for is a panic")]
+/// The panic of [`Fault::PanicInProcess`]: the fault asked for a panic in the job of `file`.
 pub(crate) fn in_process(fault: Option<Fault>, file: FileId) {
-    if fault == Some(Fault::PanicInProcess(file)) {
-        panic!("a fault: a panic in the job of file {}", file.get());
-    }
+    assert!(fault != Some(Fault::PanicInProcess(file)), "a fault: a panic in the job of file {}", file.get());
 }
 
-#[expect(clippy::panic, reason = "the fault asked for is a panic")]
+/// The panic of [`Fault::PanicInDrain`]: the fault asked for a panic in the drain.
 pub(crate) fn in_drain(fault: Option<Fault>) {
-    if fault == Some(Fault::PanicInDrain) {
-        panic!("a fault: a panic in the drain");
-    }
+    assert!(fault != Some(Fault::PanicInDrain), "a fault: a panic in the drain");
 }
 
 /// The save of [`Fault::SaveBeforeCopy`], the first time the job of its file reaches the copy (`fired` says

@@ -1,12 +1,12 @@
 //! The inbox: what the app tells the user, kept in the catalog until they dismiss it. A service:
 //! it holds the catalog's path, and its own connection on its own thread; it never reaches the `App`.
 //!
-//! Every producer posts a [`Notice`] ([`Inbox::post`]), from any thread: the notice is logged there and then (so a
+//! Every producer posts a [`Notice`] ([`Inbox::post_notice`]), from any thread: the notice is logged there and then (so a
 //! notice the inbox can't keep is still in the log), and queued for the writer. The writer keeps it as its lifecycle says
 //! (`pg_catalog::inbox`), and after every change it reads the inbox and publishes what it lists ([`InboxEvent::Changed`]),
 //! with a [`InboxEvent::Toast`] for each entry that is news (the toast rule, below). What another process changes (the
 //! command line, the job's ledger writes) is found by the catalog's `data_version`, looked at every [`POLL`] and when
-//! poked ([`Inbox::poke`]). The window's marks and dismissals are queued the same way; it never reads the catalog for
+//! poked ([`Inbox::check_now`]). The window's marks and dismissals are queued the same way; it never reads the catalog for
 //! the inbox.
 //!
 //! **The work log.** What is queued is one `Work`, under one lock with a condvar, shared by the handles and the writer:
@@ -39,7 +39,7 @@
 //! connection. The writer keeps it, then reads the inbox and publishes what it lists (`InboxEvent::Changed`) and a `Toast`
 //! for each entry that is news. What another process changed (the command line, a pass's own connection) is found by the
 //! catalog's `data_version`, every 30 s (`POLL`), when the window is activated, after each of the job's rounds, and
-//! whenever a pass changes a ledger (`Inbox::poke`). The window never reads the catalog for the inbox's listing.
+//! whenever a pass changes a ledger (`Inbox::check_now`). The window never reads the catalog for the inbox's listing.
 //!
 //! **Failures.** The writer's connection waits `BUSY_TIMEOUT` (100 ms, set by `Catalog::set_busy_timeout`; every other
 //! connection waits 5 s) for a lock another connection holds, so it checks its stop at least that often. A write that is
@@ -492,7 +492,7 @@ impl Inbox {
     }
 
     /// Tell the user `notice`: it is logged now, and kept as its lifecycle says (a transient one is only toasted).
-    pub fn post(&self, notice: Notice) {
+    pub fn post_notice(&self, notice: Notice) {
         self.log(&notice);
         let keeping = match notice.lifecycle() {
             Lifecycle::Transient => Keeping::Toast,
@@ -517,7 +517,7 @@ impl Inbox {
     }
 
     /// The kept notices of `scope` are now `notices` (`pg_catalog::Catalog::replace_notices`); none is a clear.
-    pub fn replace(&self, scope: KeyBuf, notices: Vec<Notice>) {
+    pub fn replace_kept(&self, scope: KeyBuf, notices: Vec<Notice>) {
         if notices.is_empty() {
             self.clear(scope);
             return;
@@ -537,7 +537,7 @@ impl Inbox {
 
     /// The kept notices that `trigger` clears no longer hold (every kind whose resolver it matches, in every folder).
     /// Queued like any state op, so it is applied in order with the posts around it.
-    pub fn resolve(&self, trigger: Trigger) {
+    pub fn clear_resolved_by(&self, trigger: Trigger) {
         self.push(|w| w.state(StateOp::Resolve(trigger)));
     }
 
@@ -620,7 +620,7 @@ impl Inbox {
 
     /// Look for what another process changed now, not at the next `POLL` (the window was activated, a pass wrote its
     /// ledger). Pokes coalesce.
-    pub fn poke(&self) {
+    pub fn check_now(&self) {
         self.push(|w| w.poke = true);
     }
 
@@ -695,19 +695,19 @@ impl Inbox {
 /// The library's job and writer post into the inbox. Every call only queues (see `Inbox::push` for the lock order).
 impl NoticeSink for Inbox {
     fn post(&self, notice: Notice) {
-        Inbox::post(self, notice);
+        self.post_notice(notice);
     }
 
     fn replace(&self, scope: KeyBuf, notices: Vec<Notice>) {
-        Inbox::replace(self, scope, notices);
+        self.replace_kept(scope, notices);
     }
 
     fn resolve(&self, trigger: Trigger) {
-        Inbox::resolve(self, trigger);
+        self.clear_resolved_by(trigger);
     }
 
     fn poke(&self) {
-        Inbox::poke(self);
+        self.check_now();
     }
 }
 
@@ -1457,7 +1457,16 @@ mod tests {
 
         fn write<T>(&self, f: impl FnOnce(&Catalog) -> pg_catalog::Result<T>) -> pg_catalog::Result<T> {
             self.writes.fetch_add(1, Ordering::Relaxed);
-            match self.faults.lock().unwrap().pop_front() {
+            // The lock is taken for the pop alone: a write runs without it held.
+            let next = self
+                .faults
+                .lock()
+                .map_err(|_| pg_catalog::Error::Step {
+                    what: "the fault queue".into(),
+                    source: "an earlier panic left its lock poisoned".into(),
+                })?
+                .pop_front();
+            match next {
                 Some(fault) => Err(pg_catalog::Error::Step { what: fault.to_string(), source: Box::new(fault) }),
                 None => f(&self.catalog),
             }
@@ -1900,11 +1909,11 @@ mod tests {
         let sub = inbox.subscribe();
         let (toasts, listing) = next(&sub);
         assert!(toasts.is_empty() && listing.entries.is_empty());
-        inbox.post(failed("a"));
+        inbox.post_notice(failed("a"));
         let (toasts, listing) = next(&sub);
         assert_eq!(toasts, [failed("a")]);
         assert_eq!((listing.entries.len(), listing.unread), (1, 1));
-        inbox.post(failed("a"));
+        inbox.post_notice(failed("a"));
         let (toasts, listing) = next(&sub);
         assert!(toasts.is_empty());
         // A same-bytes refailure is not news and does not count again (E-060): the count stays at the first failure's.
@@ -1914,12 +1923,12 @@ mod tests {
         inbox.clear(Key::all("edit-failed", None).to_buf());
         assert!(next(&sub).1.entries.is_empty());
         // A transient notice is only toasted.
-        inbox.post(Notice::FileNoLongerInLibrary);
+        inbox.post_notice(Notice::FileNoLongerInLibrary);
         assert!(matches!(sub.recv(), Some(InboxEvent::Toast(Notice::FileNoLongerInLibrary))));
         inbox.close();
         inbox.close();
         // After the close a post is only logged.
-        inbox.post(failed("b"));
+        inbox.post_notice(failed("b"));
         assert_eq!(inbox.listing().entries.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1932,7 +1941,7 @@ mod tests {
         next(&sub);
         let other = open(&path);
         other.post_notice(&failed("elsewhere"), unix_now()).unwrap();
-        inbox.poke();
+        inbox.check_now();
         let (toasts, listing) = next(&sub);
         assert_eq!(toasts, [failed("elsewhere")]);
         assert_eq!(listing.unread, 1);
@@ -1950,9 +1959,9 @@ mod tests {
         let mut other = open(&path);
         let held = other.tx().unwrap();
         let started = Instant::now();
-        inbox.post(event(1));
-        inbox.post(failed("a"));
-        inbox.post(event(2));
+        inbox.post_notice(event(1));
+        inbox.post_notice(failed("a"));
+        inbox.post_notice(event(2));
         std::thread::sleep(Duration::from_secs(1));
         assert!(inbox.listing().entries.is_empty(), "nothing written while the lock is held");
         drop(held);
@@ -1973,7 +1982,7 @@ mod tests {
         assert!(inbox.settle());
         let mut other = open(&path);
         let held = other.tx().unwrap();
-        inbox.post(failed("at the end"));
+        inbox.post_notice(failed("at the end"));
         std::thread::sleep(Duration::from_millis(300));
         let closing = inbox.clone();
         let started = Instant::now();
@@ -1996,7 +2005,7 @@ mod tests {
         assert!(inbox.settle());
         let mut other = open(&path);
         let held = other.tx().unwrap();
-        inbox.post(event(1));
+        inbox.post_notice(event(1));
         let started = Instant::now();
         inbox.close();
         let took = started.elapsed();
@@ -2017,8 +2026,8 @@ mod tests {
         let held = other.tx().unwrap();
         let unique = format!("logged once {}", std::process::id());
         let ((), records) = pg_testkit::capture(|| {
-            inbox.post(failed(&unique));
-            inbox.post(failed(&unique));
+            inbox.post_notice(failed(&unique));
+            inbox.post_notice(failed(&unique));
         });
         let logged = records.iter().filter(|r| r.field("notice").is_some_and(|n| n.contains(&unique))).count();
         assert_eq!(logged, 1);
@@ -2035,7 +2044,7 @@ mod tests {
     #[test]
     fn the_first_subscriber_gets_the_startup_notices() {
         let (inbox, _, dir) = inbox("inbox-first");
-        inbox.post(event(1));
+        inbox.post_notice(event(1));
         assert!(inbox.settle());
         let first = inbox.subscribe();
         let later = inbox.subscribe();
@@ -2052,7 +2061,7 @@ mod tests {
         let (inbox, _, dir) = inbox("inbox-lagged");
         let sub = inbox.subscribe();
         for i in 0..140 {
-            inbox.post(event(i));
+            inbox.post_notice(event(i));
             assert!(inbox.settle());
         }
         let taken = sub.take();
@@ -2075,7 +2084,7 @@ mod tests {
         let held = other.tx().unwrap();
         inbox.clear(Key::all("listing-failed", None).to_buf());
         inbox.clear(Key::all("edit-failed", None).to_buf());
-        inbox.resolve(Trigger::Op(pg_model::notice::Op::Listing));
+        inbox.clear_resolved_by(Trigger::Op(pg_model::notice::Op::Listing));
         assert!(inbox.settle(), "a clear of nothing waited for the write lock another connection holds");
         drop(held);
         assert_eq!(other.data_version().unwrap(), before);
@@ -2091,15 +2100,15 @@ mod tests {
         use pg_model::notice::Op as ModelOp;
         let (inbox, _path, dir) = inbox("inbox-triggers");
         assert!(inbox.settle());
-        inbox.post(Notice::SessionNotRead { error: "read".into() });
-        inbox.post(failed("edit"));
+        inbox.post_notice(Notice::SessionNotRead { error: "read".into() });
+        inbox.post_notice(failed("edit"));
         assert!(inbox.settle());
         assert_eq!(notices(&inbox.listing()).len(), 2);
-        inbox.resolve(Trigger::Save);
-        inbox.resolve(Trigger::Op(ModelOp::Session));
+        inbox.clear_resolved_by(Trigger::Save);
+        inbox.clear_resolved_by(Trigger::Op(ModelOp::Session));
         assert!(inbox.settle());
         assert_eq!(notices(&inbox.listing()), [failed("edit")]);
-        inbox.resolve(Trigger::Op(ModelOp::Edit(EditOp::Rotate)));
+        inbox.clear_resolved_by(Trigger::Op(ModelOp::Edit(EditOp::Rotate)));
         assert!(inbox.settle());
         assert!(notices(&inbox.listing()).is_empty());
         inbox.close();
@@ -2143,7 +2152,7 @@ mod tests {
     #[test]
     fn a_dismissal_held_past_the_drain_is_replayed_at_the_next_start() {
         let (inbox, path, dir) = inbox("inbox-replay");
-        inbox.post(failed("a"));
+        inbox.post_notice(failed("a"));
         assert!(inbox.settle());
         let id = inbox.listing().entries[0].id;
         let mut other = open(&path);

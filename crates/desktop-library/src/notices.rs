@@ -888,7 +888,7 @@ impl qobject::Notices {
 
     /// Looks for what another process changed in the inbox (the window was activated, or a pass wrote ledger rows).
     pub fn poke(&self) {
-        app::get().inbox().poke();
+        app::get().inbox().check_now();
     }
 }
 

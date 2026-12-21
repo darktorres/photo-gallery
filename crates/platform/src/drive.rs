@@ -575,7 +575,8 @@ mod windows {
             let mut buf = vec![0u8; size];
             match control(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, &mut buf) {
                 Ok(n) => return wf::parse_extents(buf.get(..n).unwrap_or_default()),
-                Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA) => continue,
+                // The buffer was too small: the next, bigger size.
+                Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -974,7 +975,7 @@ mod linux {
         /// sda's identity: it has a wwid, so it is joined by that, not by its number.
         fn sda() -> DriveKey {
             let identity = super::super::types::disk_identity("ATA", "ST8000NM", "naa.5000c500a1b2c3d4");
-            DriveKey::Disks([DiskId::Identity(identity.unwrap())].into_iter().collect())
+            DriveKey::Disks(std::iter::once(DiskId::Identity(identity.unwrap())).collect())
         }
 
         fn gpt(text: &str) -> DiskId {
@@ -1046,7 +1047,7 @@ mod linux {
         #[test]
         fn a_usb_disk_with_a_gpt_table_is_keyed_by_its_disk_guid() {
             let drive = of_dev(makedev(8, 16)).unwrap();
-            assert_eq!(drive.key, DriveKey::Disks([gpt(USB_GUID)].into_iter().collect()));
+            assert_eq!(drive.key, DriveKey::Disks(std::iter::once(gpt(USB_GUID)).collect()));
             assert_eq!(drive.identity, None, "no serial: no profile");
             assert_eq!(drive.kind, Kind::Unknown, "a bridge's no-rotation says nothing");
         }
@@ -1284,15 +1285,15 @@ mod tests {
 
     #[test]
     fn a_disk_with_an_identity_is_joined_by_it_alone() {
-        let seven = DriveKey::Disks([DiskId::Identity(7)].into_iter().collect());
-        let eight = DriveKey::Disks([DiskId::Identity(8)].into_iter().collect());
+        let seven = DriveKey::Disks(std::iter::once(DiskId::Identity(7)).collect());
+        let eight = DriveKey::Disks(std::iter::once(DiskId::Identity(8)).collect());
         assert_eq!(same_drive(&[seven.clone(), eight, seven]), vec![0, 1, 0]);
     }
 
     #[test]
     fn a_disk_with_no_serial_is_keyed_by_its_gpt_disk_guid() {
         let drive = drive_of_dev_facts(&[gpt_disk(1, guid(1))]).unwrap();
-        assert_eq!(drive.key, DriveKey::Disks([DiskId::Disk(guid(1))].into_iter().collect()));
+        assert_eq!(drive.key, DriveKey::Disks(std::iter::once(DiskId::Disk(guid(1))).collect()));
         assert_eq!(drive.identity, None, "no serial: no profile");
     }
 
@@ -1300,7 +1301,7 @@ mod tests {
     fn a_disk_with_an_mbr_signature_is_keyed_by_it() {
         let mbr = DiskFact { table: Some(DiskId::Signature(0x2b5c_3d1e)), ..volumes_disk(1, &[]) };
         let drive = drive_of_dev_facts(&[mbr]).unwrap();
-        assert_eq!(drive.key, DriveKey::Disks([DiskId::Signature(0x2b5c_3d1e)].into_iter().collect()));
+        assert_eq!(drive.key, DriveKey::Disks(std::iter::once(DiskId::Signature(0x2b5c_3d1e)).collect()));
     }
 
     #[test]
@@ -1325,9 +1326,9 @@ mod tests {
 
     #[test]
     fn a_disk_with_a_table_identity_is_keyed_by_it_and_its_volumes_are_not_read() {
-        let fact = DiskFact { volumes: [guid(7)].into_iter().collect(), ..gpt_disk(1, guid(1)) };
+        let fact = DiskFact { volumes: std::iter::once(guid(7)).collect(), ..gpt_disk(1, guid(1)) };
         let drive = drive_of_dev_facts(&[fact]).unwrap();
-        assert_eq!(drive.key, DriveKey::Disks([DiskId::Disk(guid(1))].into_iter().collect()));
+        assert_eq!(drive.key, DriveKey::Disks(std::iter::once(DiskId::Disk(guid(1))).collect()));
     }
 
     #[test]
@@ -1347,8 +1348,8 @@ mod tests {
         // A disk's key is all its volumes, so a snapshot that lists them all matches itself. A snapshot with a
         // different volume set joins only where a volume is in both.
         let all = DriveKey::Disks([DiskId::Volume(guid(1)), DiskId::Volume(guid(2))].into_iter().collect());
-        let one = DriveKey::Disks([DiskId::Volume(guid(1))].into_iter().collect());
-        let other = DriveKey::Disks([DiskId::Volume(guid(3))].into_iter().collect());
+        let one = DriveKey::Disks(std::iter::once(DiskId::Volume(guid(1))).collect());
+        let other = DriveKey::Disks(std::iter::once(DiskId::Volume(guid(3))).collect());
         assert_eq!(same_drive(&[all.clone(), one, other, all]), vec![0, 0, 2, 0]);
     }
 

@@ -19,6 +19,11 @@ pub fn gauge(name: &'static str, read: impl Fn() -> u64 + Send + Sync + 'static)
 
 /// Every gauge's value now, by name. The readers run after the registry's lock is released.
 pub fn read_all() -> Vec<(&'static str, u64)> {
+    // The collect ends the registry's borrow: the readers run after the lock is released (a gauge may take its own locks).
+    #[expect(
+        clippy::needless_collect,
+        reason = "the collect releases the registry's lock before any reader runs; iterating the map directly would hold it"
+    )]
     let readers: Vec<(&'static str, Reader)> = lock(&GAUGES).iter().map(|(n, r)| (*n, Arc::clone(r))).collect();
     readers.into_iter().map(|(name, read)| (name, read())).collect()
 }

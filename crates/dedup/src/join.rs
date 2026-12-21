@@ -263,6 +263,10 @@ pub(crate) fn unpermuted(words: &[u64; 4]) -> Hash {
 }
 
 /// A permuted hash's 16 chunks ([`chunk`] of each), in order.
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn chunks(words: &[u64; 4]) -> [u16; CHUNKS] {
     let mut chunks = [0u16; CHUNKS];
@@ -277,6 +281,10 @@ fn chunks(words: &[u64; 4]) -> [u16; CHUNKS] {
 /// The chunks of the permuted hash ([`permuted`]) of a picture's transpose, from the chunks of its own: chunk `c` is
 /// chunk `16 - c` (`0` stays), and chunk 8, which the transpose maps to itself with each cell's partner eight rows on,
 /// has its two bytes swapped.
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn transposed_chunks(chunks: &[u16; CHUNKS]) -> [u16; CHUNKS] {
     std::array::from_fn(|c| {
@@ -286,6 +294,10 @@ fn transposed_chunks(chunks: &[u16; CHUNKS]) -> [u16; CHUNKS] {
 }
 
 /// The permuted hash of a picture's transpose, from its own ([`transposed_chunks`]).
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn transposed(words: &[u64; 4]) -> [u64; 4] {
     let renamed = transposed_chunks(&chunks(words));
@@ -297,6 +309,10 @@ fn transposed(words: &[u64; 4]) -> [u64; 4] {
 }
 
 /// Chunk `c` of a permuted hash: 16 bits.
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn chunk(words: &[u64; 4], c: usize) -> usize {
     let word = words.get(c >> 2).copied().unwrap_or(0);
@@ -667,6 +683,7 @@ impl<'a> Joiner<'a> {
     ) -> (Kind, SortedReport) {
         match task {
             SortedTask::First { side, b, mut block, entries, c, w } => {
+                #[cfg(test)]
                 self.fault(Kind::Sort);
                 if side == STORED {
                     first_pass(&mut block, read, entries, &|e| sides.stored_chunks(e), c, w);
@@ -676,12 +693,14 @@ impl<'a> Joiner<'a> {
                 (Kind::Sort, SortedReport::First { side, b, block })
             }
             SortedTask::Second { side, h, mut region, blocks, count, w } => {
+                #[cfg(test)]
                 self.fault(Kind::Sort);
                 let layout = if side == STORED { Layout::Rows } else { Layout::Columns };
                 second_pass(&mut region, blocks.get(..count).unwrap_or_default(), h, w, layout);
                 (Kind::Sort, SortedReport::Second { side, h, region })
             }
             SortedTask::Scan { sorts, block } => {
+                #[cfg(test)]
                 self.fault(Kind::Scan);
                 let Some([stored, query]) = sorts.sides.get(..2).and_then(|s| <&[Sorted; 2]>::try_from(s).ok()) else {
                     return (Kind::Scan, SortedReport::Scan);
@@ -698,15 +717,18 @@ impl<'a> Joiner<'a> {
     fn few_task(&self, sides: &Sides<'_, '_>, queries: usize, task: FewTask, out: &mut Vec<Pair>) -> (Kind, FewReport) {
         match task {
             FewTask::Table => {
+                #[cfg(test)]
                 self.fault(Kind::Sort);
                 let (words, codes) = (0..queries).map(|e| sides.query_entry(e)).unzip();
                 (Kind::Sort, FewReport::Table(FewTable { codes, words }))
             }
             FewTask::Chunk { c, table } => {
+                #[cfg(test)]
                 self.fault(Kind::Sort);
                 (Kind::Sort, FewReport::Chunk { c, chunk: FewChunk::new(&table.words, c) })
             }
             FewTask::Scan { few, block } => {
+                #[cfg(test)]
                 self.fault(Kind::Scan);
                 let lo = block * FEW_BLOCK;
                 for x in lo..(lo + FEW_BLOCK).min(self.stored.len()) {
@@ -743,10 +765,6 @@ impl<'a> Joiner<'a> {
             Kind::Scan => self.scan_tasks.load(Relaxed),
         }
     }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    fn fault(&self, _: Kind) {}
 }
 
 /// The few-owed path's query side: its entries' codes and hashes, in entry order (`codes[j]`, `words[j]`).
@@ -817,6 +835,10 @@ impl FewChunk {
     }
 
     /// The query entries a stored entry of value `v` meets, if any.
+    #[expect(
+        clippy::inline_always,
+        reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+    )]
     #[inline(always)]
     fn met(&self, v: usize) -> &[u32] {
         if self.bits.get(v >> 6).is_some_and(|word| (word >> (v & 63)) & 1 != 0) {
@@ -830,6 +852,10 @@ impl FewChunk {
 
 /// The few-owed path's work for stored entry `x`: in each chunk, the query entries its value meets ([`FewChunk`]),
 /// each tested in full on the table's hash, then by the ordering rule and the first chunk that matches.
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn few_entry(sides: &Sides<'_, '_>, few: &Few, x: usize, out: &mut Vec<Pair>) {
     let (xw, xc) = sides.stored_entry(x);
@@ -849,6 +875,10 @@ fn few_entry(sides: &Sides<'_, '_>, few: &Few, x: usize, out: &mut Vec<Pair>) {
 
 /// The candidate stored entry `xc` (hash `xw`), query entry `yc` at stage `c`, past the head test: the pair recorded if
 /// it is within the radius and first found in this chunk.
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn report(sides: &Sides<'_, '_>, c: usize, xc: u32, xw: &[u64; 4], yc: u32, out: &mut Vec<Pair>) {
     let yw = sides.words(yc);
@@ -869,6 +899,10 @@ struct Sides<'a, 'j> {
 
 impl Sides<'_, '_> {
     /// Stored entry `e`: orientation `e % 4` of picture `e / 4`, with its code.
+    #[expect(
+        clippy::inline_always,
+        reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+    )]
     #[inline(always)]
     fn stored_entry(&self, e: usize) -> ([u64; 4], u32) {
         let (picture, o) = (e / ORIENTATIONS, e % ORIENTATIONS);
@@ -878,6 +912,10 @@ impl Sides<'_, '_> {
     }
 
     /// Query entry `e`: orientation `e % 8` of the slice's query picture `e / 8`, with its code (a query is always owed).
+    #[expect(
+        clippy::inline_always,
+        reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+    )]
     #[inline(always)]
     fn query_entry(&self, e: usize) -> ([u64; 4], u32) {
         let (k, o) = (e / QUERY_ORIENTATIONS, e % QUERY_ORIENTATIONS);
@@ -887,6 +925,10 @@ impl Sides<'_, '_> {
     }
 
     /// Stored entry `e` as its chunks ([`chunks`]), with its code: what the sort reads.
+    #[expect(
+        clippy::inline_always,
+        reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+    )]
     #[inline(always)]
     fn stored_chunks(&self, e: usize) -> ([u16; CHUNKS], u32) {
         let (words, code) = self.stored_entry(e);
@@ -895,6 +937,10 @@ impl Sides<'_, '_> {
 
     /// Query entry `e` as its chunks, with its code: a transposed orientation's renamed from the stored one's
     /// ([`transposed_chunks`]), as the sort reads it, with no hash built.
+    #[expect(
+        clippy::inline_always,
+        reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+    )]
     #[inline(always)]
     fn query_chunks(&self, e: usize) -> ([u16; CHUNKS], u32) {
         let (k, o) = (e / QUERY_ORIENTATIONS, e % QUERY_ORIENTATIONS);
@@ -907,6 +953,10 @@ impl Sides<'_, '_> {
     }
 
     /// The full permuted hash of the entry with `code`.
+    #[expect(
+        clippy::inline_always,
+        reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+    )]
     #[inline(always)]
     fn words(&self, code: u32) -> [u64; 4] {
         let (picture, o) = (index(code >> 4), index(code & 7));
@@ -950,6 +1000,10 @@ struct Sorted {
 
 impl Sorted {
     /// The region of high byte `h`.
+    #[expect(
+        clippy::inline_always,
+        reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+    )]
     #[inline(always)]
     fn region(&self, h: usize) -> &Region {
         self.regions.get(h).unwrap_or(&NO_REGION)
@@ -980,6 +1034,10 @@ impl<'a> View<'a> {
     }
 
     /// The entries of low byte `l`.
+    #[expect(
+        clippy::inline_always,
+        reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+    )]
     #[inline(always)]
     fn bucket(&self, l: usize) -> (usize, usize) {
         let at = |l: usize| index(self.offsets.get(l).copied().unwrap_or(0));
@@ -1007,6 +1065,10 @@ impl<'a> Probed<'a> {
 }
 
 /// The low bytes of probes 0 - 8 of a query bucket with low byte `l`: `l`, then `l` with each bit flipped.
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn low_probes(l: usize) -> [usize; 9] {
     std::array::from_fn(|p| if p == 0 { l } else { l ^ (1 << (p - 1)) })
@@ -1102,6 +1164,10 @@ fn second_pass(region: &mut Region, blocks: &[Block], h: usize, w: usize, layout
 
 /// The head of a permuted hash at stage `c`, `W` words, from its 16 chunks ([`chunks`]): chunks `c + 1, c + 2, ...`
 /// (mod 16), two to a word (the first in the low half). The kernels test it against the stage's [`bound`].
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn head_words<const W: usize>(chunks: &[u16; CHUNKS], c: usize) -> [u32; W] {
     let at = |i: usize| u32::from(chunks.get(i % CHUNKS).copied().unwrap_or(0));
@@ -1243,6 +1309,10 @@ fn sort_into(
 }
 
 /// Whether the pair is also a candidate in an earlier chunk, so it is reported there (the first chunk that matches).
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn matched_earlier(x: &[u64; 4], y: &[u64; 4], c: usize) -> bool {
     (0..c).any(|e| (chunk(x, e) ^ chunk(y, e)).count_ones() <= 1)
@@ -1250,6 +1320,10 @@ fn matched_earlier(x: &[u64; 4], y: &[u64; 4], c: usize) -> bool {
 
 /// Whether the stored entry `x` is compared with the query entry `y` (codes): they are of different pictures, and the
 /// stored one owes nothing or comes first (a pair of two owed pictures is found by the later one's query).
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn owed(x: u32, y: u32) -> bool {
     let (xp, yp) = (x >> 4, y >> 4);
@@ -1276,6 +1350,10 @@ impl<'a, 's, 'j> Stage<'a, 's, 'j> {
 }
 
 /// Stored entry `xc` against query entry `yc`, past the head test: [`report`]ed if the stored one is compared with it.
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn consider(st: &Stage<'_, '_, '_>, xc: u32, yc: u32, out: &mut Vec<Pair>) {
     if owed(xc, yc) {
@@ -1286,6 +1364,10 @@ fn consider(st: &Stage<'_, '_, '_>, xc: u32, yc: u32, out: &mut Vec<Pair>) {
 /// Where the queries of the stored entry with code `xc` start in the query bucket `[lo, hi)` of `codes`: the whole
 /// bucket when it owes nothing, else past the entries of pictures up to its own (`from`, the probe's pointer, moves
 /// forward only: the stored entries come in picture order).
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn suffix(xc: u32, codes: &[u32], lo: usize, hi: usize, from: &mut usize) -> usize {
     if xc & OWED == 0 {
@@ -1334,6 +1416,10 @@ fn suffix_avx2(xc: u32, codes: &[u32], lo: usize, hi: usize, from: &mut usize) -
 }
 
 /// The probe of query bucket `v`'s `p`th (0: the same value; 1..17: the value with bit `p - 1` flipped).
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn probe(v: usize, p: usize) -> usize {
     if p == 0 { v } else { v ^ (1 << (p - 1)) }
@@ -1380,6 +1466,10 @@ impl<'a, const W: usize> Columns<'a, W> {
 ///   then one pass through straight-line code.
 ///
 /// The kernels' parts are closures, so that they are compiled with the kernel's target features ([`scan_avx2`]).
+#[expect(
+    clippy::inline_always,
+    reason = "the kernels' parts are closures so that they are compiled with the kernel's target features: a closure would be compiled without them, and so would the kernel's parts, called from it, not inlined"
+)]
 #[inline(always)]
 fn scan_runs<const W: usize, B>(
     st: &Stage<'_, '_, '_>,
@@ -1448,6 +1538,10 @@ fn scan_runs<const W: usize, B>(
 const LANE_MASKS: [u32; LANES] = [0, 0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F];
 
 /// The lanes of the slot at `off` before the bucket's end `qhi`, a bit each.
+#[expect(
+    clippy::inline_always,
+    reason = "called in the join's per-entry loops, where it is always inlined (see `scan_runs`)"
+)]
 #[inline(always)]
 fn lanes_before(qhi: usize, off: usize) -> u32 {
     LANE_MASKS.get(qhi.saturating_sub(off)).copied().unwrap_or(0xFF)
@@ -1478,6 +1572,10 @@ fn hits<const W: usize>(
 }
 
 /// The scalar kernel's test of stored entry `x` against the query entries `[s, qhi)`: one at a time, in eights.
+#[expect(
+    clippy::inline_always,
+    reason = "a part of the scalar kernel, called from the closures of `scan_scalar`: those closures are compiled with the kernel's target features only if it is inlined into them (see `scan_runs`)"
+)]
 #[inline(always)]
 fn entry_scalar<const W: usize>(st: &Stage<'_, '_, '_>, r: &Run<'_, '_, W>, x: usize, s: usize, out: &mut Vec<Pair>) {
     let Some(xh) = r.rows.get(x) else { return };
@@ -1504,6 +1602,10 @@ fn entry_scalar<const W: usize>(st: &Stage<'_, '_, '_>, r: &Run<'_, '_, W>, x: u
 
 /// The scalar kernel over a block of query buckets, at `W` head words: each stored entry against its suffix, in a small
 /// bucket as in a large one.
+#[expect(
+    clippy::inline_always,
+    reason = "inlined into `scan_popcnt`, which enables the feature, so the scalar scan is compiled with it there; and into `scan_width`'s scalar arm"
+)]
 #[inline(always)]
 fn scan_scalar<const W: usize>(st: &Stage<'_, '_, '_>, buckets: Range<usize>, out: &mut Vec<Pair>) {
     scan_runs::<W, ()>(
@@ -1852,6 +1954,10 @@ const REGIONS: usize = 256;
 #[derive(Default)]
 struct SideSort {
     blocks: Vec<Option<Block>>,
+    #[expect(
+        clippy::rc_buffer,
+        reason = "the second pass's tasks share the blocks, and `thaw` takes the `Vec` back out of the `Arc` with no copy"
+    )]
     frozen: Option<Arc<Vec<Block>>>,
     regions: Vec<Option<Region>>,
     /// The first pass's blocks of this stage.
@@ -1915,6 +2021,10 @@ enum SortedTask {
     /// The first pass of `entries`, block `b` of a side, into `block`.
     First { side: usize, b: usize, block: Block, entries: Range<usize>, c: usize, w: usize },
     /// The second pass of a side into region `h`, from the first pass's `count` blocks.
+    #[expect(
+        clippy::rc_buffer,
+        reason = "the tasks share the `Vec` that `SideSort::frozen` holds, so `thaw` can take it back"
+    )]
     Second { side: usize, h: usize, region: Region, blocks: Arc<Vec<Block>>, count: usize, w: usize },
     /// The scan of one block of buckets.
     Scan { sorts: Arc<Sorts>, block: usize },
@@ -2941,11 +3051,7 @@ mod tests {
             }
             let joiner = Joiner::new(&lib.hashes, &lib.owed).unwrap().tuned(tuning);
             let started = AtomicUsize::new(0);
-            let start = || {
-                if started.fetch_add(1, Relaxed) == 2 {
-                    panic!("in start");
-                }
-            };
+            let start = || assert!(started.fetch_add(1, Relaxed) != 2, "in start");
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 joiner.join(0..300, 4, &start, &|| true, &|| {})
             }));

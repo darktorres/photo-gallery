@@ -100,7 +100,7 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_scan", "holds_rename").unwrap();
         let before = dir.join("before");
         let after = dir.join("after");
-        std::fs::create_dir(&before).unwrap();
+        std::fs::create_dir_all(&before).unwrap();
         let identity = FileIdentity { volume: 0, file_index: file_ids(std::slice::from_ref(&before)).unwrap()[0] };
         assert!(holds_at(&before, identity));
         std::fs::rename(&before, &after).unwrap();
@@ -133,7 +133,7 @@ mod tests {
     fn a_place_under_a_gone_folder_does_not_hold_it() {
         let dir = pg_testkit::run_folder("scratch_scan", "holds_gone").unwrap();
         let folder = dir.join("gone");
-        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
         let identity = FileIdentity { volume: 0, file_index: file_ids(std::slice::from_ref(&folder)).unwrap()[0] };
         std::fs::remove_dir(&folder).unwrap();
         assert!(!holds_at(&folder.join("inside"), identity));

@@ -29,7 +29,7 @@ impl UnionFind {
     /// The groups the edges make: the files of each edge, and the files linked to them through the edges, in one group.
     /// Every endpoint is found in the sorted ids once, here.
     pub fn from_edges(edges: &[(FileId, FileId)]) -> Result<UnionFind, TooManyFiles> {
-        let mut ids: Vec<FileId> = edges.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let mut ids: Vec<FileId> = edges.iter().flat_map(|&pair| <[FileId; 2]>::from(pair)).collect();
         ids.sort_unstable();
         ids.dedup();
         let count = u32::try_from(ids.len()).map_err(|_| TooManyFiles)?;

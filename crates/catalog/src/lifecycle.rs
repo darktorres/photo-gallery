@@ -581,6 +581,7 @@ pub(crate) fn set_borders_version(conn: &Connection, current: i64) -> Result<Mar
 
 /// Make the pairs this build's: when the catalog's `meta.pairing_version` is another, every eligible analysis is due again
 /// (the pairing pass makes all of them) and the pairs go, with the changes stamped so the views read them again. A newer
+/// one is refused before this runs ([`newer_mark`]).
 #[cfg(test)]
 pub(crate) fn set_pairing_version(conn: &Connection, current: i64) -> Result<MarkChange> {
     set_mark_i64(conn, "pairing_version", current, |tx| owe_pairs_again(tx).map(|_| ()))
@@ -1860,6 +1861,10 @@ mod tests {
         let dir = run_folder(SCRATCH, &format!("concurrent-prepare-{}", rules_name(rules))).unwrap();
         let path = dir.join("catalog.sqlite");
         std::fs::write(&path, vec![b'x'; 8192]).unwrap();
+        #[expect(
+            clippy::needless_collect,
+            reason = "both preparations are spawned before the first join, so they run at once"
+        )]
         let threads: Vec<_> = (0..2)
             .map(|_| {
                 let path = path.clone();

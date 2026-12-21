@@ -1122,8 +1122,16 @@ mod tests {
         Arc::new(Counting { calls: AtomicUsize::new(0), fail, gate: Gate::new(PER_SERVER) })
     }
 
-    fn accept(_: &[u8]) -> Result<Picture, &'static str> {
-        Ok(Picture { grid: b"grid".to_vec(), size: (810, 1080), animated: false, orientation: Orientation::UPRIGHT })
+    /// The check that makes every file a picture of 810×1080: a `Check`, which is what the images take.
+    fn accepting() -> Check {
+        Arc::new(|_| {
+            Ok(Picture {
+                grid: b"grid".to_vec(),
+                size: (810, 1080),
+                animated: false,
+                orientation: Orientation::UPRIGHT,
+            })
+        })
     }
 
     /// A fetch that holds its download until `release` gives it: the download of a result a player waits for.
@@ -1150,7 +1158,7 @@ mod tests {
     fn kept_never_waits_for_a_download() {
         let (release, held) = mpsc::channel();
         let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
-        let images = images(fetch, accept);
+        let images = images(fetch, accepting());
         let url = "https://a.example/1.jpg";
         let fetching = {
             let images = images.clone();
@@ -1172,23 +1180,24 @@ mod tests {
         assert!(images.kept(1).is_some(), "once the file is in, kept has it");
     }
 
-    fn reject(_: &[u8]) -> Result<Picture, &'static str> {
-        Err("no")
+    /// The check that refuses every file: a `Check`, which is what the images take.
+    fn rejecting() -> Check {
+        Arc::new(|_| Err("no"))
     }
 
     fn changes() -> Arc<Bus<()>> {
         Arc::new(Bus::new(16))
     }
 
-    fn images(fetch: Arc<dyn Fetch>, check: fn(&[u8]) -> Result<Picture, &'static str>) -> Arc<Images> {
-        Images::new(fetch, Arc::new(check), changes(), Arc::default())
+    fn images(fetch: Arc<dyn Fetch>, check: Check) -> Arc<Images> {
+        Images::new(fetch, check, changes(), Arc::default())
     }
 
     /// A picture the user marked is dead as it comes in: it is not kept, and it is reported dead, not sized.
     #[test]
     fn a_marked_picture_is_dead_as_it_comes_in() {
         let marks = Arc::new(Marks::new([FileHash::of(b"picture")], []));
-        let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks);
+        let images = Images::new(counting(vec![]), accepting(), changes(), marks);
         assert!(matches!(images.get(1, "https://a.example/1.jpg"), Err(SourceError::Marked)));
         assert_eq!(images.take_dead(), vec![1]);
         assert!(images.take_sized().is_empty());
@@ -1199,7 +1208,7 @@ mod tests {
     #[test]
     fn marking_a_picture_takes_its_kept_results_off_the_grid() {
         let marks: Arc<Marks> = Arc::default();
-        let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks.clone());
+        let images = Images::new(counting(vec![]), accepting(), changes(), marks.clone());
         images.get(1, "https://a.example/1.jpg").unwrap();
         images.get(2, "https://b.example/2.jpg").unwrap();
         let picture = images.get_known(1).unwrap();
@@ -1241,7 +1250,7 @@ mod tests {
     fn the_committed_list_is_marked_and_no_user_action_unmarks_it() {
         let committed = FileHash::of(b"picture");
         let marks = Arc::new(Marks::new([], [committed]));
-        let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks.clone());
+        let images = Images::new(counting(vec![]), accepting(), changes(), marks.clone());
         assert!(matches!(images.get(1, "https://a.example/1.jpg"), Err(SourceError::Marked)));
         marks.insert(&fetched(b"picture")).unwrap();
         marks.clear();
@@ -1321,7 +1330,7 @@ mod tests {
     #[test]
     fn a_result_is_fetched_once_and_kept() {
         let fetch = counting(vec![]);
-        let images = images(fetch.clone(), accept);
+        let images = images(fetch.clone(), accepting());
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         let first = images.get(1, "https://a.example/1.jpg").unwrap();
         let again = images.get(1, "https://a.example/1.jpg").unwrap();
@@ -1335,7 +1344,7 @@ mod tests {
     /// A kept file is reported once with the size its bytes decode to (the check's), and a dead one is not.
     #[test]
     fn a_kept_result_is_reported_once_with_its_files_size() {
-        let images = images(counting(vec!["https://gone.example/2.jpg"]), accept);
+        let images = images(counting(vec!["https://gone.example/2.jpg"]), accepting());
         assert_eq!(images.get(1, "https://a.example/1.jpg").unwrap().size, (810, 1080));
         assert!(images.get(2, "https://gone.example/2.jpg").is_err());
         assert_eq!(
@@ -1350,7 +1359,7 @@ mod tests {
     /// A file that can't be fetched is dead: asking for it fails, and the death is reported once.
     #[test]
     fn a_result_that_cannot_be_fetched_is_dead_and_reported_once() {
-        let images = images(counting(vec!["https://gone.example/2.jpg"]), accept);
+        let images = images(counting(vec!["https://gone.example/2.jpg"]), accepting());
         images.prefetch(vec![(2, "https://gone.example/2.jpg".into())]);
         assert!(images.get(2, "https://gone.example/2.jpg").is_err());
         assert_eq!(images.take_dead(), vec![2]);
@@ -1360,7 +1369,7 @@ mod tests {
     /// A file that is not an image this app decodes is dead, with the check's reason.
     #[test]
     fn a_file_that_does_not_decode_is_dead() {
-        let images = images(counting(vec![]), reject);
+        let images = images(counting(vec![]), rejecting());
         let error = images.get(3, "https://a.example/3.png").unwrap_err();
         assert!(matches!(error, SourceError::Undecodable("no")), "{error:?}");
         assert_eq!(images.take_dead(), vec![3]);
@@ -1370,7 +1379,7 @@ mod tests {
     #[test]
     fn a_result_asked_for_before_it_is_queued_is_fetched_by_its_url() {
         let fetch = counting(vec![]);
-        let images = images(fetch.clone(), accept);
+        let images = images(fetch.clone(), accepting());
         assert_eq!(images.get_known(9).unwrap_err().to_string(), "the search is no longer shown");
         assert_eq!(images.get(9, "https://a.example/9.jpg").unwrap().file.bytes, b"picture");
         assert_eq!(images.get_known(9).unwrap().file.bytes, b"picture");
@@ -1380,7 +1389,7 @@ mod tests {
     /// An address that is not a web address is dead from the start, once, for `prefetch` and for `get` alike.
     #[test]
     fn a_result_with_no_web_address_is_dead_at_once() {
-        let images = images(counting(vec![]), accept);
+        let images = images(counting(vec![]), accepting());
         images.prefetch(vec![(5, "ftp://a.example/x.jpg".into())]);
         assert_eq!(images.take_dead(), vec![5]);
         let error = images.get(6, "https://user@a.example/x.jpg").unwrap_err();
@@ -1422,7 +1431,7 @@ mod tests {
     fn one_server_is_fetched_from_at_most_its_limit_at_once() {
         let hold = Arc::new(AtomicBool::new(true));
         let fetch = holding(Gate::new(PER_SERVER), hold.clone());
-        let images = images(fetch.clone(), accept);
+        let images = images(fetch.clone(), accepting());
         let results: Vec<(u64, String)> = (1..=10).map(|id| (id, format!("https://a.example/{id}.jpg"))).collect();
         images.prefetch(results);
         let started = Instant::now();
@@ -1444,9 +1453,9 @@ mod tests {
     fn a_slot_freed_by_another_search_starts_a_queued_result() {
         let gate = Gate::new(1);
         let hold = Arc::new(AtomicBool::new(true));
-        let first = images(holding(gate.clone(), hold.clone()), accept);
+        let first = images(holding(gate.clone(), hold.clone()), accepting());
         let second_hold = Arc::new(AtomicBool::new(false));
-        let second = images(holding(gate.clone(), second_hold), accept);
+        let second = images(holding(gate.clone(), second_hold), accepting());
         first.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         std::thread::sleep(Duration::from_millis(50));
         second.prefetch(vec![(2, "https://a.example/2.jpg".into())]);
@@ -1467,7 +1476,7 @@ mod tests {
             ThreadKind::Scheduler => Err(io::Error::other("no thread for the scheduler")),
             ThreadKind::Fetch => thread::Builder::new().name(name.to_string()).spawn(work).map(drop),
         });
-        let images = Images::with_spawner(counting(vec![]), Arc::new(accept), changes(), Arc::default(), spawn);
+        let images = Images::with_spawner(counting(vec![]), accepting(), changes(), Arc::default(), spawn);
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         assert_eq!(images.get(1, "https://a.example/1.jpg").unwrap().file.bytes, b"picture");
     }
@@ -1477,7 +1486,7 @@ mod tests {
     fn a_request_fetches_inline_when_no_thread_can_start() {
         let spawn: Spawner =
             Box::new(|_: ThreadKind, _: &str, _: Box<dyn FnOnce() + Send>| Err(io::Error::other("no threads left")));
-        let images = Images::with_spawner(counting(vec![]), Arc::new(accept), changes(), Arc::default(), spawn);
+        let images = Images::with_spawner(counting(vec![]), accepting(), changes(), Arc::default(), spawn);
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         assert_eq!(images.get(1, "https://a.example/1.jpg").unwrap().file.bytes, b"picture");
         assert_eq!(images.take_dead(), Vec::<u64>::new());
@@ -1488,7 +1497,7 @@ mod tests {
     fn a_stopped_image_set_gives_closed_to_a_waiting_request() {
         let gate = Gate::new(1);
         let hold = Arc::new(AtomicBool::new(true));
-        let images = images(holding(gate.clone(), hold.clone()), accept);
+        let images = images(holding(gate.clone(), hold.clone()), accepting());
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         let (tx, rx) = mpsc::channel();
         let waiting = images.clone();
@@ -1561,7 +1570,7 @@ mod tests {
     fn three_panicking_passes_fail_the_scheduler_and_a_request_still_fetches() {
         let explode = Arc::new(AtomicBool::new(false));
         let fetch = Arc::new(Exploding { gate: Gate::new(PER_SERVER), explode: explode.clone() });
-        let images = images(fetch, accept);
+        let images = images(fetch, accepting());
         // Armed only now: the images ask the gate once when they are made, and that must not panic.
         explode.store(true, Ordering::SeqCst);
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
@@ -1587,7 +1596,7 @@ mod tests {
             ThreadKind::Fetch => Err(io::Error::other("no thread for a fetch")),
         });
         let fetch = counting(vec![]);
-        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), Arc::default(), spawn);
+        let images = Images::with_spawner(fetch.clone(), accepting(), changes(), Arc::default(), spawn);
         images.prefetch(vec![
             (1, "https://a.example/1.jpg".into()),
             (2, "https://a.example/2.jpg".into()),
@@ -1603,7 +1612,7 @@ mod tests {
     /// Dropping the images ends their scheduler: it waits on the kick, which is closed then.
     #[test]
     fn dropping_the_images_closes_their_kick() {
-        let images = images(counting(vec![]), accept);
+        let images = images(counting(vec![]), accepting());
         let kick = Arc::clone(&images.kick);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -1617,7 +1626,7 @@ mod tests {
     /// A decode waiting for one of the decoding places ends with `Closed` when the images stop, not when a place frees up.
     #[test]
     fn a_decode_waiting_for_a_place_ends_when_the_images_stop() {
-        let images = images(counting(vec![]), accept);
+        let images = images(counting(vec![]), accepting());
         let held: Vec<DecodeSlot<'_>> = (0..DECODERS).map(|_| images.decoders.enter(&images.cancel).unwrap()).collect();
         let (tx, rx) = mpsc::channel();
         let waiting = images.clone();
@@ -1635,7 +1644,7 @@ mod tests {
     #[test]
     fn nothing_starts_once_the_images_are_stopped() {
         let fetch = counting(vec![]);
-        let images = images(fetch.clone(), accept);
+        let images = images(fetch.clone(), accepting());
         images.stop();
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         assert_eq!(lock(&images.table).scheduler, Scheduler::NotStarted);
@@ -1652,7 +1661,7 @@ mod tests {
             ThreadKind::Fetch => panic!("the spawn unwinds"),
         });
         let fetch = counting(vec![]);
-        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), Arc::default(), spawn);
+        let images = Images::with_spawner(fetch.clone(), accepting(), changes(), Arc::default(), spawn);
         {
             let mut t = lock(&images.table);
             t.slots.insert(1, Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued });
@@ -1711,7 +1720,7 @@ mod tests {
     /// A kept result is answered at once, and no waiter is registered for it.
     #[test]
     fn a_kept_result_is_answered_at_once_without_a_waiter() {
-        let images = images(counting(vec![]), accept);
+        let images = images(counting(vec![]), accepting());
         images.prefetch(vec![(2, "https://a.example/2.jpg".into())]);
         images.get(2, "https://a.example/2.jpg").unwrap();
         let waiter = Counter::default();
@@ -1726,7 +1735,7 @@ mod tests {
     fn a_waiter_is_woken_once_when_its_result_settles() {
         let (release, held) = mpsc::channel();
         let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
-        let images = images(fetch, accept);
+        let images = images(fetch, accepting());
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         let waiter = Counter::default();
         let woken = waiter.woken.clone();
@@ -1744,7 +1753,7 @@ mod tests {
     fn stopping_the_images_wakes_the_waiters_and_their_reask_is_closed() {
         let (_release, held) = mpsc::channel();
         let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
-        let images = images(fetch, accept);
+        let images = images(fetch, accepting());
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         let waiter = Counter::default();
         let woken = waiter.woken.clone();
@@ -1759,7 +1768,7 @@ mod tests {
     fn a_cancelled_waiter_is_pruned_on_the_next_registration() {
         let (release, held) = mpsc::channel();
         let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
-        let images = images(fetch, accept);
+        let images = images(fetch, accepting());
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         let first = Counter::default();
         let (first_woken, first_cancelled) = (first.woken.clone(), first.cancelled.clone());
@@ -1777,7 +1786,7 @@ mod tests {
     /// An id no search has is `NoSearch`: no slot is made for it, nothing is reported dead, and nothing is registered.
     #[test]
     fn an_unknown_id_is_no_search_and_registers_nothing() {
-        let images = images(counting(vec![]), accept);
+        let images = images(counting(vec![]), accepting());
         let waiter = Counter::default();
         let woken = waiter.woken.clone();
         assert!(matches!(images.image_or_wake(42, Box::new(waiter)), Some(Err(SourceError::NoSearch))));
@@ -1792,7 +1801,7 @@ mod tests {
     fn a_panicking_waiter_does_not_stop_the_others() {
         let (_release, held) = mpsc::channel();
         let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
-        let images = images(fetch, accept);
+        let images = images(fetch, accepting());
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         assert!(images.image_or_wake(1, Box::new(Panics)).is_none());
         let waiter = Counter::default();
@@ -1810,7 +1819,7 @@ mod tests {
             ThreadKind::Fetch => thread::Builder::new().name(name.to_string()).spawn(work).map(drop),
         });
         let fetch = counting(vec![]);
-        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), Arc::default(), spawn);
+        let images = Images::with_spawner(fetch.clone(), accepting(), changes(), Arc::default(), spawn);
         {
             let mut t = lock(&images.table);
             t.slots.insert(1, Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued });

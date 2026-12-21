@@ -54,14 +54,14 @@ pub(super) enum Inner {
 
 impl Inner {
     /// A sampler of this process's threads, with the modules loaded now.
-    pub(super) fn new() -> io::Result<Inner> {
-        Ok(Inner::Local(Local::new()))
+    pub(super) fn new() -> Inner {
+        Inner::Local(Local::new())
     }
 
     /// A sampler of process `pid`'s threads; this process's own id gives [`Inner::new`]'s.
     pub(super) fn attach(pid: u32) -> io::Result<Inner> {
         if pid == std::process::id() {
-            return Self::new();
+            return Ok(Self::new());
         }
         Remote::attach(pid).map(Inner::Remote)
     }

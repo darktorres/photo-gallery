@@ -198,7 +198,9 @@ fn install() -> io::Result<c_int> {
 /// The handler's address, as `sigaction` takes it.
 #[expect(clippy::as_conversions, reason = "sigaction takes the handler's address as an integer (sighandler_t)")]
 fn handler_address() -> libc::sighandler_t {
-    on_signal as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) as libc::sighandler_t
+    // The signature is checked here, by the binding: the handler is installed with `SA_SIGINFO`, so it takes the three arguments.
+    let handler: extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) = on_signal;
+    handler as *const () as libc::sighandler_t
 }
 
 /// The sampling signal's handler, on the thread asked to answer. It claims the slot (`ARMED` to `WALKING`), checks that

@@ -83,7 +83,8 @@ pub(crate) fn copy_into(source: &Path, target: &File) -> Result<u64> {
 fn read_some(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
         match file.read(buf) {
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            // Interrupted: the read is made again.
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             other => return other,
         }
     }
@@ -114,7 +115,7 @@ pub fn discard_temps(mounts: &MountTable, temps: &[Location]) -> Vec<(Location, 
         .iter()
         .filter_map(|temp| {
             let removed = match mounts.full(temp) {
-                Some(full) => remove_temp(mounts.rules(), &full),
+                Some(full) => remove_temp(mounts.path_rules(), &full),
                 None => {
                     Err(std::io::Error::other(mounts.reachability(temp).reason(&mounts.show(temp)).unwrap_or_default()))
                 }

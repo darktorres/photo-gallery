@@ -3,7 +3,7 @@
 //! through the subscriber's table and is too costly to call often, so emitters used to set them only at close and the
 //! live rates showed 0; a [`Live`] add is one relaxed atomic add.
 //!
-//! The counters live in the span's extensions as an `Arc<`[`LiveCounts`]`>`. The subscriber inserts one at each span's
+//! The counters live in the span's extensions as an `Arc` of [`LiveCounts`]. The subscriber inserts one at each span's
 //! creation and keeps a clone, so its watchdog reads them by span number with [`LiveCounts::snapshot`]; [`live`] finds
 //! that one (or, under a subscriber that inserts none, inserts one itself). At close the subscriber takes, for each
 //! counter, the larger of the live value and the one set through `Counts`.

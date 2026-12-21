@@ -74,6 +74,11 @@ fn start() {
 }
 
 /// The sampler thread: serves the requests one at a time, forever.
+#[expect(
+    clippy::infinite_loop,
+    reason = "the sampler thread serves the requests for the life of the process: it waits on `WAKE` when none is pending, \
+              and nothing stops it before exit"
+)]
 fn sampler_loop() {
     let mut sampler: Option<Sampler> = None;
     let mut unavailable: Option<String> = None;

@@ -365,7 +365,7 @@ pub(crate) mod tests {
     }
 
     impl StopIn {
-        fn phase(at: usize) -> StopIn {
+        fn stopping_at(at: usize) -> StopIn {
             StopIn { at, entered: Mutex::default() }
         }
     }
@@ -415,7 +415,7 @@ pub(crate) mod tests {
                 conn.execute_batch("INSERT INTO volumes(serial) VALUES (7), (9)").unwrap();
                 conn.execute_batch(change).unwrap();
                 drop(conn);
-                let watch = StopIn::phase(at);
+                let watch = StopIn::stopping_at(at);
                 let ended = prepare(&path, &watch);
                 let entered = watch.entered.into_inner().unwrap();
                 if ended.is_ok() {
@@ -468,7 +468,7 @@ pub(crate) mod tests {
         let path = dir.join("catalog.sqlite");
         drop(Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
         let held = pg_dbfile::Lock::take(&path).unwrap();
-        let watch = StopIn::phase(2);
+        let watch = StopIn::stopping_at(2);
         let ended = Catalog::preparing(&path, versions(), PATH_RULES).watch(&watch).run();
         assert!(matches!(ended, Err(Error::Cancelled)));
         assert_eq!(*watch.entered.lock().unwrap(), [PreparePhase::Check, PreparePhase::Wait]);

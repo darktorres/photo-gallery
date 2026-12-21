@@ -408,7 +408,12 @@ fn row_of_index(row: i32) -> Option<usize> {
 
 /// A row's key as text, for QML to hold (`keyOfRow`): the key's bytes in hex, so any folder's name survives.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, b| {
+        // Writing to a String cannot fail.
+        let _ = write!(text, "{b:02x}");
+        text
+    })
 }
 
 /// The bytes of a key's text (see [`hex`]); `None` for text that is not hex.

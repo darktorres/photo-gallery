@@ -579,6 +579,10 @@ fn spill_outbox(conn: &Connection, out: &mut Pairing) -> Result<()> {
 
 /// The threshold [`spill_outbox`] spills past: [`OUTBOX_SPILL`], or a test's lower one.
 #[cfg(not(test))]
+#[expect(
+    clippy::cfg_not_test,
+    reason = "a test lowers the threshold per thread (`fault::spill_at`), so only this build reads it"
+)]
 fn spill_threshold() -> usize {
     OUTBOX_SPILL
 }
@@ -2857,10 +2861,10 @@ mod tests {
             assert_eq!(first.ambiguous + rest.ambiguous, uninterrupted.ambiguous, "{rules:?}: ambiguous");
             assert_eq!(rest.unpaired_with_data, uninterrupted.unpaired_with_data, "{rules:?}: unpaired with data");
             let mut deleted = first.deleted_ids.clone();
-            deleted.extend(rest.deleted_ids.iter().cloned());
+            deleted.extend(rest.deleted_ids.iter().copied());
             assert_eq!(deleted, uninterrupted.deleted_ids, "{rules:?}: the rows deleted, in order");
             let mut replaced = first.replaced_ids.clone();
-            replaced.extend(rest.replaced_ids.iter().cloned());
+            replaced.extend(rest.replaced_ids.iter().copied());
             assert_eq!(replaced, uninterrupted.replaced_ids, "{rules:?}: the rows replaced, in order");
             assert_eq!(file_rows(&c), file_rows(&whole), "{rules:?}: the rows");
         }

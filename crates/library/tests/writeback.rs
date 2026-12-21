@@ -3,7 +3,7 @@
 //!
 //! Files are made in a scratch folder (`PG_TEST_DIR`, or the temp folder's `scratch_rate`), never in a dataset.
 
-#[expect(dead_code, reason = "this file takes only the options from the shared setup, not the scanned folder")]
+#[path = "common/roots_location.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};

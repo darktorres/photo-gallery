@@ -805,8 +805,20 @@ pub fn vp8x_with_canvas(fields: [u8; 10], width: u32, height: u32) -> [u8; 10] {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PngAnimation {
     image_data: bool,
-    /// The `acTL` that counts, with its frame count (`None` for one too short to hold it).
-    control: Option<Option<u32>>,
+    /// The `acTL` that counts, if one has come before the image data.
+    control: Actl,
+}
+
+/// The `acTL` chunk that counts, as far as the chunks seen so far say.
+#[derive(Clone, Copy, Debug, Default)]
+enum Actl {
+    /// None before the image data: a still.
+    #[default]
+    Absent,
+    /// One too short to hold its frame count.
+    Short,
+    /// One with its frame count.
+    Frames(u32),
 }
 
 impl PngAnimation {
@@ -815,12 +827,14 @@ impl PngAnimation {
     pub fn see(&mut self, chunk: &Chunk) {
         match &chunk.kind {
             b"IDAT" => self.image_data = true,
-            b"acTL" if !self.image_data && self.control.is_none() => {
-                let frames = chunk.data.first_chunk::<4>().map(|&n| u32::from_be_bytes(n));
-                if frames.is_none() {
-                    tracing::trace!(len = chunk.data.len(), "container.png: an acTL too short for its frame count");
-                }
-                self.control = Some(frames);
+            b"acTL" if !self.image_data && matches!(self.control, Actl::Absent) => {
+                self.control = match chunk.data.first_chunk::<4>() {
+                    Some(&n) => Actl::Frames(u32::from_be_bytes(n)),
+                    None => {
+                        tracing::trace!(len = chunk.data.len(), "container.png: an acTL too short for its frame count");
+                        Actl::Short
+                    }
+                };
             }
             _ => {}
         }
@@ -828,12 +842,15 @@ impl PngAnimation {
 
     /// Whether the file is an animation.
     pub fn animated(&self) -> bool {
-        self.control.is_some()
+        !matches!(self.control, Actl::Absent)
     }
 
     /// Its frames: what the `acTL` counts (at least 1), and 1 for a still.
     pub fn frames(&self) -> u32 {
-        self.control.flatten().unwrap_or(1).max(1)
+        match self.control {
+            Actl::Frames(frames) => frames.max(1),
+            Actl::Absent | Actl::Short => 1,
+        }
     }
 }
 

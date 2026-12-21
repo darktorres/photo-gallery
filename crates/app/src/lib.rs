@@ -43,7 +43,7 @@ pub use inbox::{Inbox, InboxEvent, InboxListing};
 pub use library::{LaneLines, Library, LibraryActivity, LibraryService, StartConfig};
 pub use mount_watch::{Legend, MountWatch, NoNotifications, Snapshot, Ticket, VolumeRecords, Wait};
 pub use point::Point;
-pub use prefs::{PrefStore, Prefs};
+pub use prefs::{PrefSave, PrefStore, Prefs};
 pub use reader::{Failed, FailedItems, GridStep, Kind, Reading, Session};
 pub use views::{Views, query_from_json, sort_from_json};
 

@@ -927,9 +927,11 @@ mod tests {
         {
             ctl.request_stop();
         }
-        if *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) == Some(id) {
-            panic!("a fault: the thumbnail of file {} panics", id.get());
-        }
+        assert!(
+            *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) != Some(id),
+            "a fault: the thumbnail of file {} panics",
+            id.get()
+        );
     }
 
     /// The decodes the passes have made: one per thumbnail a worker asked the maker for (`decoded`).

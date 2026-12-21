@@ -74,7 +74,7 @@ struct ReaderShared {
     /// Whether a listing is outstanding: at most one.
     listing_busy: AtomicBool,
     /// The latest listing that was read.
-    last: Mutex<Option<Arc<Vec<Listed>>>>,
+    last: Mutex<Option<Arc<[Listed]>>>,
     /// Why a late listing failed, for the read its hook asks for: that read must not pass for one of a fresh listing.
     late_error: Mutex<Option<io::Error>>,
     /// The hooks a late answer calls.
@@ -281,7 +281,7 @@ impl SystemReader {
     }
 
     /// The listing, read now on a detached thread, waited for `until`. At most one listing is outstanding.
-    fn list(&self, until: Instant) -> io::Result<Arc<Vec<Listed>>> {
+    fn list(&self, until: Instant) -> io::Result<Arc<[Listed]>> {
         if self.shared.listing_busy.swap(true, Ordering::SeqCst) {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "a listing of the mounts is still running"));
         }
@@ -290,7 +290,7 @@ impl SystemReader {
             self.shared.listing_busy.store(false, Ordering::SeqCst);
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, "too many reads are still running"));
         }
-        let (tx, rx) = mpsc::channel::<io::Result<Arc<Vec<Listed>>>>();
+        let (tx, rx) = mpsc::channel::<io::Result<Arc<[Listed]>>>();
         let listing = Arc::clone(&self.listing);
         let shared = Arc::clone(&self.shared);
         let round = Arc::new(AtomicBool::new(false));
@@ -299,7 +299,7 @@ impl SystemReader {
             super::threads::thread_started("listing the mounts");
             let slot = ListingSlot(Arc::clone(&shared));
             let began = Instant::now();
-            let listed = listing().map(Arc::new);
+            let listed = listing().map(Arc::<[Listed]>::from);
             let ms = super::threads::millis(began.elapsed());
             match &listed {
                 Ok(list) => tracing::debug!(mounts = list.len(), ms, "mounts.list"),
@@ -350,7 +350,7 @@ impl SystemReader {
     }
 
     /// The last listing read; an error when none has been read, or once when the late one failed.
-    fn last(&self) -> io::Result<Arc<Vec<Listed>>> {
+    fn last(&self) -> io::Result<Arc<[Listed]>> {
         if let Some(e) = lock(&self.shared.late_error).take() {
             return Err(e);
         }
@@ -651,7 +651,7 @@ mod tests {
         );
         r.read(&BTreeSet::new(), true).unwrap();
         calls.lock().unwrap().clear();
-        let only_second: BTreeSet<ReadKey> = [listing[1].key.clone()].into_iter().collect();
+        let only_second: BTreeSet<ReadKey> = std::iter::once(listing[1].key.clone()).collect();
         r.read(&only_second, true).unwrap();
         assert_eq!(calls.lock().unwrap().len(), 1, "one volume named, one read");
     }

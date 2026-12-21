@@ -16,6 +16,11 @@ pub mod keymap_bridge;
 pub mod keymap_state;
 pub mod mascots_bridge;
 pub mod mascots_state;
+// cxx-qt generates each qenum's Rust type in a private module, and its bridge macro takes no `expect` on the item.
+#[expect(
+    unnameable_types,
+    reason = "the bridge's qenums: QML names their values, and the qobject module re-exports the types"
+)]
 pub mod picker_bridge;
 pub mod picker_state;
 pub mod screenshot_bridge;

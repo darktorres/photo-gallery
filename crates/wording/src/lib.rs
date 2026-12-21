@@ -1200,8 +1200,11 @@ mod tests {
             RefusedReason::VolumeOffline,
             RefusedReason::VolumeChanged,
         ];
-        let fallback =
-            render(&Message::RefusedReason { code: "no-such-code".into(), file_system: "".into(), error: "".into() });
+        let fallback = render(&Message::RefusedReason {
+            code: "no-such-code".into(),
+            file_system: String::new(),
+            error: String::new(),
+        });
         let mut all: Vec<String> = reasons.iter().map(message::refused_reason).collect();
         for (reason, words) in reasons.iter().zip(&all) {
             assert_ne!(words, &fallback, "{reason:?} falls to the default");

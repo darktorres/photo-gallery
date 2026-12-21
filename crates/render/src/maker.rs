@@ -717,7 +717,7 @@ mod tests {
         // Cut inside its frame header (the SOF segment: its marker and length are there, its size is not): the frame
         // is what the decoder can't do without, so the cut file is undecodable. Found by the marker, not an offset.
         let sof = whole.windows(2).position(|w| w == [0xFF, 0xC0] || w == [0xFF, 0xC2]).expect("a frame header");
-        let cut = whole.get(..sof + 6).unwrap();
+        let cut = &whole[..sof + 6];
         assert!(matches!(maker.make(cut, 64, Turns::NONE), Err(MakeError::Undecodable(_))));
         assert!(matches!(maker.make(b"not an image", 64, Turns::NONE), Err(MakeError::Undecodable(_))));
         let _ = std::fs::remove_dir_all(&dir);

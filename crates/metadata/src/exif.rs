@@ -150,7 +150,7 @@ fn number(value: Option<Value>) -> Option<u64> {
     }
 }
 
-fn text<'a>(value: Option<Value<'a>>) -> Option<&'a [u8]> {
+fn text(value: Option<Value<'_>>) -> Option<&[u8]> {
     match value? {
         Value::Text(text) => Some(text),
         _ => None,

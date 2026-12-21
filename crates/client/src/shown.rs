@@ -172,7 +172,7 @@ pub struct Shown {
 impl Shown {
     /// An empty list, the `list`th one, laid out at `size`.
     pub fn new(list: u64, size: Size) -> Shown {
-        Shown { list, size, ..Shown::default() }
+        Shown { size, list, ..Shown::default() }
     }
 
     /// The list of `items`, laid out and counted whole: work that grows with the list, for a worker.

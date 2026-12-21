@@ -23,6 +23,7 @@ const CRUMB: usize = CHUNK / 10;
 /// held once, and is not compared again. A chunk is recognised by its first link, so any order will do.
 pub struct Sharer {
     /// The chunks of the list shown, by the link of their first entry.
+    #[expect(clippy::rc_buffer, reason = "the chunks of `Chunks`, which are `Arc<Vec<T>>` (see `chunks::Chunk`)")]
     heads: BTreeMap<LinkId, Arc<Vec<Entry>>>,
     out: Chunks<Entry>,
     /// The entries read and not put in `out` yet.
@@ -311,6 +312,7 @@ fn nearest_listed(old: &Chunks<Entry>, new: &Chunks<Entry>, k: usize, after: boo
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use core::ops::Range;
 
     use super::*;
@@ -443,7 +445,7 @@ mod tests {
 
     #[test]
     fn the_same_list_read_again_changes_nothing_and_is_held_once() {
-        let all = list(&[(900, 600); 12_000]);
+        let all = list(&vec![(900, 600); 12_000]);
         let shown = shown_in_parts(&all, SIZE, CHUNK);
         let mut sharer = Sharer::new(shown.items());
         all.chunks(700).for_each(|part| sharer.part(part.to_vec()));
@@ -457,7 +459,7 @@ mod tests {
     /// One photo more or less at a time, three hundred times: each refresh copies a chunk or two, and the chunks stay few.
     #[test]
     fn refreshes_share_what_did_not_change() {
-        let mut all = list(&[(900, 600); 40_000]);
+        let mut all = list(&vec![(900, 600); 40_000]);
         let mut shown: Chunks<Entry> = all.iter().copied().collect();
         for k in 0..300_usize {
             let at = k * 7919 % all.len();

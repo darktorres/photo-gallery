@@ -124,7 +124,7 @@ impl Fetcher {
         }
         let mut body = resp.into_body().into_reader().take(MAX_DOWNLOAD_BYTES + 1);
         let mut bytes = Vec::new();
-        let mut chunk = [0u8; 64 * usize::KIB];
+        let mut chunk = vec![0u8; 64 * usize::KIB];
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cut_short(Cancelled));

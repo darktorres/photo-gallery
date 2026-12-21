@@ -64,7 +64,7 @@ pub fn ui(id: &str, count: f64, text: &str, other: &str) -> String {
 
 /// A plural entry's count under `key`: Fluent selects the form by the number, and `text` holds its digits, with no
 /// thousands separator. Every plural count of the lines and of the notices goes through here.
-pub(crate) fn plural_args<'a>(a: &mut FluentArgs<'a>, key: &'static str, count: u64) {
+pub(crate) fn plural_args(a: &mut FluentArgs<'_>, key: &'static str, count: u64) {
     a.set(key, count);
     a.set("text", count.to_string());
 }

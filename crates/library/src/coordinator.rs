@@ -827,6 +827,7 @@ impl Lanes {
         #[cfg(test)]
         let refused = paused_load_refused(&self.shared.catalog_path);
         #[cfg(not(test))]
+        #[expect(clippy::cfg_not_test, reason = "the refusal is the tests' seam (D-L27): test builds only, by design")]
         let refused = false;
         if refused {
             tracing::warn!(
@@ -1633,6 +1634,7 @@ impl Lanes {
         #[cfg(test)]
         let refused = self.retire_spawn_refused();
         #[cfg(not(test))]
+        #[expect(clippy::cfg_not_test, reason = "the refusal is the tests' seam (D-L24): test builds only, by design")]
         let refused = false;
         let spawned = if refused {
             Err(std::io::Error::other("no thread for the retirement (a test's refusal)"))
@@ -3162,9 +3164,7 @@ mod tests {
                 let mut panic = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
                 if panic.as_ref().is_some_and(|folder| *folder == name) { panic.take() } else { None }
             };
-            if panics_now.is_some() {
-                panic!("the drive probe of {name} panicked");
-            }
+            assert!(panics_now.is_none(), "the drive probe of {name} panicked");
             let drives = self.drives.lock().unwrap_or_else(PoisonError::into_inner);
             let (_, key) = drives
                 .iter()
@@ -3782,6 +3782,10 @@ mod tests {
         );
         assert!(lanes.unrouted(true), "b's walk waits apart, and is not work the job owes");
         assert!(lanes.registry().unread.contains(&job.b), "it is kept for when the folder is back");
+        #[expect(
+            clippy::create_dir,
+            reason = "the folder was removed above, so the create makes it new: create_dir_all would accept one still there"
+        )]
         std::fs::create_dir(&gone).expect("folder b is back");
         round(&lanes, |lanes| lanes.request_scans(vec![job.b.clone()]));
         pg_testkit::wait_until(WAIT, || "b to join the lane", || lane_of(&lanes, &job.b).is_some());

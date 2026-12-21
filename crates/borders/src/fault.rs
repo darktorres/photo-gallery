@@ -15,10 +15,7 @@ pub fn panic_on(file: Option<FileId>) {
 }
 
 /// Called before the detector looks at `file`: panics when it is the one asked for.
-#[expect(clippy::panic, reason = "the fault the tests ask for: a detector that panics")]
 pub(crate) fn in_detector(file: FileId) {
     let asked = *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner);
-    if asked == Some(file) {
-        panic!("a fault: the detector panics on file {}", file.get());
-    }
+    assert!(asked != Some(file), "a fault: the detector panics on file {}", file.get());
 }

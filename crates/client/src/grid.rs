@@ -470,7 +470,7 @@ impl Grid {
 
     /// Puts a plan in.
     pub fn commit(&mut self, plan: Plan) -> Committed {
-        let Plan { changes: Changes { shape: _, updates, renumbered }, put } = plan;
+        let Plan { changes: Changes { shape: _shape, updates, renumbered }, put } = plan;
         let mut replaced = Replaced::default();
         match put {
             Put::List(next) => {

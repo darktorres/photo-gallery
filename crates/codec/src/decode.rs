@@ -320,6 +320,10 @@ pub fn transform(pixels: &[u8], w: usize, h: usize, unit: usize, orientation: Or
 /// along its output row, in `usize` with wrapping: [`Orientation::source_pixel`] is affine in the output column, so the
 /// first pixel of a row and its step give the whole row, with no match per pixel. Inlined into each `unit` above.
 #[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "inlined into each `unit` arm of `transform_into`, where the pixel size is a constant"
+)]
 fn gather(pixels: &[u8], w: usize, h: usize, unit: usize, orientation: Orientation, out: &mut [u8]) {
     let (ow, oh) = if orientation.swaps_axes() { (h, w) } else { (w, h) };
     for ty in (0..oh).step_by(TILE) {

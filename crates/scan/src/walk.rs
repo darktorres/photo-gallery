@@ -2287,7 +2287,7 @@ pub(crate) fn walk_leased<L: Listing>(
                     walker.flow.streamed_folders = walker.flow.streamed_folders.saturating_add(1);
                     let (relisted, decided) = walker.relist(lister, &job)?;
                     entries.set(decided);
-                    if let Relisted::Stopped = relisted {
+                    if matches!(relisted, Relisted::Stopped) {
                         complete = false;
                         break;
                     }

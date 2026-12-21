@@ -156,14 +156,14 @@ fn a_pair_made_while_its_file_was_missing_is_there_when_a_rescan_finds_it() -> R
         "away-missing",
         &|mut c, dir, ctl| {
             analysed_again(&mut c, ctl)?;
-            std::fs::rename(dir.join("images").join("b.png"), outside(dir)).unwrap();
+            std::fs::rename(dir.join("images").join("b.png"), outside(dir))?;
             scan(&mut c, dir, ctl)?;
             assert!(!present(&c, "b.png")?);
             Ok(c)
         },
         // The same file under the same identity: the scan's upsert finds the row and marks it present.
         &|mut c, dir, ctl| {
-            std::fs::rename(outside(dir), dir.join("images").join("b.png")).unwrap();
+            std::fs::rename(outside(dir), dir.join("images").join("b.png"))?;
             scan(&mut c, dir, ctl)?;
             assert!(present(&c, "b.png")?);
             Ok(c)
@@ -247,7 +247,7 @@ fn a_pair_made_while_its_file_had_another_time_is_there_when_the_time_is_put_bac
         // The time it was analysed at is back, but each change of it was a new content generation: size and mtime
         // alone can't say the content is the one analysed, so the file is analysed again.
         &|mut c, dir, ctl| {
-            touched(dir, *before.get().unwrap())?;
+            touched(dir, *before.get().ok_or("b.png's analysed time was kept")?)?;
             scan(&mut c, dir, ctl)?;
             Ok(c)
         },
@@ -299,21 +299,21 @@ fn the_import_owes_the_pairs_and_the_pass_makes_them() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut c, ctl, _dir) = imported("pass")?;
     // Nothing is paired by the import; the pictures owe their pairs.
-    assert!(state::pairs(&c).unwrap().is_empty());
-    assert!(state::owes_pairs(&c, "a.png").unwrap());
-    assert!(state::owes_pairs(&c, "b.png").unwrap());
-    assert!(c.owed_pairs().unwrap() >= 2);
+    assert!(state::pairs(&c)?.is_empty());
+    assert!(state::owes_pairs(&c, "a.png")?);
+    assert!(state::owes_pairs(&c, "b.png")?);
+    assert!(c.owed_pairs()? >= 2);
 
-    let stats = pg_import::pairs::pair(&mut c, &opts(), &ctl).unwrap();
+    let stats = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
     assert!(stats.complete);
     let (lo, hi) = the_twins(&c)?;
-    assert!(state::pairs(&c).unwrap().contains(&(lo, hi, 0)), "the same picture pairs at distance 0");
-    assert!(!state::owes_pairs(&c, "a.png").unwrap());
-    assert!(!state::owes_pairs(&c, "b.png").unwrap());
-    assert_eq!(c.owed_pairs().unwrap(), 0);
+    assert!(state::pairs(&c)?.contains(&(lo, hi, 0)), "the same picture pairs at distance 0");
+    assert!(!state::owes_pairs(&c, "a.png")?);
+    assert!(!state::owes_pairs(&c, "b.png")?);
+    assert_eq!(c.owed_pairs()?, 0);
 
     // Nothing owed: the next pass is one probe, and makes nothing.
-    let again = pg_import::pairs::pair(&mut c, &opts(), &ctl).unwrap();
+    let again = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
     assert!(again.complete);
     assert_eq!(again.files, 0);
     Ok(())
@@ -323,19 +323,19 @@ fn the_import_owes_the_pairs_and_the_pass_makes_them() -> Result<()> {
 fn a_stop_before_the_pass_writes_nothing_and_the_pairs_stay_owed() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut c, ctl, _dir) = imported("stop")?;
-    let owed = c.owed_pairs().unwrap();
+    let owed = c.owed_pairs()?;
     ctl.request_stop();
-    let stopped = pg_import::pairs::pair(&mut c, &opts(), &ctl).unwrap();
+    let stopped = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
     assert!(!stopped.complete, "a stop is not a complete pass");
-    assert!(state::pairs(&c).unwrap().is_empty());
-    assert_eq!(c.owed_pairs().unwrap(), owed);
+    assert!(state::pairs(&c)?.is_empty());
+    assert_eq!(c.owed_pairs()?, owed);
     // The next pass, on a control of its own (a stop is not cleared: the next run has its own), makes them all.
     let next = Control::new();
-    let resumed = pg_import::pairs::pair(&mut c, &opts(), &next).unwrap();
+    let resumed = pg_import::pairs::pair(&mut c, &opts(), &next)?;
     assert!(resumed.complete);
     let (lo, hi) = the_twins(&c)?;
-    assert!(state::pairs(&c).unwrap().contains(&(lo, hi, 0)));
-    assert_eq!(c.owed_pairs().unwrap(), 0);
+    assert!(state::pairs(&c)?.contains(&(lo, hi, 0)));
+    assert_eq!(c.owed_pairs()?, 0);
     Ok(())
 }
 
@@ -345,16 +345,16 @@ fn a_stop_before_the_pass_writes_nothing_and_the_pairs_stay_owed() -> Result<()>
 fn slices_of_one_make_the_pairs_one_slice_makes() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut c, ctl, _dir) = imported("slices")?;
-    let whole = pg_import::pairs::pair(&mut c, &opts(), &ctl).unwrap();
-    let pairs = state::pairs(&c).unwrap();
-    c.pairs_again().unwrap();
+    let whole = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
+    let pairs = state::pairs(&c)?;
+    c.pairs_again()?;
     let settings = pg_import::pairs::Settings { slice: 1, ..pg_import::pairs::Settings::default() };
-    let sliced = pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl).unwrap();
+    let sliced = pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl)?;
     assert!(sliced.complete);
     assert_eq!((sliced.files, sliced.pairs), (whole.files, whole.pairs));
-    assert_eq!(state::pairs(&c).unwrap(), pairs);
-    assert_eq!(c.owed_pairs().unwrap(), 0);
-    assert_eq!(state::cache_size(&c).unwrap(), 8 * u64::MIB, "the catalog's own cache, after the pass");
+    assert_eq!(state::pairs(&c)?, pairs);
+    assert_eq!(c.owed_pairs()?, 0);
+    assert_eq!(state::cache_size(&c)?, 8 * u64::MIB, "the catalog's own cache, after the pass");
     Ok(())
 }
 
@@ -364,18 +364,18 @@ fn slices_of_one_make_the_pairs_one_slice_makes() -> Result<()> {
 fn a_guarded_pass_makes_the_pairs_an_unguarded_one_does() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut c, ctl, _dir) = imported("guarded")?;
-    let plain = pg_import::pairs::pair(&mut c, &opts(), &ctl).unwrap();
+    let plain = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
     assert_eq!(plain.guarded, 0, "nothing changed since the load");
-    let pairs = state::pairs(&c).unwrap();
+    let pairs = state::pairs(&c)?;
     for slice in [pg_import::pairs::SLICE, 1] {
-        c.pairs_again().unwrap();
+        c.pairs_again()?;
         let settings = pg_import::pairs::Settings { slice, guard: true, ..pg_import::pairs::Settings::default() };
-        let guarded = pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl).unwrap();
+        let guarded = pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl)?;
         assert!(guarded.complete);
         assert!(guarded.guarded > 0);
         assert_eq!((guarded.files, guarded.pairs), (plain.files, plain.pairs));
-        assert_eq!(state::pairs(&c).unwrap(), pairs);
-        assert_eq!(c.owed_pairs().unwrap(), 0);
+        assert_eq!(state::pairs(&c)?, pairs);
+        assert_eq!(c.owed_pairs()?, 0);
     }
     Ok(())
 }
@@ -386,19 +386,19 @@ fn a_guarded_pass_makes_the_pairs_an_unguarded_one_does() -> Result<()> {
 fn a_write_that_fails_while_the_next_join_runs_stops_it_and_is_the_error() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut c, ctl, _dir) = imported("overlap-fault")?;
-    let owed = c.owed_pairs().unwrap();
+    let owed = c.owed_pairs()?;
     assert!(owed >= 2, "a second slice to join while the first is written");
     let settings = pg_import::pairs::Settings { slice: 1, ..pg_import::pairs::Settings::default() };
     state::fail_pair_writes(&c)?;
     assert!(pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl).is_err());
-    assert!(state::pairs(&c).unwrap().is_empty());
-    assert_eq!(state::cache_size(&c).unwrap(), 8 * u64::MIB, "the catalog's own cache, after a failed pass");
+    assert!(state::pairs(&c)?.is_empty());
+    assert_eq!(state::cache_size(&c)?, 8 * u64::MIB, "the catalog's own cache, after a failed pass");
     state::allow_pair_writes(&c)?;
-    let made = pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl).unwrap();
+    let made = pg_import::pairs::pair_with(&mut c, &opts(), settings, &ctl)?;
     assert!(made.complete);
     let (lo, hi) = the_twins(&c)?;
-    assert!(state::pairs(&c).unwrap().contains(&(lo, hi, 0)));
-    assert_eq!(c.owed_pairs().unwrap(), 0);
+    assert!(state::pairs(&c)?.contains(&(lo, hi, 0)));
+    assert_eq!(c.owed_pairs()?, 0);
     Ok(())
 }
 
@@ -434,18 +434,18 @@ fn a_malformed_row_is_counted_and_its_picture_is_analysed_again() -> Result<()> 
 fn a_batch_that_cannot_be_written_stores_nothing_and_the_next_pass_makes_it_all() -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut c, ctl, _dir) = imported("fault")?;
-    let owed = c.owed_pairs().unwrap();
+    let owed = c.owed_pairs()?;
     state::fail_pair_writes(&c)?;
     assert!(pg_import::pairs::pair(&mut c, &opts(), &ctl).is_err(), "the write's failure is the pass's");
     // The batch's transaction rolled back: no pair, and every picture still owes its pairs.
-    assert!(state::pairs(&c).unwrap().is_empty());
-    assert!(state::owes_pairs(&c, "a.png").unwrap());
-    assert_eq!(c.owed_pairs().unwrap(), owed);
+    assert!(state::pairs(&c)?.is_empty());
+    assert!(state::owes_pairs(&c, "a.png")?);
+    assert_eq!(c.owed_pairs()?, owed);
     state::allow_pair_writes(&c)?;
-    let made = pg_import::pairs::pair(&mut c, &opts(), &ctl).unwrap();
+    let made = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
     assert!(made.complete);
     let (lo, hi) = the_twins(&c)?;
-    assert!(state::pairs(&c).unwrap().contains(&(lo, hi, 0)));
-    assert_eq!(c.owed_pairs().unwrap(), 0);
+    assert!(state::pairs(&c)?.contains(&(lo, hi, 0)));
+    assert_eq!(c.owed_pairs()?, 0);
     Ok(())
 }

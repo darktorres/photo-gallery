@@ -10,6 +10,10 @@ pub const CHUNK: usize = 5000;
 
 /// One chunk, and where it ends in the list.
 #[derive(Debug)]
+#[expect(
+    clippy::rc_buffer,
+    reason = "a chunk that no other list shares is changed in place (`Arc::make_mut`), and a `Vec` can shrink where a slice cannot: `pop` takes the last value off the last chunk"
+)]
 struct Chunk<T> {
     end: usize,
     values: Arc<Vec<T>>,
@@ -94,6 +98,7 @@ impl<T: Copy> Chunks<T> {
     }
 
     /// Adds a chunk that another list has too, after the last value.
+    #[expect(clippy::rc_buffer, reason = "the chunk type's `Arc<Vec<T>>` (see `Chunk`)")]
     pub(crate) fn push_shared(&mut self, values: Arc<Vec<T>>) {
         if !values.is_empty() {
             self.chunks.push(Chunk { end: self.len() + values.len(), values });
@@ -101,6 +106,7 @@ impl<T: Copy> Chunks<T> {
     }
 
     /// Takes the last chunk off.
+    #[expect(clippy::rc_buffer, reason = "the chunk type's `Arc<Vec<T>>` (see `Chunk`)")]
     pub(crate) fn pop_chunk(&mut self) -> Option<Arc<Vec<T>>> {
         self.chunks.pop().map(|c| c.values)
     }
@@ -167,6 +173,7 @@ pub(crate) struct Cursor<'a, T> {
 }
 
 /// A value [`Cursor::at`] found, with its chunk and its place in it: the same chunk at the same place holds the same value.
+#[expect(clippy::rc_buffer, reason = "the chunk type's `Arc<Vec<T>>` (see `Chunk`)")]
 pub(crate) struct Found<'a, T> {
     pub(crate) value: &'a T,
     chunk: &'a Arc<Vec<T>>,

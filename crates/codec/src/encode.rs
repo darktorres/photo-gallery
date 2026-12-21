@@ -228,7 +228,7 @@ fn dqt_luma(mut segment: &[u8]) -> Option<[i32; 64]> {
             _ => return None,
         };
         let body = rest.get(..64 * size)?;
-        if spec & 0x0F == 0 {
+        if spec.trailing_zeros() >= 4 {
             let mut table = [0; 64];
             for (&natural, entry) in ZIGZAG.iter().zip(body.chunks_exact(size)) {
                 let value = match *entry {

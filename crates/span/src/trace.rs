@@ -1,8 +1,8 @@
 //! The per-file trace stream (F12, Q1): fixed-width binary records in per-thread rings, drained by one thread of the
 //! subscriber into `<run>.trace`. Not through `tracing`: a record is one ring store, cheap enough for every file.
 //!
-//! **Off until enabled.** Before [`set_trace_enabled`]`(true)` every call is a no-op (one relaxed load). The subscriber
-//! enables the stream when its drain thread runs, and disables it at shutdown.
+//! **Off until enabled.** Before [`set_trace_enabled`] is called with `true`, every call is a no-op (one relaxed load).
+//! The subscriber enables the stream when its drain thread runs, and disables it at shutdown.
 //!
 //! **Never drops.** Each thread writes into its own ring of [`RING_RECORDS`] records, created on its first record and
 //! registered globally. A full ring makes the writer wait for the drain (a condition variable, with a short timeout as a
@@ -121,6 +121,11 @@ static RINGS: Mutex<Vec<Arc<Ring>>> = Mutex::new(Vec::new());
 static DRAIN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Set when a ring passes half full or a writer waits: the drain should run now.
+#[expect(
+    clippy::mutex_atomic,
+    reason = "WANTED is waited on with the condition variable WANTED_SIGNAL, which takes this mutex's guard, so it cannot be \
+              an atomic"
+)]
 static WANTED: Mutex<bool> = Mutex::new(false);
 
 /// Wakes [`wait_traces`].

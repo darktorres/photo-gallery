@@ -117,7 +117,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"original bytes");
         // The temp can't be made (a folder sits where it would go): untouched, and the error says so.
         let blocked = dir.join(".a.bin.cut.pg-write");
-        std::fs::create_dir(&blocked).unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
         let err = replace(&path, &native, &blocked, b"cut", before).unwrap_err();
         assert!(matches!(err, ReplaceError::Untouched(_)), "{err:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"original bytes");

@@ -5,8 +5,7 @@
 
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
-/// A failure is an error (cargo prints it and the build stops).
-fn main() -> Result<(), String> {
+fn main() {
     let mut builder = CxxQtBuilder::new_qml_module(
         QmlModule::new("pg.gallery.app")
             // The models' base class (QAbstractListModel) is declared there, as in the other QML modules.
@@ -31,5 +30,4 @@ fn main() -> Result<(), String> {
         builder = builder.cpp_file("cpp/qt_thread_test.cpp");
     }
     builder.build();
-    Ok(())
 }

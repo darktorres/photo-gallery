@@ -1081,9 +1081,9 @@ mod folders_tests {
     fn the_folders_listed_are_the_folders_by_their_exact_names() {
         let tree = crate::testing::run_folder("scratch_platform", "folders-listing").unwrap();
         let odd = tree.join(crate::testing::odd_name("odd"));
-        std::fs::create_dir(&odd).unwrap();
-        std::fs::create_dir(tree.join("Beta")).unwrap();
-        std::fs::create_dir(tree.join("alpha")).unwrap();
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::create_dir_all(tree.join("Beta")).unwrap();
+        std::fs::create_dir_all(tree.join("alpha")).unwrap();
         std::fs::write(tree.join("a file.txt"), b"x").unwrap();
         let mut want = vec![tree.join("Beta"), tree.join("alpha"), odd];
         want.sort();

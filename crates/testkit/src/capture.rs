@@ -277,9 +277,7 @@ pub fn own_records(records: &[Value]) -> Vec<Value> {
 #[expect(clippy::panic, reason = "an assertion helper: a failed check is the test failing, and says why")]
 pub fn assert_coverage(records: &[Value], span: &str, min: f64) {
     let found = coverage(&own_records(records), span);
-    if found.is_empty() {
-        panic!("no closed `{span}` span with active time in the {} records captured", records.len());
-    }
+    assert!(!found.is_empty(), "no closed `{span}` span with active time in the {} records captured", records.len());
     for (share, steps) in found {
         if share + 1e-9 < min {
             let listed: Vec<String> = steps.iter().map(|(name, ms)| format!("{name} {ms:.1} ms")).collect();

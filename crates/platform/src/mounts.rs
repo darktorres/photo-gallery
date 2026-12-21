@@ -45,7 +45,7 @@ impl ShowLocation for Mounts {
     }
 
     fn rules(&self) -> PathRules {
-        self.table().rules()
+        self.table().path_rules()
     }
 }
 

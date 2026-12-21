@@ -126,7 +126,7 @@ impl Catalog {
         let access = if role.writes() { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
         let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE - OpenFlags::SQLITE_OPEN_READ_WRITE) | access;
         pg_dbfile::configure_sqlite();
-        let file = db_file(path)?;
+        let file = db_file(path);
         let mut conn = match ahead {
             None => Connection::open_with_flags(file, flags),
             // The layer is registered after SQLite is configured (above): finding the default layer starts SQLite.
@@ -137,8 +137,9 @@ impl Catalog {
         .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         pg_dbfile::install_progress(&mut conn, None)?;
         // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
-        #[cfg(not(test))]
-        pg_dbfile::guard_writes(&mut conn)?;
+        if !cfg!(test) {
+            pg_dbfile::guard_writes(&mut conn)?;
+        }
         apply_settings(&conn)?;
         let temp = if path == Path::new(":memory:") { None } else { Some(claim_temp(path)?) };
         set_temp(&conn, temp.as_deref(), path)?;
@@ -333,13 +334,14 @@ impl<'a> Prepare<'a> {
         // The scratch claim first, so the connections made below take its folder (D21); a file in memory has none.
         let temp = if memory { None } else { Some(claim_temp(path)?) };
         pg_dbfile::configure_sqlite();
-        let mut conn = Connection::open(db_file(path)?)
+        let mut conn = Connection::open(db_file(path))
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         set_temp(&conn, temp.as_deref(), path)?;
         pg_dbfile::install_progress(&mut conn, None)?;
         // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
-        #[cfg(not(test))]
-        pg_dbfile::guard_writes(&mut conn)?;
+        if !cfg!(test) {
+            pg_dbfile::guard_writes(&mut conn)?;
+        }
         // The functions before anything reads or writes the links: the name index (`links_mn`) is on one, so the schema's
         // creation, a migration, a key recompute and every write of a link call it.
         register(&conn, rules)?;
@@ -415,13 +417,14 @@ impl<'a> Prepare<'a> {
             let run = Run::new(path, set, rules, free_space, watch).drives(drives);
             rebuilt = Some(rebuild(conn, why, version.is_some(), run)?);
             pg_span::note("reopening the rebuilt catalog");
-            conn = Connection::open(db_file(path)?)
+            conn = Connection::open(db_file(path))
                 .map_err(|e| Error::step(format!("catalog {}: reopening it after its rebuild", path.display()), e))?;
             set_temp(&conn, temp.as_deref(), path)?;
             pg_dbfile::install_progress(&mut conn, None)?;
             // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
-            #[cfg(not(test))]
-            pg_dbfile::guard_writes(&mut conn)?;
+            if !cfg!(test) {
+                pg_dbfile::guard_writes(&mut conn)?;
+            }
             register(&conn, rules)?;
         }
         // An empty file takes incremental auto-vacuum before its first table (where it is a page-1 change, at once).

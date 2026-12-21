@@ -901,11 +901,11 @@ mod tests {
         let root = c.root_id(&folder).unwrap().unwrap();
         match c.begin_removal(root, &folder).unwrap() {
             Begun::Started { volumes, .. } => {
-                assert_eq!(volumes, Volumes { volumes: [1].into_iter().collect(), all: false });
+                assert_eq!(volumes, Volumes { volumes: std::iter::once(1).collect(), all: false });
             }
             other => panic!("the removal did not start: {other:?}"),
         }
-        assert_eq!(c.removal_volumes(&folder).unwrap(), Volumes { volumes: [1].into_iter().collect(), all: false });
+        assert_eq!(c.removal_volumes(&folder).unwrap(), Volumes { volumes: std::iter::once(1).collect(), all: false });
         c.hide_pages(&folder).unwrap();
         assert!(c.removal_volumes(&folder).unwrap().all, "no present file: every lane is parked");
     }

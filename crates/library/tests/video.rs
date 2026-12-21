@@ -6,7 +6,7 @@
 //! Every clip is 160 × 80 at 25 fps for 3 s: red on the left half and blue on the right for the first second, then
 //! all green.
 
-#[expect(dead_code, reason = "this file takes only the options from the shared setup, not the scanned folder")]
+#[path = "common/options_roots.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};

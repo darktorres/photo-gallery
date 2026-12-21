@@ -3,6 +3,7 @@
 //! balance (no `flow imbalance` record). Each runs on a few real files, through the real file layer
 //! (`pg_testkit::capture_records`).
 
+#[path = "common/scanned_parts.rs"]
 mod common;
 
 use std::path::PathBuf;

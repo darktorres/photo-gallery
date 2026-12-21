@@ -213,6 +213,7 @@ mod tests {
         assert!(!super::in_child(|| false, long).unwrap());
         assert!(super::in_child(|| true, long).unwrap());
         assert!(super::in_child(|| std::process::abort(), long).unwrap());
+        #[expect(clippy::infinite_loop, reason = "the child that hangs: the parent's time limit ends it")]
         fn hangs() -> bool {
             loop {
                 std::thread::sleep(Duration::from_secs(1));

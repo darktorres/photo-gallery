@@ -48,7 +48,7 @@ pub struct ListPool {
     /// Set (from any thread) to stop the list being read: every connection's statements fail ([`Catalog::cancel_when`]).
     cancel: Option<Arc<AtomicBool>>,
     open: Option<Connections>,
-    /// The piece whose read fails, for the tests of a failure's place.
+    /// The piece whose read fails, for the tests of a failure's place. Only a test sets it.
     #[cfg(test)]
     pub(crate) fail_at: Option<usize>,
     /// Whether the last list was read through the pool, and not on the cutter alone ([`ListPool::shared`]).
@@ -151,8 +151,6 @@ impl ListPool {
     ) -> Result<()> {
         #[cfg(test)]
         let fail_at = self.fail_at;
-        #[cfg(not(test))]
-        let fail_at = None;
         self.shared = false;
         let rules = self.rules;
         let cancel = self.cancel.clone();
@@ -176,7 +174,17 @@ impl ListPool {
             return cutter.listed_grid_parts(folder, recursive, query, sort, split, emit);
         };
         let keyed = key.map(|_| sort.descending);
-        let job = Job { scope: &scope, values: &values, query, sql: &sql, keyed, state: &state, cancel, fail_at };
+        let job = Job {
+            scope: &scope,
+            values: &values,
+            query,
+            sql: &sql,
+            keyed,
+            state: &state,
+            cancel,
+            #[cfg(test)]
+            fail_at,
+        };
         let mut sorter = Sorter::new(split.rest);
         let ended = job.run(pieces, totals, readers, split, &mut sorter, &mut emit);
         drop(cut);
@@ -215,6 +223,7 @@ struct Job<'a> {
     keyed: Option<bool>,
     state: &'a Snapshot,
     cancel: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
     fail_at: Option<usize>,
 }
 
@@ -349,6 +358,7 @@ impl Job<'_> {
             }
             let failed = |e: &Error| Error::step("the list's connection did not begin at the list's state", copy(e));
             let read = match &begun {
+                #[cfg(test)]
                 Ok(()) if self.fail_at == Some(k) => Err(Error::bare(std::io::Error::other("a test's failure"))),
                 Ok(()) => self.read_piece(conn, &piece),
                 Err(e) => Err(failed(e)),

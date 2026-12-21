@@ -72,8 +72,8 @@ mod probe {
 
     const KEY_FLAGS: u32 = LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS;
 
-    fn locale_of(name: &str) -> Locale {
-        Some(name.encode_utf16().chain([0]).collect())
+    fn locale_of(name: &str) -> Vec<u16> {
+        name.encode_utf16().chain([0]).collect()
     }
 
     fn locale_ptr(locale: &Locale) -> *const u16 {
@@ -465,10 +465,10 @@ mod probe {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         say!("catalog_order_probe {args:?}")?;
         match args.as_slice() {
-            ["ram", db, loc] => ram(db, &locale_of(loc)),
-            ["sqlite", db, loc, rebuild] => sqlite(db, &locale_of(loc), &locale_of(rebuild)),
-            ["grid", db, loc, mid] => grid(db, &locale_of(loc), mid),
-            ["tree", db, loc] => tree(db, &locale_of(loc)),
+            ["ram", db, loc] => ram(db, &Some(locale_of(loc))),
+            ["sqlite", db, loc, rebuild] => sqlite(db, &Some(locale_of(loc)), &Some(locale_of(rebuild))),
+            ["grid", db, loc, mid] => grid(db, &Some(locale_of(loc)), mid),
+            ["tree", db, loc] => tree(db, &Some(locale_of(loc))),
             _ => Err("usage: catalog_order_probe ram <db> <locale> | sqlite <db> <locale> <rebuild locale> | grid <db> <locale> <mid|top>".into()),
         }
     }

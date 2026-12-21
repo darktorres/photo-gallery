@@ -198,7 +198,7 @@ impl MountTable {
     }
 
     /// The rules the mount points, and the paths the table makes, are written under.
-    pub fn rules(&self) -> PathRules {
+    pub fn path_rules(&self) -> PathRules {
         self.rules
     }
 

@@ -82,6 +82,12 @@ pub(super) fn find(search: &Search) -> Vec<usize> {
     let share = all.div_ceil(threads);
     let shares = (0..threads).map(|n| (n * share).min(all)..((n + 1) * share).min(all));
     std::thread::scope(|scope| {
+        // Collected, so that every thread starts before the first one is joined: a lazy iterator would run the shares one after
+        // another.
+        #[expect(
+            clippy::needless_collect,
+            reason = "collecting is what starts every share's thread before the first join"
+        )]
         let looks: Vec<(Range<usize>, _)> = shares
             .map(|range| {
                 let its = range.clone();

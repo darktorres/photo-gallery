@@ -8,9 +8,6 @@
 //! names (`types::under_params`). A folder's key is a prefix of its subfolders' keys, and nothing else is, so "the skipped
 //! subtrees that hold a folder" and "the ancestors of that folder" are the same thing: `SkipMerge::reseed` relies on it.
 
-// The callers (the walk's ends, step 1.5's users in later steps) arrive in later steps.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -283,6 +280,13 @@ impl<'c> SkipMerge<'c> {
     /// starts before `cursor` and holds a folder at or after it also holds `cursor`, so it is one of `cursor`'s ancestors
     /// or `cursor` itself: those are looked up by their keys, one read per level (O(depth)). The rows read after are those
     /// whose keys are after `cursor`'s, as the merge reads them.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the walk's ends that reseed the merge are not in the product yet; the tests drive it"
+        )
+    )]
     pub(crate) fn reseed(&mut self, cursor: &Location) -> Result<()> {
         self.reach = Reach::Below(Vec::new());
         let sql = format!("SELECT volume, path FROM temp.scan_skips WHERE path_key = ?1 AND {}", self.set.filter());
@@ -345,6 +349,13 @@ impl SkipCover {
 
 /// What a `paged` run did: the rows it applied, and whether a stop ended it before the last page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "returned by `paged`, which the paged passes in the product do not call yet; the tests drive it"
+    )
+)]
 pub(crate) struct Walk {
     /// The rows applied.
     pub(crate) rows: u64,
@@ -356,6 +367,10 @@ pub(crate) struct Walk {
 /// position), `apply_write` takes the page's items (one call per page, so the caller can commit a page in one transaction),
 /// and the cursor moves to the page's last key. The run ends when a page is empty, or when `stop` is set between pages: the
 /// flag is checked before each read, so a page that was read is always applied whole.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the paged passes in the product do not call it yet; the tests drive it")
+)]
 pub(crate) fn paged<K: Clone, T>(
     stop: &Arc<AtomicBool>,
     start: Option<K>,

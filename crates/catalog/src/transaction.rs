@@ -458,9 +458,17 @@ pub(crate) use holds::{Hold, take_holds, unwatch_holds, watch_holds};
 
 /// Without the test fixture, nothing is timed.
 #[cfg(not(any(test, feature = "fixture")))]
+#[expect(
+    clippy::cfg_not_test,
+    reason = "holds are timed in the test and fixture builds only; elsewhere a hold is a unit value"
+)]
 pub(crate) struct Hold;
 
 #[cfg(not(any(test, feature = "fixture")))]
+#[expect(
+    clippy::cfg_not_test,
+    reason = "holds are timed in the test and fixture builds only; elsewhere a hold is a unit value"
+)]
 impl Hold {
     fn begin() -> Hold {
         Hold
@@ -684,7 +692,7 @@ mod tests {
         assert_eq!(passive.field("busy"), Some("false"));
         assert_eq!(passive.field("log_frames"), passive.field("ckpt_frames"));
         assert!(passive.field("wal_bytes_before").and_then(|b| b.parse::<u64>().ok()).is_some_and(|b| b > 0));
-        let truncate = ours.get(1).unwrap();
+        let truncate = ours[1];
         assert_eq!(truncate.field("mode"), Some("truncate"));
         assert_eq!(truncate.field("wal_bytes_after"), Some("0"));
     }

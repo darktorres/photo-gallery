@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use pg_model::format::Format;
 use pg_model::media::Ext;
 use pg_platform::file::ReadHint;
-use read_bench::{open, report, run, whole};
+use read_bench::counted::{open, whole};
+use read_bench::report::report;
+use read_bench::run::run;
 
 static GATHERED: AtomicU64 = AtomicU64::new(0);
 static WHOLE: AtomicU64 = AtomicU64::new(0);
@@ -73,9 +75,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let threads: usize = pg_testkit::inputs::argument("threads", args.get(3).map(String::as_str))?.unwrap_or(8);
     let every: usize = pg_testkit::inputs::argument("every", args.get(4).map(String::as_str))?.unwrap_or(1).max(1);
-    let hint = read_bench::hint_from_flags()?;
+    let hint = read_bench::counted::hint_from_flags()?;
     let png = |path: &Path| format_of(path) == Some(Format::Png);
-    let files: Vec<PathBuf> = read_bench::files(Path::new(root), &png, every)?;
+    let files: Vec<PathBuf> = read_bench::walk::files(Path::new(root), &png, every)?;
     if strategy == "order" {
         let mut indexed: Vec<(u64, &PathBuf)> = pg_platform::dir::file_ids(&files)?.into_iter().zip(&files).collect();
         indexed.sort();

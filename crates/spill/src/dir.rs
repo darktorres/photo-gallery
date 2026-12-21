@@ -23,6 +23,7 @@ pub struct SpillDir {
 impl SpillDir {
     /// A new folder at `path`, which must not exist. It is not claimed against a scratch root: for a spill outside one.
     pub fn create(path: &Path) -> Result<SpillDir> {
+        #[expect(clippy::create_dir, reason = "the spill's folder must be new: an existing one is an error")]
         fs::create_dir(path)?;
         Ok(SpillDir { path: path.to_path_buf(), live: None, claim: None })
     }

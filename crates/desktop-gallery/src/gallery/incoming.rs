@@ -126,21 +126,21 @@ mod tests {
     use super::*;
     use crate::gallery::fixtures::entry;
 
-    fn part(links: &[i64], examined: usize, totals: Option<(usize, usize)>) -> Option<Step> {
+    fn part(links: &[i64], examined: usize, totals: Option<(usize, usize)>) -> GridStep {
         let entries = links.iter().map(|&link| entry(link, link)).collect();
         let totals = totals.map(|(links, hidden)| GridTotals { links, hidden });
-        Some(Ok(GridStep::Part(GridPart { entries, examined, totals })))
+        GridStep::Part(GridPart { entries, examined, totals })
     }
 
     /// The first part comes before the totals are known; they are kept for the parts after the one they come with.
     #[test]
     fn the_progress_is_known_once_the_totals_are() {
         let mut list = Incoming::new(true);
-        assert!(matches!(list.take(part(&[1, 2], 500, None)), Next::Show(e) if e.len() == 2));
+        assert!(matches!(list.take(Some(Ok(part(&[1, 2], 500, None)))), Next::Show(e) if e.len() == 2));
         assert_eq!((list.progress(), list.total(), list.hidden()), (None, None, 0));
-        assert_eq!(list.take(part(&[], 5500, Some((20_000, 30)))), Next::Wait);
+        assert_eq!(list.take(Some(Ok(part(&[], 5500, Some((20_000, 30)))))), Next::Wait);
         assert_eq!((list.progress(), list.total(), list.hidden()), (Some(27), Some(19_970), 30));
-        assert!(matches!(list.take(part(&[3], 19_999, None)), Next::Show(_)));
+        assert!(matches!(list.take(Some(Ok(part(&[3], 19_999, None)))), Next::Show(_)));
         assert_eq!(list.progress(), Some(99), "rounded down: the end alone is 100");
         assert_eq!(list.ended, None);
         assert_eq!(list.take(Some(Ok(GridStep::Done))), Next::Wait);
@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn a_list_of_nothing_is_all_read() {
         let mut list = Incoming::new(false);
-        list.take(part(&[], 0, Some((0, 0))));
+        list.take(Some(Ok(part(&[], 0, Some((0, 0))))));
         assert_eq!((list.progress(), list.total()), (Some(100), Some(0)));
     }
 
@@ -159,7 +159,7 @@ mod tests {
     fn a_reject_taken_out_of_a_part_is_counted_as_hidden() {
         let mut list = Incoming::new(true);
         list.order.edited(FileId::new(2));
-        assert_eq!(list.take(part(&[1, 2], 2, Some((5, 3)))), Next::Read(vec![FileId::new(2)]));
+        assert_eq!(list.take(Some(Ok(part(&[1, 2], 2, Some((5, 3)))))), Next::Read(vec![FileId::new(2)]));
         list.order.fresh(vec![Entry { verdict: Some(pg_model::verdict::Verdict::Reject), ..entry(2, 2) }]);
         assert!(matches!(list.take(None), Next::Show(e) if e.len() == 1));
         assert_eq!(list.hidden(), 4);
@@ -170,7 +170,7 @@ mod tests {
     fn a_failure_comes_after_the_parts_before_it() {
         let mut list = Incoming::new(false);
         list.order.edited(FileId::new(1));
-        assert!(matches!(list.take(part(&[1], 1, None)), Next::Read(_)));
+        assert!(matches!(list.take(Some(Ok(part(&[1], 1, None)))), Next::Read(_)));
         assert_eq!(list.take(Some(Err(()))), Next::Wait);
         assert!(list.ended == Some(true) && !list.order.is_empty());
         list.order.fresh(Vec::new());

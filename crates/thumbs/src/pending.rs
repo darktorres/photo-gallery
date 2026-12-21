@@ -346,6 +346,10 @@ fn unordered(u: u64) -> i64 {
 /// The digest of a batch: its files' ids and change numbers, sorted, hashed. The memo of a rejected batch is keyed by it
 /// (`ThumbCache::record_full`): a batch with the same files at the same change numbers is the same batch.
 pub(crate) fn batch_digest(files: impl Iterator<Item = (FileId, i64)>) -> u64 {
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "`pairs.hash` reads every pair into the digest, which keys the memo of a rejected batch"
+    )]
     let mut pairs: Vec<(i64, i64)> = files.map(|(id, seq)| (id.get(), seq)).collect();
     pairs.sort_unstable();
     let mut hasher = DefaultHasher::new();
@@ -758,7 +762,7 @@ impl<'a> Owed<'a> {
 
     /// The catalog rows a walk has examined so far (a test's check that each row is read once).
     #[cfg(test)]
-    pub(crate) fn examined(&self) -> u64 {
+    pub(crate) fn rows_examined(&self) -> u64 {
         self.walk.as_ref().map_or(0, |walk| walk.examined)
     }
 
@@ -1300,7 +1304,7 @@ mod tests {
         let mut once = work(&cache, &c, height, &every_root(&c), &shared, &ctl, PAGE).unwrap();
         assert!(!once.snapshot.since_checked, "the height is looked at whole");
         drain(&mut once.feed);
-        assert_eq!(once.feed.examined(), 3, "each present file is read once, from the start");
+        assert_eq!(once.feed.rows_examined(), 3, "each present file is read once, from the start");
     }
 
     /// A stop after every page still advances: each resumed walk reads at least one new row, so the walk ends.

@@ -189,7 +189,7 @@ impl App {
         let inbox = Inbox::start(catalog_path.clone(), config.layout.home().join(JOURNAL_FILE))?;
         mount_watch.attach(catalogs.clone(), inbox.clone());
         if let Some(r) = rebuilt {
-            inbox.post(r.notice());
+            inbox.post_notice(r.notice());
         }
         drop(inbox_stage);
         // The cache is handed out before its file is open: `open_cache` opens it below, on a thread of its own.
@@ -452,7 +452,7 @@ fn open_cache(
             if let Err(e) = &opened
                 && !thumbs.is_closed()
             {
-                inbox.post(Notice::CacheDisabled { error: error_text(e) });
+                inbox.post_notice(Notice::CacheDisabled { error: error_text(e) });
             }
             if let Some(library) = library.upgrade() {
                 library.cache_opened();
@@ -482,9 +482,9 @@ fn forward_thumb_events(events: Arc<Bus<pg_thumbcache::Event>>, inbox: Arc<Inbox
                 match event.effect() {
                     Some(Effect::Post(notice)) => {
                         // The inbox logs every notice it posts, its technical account included (under the notice's source).
-                        inbox.post(notice);
+                        inbox.post_notice(notice);
                     }
-                    Some(Effect::Resolve(trigger)) => inbox.resolve(trigger),
+                    Some(Effect::Resolve(trigger)) => inbox.clear_resolved_by(trigger),
                     None => {}
                 }
             }
@@ -572,7 +572,7 @@ mod tests {
     fn the_shutdown_is_idempotent_and_the_drop_calls_it() {
         let dir = pg_testkit::run_folder("scratch_app", "shutdown-twice").unwrap();
         let app = App::open(Config::in_home(&dir)).unwrap();
-        app.inbox().post(Notice::FolderNotAdded { error: "kept at the shutdown".into() });
+        app.inbox().post_notice(Notice::FolderNotAdded { error: "kept at the shutdown".into() });
         app.stop().unwrap();
         app.shutdown();
         app.shutdown();

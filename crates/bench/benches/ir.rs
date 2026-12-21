@@ -8,6 +8,10 @@
     unreachable_pub,
     reason = "gungraun's `library_benchmark` makes a `pub mod` for each benchmark; the harness is not a library, so none is reachable"
 )]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "gungraun 0.10's `library_benchmark` makes `__get_config` return an `Option`, `Some` for a benchmark with a `config` (the pairing join's)"
+)]
 mod benches {
     include!("ir/linux.rs");
 }

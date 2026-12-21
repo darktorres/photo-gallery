@@ -83,6 +83,10 @@ impl Hash {
 )]
 // Always: the join's store permutes every stored hash through it (751,216 on 187,804 pictures). With a second caller in
 // pg-dedup (`unpermuted`) LLVM stopped inlining it there, even under `#[inline]`, and `Joiner::new` took 14 ms longer.
+#[expect(
+    clippy::inline_always,
+    reason = "measured: the join's store permutes every stored hash through this (751,216 on 187,804 pictures), and without `always` LLVM stops inlining it in pg-dedup's second caller, 14 ms slower"
+)]
 #[inline(always)]
 pub fn transpose_rows(mut a: [u16; 16]) -> [u16; 16] {
     let (mut j, mut m): (usize, u16) = (8, 0x00FF);

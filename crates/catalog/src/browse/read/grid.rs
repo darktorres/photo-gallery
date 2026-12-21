@@ -1,36 +1,20 @@
 //! The grid's entries: what a list shows of each file at each of its present links (`Entry`, 80 bytes), a single
 //! entry, and a folder's entry list, filtered and sorted.
 
-use std::cmp::Ordering;
-
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
-use super::entry::{ENTRIES_SQL, ENTRY_COLUMNS, ENTRY_SQL, FILE_JOINS, FOLDER_JOIN, SORT_COLUMN, entry_from_row};
+use super::entry::{ENTRIES_SQL, ENTRY_COLUMNS, ENTRY_SQL, FILE_JOINS, FOLDER_JOIN, entry_from_row};
 use super::pieces::{Cutter, PieceSql, cut_sql};
 use super::scope::{SCOPE_FROM, scope};
+use super::sorted::{Sorter, key_of};
 use pg_model::grid::{Entry, GridPart, GridSplit, GridTotals, ListedGrid};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::query::{Query, Sort};
 use pg_model::rules::Merged;
 use pg_query::{Counted, condition, condition_without, key_sql};
-
-/// The order of two sort keys (`key_sql`'s values): numbers, or text by its bytes (SQLite's order), reversed when
-/// `descending`. No key (NULL) comes last either way.
-pub(super) fn compare_keys(a: &Value, b: &Value, descending: bool) -> Ordering {
-    let by_value = match (a, b) {
-        (Value::Null, Value::Null) => return Ordering::Equal,
-        (Value::Null, _) => return Ordering::Greater,
-        (_, Value::Null) => return Ordering::Less,
-        (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
-        (Value::Text(a), Value::Text(b)) => a.cmp(b),
-        // No sort key is a real number or a blob.
-        _ => Ordering::Equal,
-    };
-    if descending { by_value.reverse() } else { by_value }
-}
 
 impl Catalog {
     /// Read an entry again (after its file was rated or turned), keeping its place in the list. `None` if it is gone.
@@ -98,15 +82,17 @@ impl Catalog {
             }
             entries
         } else {
-            let mut keyed = Vec::with_capacity(bound);
+            // One chunk as large as the count: the entries are sorted where they are read into, and that is the list.
+            let mut sorter = Sorter::new(bound);
             while let Some(r) = rows.next()? {
-                keyed.push((r.get::<_, Value>(SORT_COLUMN)?, entry_from_row(r)?));
+                sorter.push(key_of(r, sort.descending)?, entry_from_row(r)?);
             }
-            keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, sort.descending));
-            // Collected in place, into the keyed list's allocation, which is a fifth larger than the entries need.
-            let mut entries: Vec<Entry> = keyed.into_iter().map(|(_, e)| e).collect();
-            entries.shrink_to_fit();
-            entries
+            sorter.sort();
+            match <[Vec<Entry>; 1]>::try_from(sorter.finish()) {
+                Ok([entries]) => entries,
+                // More than the count, which the read's own transaction makes exact: put together all the same.
+                Err(chunks) => chunks.concat(),
+            }
         };
         drop(rows);
         drop(stmt);
@@ -143,7 +129,7 @@ impl Catalog {
         let mut cut = tx.prepare_cached(&cut_sql(&scope, by_name_down))?;
         let mut cutter = Cutter::new(cut.query(params_from_iter(&values))?)?;
         let (mut examined, mut told, mut size) = (0, false, split.first);
-        let mut keyed = Vec::new();
+        let mut sorter = Sorter::new(split.rest);
         while let Some(piece) = cutter.cut(size)? {
             let totals = if examined > 0 && !told { Some(totals()?) } else { None };
             told |= totals.is_some();
@@ -153,7 +139,7 @@ impl Catalog {
                 if key.is_none() {
                     entries.push(entry);
                 } else {
-                    keyed.push((r.get::<_, Value>(SORT_COLUMN)?, entry));
+                    sorter.push(key_of(r, sort.descending)?, entry);
                 }
                 Ok(())
             })?;
@@ -169,16 +155,7 @@ impl Catalog {
         drop(cutter);
         drop(cut);
         tx.commit()?;
-        keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, sort.descending));
-        let mut sorted = keyed.into_iter().map(|(_, e)| e);
-        let mut size = split.first.max(1);
-        while sorted.len() > 0 {
-            let entries = sorted.by_ref().take(size).collect();
-            if !emit(GridPart { entries, examined, totals: None }) {
-                break;
-            }
-            size = split.rest.max(1);
-        }
+        sorter.hand_on(split, examined, &mut emit);
         Ok(())
     }
 }

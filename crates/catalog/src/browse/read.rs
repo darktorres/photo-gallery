@@ -10,6 +10,7 @@ pub(crate) mod grid;
 mod pieces;
 pub mod pool;
 mod scope;
+mod sorted;
 mod state;
 mod tree;
 

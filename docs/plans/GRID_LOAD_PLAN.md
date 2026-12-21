@@ -16,7 +16,7 @@ freeze (L4). A sorted list still waits for its whole read, and is still sorted i
 whole list is dropped at that switch. Until then the list still grows with the library, which breaks the bounded-memory rule
 (`BOUNDED_MEMORY_PLAN` 1.2). L3 makes each row smaller; only the paged grid ends the growth.
 
-**How sure each claim is.** **Recorded**: from another plan. **Measured**: a probe or an app run, M1 to M44 under
+**How sure each claim is.** **Recorded**: from another plan. **Measured**: a probe or an app run, M1 to M45 under
 [Measurements](#measurements). **Tested**: a test that ran. **Prototype**: built and tested in a scratch copy, not in the app.
 **Read**: the code says so. **Calculated**: arithmetic on the figures named. **Reasoned**: none of these.
 
@@ -36,7 +36,7 @@ A row changes state only when its evidence (a commit, a test or a log) is in the
 | L1 | Show name order as it is read | Built, committed (`cdb72099`) | [Its tests](#l1s-tests). In the app: the first photos after 0.38 to 0.53 s at 3 million photos, where the window waited 5 to 25 s for the whole list (M43). The prototypes: M18 to M20, M34, M35, M40 and M41 | — |
 | L5 | Eight connections | Built, committed (`7b5e4a05`) | [Its tests](#l5s-tests). In the app at 3 million photos, warm: the whole list by name in 1.9 to 2.4 s against 5.9, by size 3.2 to 3.3 s against 7.0 (M44). The whole real list in 197 s by a probe (M29) | — |
 | L6 | Read-ahead | Built with L5, committed (`7b5e4a05`) | [Its tests](#l6-read-ahead). The whole real list in 102 s by a probe (M29). M44 is warm, so it shows none of its gain | A cold run and a hard disk, in the app ([Not checked](#not-checked)) |
-| L4 | Whole-list work off the window's thread | Built but for sorted lists, committed (`cdb72099`) | The window's freeze was 3.0 to 7.2 s for the full list (M33). In the app's prototype, at 3 million photos, a refresh took 1.3 to 2.1 ms of the window, plus the rows on screen that change (M40) | [Sorted lists](#what-is-left-sorted-lists): next |
+| L4 | Whole-list work off the window's thread | Built, committed (`cdb72099`); its sorted lists' catalog side built, not committed | The window's freeze was 3.0 to 7.2 s for the full list (M33). In the app's prototype, at 3 million photos, a refresh took 1.3 to 2.1 ms of the window, plus the rows on screen that change (M40). A sorted list's first part before its moves (M45) | [Sorted lists](#what-is-left-sorted-lists): how the window takes the rest |
 | L3 | A smaller kept row | Measured (M10); designed on paper only | 80 bytes a row, 7.8 GB for the full list | Only if the paged grid is still far off |
 | L2 | Read less for each row | Dropped (LD11) | It would save about 0.2 µs of a row's 10 (M16) | — |
 | L7 | An index per sort, for the whole library | Dropped (LD1) | The whole list takes 10 times as long through the index (M15) | — |
@@ -47,8 +47,8 @@ Everything this plan has still to do or to check, in the order it is to be done.
 
 | # | What | Kind | Where it is described | State |
 |---|---|---|---|---|
-| R1 | **Sorted lists through the pool:** keys of 16 bytes beside the chunks, sorted by eight threads, the first 5,000 shown at once, the photos moved in place. Today the keys are read through the pool but sorted in one piece on the list's thread, and the first sorted photos wait for the whole sort | Build | [L4, what is left](#what-is-left-sorted-lists) | Next |
-| R2 | **`just lint` and `check-linux`** on the committed work (`cdb72099`, `7b5e4a05`) | Check | — | `just lint` passes, after nine fixes: two from L1 (a test helper's `panic!`; the cut dialog's `Qt.callLater` on a C++ method, which the QML compiler left to the interpreter, now the dialog's `cancelled()`), the rest from L5 and L6 (the stream's `next` is `advance`, a test fixture builds a list in parts, `READERS` is a `u8`, the read-ahead's sizes in `pg_model::bytes`, a needless cache pragma, the probe's MiB, and the pool reached by its own path). `check-linux` not run; the owner asks for it |
+| R1 | **Sorted lists through the pool:** keys of 16 bytes beside the chunks, sorted by eight threads, the first part shown at once, the photos moved in place, and the rest put in | Build | [L4, what is left](#what-is-left-sorted-lists) | The catalog's side built, not committed: whole-number keys, the sort on eight threads, the first part at once, the moves in place, the rest handed on a chunk a part with nothing copied; its tests, and the catalog's 730, pass. By size through the pool the first entries now come after 2.2 to 3.1 s of a 2.7 to 3.4 s list, where they came after all of it (M45). Open: how the window takes the rest, which still comes as parts appended one at a time |
+| R2 | **`just lint` and `check-linux`** on the committed work (`cdb72099`, `7b5e4a05`) | Check | — | `just lint` passes, after nine fixes: two from L1 (a test helper's `panic!`; the cut dialog's `Qt.callLater` on a C++ method, which the QML compiler left to the interpreter, now the dialog's `cancelled()`), the rest from L5 and L6 (the stream's `next` is `advance`, a test fixture builds a list in parts, `READERS` is a `u8`, the read-ahead's sizes in `pg_model::bytes`, a needless cache pragma, the probe's MiB, and the pool reached by its own path) (`56bee49c`). `check-linux` found four cycles of modules that L1, L5 and L6 made, now broken (`d240cee8`). Both pass, by the owner's run after `80d5e081` |
 | R3 | **The pool cold, and on a hard disk (1 MiB read-ahead), in the app.** M44 is warm on a solid drive, so the read-ahead's gain has been measured only by probes (M29, M38) | Measure | [L6](#l6-read-ahead) | Not run |
 | R4 | **A filtered list through the pool, in the app.** The catalog's tests read filtered lists through it; no app run did | Measure | [L5](#l5-eight-connections) | Not run |
 | R5 | **LD25 in the app:** a refresh while the view is away from the selected photo. The page's tests place the view as LD25 says | Measure | [The window](#the-window) | Not run |
@@ -268,14 +268,18 @@ read, nor for a refresh of the full list, about 7 s of work (calculated from M26
 
 ### What is left: sorted lists
 
-Today a sorted list's keys are read through the pool, then sorted in one piece on the list's thread, and handed on in parts. The design:
+The design, with what is built of it (`browse/read/sorted.rs`, the pool and the one connection alike, not committed):
 
-1. Each connection reads its pieces with the sort's key. Put in order, the photos go into chunks, and beside them goes a list of keys and
-   numbers, 16 bytes a photo. A key is a whole number that sorts as the list does, with none last. The extension, the one text key, takes
-   its rank among the extensions.
-2. The keys are sorted by eight threads, with ties in name order.
-3. The first 5,000 photos are shown at once, by L1's append. Nothing of a sorted list goes to the window as one part (M40).
-4. The photos are moved to their places in the memory they are in, and the rest is put in as a refresh is.
+1. **Built.** Each connection reads its pieces with the sort's key. Put in order, the photos go into chunks of the parts' size, and beside
+   them goes one number a photo, 16 bytes: whether the key is missing, the key, and the photo's place in name order. Every key is a whole
+   number (`pg_query::key_sql`): the extension, the one text key, is its place among the extensions' names (`pg_ext_rank`). So none is
+   missing but a NULL, every whole number keeps its order, and ties stay in name order.
+2. **Built.** The order is sorted by eight threads: split at its middle value, a half for each thread.
+3. **Built.** The first part (500 photos for a list that replaces the one shown, 5,000 for a refresh) is copied out and handed on at once.
+   Nothing of a sorted list goes to the window as one part (M40).
+4. **Built:** the photos are moved to their places in the memory they are in, each once, and each chunk is then handed on as a part, with
+   nothing copied. **Open:** "the rest is put in as a refresh is". The window takes the rest as it takes any list's parts, one at a time,
+   each laid out and told to the view on its own: 600 parts at 3 million photos, 19,500 for the full list, all at once.
 
 At 3 million photos, cold, the first rows came after 3.4 to 3.6 s, and the whole list 0.4 s later, against 19.5 s before (M30). For the full
 list, that is the read, then about 3 s for the sort and 15 s for the moves, at 96 bytes a photo (calculated from M26; 112 before, read). So
@@ -417,7 +421,7 @@ Release builds on Windows, 12 logical cores, 64 GB of memory. **Synthetic catalo
 `first_import_probe`, with random sizes, dates and types from `list_read_probe full-made-up`. It lies in
 `D:\PhotoGallery\synthetic\grid-load-scratch`. **Real catalog:** 44.36 GB, only ever read. Outputs of M1 to M12 are in
 `D:\PhotoGallery\synthetic\`. M13 to M32 and M34 to M41 come from scratch crates, tests and a scratch copy of the app that are not in the
-repository; their figures are kept here only. M42 to M44 are the code as built in the repository. "Today" in a measurement is the app before
+repository; their figures are kept here only. M42 to M45 are the code as built in the repository. "Today" in a measurement is the app before
 `cdb72099`.
 
 **Cold and warm.** M2 to M12 did not control the cache. The old probe's "purge" opens the file with `FILE_FLAG_NO_BUFFERING`, which does
@@ -912,6 +916,21 @@ for (from the process's start).
   (LD23) was there.
 - **The warnings** are the same in both builds: pictures whose originals the synthetic library does not have.
 - **A cold list** was not timed: the caches were not cleared.
+
+**M45. R1's catalog side as built** (`list_sort_probe`, uncommitted tree), synthetic, 3,015,000 photos, solid drive, warm, one run of each
+key in the order shown, parts of 500 then 5,000. "First entries" is the first part that holds photos.
+
+| Key | One connection: first entries, whole list | The pool: first entries, whole list |
+|---|---|---|
+| Size | 6.3 s, 6.7 s | 2.2 s, 2.7 s |
+| Size, again | 7.7 s, 8.1 s | 2.7 s, 3.2 s |
+| Modified | 6.6 s, 7.1 s | 3.0 s, 3.3 s |
+| Extension | 8.5 s, 9.0 s | 3.1 s, 3.4 s |
+| Size, last | 6.0 s, 6.3 s | 2.4 s, 2.8 s |
+
+The first sorted entries come 0.35 to 0.47 s before the end: the moves, about what M26 had for them (0.40 s), with the sort before them
+too short to tell from the read. Before, they came with the end (M44: the pool by size, 3.0 s in all). The whole lists take what M44 had,
+by one connection and by the pool. By name, the pool read the list in 3.6 s, the first entries after 39 ms (its connections opening).
 
 ## Not checked
 

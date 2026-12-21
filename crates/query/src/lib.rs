@@ -474,9 +474,9 @@ const NOT_DUPLICATES: &str = concat!(
 pub fn key_sql(sort: Sort) -> Option<&'static str> {
     match sort.key {
         SortKey::Name => None,
-        // Text, not a number: the extension's name (`pg_ext` of its stored code), which the grid compares as SQLite
-        // does (`compare_keys`). Every stored file has an extension the library holds.
-        SortKey::Extension => Some("pg_ext(l.ext)"),
+        // The extension's place in name order among the held ones (`pg_ext_rank` of its stored code), so that every key is a
+        // whole number, as the grid sorts them. Every stored file has an extension the library holds.
+        SortKey::Extension => Some("pg_ext_rank(l.ext)"),
         SortKey::Size => Some("f.size"),
         SortKey::Modified => Some("f.mtime"),
         SortKey::Taken => Some(concat!(
@@ -521,6 +521,8 @@ pub fn key_sql(sort: Sort) -> Option<&'static str> {
 ///   without it can read every table and index, but not write `links` or check or rebuild the index.
 /// - `pg_ext(code)`: an extension's name from its stored code (`Ext::from_code`); NULL for a code this build doesn't
 ///   hold.
+/// - `pg_ext_rank(code)`: the place of that name among the held extensions' names, in their byte order: the extension's
+///   sort key, a whole number as every other key is (`key_sql`); NULL where `pg_ext` is.
 /// - `pg_contains(name, text)`: the name filter.
 pub fn register_functions(conn: &Connection, rules: PathRules) -> rusqlite::Result<()> {
     let pure = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
@@ -538,6 +540,13 @@ pub fn register_functions(conn: &Connection, rules: PathRules) -> rusqlite::Resu
         Ok(match ctx.get_raw(0) {
             ValueRef::Integer(code) => Ext::from_code(code).map_or(Value::Null, |e| Value::Text(e.key().to_string())),
             _ => Value::Null,
+        })
+    })?;
+    let ranks = ext_ranks();
+    conn.create_scalar_function("pg_ext_rank", 1, pure, move |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Integer(code) => usize::try_from(code).ok().and_then(|code| ranks.get(code)).copied(),
+            _ => None,
         })
     })?;
     // Whether a name contains a text, ignoring case as Windows does (Unicode, unlike SQLite's LIKE). A name is its
@@ -559,6 +568,20 @@ pub fn register_functions(conn: &Connection, rules: PathRules) -> rusqlite::Resu
             Ok(needle.found_in(&String::from_utf8_lossy(name)))
         },
     )
+}
+
+/// `pg_ext_rank`'s answers, by stored code: each held extension's place among their names in byte order (`str`'s order, and
+/// SQLite's for text).
+fn ext_ranks() -> Vec<i64> {
+    let mut by_name: Vec<Ext> = (0..).map_while(Ext::from_code).collect();
+    by_name.sort_unstable_by_key(|e| e.key());
+    let mut ranks = vec![0; by_name.len()];
+    for (place, ext) in (0..).zip(&by_name) {
+        if let Some(rank) = usize::try_from(ext.code()).ok().and_then(|code| ranks.get_mut(code)) {
+            *rank = place;
+        }
+    }
+    ranks
 }
 
 /// Whether `name` contains `text`, both in lower case (Unicode): `name.to_lowercase().contains(&text.to_lowercase())`.
@@ -685,8 +708,9 @@ mod tests {
         assert!(found(raw, "img_") && found(raw, "\u{FFFD}"));
     }
 
-    /// `path_name_key` is the rules' name key, in SQL, for both rule sets; `pg_ext` names a stored code. Both can be in an
-    /// index (deterministic), and an expression index on the key is used by a lookup that names the same expression.
+    /// `path_name_key` is the rules' name key, in SQL, for both rule sets; `pg_ext` names a stored code, and `pg_ext_rank`
+    /// places it among the names. The key can be in an index (deterministic), and an expression index on it is used by a
+    /// lookup that names the same expression.
     #[test]
     fn the_key_and_extension_functions_are_the_models() {
         for rules in [PathRules::Windows, PathRules::Posix] {
@@ -723,6 +747,21 @@ mod tests {
         let ext = |code: i64| -> Option<String> { conn.query_row("SELECT pg_ext(?1)", [code], |r| r.get(0)).unwrap() };
         assert_eq!(ext(Ext::of("png").unwrap().code()).as_deref(), Some("png"));
         assert_eq!(ext(-1), None);
+        // The rank orders the codes as their names do, and is NULL where the name is.
+        let rank =
+            |code: i64| -> Option<i64> { conn.query_row("SELECT pg_ext_rank(?1)", [code], |r| r.get(0)).unwrap() };
+        let mut codes: Vec<i64> = (0..).map_while(Ext::from_code).map(Ext::code).collect();
+        let by_rank = {
+            codes.sort_by_key(|&code| rank(code));
+            codes.iter().map(|&code| ext(code).unwrap()).collect::<Vec<_>>()
+        };
+        let mut by_name = by_rank.clone();
+        by_name.sort();
+        assert_eq!(by_rank, by_name);
+        let ranks: Vec<i64> = codes.iter().map(|&code| rank(code).unwrap()).collect();
+        assert_eq!(ranks, (0..).take(codes.len()).collect::<Vec<i64>>(), "each place once");
+        assert_eq!(rank(-1), None);
+        assert_eq!(rank(i64::try_from(codes.len()).unwrap()), None);
     }
 
     /// The border facets' SQL literals are the classes' stored codes, and the kind literals the kinds'.

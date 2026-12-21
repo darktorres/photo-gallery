@@ -22,10 +22,11 @@ use pg_sqlite::{ReadAhead, Snapshot};
 use rusqlite::types::Value;
 use rusqlite::{Connection, InterruptHandle, params_from_iter};
 
-use super::entry::{SORT_COLUMN, entry_from_row};
-use super::grid::{compare_keys, hidden_count, total_sql};
+use super::entry::entry_from_row;
+use super::grid::{hidden_count, total_sql};
 use super::pieces::{Cutter, Piece, PieceSql, cut_sql};
 use super::scope::scope;
+use super::sorted::{Key, Sorter, key_of};
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::role::{DEFAULT_CACHE, Role};
@@ -60,10 +61,10 @@ struct Connections {
     readers: Vec<Catalog>,
 }
 
-/// What a reader read of a piece: its entries, with their sort keys when the list is sorted.
+/// What a reader read of a piece: its entries, with their sort keys ([`key_of`]) when the list is sorted.
 struct Read {
     entries: Vec<Entry>,
-    keys: Vec<Value>,
+    keys: Vec<Key>,
 }
 
 impl ListPool {
@@ -174,26 +175,17 @@ impl ListPool {
             );
             return cutter.listed_grid_parts(folder, recursive, query, sort, split, emit);
         };
-        let keyed = key.is_some();
+        let keyed = key.map(|_| sort.descending);
         let job = Job { scope: &scope, values: &values, query, sql: &sql, keyed, state: &state, cancel, fail_at };
-        let mut keyed = Vec::new();
-        let ended = job.run(pieces, totals, readers, split, &mut keyed, &mut emit);
+        let mut sorter = Sorter::new(split.rest);
+        let ended = job.run(pieces, totals, readers, split, &mut sorter, &mut emit);
         drop(cut);
         drop(tx);
         drop(state);
         self.shared = true;
         let Ended::Read { examined } = ended? else { return Ok(()) };
         // A sorted list: every key is read, and the list follows in parts.
-        keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, sort.descending));
-        let mut sorted = keyed.into_iter().map(|(_, e)| e);
-        let mut size = split.first.max(1);
-        while sorted.len() > 0 {
-            let entries = sorted.by_ref().take(size).collect();
-            if !emit(GridPart { entries, examined, totals: None }) {
-                break;
-            }
-            size = split.rest.max(1);
-        }
+        sorter.hand_on(split, examined, &mut emit);
         Ok(())
     }
 }
@@ -219,23 +211,23 @@ struct Job<'a> {
     values: &'a [Value],
     query: &'a Query,
     sql: &'a PieceSql,
-    keyed: bool,
+    /// For a sorted list, whether its order is descending: its entries are read with their keys.
+    keyed: Option<bool>,
     state: &'a Snapshot,
     cancel: Option<Arc<AtomicBool>>,
     fail_at: Option<usize>,
 }
 
 impl Job<'_> {
-    /// Cuts the pieces and hands each on as it is read, in order: entries as parts in name order, and the keyed entries into
-    /// `keyed` for a sorted list. The totals come with the first part after the first that finds them read, or with one of
-    /// their own after the last.
+    /// Cuts the pieces and hands each on as it is read, in order: entries as parts in name order, and into `sorter` for a sorted
+    /// list. The totals come with the first part after the first that finds them read, or with one of their own after the last.
     fn run(
         &self,
         mut pieces: Cutter<'_>,
         totals: &mut Catalog,
         readers: &mut [Catalog],
         split: GridSplit,
-        keyed: &mut Vec<(Value, Entry)>,
+        sorter: &mut Sorter,
         emit: &mut dyn FnMut(GridPart) -> bool,
     ) -> Result<Ended> {
         let stop = AtomicBool::new(false);
@@ -259,7 +251,7 @@ impl Job<'_> {
             let cancel = self.cancel.clone();
             let mut hand =
                 Hand { next: 0, examined: 0, sizes: VecDeque::new(), early: BTreeMap::new(), totals: None, cancel };
-            let ended = self.hand_on(&mut pieces, &work_tx, &read_rx, &totals_rx, split, &mut hand, keyed, emit);
+            let ended = self.hand_on(&mut pieces, &work_tx, &read_rx, &totals_rx, split, &mut hand, sorter, emit);
             // The readers end with the piece they are reading: cut short, when the list is not read to its end.
             stop.store(true, Ordering::SeqCst);
             drop(work_tx);
@@ -280,10 +272,11 @@ impl Job<'_> {
         totals: &Receiver<Result<GridTotals>>,
         split: GridSplit,
         hand: &mut Hand,
-        keyed: &mut Vec<(Value, Entry)>,
+        sorter: &mut Sorter,
         emit: &mut dyn FnMut(GridPart) -> bool,
     ) -> Result<Ended> {
         let limit = usize::from(READERS) * AHEAD;
+        let sorted = self.keyed.is_some();
         let (mut cut, mut size, mut cutting) = (0, split.first, true);
         loop {
             // The pieces are cut ahead of the readers, while fewer than the limit wait to be handed on; what is read meanwhile
@@ -305,7 +298,7 @@ impl Job<'_> {
                         Err(TryRecvError::Disconnected) => return Err(ended_early()),
                     }
                 }
-                if !hand.give(self.keyed, totals, keyed, emit)? {
+                if !hand.give(sorted, totals, sorter, emit)? {
                     return Ok(Ended::Stopped);
                 }
             }
@@ -314,7 +307,7 @@ impl Job<'_> {
             }
             let (k, r) = read.recv().map_err(|_| ended_early())?;
             hand.early.insert(k, r);
-            if !hand.give(self.keyed, totals, keyed, emit)? {
+            if !hand.give(sorted, totals, sorter, emit)? {
                 return Ok(Ended::Stopped);
             }
         }
@@ -372,8 +365,8 @@ impl Job<'_> {
     fn read_piece(&self, conn: &Connection, piece: &Piece) -> Result<Read> {
         let mut read = Read { entries: Vec::with_capacity(piece.links), keys: Vec::new() };
         self.sql.read(conn, piece, |r| {
-            if self.keyed {
-                read.keys.push(r.get::<_, Value>(SORT_COLUMN)?);
+            if let Some(descending) = self.keyed {
+                read.keys.push(key_of(r, descending)?);
             }
             read.entries.push(entry_from_row(r)?);
             Ok(())
@@ -404,7 +397,7 @@ impl Hand {
         &mut self,
         sorted: bool,
         totals: &Receiver<Result<GridTotals>>,
-        keyed: &mut Vec<(Value, Entry)>,
+        sorter: &mut Sorter,
         emit: &mut dyn FnMut(GridPart) -> bool,
     ) -> Result<bool> {
         while let Some(read) = self.early.remove(&self.next) {
@@ -428,7 +421,7 @@ impl Hand {
             };
             self.totals = self.totals.or(told);
             let entries = if sorted {
-                keyed.extend(read.keys.into_iter().zip(read.entries));
+                read.keys.into_iter().zip(read.entries).for_each(|(key, entry)| sorter.push(key, entry));
                 Vec::new()
             } else {
                 read.entries

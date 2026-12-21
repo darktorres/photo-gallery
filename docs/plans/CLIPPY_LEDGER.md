@@ -12,7 +12,7 @@ Baseline recorded 2026-11-05 at commit `c988b9c`.
   `todo`, `unimplemented`, `mem_forget`, `exit` and `panic` at deny; `allow_attributes` and `string_slice` at warn. The
   Phase 2 lints `print_stdout` and `print_stderr` are at deny, the Phase 3 lints `unwrap_used`, `expect_used` and
   `indexing_slicing` too, and the Phase 4 lints (`cast_lossless`, `cast_possible_truncation`, `cast_sign_loss`,
-  `cast_possible_wrap`, `cast_precision_loss`, `as_conversions`) too.
+  `cast_possible_wrap`, `cast_precision_loss`, `as_conversions`) too. The Phase 5 lints are enabled as well, at the levels in the Phase 5 table (`[workspace.lints.rust]` and `[workspace.lints.clippy]`).
 - Each crate opts in with `[lints] workspace = true`. `vendor/` holds only a README now (no crates are copied there any more); the forks are git dependencies pinned by `rev` in the root `Cargo.toml`.
 - `[workspace.lints.rust]` sets `unreachable_pub` at warn (Phase 12, `e1477ee`), `missing_docs` at warn (Phase 9 of the consistency program: every public item and field has a doc comment) and `unsafe_code` at deny (Phase 8 of the consistency program). The crates without unsafe code say `#![forbid(unsafe_code)]` at their root; an unsafe item carries `#[expect(unsafe_code, reason)]`. `UnsafePolicy` in `tools/test_ci_files.py` checks the forbid side (crates outside `UNSAFE_CRATES` forbid it, the unsafe crates do not, and the workspace denies `unsafe_code`); the `expect` on each unsafe item is left to the compiler's deny.
 - `clippy.toml` bans `std::collections::HashMap`, `HashSet` and `RandomState` (`disallowed-types`), and `disallowed-methods` bans `std::time::SystemTime::now`, `std::env::temp_dir`, `pg_platform::names::rule_path_in` and `rule_path_of`, with the test allowances. `crates/wording/clippy.toml` is the one crate-level file: it repeats the root's test allowances and hash-collection bans, and adds bans on the wall clock, threads and file reads.
@@ -57,40 +57,52 @@ Phases 5 to 14 group the remaining lints by the work each one needs: enable now,
 
 ## Phase 5: enable lints with no hits
 
-To be enabled in one change. Each lint has zero hits in the current tree, so the change is configuration only. Rustdoc lints (`rustdoc::all`) also have zero hits on Windows and WSL.
+Configuration only for the lints with zero hits, which are enabled (2026-12-21). The 45 lints with hits are not enabled: each needs code changes first, and their counts are in the table and the list below. Rustdoc lints (`rustdoc::all`) also have zero hits on Windows and WSL.
 
 | Lint                                                            | Level | Hits | Work                                             | Status      |
 |-----------------------------------------------------------------|-------|------|--------------------------------------------------|-------------|
-| `allow_attributes_without_reason`                               | warn  | 0    | none                                             | not started |
-| `try_err`                                                       | deny  | 0    | none                                             | not started |
-| `get_unwrap`                                                    | deny  | 0    | none                                             | not started |
-| `unwrap_in_result`                                              | deny  | 0    | none                                             | not started |
-| `string_to_string`                                              | warn  | 0    | none                                             | not started |
-| `rest_pat_in_fully_bound_structs`                               | warn  | 0    | none                                             | not started |
-| `unneeded_field_pattern`                                        | warn  | 0    | none                                             | not started |
-| `unsafe_op_in_unsafe_fn`                                        | deny  | 0    | none                                             | not started |
-| `single_use_lifetimes`                                          | warn  | 0    | none                                             | not started |
-| `redundant_lifetimes`                                           | warn  | 0    | none                                             | not started |
-| `unnameable_types`                                              | warn  | 0    | none                                             | not started |
-| `impl_trait_redundant_captures`                                 | warn  | 0    | none                                             | not started |
-| `trivial_casts`                                                 | warn  | 0    | none                                             | not started |
-| `unused_import_braces`                                          | warn  | 0    | none                                             | not started |
-| `unused_lifetimes`                                              | warn  | 0    | none                                             | not started |
-| `macro_use_extern_crate`                                        | warn  | 0    | none                                             | not started |
-| `meta_variable_misuse`                                          | warn  | 0    | none                                             | not started |
-| `unused_macro_rules`                                            | warn  | 0    | none                                             | not started |
-| `non_ascii_idents`                                              | warn  | 0    | none                                             | not started |
-| clippy cargo group, except `multiple_crate_versions` (Phase 12) | warn  | 0    | none                                             | not started |
-| the 162 names below                                             | deny  | 0    | Add each name at `deny`; no code change expected | not started |
+| `allow_attributes_without_reason`                               | warn  | 2    | Add a reason to each `allow` (catalog)           | not enabled |
+| `try_err`                                                       | deny  | 0    | none                                             | enabled     |
+| `get_unwrap`                                                    | deny  | 7    | Test code only: `v.get(i).unwrap()` becomes `v[i]` | not enabled |
+| `unwrap_in_result`                                              | deny  | 224  | All in test code (integration tests and `#[cfg(test)]`): `#![expect]` per test file, or tests that return `()` | not enabled |
+| `string_to_string`                                              | warn  | 0    | Not in toolchain (clippy 0.1.102): left out until the name is checked again | left out    |
+| `rest_pat_in_fully_bound_structs`                               | warn  | 1    | `tree.rs:152`: remove `, ..`                     | not enabled |
+| `unneeded_field_pattern`                                        | warn  | 2    | Use `..` in place of wildcard fields (client, wording) | not enabled |
+| `unsafe_op_in_unsafe_fn`                                        | deny  | 0    | none                                             | enabled     |
+| `single_use_lifetimes`                                          | warn  | 3    | Elide each lifetime used once (import, jobs, wording) | not enabled |
+| `redundant_lifetimes`                                           | warn  | 0    | none                                             | enabled     |
+| `unnameable_types`                                              | warn  | 12   | Reachable items in private modules (catalog writers, app prefs); cxx-qt bridge enums need a decision | not enabled |
+| `impl_trait_redundant_captures`                                 | warn  | 0    | none                                             | enabled     |
+| `trivial_casts`                                                 | warn  | 0    | none                                             | enabled     |
+| `unused_import_braces`                                          | warn  | 0    | none                                             | enabled     |
+| `unused_lifetimes`                                              | warn  | 0    | none                                             | enabled     |
+| `macro_use_extern_crate`                                        | warn  | 0    | none                                             | enabled     |
+| `meta_variable_misuse`                                          | warn  | 0    | none                                             | enabled     |
+| `unused_macro_rules`                                            | warn  | 0    | none                                             | enabled     |
+| `non_ascii_idents`                                              | warn  | 0    | none                                             | enabled     |
+| clippy cargo group, except `multiple_crate_versions` (Phase 12) | warn  | 0    | none                                             | enabled     |
+| the 161 names below                                             | deny  | see  | 123 enabled at `deny` (zero hits); 38 with hits are not enabled, listed below | 123 of 161  |
 
-These 162 lints are not in the default set, have zero hits in the current tree on Windows and WSL, and are not named
-elsewhere in this ledger. Enabling them is configuration only: each has zero sites, so the gate stays clean and the
+These 161 lints are not in the default set. 123 have zero hits in the current tree on Windows and WSL and are enabled; the 38 with hits are listed below and are not enabled. None is named
+elsewhere in this ledger. `string_to_string` (in the rows above) and `large_stack_frames` are not in the toolchain's lint list, so they are left out. Enabling them is configuration only: each has zero sites, so the gate stays clean and the
 change adds no churn. Enable them at `deny` in `[workspace.lints.clippy]` in one change. A `warn` stage does not fit the
 gate: `just lint` runs clippy with `-D warnings` (see Current configuration), so a warn-level lint fails it. With zero
 hits, `deny` passes the gate directly.
 
 Before adding a name, check it against the toolchain's lint list (`cargo clippy -- -W help`). Some names in the
 list are deprecated or renamed, and enabling those does nothing, so they are left out until they are checked.
+Checked on 2026-12-21 against clippy 0.1.102 (rustc 1.102.0-nightly): every name in the Phase 5 rows is recognised except `string_to_string` and `large_stack_frames`, and the 161 names are recognised at the level the table gives (`deny`).
+
+Status `enabled` means the change is in `Cargo.toml`. On 2026-12-21 the workspace clippy step (`cargo clippy --workspace --all-targets --locked -- -D warnings`) passed with the 123 enabled names and the enabled explicit rows. The other `just lint` steps (feature builds, `fuzz/Cargo.toml`, the Linux container check) have not been run, so a row is `done` only after the whole gate passes (Method).
+
+Names with hits, not enabled (diagnostics over all targets, the 2026-12-21 run with `--cap-lints=warn`; 454 in total over 45 lints, the 7 explicit rows above and these 38):
+
+- `definition_in_module_root` 36, `inline_always` 27, `create_dir` 22, `iter_on_single_items` 14, `unnecessary_wraps` 12, `rc_buffer` 10, `manual_assert` 8, `cfg_not_test` 8, `same_name_method` 7, `needless_collect` 5, `unnecessary_rest_pattern` 4, `doc_paragraphs_missing_punctuation` 4
+- `needless_continue` 3, `format_collect` 3, `doc_link_code` 3, `option_option` 3, `equatable_if_let` 3, `infinite_loop` 3, `large_stack_arrays` 3
+- `unnecessary_safety_comment` 2, `elidable_lifetime_names` 2, `enum_glob_use` 2, `ref_option` 2, `ip_constant` 2, `cloned_instead_of_copied` 2
+- `filetype_is_file` 1, `mutex_atomic` 1, `verbose_bit_mask` 1, `tuple_array_conversions` 1, `inconsistent_struct_constructor` 1, `collection_is_never_read` 1, `manual_let_else` 1, `suspicious_operation_groupings` 1, `iter_filter_is_ok` 1, `self_only_used_in_recursion` 1, `manual_string_new` 1, `useless_let_if_seq` 1, `suspicious_xor_used_as_pow` 1
+
+Likely false positives, to confirm before enabling: `mutex_atomic` (`span/trace.rs`: the mutex pairs with a `Condvar`), `collection_is_never_read` (`thumbs/pending.rs`: read by `hash`), `suspicious_operation_groupings` (`desktop-library/log_model.rs`).
 
 alloc_instead_of_core as_pointer_underscore as_ptr_cast_mut as_underscore branches_sharing_code
 cfg_not_test checked_conversions clear_with_drain cloned_instead_of_copied coerce_container_to_any

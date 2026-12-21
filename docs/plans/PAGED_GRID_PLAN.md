@@ -1,6 +1,7 @@
 # Paged grid: show any folder, in any order, without reading the whole list
 
-> Record: content as of commit `10c84563`, 2026-12-17.
+> Record: content as of commit `10c84563`, 2026-12-17; [From the grid-load plan](#from-the-grid-load-plan) added on 2026-12-21, at
+> commit `22c088dd`.
 > Nothing here is built but the import fix of 0.1. Figures are marked **measured** (a probe, a log or a query), **calculated** (from a measured
 > figure), or **reasoned** (neither run nor reproduced).
 
@@ -120,6 +121,35 @@ SQLite itself, 3 million rows in memory:
 | Adding rows already in the table to one index, 10,000 a turn | 3.6 and 7.0 µs a photo. The longest turn took 434 ms, so turns must be smaller |
 | Size | table 30 bytes a photo, date index 24, width index 18 |
 
+### From the grid-load plan
+
+`GRID_LOAD_PLAN` shortens the whole-list grid's wait until this plan replaces it, and builds nothing more for it (its LD31). What it found
+that this plan uses is here; its measurements are its M29 and M46.
+
+- **One aspect for the rows and the cells (5.1).** The aspect a row's ends are chosen by must be the very value its cells are placed by,
+  and the cursor's neighbours, and any copy a page or a worker carries: one aspect, defined once. With the aspect rounded to 32 bits on one
+  side only, the cells of 24 million real photos were off the grid's width by up to 2 × 10⁻⁴ px, and today's rows differed in 1,687,210 of
+  2,392,999 at 1,900 px: one end that the rounding moves moves every row after it (measured, M46). A stretch bounds that to itself, but
+  a row chosen with one value and placed with another is still wrong (reasoned).
+- **A lookup is judged when its answer comes (5.4, 5.7).** Reveal and the last file read the catalog for a place. Whether the photo may
+  still be selected, and whether a Reveal says "not found", depend on what happened meanwhile: the user selected, scrolled, pressed a
+  moving key or opened the viewer, or another list was opened. So the controller decides when the answer comes, and not when it asked. The
+  start ends (`Started`) after the answer to its last ask, unless the user acts first: today the last file is selected before `Started`
+  only by the order of the window's queue (read).
+- **Reading the whole library (1.2).** Through eight connections with a read-ahead of 64 KiB, the whole real list in name order took
+  102 s, against about 17 minutes on one connection (measured, M29). The pool and the read-ahead are built (`ListPool`,
+  `pg_sqlite::read_ahead`).
+- **A narrow read saves less from the drive than warm runs say.** Through that pool, cold, the link alone or with one sort value took 47
+  to 71% of a whole read of the synthetic catalog; warm, 23 to 47% (measured, M46). Figures calculated from warm runs, such as 0.5's,
+  overstate what reading fewer columns saves.
+- **Ties are common in real values (G10, 0.4).** The first 24,003,365 photos in name order have 22,577,070 distinct modified times and
+  1,211,040 sizes, about 20 photos a size (measured, M46).
+- **Folders (1.2, 3.2).** 559,434 folders hold photos of their own: 438,994 fewer than 100, 1,942 more than 5,000, the largest 9,159,781
+  (measured, M46).
+- **A sort in memory (3.2).** `browse/read/sorted.rs` sorts a list read whole, on eight threads, by keys of 16 bytes: every key a whole
+  number (`pg_query::key_sql`), ties in name order. It sorted 24 million made-up photos in 0.5 to 0.8 s, so 16,384 photos take a moment
+  next to their read (calculated).
+
 ## The design
 
 ### Ranges
@@ -186,7 +216,7 @@ A photo is *filed* in a sort when its entry is in that sort's table. Until then 
 | Disk | about 20 GB, on top of 47.6 GB today: 4 GB for the values, 1.6 to 2 GB for each sort that holds every photo (calculated from 0.3) |
 | Import | nothing measurable (measured at 4 million photos) |
 | Filing after an import | 23 to 35 s per million photos, for all sorts together, in batches of 50,000 and more (measured in 0.3). The counts add 3 to 6 s |
-| The first fill | about 48 minutes, in the background, once: 18 minutes to read what today's list reads, 27 to file it and 2 to 3 for the counts and the creation date (calculated from 0.3). It writes each range's part of a table once and in order, so it should not depend on the tables fitting in memory (reasoned) |
+| The first fill | about 31 minutes, in the background, once: 2 minutes to read what today's list reads, through the grid-load plan's pool (18 on one connection), 27 to file it and 2 to 3 for the counts and the creation date (calculated from 0.3 and [its M29](#from-the-grid-load-plan)). It writes each range's part of a table once and in order, so it should not depend on the tables fitting in memory (reasoned) |
 
 ## Phase 0. Prove what is not proven
 
@@ -416,6 +446,8 @@ by its link and never by a bare index.
   log(height / height asked for)². Only the list's last row may end short.
 - To place a photo, the photos around it are read until a start is found on each side.
 - A photo added, removed or changed in shape moves only the rows of its own stretch, and of the next one when it was a start.
+- A row's ends are chosen by the same aspect its cells are placed by, wherever either is done ([From the grid-load
+  plan](#from-the-grid-load-plan)).
 
 `BOUNDED_MEMORY_PLAN` 7.6 found that today's rows may never line up again after an edit. This rule ends that.
 
@@ -435,7 +467,7 @@ value is estimated (G2). The bar settles on the exact number once the page is re
 | Arrow keys | Left and right by place, up and down by the rows near the view. At the edge of what is loaded, the step waits for its page |
 | Home, End | The first page, the last page |
 | The viewer's next and previous, and the pictures it loads ahead | The places around the shown photo. The viewer keeps its place when the list changes |
-| Reveal, and the last file at the start | The file's place from its link, then the page around it. "Not found" only when the catalog says so |
+| Reveal, and the last file at the start | The file's place from its link, then the page around it. "Not found" only when the catalog says so. Both are judged when the answer comes, and the start ends after it unless the user acts first ([From the grid-load plan](#from-the-grid-load-plan)) |
 | A change of sort | The same photo stays selected, and the view moves to its new place |
 
 **5.5 Edits and changes.**
@@ -565,6 +597,7 @@ stopgap; it would be thrown away.
 - A move of a very large folder. Today it already rewrites a row for every photo below it (`links.mid`), which this plan
   does not change.
 - How the first fill reads the catalog best: name order reads it as slowly as today's list does, and id order is faster on
-  the drive but files in a worse order.
+  the drive but files in a worse order. Through the grid-load plan's pool, name order read the whole real list in 102 s
+  ([From the grid-load plan](#from-the-grid-load-plan)); id order was not tried that way.
 - Two app instances on one catalog: the filing pass needs a lease as the other passes have.
 - The web client: it needs the same pages, and its plan was not looked at.

@@ -1,8 +1,9 @@
 # Current grid: load time until the paged grid replaces it
 
-> Record: content as of commit `b9d8073c`, 2026-12-20.
-> Built and committed: 6.0, LD17, L1 with the list in chunks and most of L4 (`cdb72099`), then L5 with L6 (`7b5e4a05`). Left: L4's
-> sorted lists, and L3 only if it is needed. **Before** in this plan is the app before `cdb72099`.
+> Record: content as of commit `22c088dd`, 2026-12-21.
+> Built and committed: 6.0, LD17, L1 with the list in chunks and most of L4 (`cdb72099`), then L5 with L6 (`7b5e4a05`), then the sorted
+> lists' catalog side (`22c088dd`). Their window side is not built: the paged grid replaces it (LD31). Left: the checks R2 to R7, and L3
+> only if it is needed. **Before** in this plan is the app before `cdb72099`.
 
 **Goal.** Shorten the wait on the whole-list grid, from opening a folder to its first rows, and to the full list. For the user's library of
 97,672,357 photos the full list took 17.9 minutes, and nothing showed until it was in.
@@ -10,17 +11,19 @@
 **How, in short.** In name order the rows are shown as they are read, so the first screen does not wait for the list (L1). Eight
 connections read the list at one state of the catalog, with a read-ahead around each page (L5, L6): the whole real list took 102 s that way
 in a probe, against about 17 minutes on one connection. The work on a whole list is done off the window's thread, so the window does not
-freeze (L4). A sorted list still waits for its whole read, and is still sorted in one piece on the list's thread: that is what is left.
+freeze (L4). A sorted list is read whole, sorted on eight threads, and its first part handed on before the rest is moved into place; the
+window takes the rest as parts. Nothing more is built for sorted lists here, since the paged grid replaces the whole list (LD31).
 
 **Scope.** `PAGED_GRID_PLAN` replaces the whole list at its Phase 5 switch. This plan covers the time until then, and what it builds for the
 whole list is dropped at that switch. Until then the list still grows with the library, which breaks the bounded-memory rule
 (`BOUNDED_MEMORY_PLAN` 1.2). L3 makes each row smaller; only the paged grid ends the growth.
 
-**How sure each claim is.** **Recorded**: from another plan. **Measured**: a probe or an app run, M1 to M45 under
+**How sure each claim is.** **Recorded**: from another plan. **Measured**: a probe or an app run, M1 to M46 under
 [Measurements](#measurements). **Tested**: a test that ran. **Prototype**: built and tested in a scratch copy, not in the app.
 **Read**: the code says so. **Calculated**: arithmetic on the figures named. **Reasoned**: none of these.
 
-**Decisions.** LD1 to LD26, all accepted by the user on 2026-12-20, are each stated where they apply, with their id and their reason. The
+**Decisions.** LD1 to LD26, accepted by the user on 2026-12-20, and LD31, of 2026-12-21, are each stated where they apply, with their id
+and their reason. LD27 to LD30, the sorted lists' window side, were accepted on 2026-12-20 and dropped with it on 2026-12-21 (LD31). The
 code cites some of them by id (LD2, LD23, LD24).
 
 **The ids of `STARTUP_PLAN` Phase 6.** That plan defines 6.1 to 6.5 twice, with different meanings. Here they always mean its later
@@ -36,7 +39,7 @@ A row changes state only when its evidence (a commit, a test or a log) is in the
 | L1 | Show name order as it is read | Built, committed (`cdb72099`) | [Its tests](#l1s-tests). In the app: the first photos after 0.38 to 0.53 s at 3 million photos, where the window waited 5 to 25 s for the whole list (M43). The prototypes: M18 to M20, M34, M35, M40 and M41 | — |
 | L5 | Eight connections | Built, committed (`7b5e4a05`) | [Its tests](#l5s-tests). In the app at 3 million photos, warm: the whole list by name in 1.9 to 2.4 s against 5.9, by size 3.2 to 3.3 s against 7.0 (M44). The whole real list in 197 s by a probe (M29) | — |
 | L6 | Read-ahead | Built with L5, committed (`7b5e4a05`) | [Its tests](#l6-read-ahead). The whole real list in 102 s by a probe (M29). M44 is warm, so it shows none of its gain | A cold run and a hard disk, in the app ([Not checked](#not-checked)) |
-| L4 | Whole-list work off the window's thread | Built, committed (`cdb72099`); its sorted lists' catalog side built, not committed | The window's freeze was 3.0 to 7.2 s for the full list (M33). In the app's prototype, at 3 million photos, a refresh took 1.3 to 2.1 ms of the window, plus the rows on screen that change (M40). A sorted list's first part before its moves (M45) | [Sorted lists](#what-is-left-sorted-lists): how the window takes the rest |
+| L4 | Whole-list work off the window's thread | Built, committed (`cdb72099`); its sorted lists' catalog side committed (`22c088dd`); their window side dropped (LD31) | The window's freeze was 3.0 to 7.2 s for the full list (M33). In the app's prototype, at 3 million photos, a refresh took 1.3 to 2.1 ms of the window, plus the rows on screen that change (M40). A sorted list's first part before its moves (M45) | — ([Sorted lists](#sorted-lists-ld31): what they still lack is fixed only if it is met in use) |
 | L3 | A smaller kept row | Measured (M10); designed on paper only | 80 bytes a row, 7.8 GB for the full list | Only if the paged grid is still far off |
 | L2 | Read less for each row | Dropped (LD11) | It would save about 0.2 µs of a row's 10 (M16) | — |
 | L7 | An index per sort, for the whole library | Dropped (LD1) | The whole list takes 10 times as long through the index (M15) | — |
@@ -47,13 +50,13 @@ Everything this plan has still to do or to check, in the order it is to be done.
 
 | # | What | Kind | Where it is described | State |
 |---|---|---|---|---|
-| R1 | **Sorted lists through the pool:** keys of 16 bytes beside the chunks, sorted by eight threads, the first part shown at once, the photos moved in place, and the rest put in | Build | [L4, what is left](#what-is-left-sorted-lists) | The catalog's side built, not committed: whole-number keys, the sort on eight threads, the first part at once, the moves in place, the rest handed on a chunk a part with nothing copied; its tests, and the catalog's 730, pass. By size through the pool the first entries now come after 2.2 to 3.1 s of a 2.7 to 3.4 s list, where they came after all of it (M45). Open: how the window takes the rest, which still comes as parts appended one at a time |
+| R1 | **Sorted lists through the pool:** keys of 16 bytes beside the chunks, sorted by eight threads, the first part shown at once, the photos moved in place, and the rest handed on | Build | [Sorted lists](#sorted-lists-ld31) | Done. The catalog's side built and committed (`22c088dd`): whole-number keys, the sort on eight threads, the first part at once, the moves in place, the rest handed on a chunk a part with nothing copied; its tests, and the catalog's 730, pass. By size through the pool the first entries now come after 2.2 to 3.1 s of a 2.7 to 3.4 s list, where they came after all of it (M45). The window's side, designed as LD27 to LD30, is dropped (LD31): the paged grid deletes it with the whole list. So is a store with views in its place (M46) |
 | R2 | **`just lint` and `check-linux`** on the committed work (`cdb72099`, `7b5e4a05`) | Check | — | `just lint` passes, after nine fixes: two from L1 (a test helper's `panic!`; the cut dialog's `Qt.callLater` on a C++ method, which the QML compiler left to the interpreter, now the dialog's `cancelled()`), the rest from L5 and L6 (the stream's `next` is `advance`, a test fixture builds a list in parts, `READERS` is a `u8`, the read-ahead's sizes in `pg_model::bytes`, a needless cache pragma, the probe's MiB, and the pool reached by its own path) (`56bee49c`). `check-linux` found four cycles of modules that L1, L5 and L6 made, now broken (`d240cee8`). Both pass, by the owner's run after `80d5e081` |
 | R3 | **The pool cold, and on a hard disk (1 MiB read-ahead), in the app.** M44 is warm on a solid drive, so the read-ahead's gain has been measured only by probes (M29, M38) | Measure | [L6](#l6-read-ahead) | Not run |
 | R4 | **A filtered list through the pool, in the app.** The catalog's tests read filtered lists through it; no app run did | Measure | [L5](#l5-eight-connections) | Not run |
 | R5 | **LD25 in the app:** a refresh while the view is away from the selected photo. The page's tests place the view as LD25 says | Measure | [The window](#the-window) | Not run |
 | R6 | **Linux.** The read-ahead layer and the snapshot have tests that are not Windows-only, but they ran on Windows alone | Check | [L6](#l6-read-ahead) | Not run |
-| R7 | **The real library:** the app on it, the snapshot on the real catalog (it needs the start's commit, LD23), the pool beside an import on it, and the memory of a sort of the whole library (9.4 GB at most, calculated; 11 GB were free) | Measure | [Not checked](#not-checked) | Not run: the real catalog was only to be read, and a run of the app writes to it |
+| R7 | **The real library:** the app on it, the snapshot on the real catalog (it needs the start's commit, LD23), the pool beside an import on it, and the memory of a sort of the whole library (about 17 GB with the list on screen, calculated; 11 GB were free) | Measure | [Not checked](#not-checked) | Not run: the real catalog was only to be read, and a run of the app writes to it |
 | R8 | **L3, a smaller kept row** (40 bytes and not 80). Also open there: the paged plan's 8.4 GB for the full list against 7.8 here, not explained | Build, if needed | [L3](#l3-a-smaller-kept-row) | Only if the paged grid is still far off once R1 is done |
 
 Found on the way and left to other plans:
@@ -61,6 +64,8 @@ Found on the way and left to other plans:
 - **A window with a photo selected two million rows down never settles** (M43): something draws all the time. The build before this work
   does the same. Not looked into.
 - **`BOUNDED_MEMORY_PLAN` D31's recording layer** is to be added to L6's read-ahead layer when D31 is built, not made as a second layer.
+- **What the paged grid takes from this plan's sorted lists** (one aspect for rows and cells, a lookup judged when its answer comes, and
+  the figures of M29 and M46) is in `PAGED_GRID_PLAN`, "From the grid-load plan".
 
 ## Where the time goes
 
@@ -116,8 +121,8 @@ L1 and 6.1 are one build, and the list is read from one state of the catalog.
   the totals come the count says only that the list is being read; then it shows how far, the links examined of the total (6.4, ST-D5).
   Counting the links examined costs nothing that can be measured.
 - **A sorted list** needs every key before its first row. Its pieces give parts without entries, which say how far the read is, and the
-  sorted list follows in parts of the same sizes. Nothing of it goes to the window as one part: a list by date in one part held the window
-  for 95 ms (M40).
+  sorted list follows: its first part at once, then the rest, a part for each chunk. It does not go out as one part: a list by date in one
+  part held the window for 95 ms (M40).
 - **The reader** (`Session::grid_parts`) delivers each part (`GridStep::Part`), then `GridStep::Done`. A newer grid request cuts it short.
   The read itself is the pool's (L5). `Catalog::listed_grid_parts` is the same read on one connection, which the pool falls back to.
 - **Three threads (LD13, 6.3):** the list; the tree and the filter counts; the quick reads (details, turned files, the inbox's). Each has its
@@ -152,8 +157,8 @@ L1 and 6.1 are one build, and the list is read from one state of the catalog.
 
 ### The controller
 
-- **What the rest of the app is told (LD7):** `ListGrew` for each part; `ListShown` and `ListPositioned` once, at the end. With `ListShown`
-  at each part the start would end after the first, and a Reveal would say that a photo in a later part is gone.
+- **What the rest of the app is told (LD7):** `ListGrew` for each part; `ListShown` and `ListPositioned` once, at the end. With `ListShown` at each part the start would end after the first, and a Reveal would
+  say that a photo in a later part is gone.
 - **The last session's photo (LD21)** is selected when the part that holds it comes, and never once the user has selected, scrolled, pressed
   a moving key or opened the viewer. Selected at the list's end, the view jumped there 5 s after the start in the prototype, and would after
   1.5 to 3 minutes for the real library, whatever the user had done (M35). A Reveal finds its photo the same way; only "it is gone" waits
@@ -232,7 +237,7 @@ how LD5's compare is done, not what it shows. Prototyped and tested against the 
   The window puts it in by exchanging a few pointers. The old list is let go on the worker too, which takes up to 0.4 s.
 - **What did not change is held once.** The worker recognises the chunks of the list shown among the photos read, and uses them again. So a
   refresh that changes nothing holds no second list: 81 MiB more at 24 million photos, and not 1,912. A change in every chunk still holds
-  two.
+  two, and so does any refresh of a sorted list until its moves are done ([Memory](#memory-of-a-sorted-list)).
 - **An edit made meanwhile** is shown at once and noted. When the result comes, the window sees that it is older than the edit and hands it
   back with the files to read again. The worker puts those in, and the window tries again. If that has happened three times, the list is put
   in as it is, so it ends, and the files it is behind in are read again right after and shown. Each layout put in has a number, and a result
@@ -266,9 +271,10 @@ for the full list (calculated).
 **Three threads, and not one.** Layouts, searches, and refreshes with the lists let go each have their own. A resize must not wait for a
 read, nor for a refresh of the full list, about 7 s of work (calculated from M26), nor for the searches of a burst of edits (M40).
 
-### What is left: sorted lists
+### Sorted lists (LD31)
 
-The design, with what is built of it (`browse/read/sorted.rs`, the pool and the one connection alike, not committed):
+The catalog's side is built and committed (`22c088dd`: `browse/read/sorted.rs`, the pool and the one connection alike). The window takes
+what it hands on as it takes any list's parts. Nothing more is built for sorted lists in this plan (LD31).
 
 1. **Built.** Each connection reads its pieces with the sort's key. Put in order, the photos go into chunks of the parts' size, and beside
    them goes one number a photo, 16 bytes: whether the key is missing, the key, and the photo's place in name order. Every key is a whole
@@ -276,14 +282,57 @@ The design, with what is built of it (`browse/read/sorted.rs`, the pool and the 
    missing but a NULL, every whole number keeps its order, and ties stay in name order.
 2. **Built.** The order is sorted by eight threads: split at its middle value, a half for each thread.
 3. **Built.** The first part (500 photos for a list that replaces the one shown, 5,000 for a refresh) is copied out and handed on at once.
-   Nothing of a sorted list goes to the window as one part (M40).
 4. **Built:** the photos are moved to their places in the memory they are in, each once, and each chunk is then handed on as a part, with
-   nothing copied. **Open:** "the rest is put in as a refresh is". The window takes the rest as it takes any list's parts, one at a time,
-   each laid out and told to the view on its own: 600 parts at 3 million photos, 19,500 for the full list, all at once.
+   nothing copied. The window takes them as it takes any list's parts, one at a time, each laid out and told to the view on its own: 600
+   parts at 3 million photos, 19,500 for the full list, all at once. In the prototype such parts held the window 33 to 54 ms in one call
+   (M40); the code as built was not measured for it.
 
 At 3 million photos, cold, the first rows came after 3.4 to 3.6 s, and the whole list 0.4 s later, against 19.5 s before (M30). For the full
 list, that is the read, then about 3 s for the sort and 15 s for the moves, at 96 bytes a photo (calculated from M26; 112 before, read). So
-9.4 GB at the most for a list of 7.8.
+9.4 GB at the most for the list being read, and about 17 GB with the list on screen ([Memory](#memory-of-a-sorted-list)).
+
+#### Why no more is built (LD31)
+
+- **LD31. The sorted lists' window side is not built, nor anything else for the whole list but fixes of what is met in use; the work goes
+  to the paged grid** (the user, 2026-12-21). Why: the paged grid deletes the whole list and its code (`PAGED_GRID_PLAN` 6.1), and it
+  holds nothing that grows with the library (its G13). The window's side, as designed (LD27 to LD30, accepted on 2026-12-20), was a large
+  change of the client's list: the rest of a sorted list as one refresh that appends, made by a worker; a cancel inside the sort and the
+  moves; the lookups of a file on a fourth worker, with the controller judging each answer; two texts of the sort. All of it would go at
+  that switch. LD27 to LD30 are dropped with it.
+- **A store with views in its place was rejected too.** It was weighed on 2026-12-21: the entries held once, in the order read, and each
+  sort, filter and the rejects toggle a view of store numbers over them, made on a worker; the catalog reading name order only. Probed (M46),
+  it held up: a sort of the full library in about 4 s on a worker, where a change of sort reads the list again; a layout through a view that
+  carries each photo's aspect faster than today's; the peak at a change of sort about 13 GB, every sort key and filter field in a packed
+  entry of 104 bytes, against 17 GB. It goes the other way from the paged grid: it holds the whole folder, and sorts and filters it on the
+  client. At the bounded-memory plan's billion files its store alone would be 104 GB (calculated), and the paged grid would delete it as
+  well.
+- **What the paged grid takes from this work:** one aspect for the rows and the cells, a lookup judged when its answer comes, and the
+  figures of M29 and M46 (`PAGED_GRID_PLAN`, "From the grid-load plan"). R1's sort in memory serves its small folders (its 3.2).
+
+#### What sorted lists still lack
+
+Each is fixed only if it is met in use (LD31).
+
+- **The rest comes as parts, all at once:** 19,500 for the full list, each laid out and told to the view on its own. In the prototype such
+  parts held the window 33 to 54 ms in one call (M40).
+- **A cancel stops neither the sort nor the moves:** about 3 s and 15 s for the full list (calculated), with the list's thread and its
+  memory held, since the app's callback never asks to stop (read). A change of folder meanwhile waits for them.
+- **The text stands at 100% while the sort and the moves run.** "Reading the list to sort it…" reaches 100% at the read's end, and the
+  first part comes after the sort and the moves, about 18 s more for the full list (calculated).
+- **Four faults of the refresh,** found on the way, for every list and not only sorted ones (read):
+  - **It copies each photo two or three times** on the list's thread (`Sharer`): each part into a waiting list, the new runs into chunks,
+    and what still waits again after each part.
+  - **Its compare walks every row** of the new list, about 4 million for the full list, even the rows it skips (`changes`).
+  - **Where the selection goes** is found by a pass over the whole new list for each step of the search (`select`).
+  - **A refresh put in under a held bar** is not held as parts are. The view itself is safe (`gridLoaded` does not place it during a
+    drag); the bar's place among the rows is not.
+
+#### Memory of a sorted list
+
+The old list stays on screen through the read of another (LD26). So a sort of the full library holds the list shown, the list read, and
+its order: about 7.8 + 7.8 + 1.5 = 17 GB, not 9.4 (calculated). A refresh of a sorted list holds the same, even when nothing changed: the
+read is in name order and the screen in the key's, so the chunks shown are recognised only after the moves (read). Letting the old list go
+at a change of sort would not lower that peak, so LD26 stays (the user, 2026-12-20). R7 measures it.
 
 ## L5. Eight connections
 
@@ -370,6 +419,8 @@ pool, and on another thread on its connection. `list_sort_probe` reads each list
 - The smallest row that the code for layout, edits and turns can work with is 40 bytes, 3.9 GB. The other values would be read when
   needed. For 200 cells in view, ratings, fix marks and volumes took 0.15 ms, 0.42 at most (M16).
 - It also makes a sort cheaper, since a sorted list is held as pairs of a value and a whole row while it is sorted.
+- **Packing alone does not reach 40 bytes** (M46): every field of 24 million real photos packs into 72 bytes and back without loss. The 40
+  need the split below.
 - **The design, if it is built** (reasoned, with no prototype). It follows from L4's chunks. A chunk always holds the small rows: the link,
   the file, the size and orientation, the turns and their counter, the verdict and the borders' state, which are what layout, turns and the
   border count go through the whole list for. The rest (times, rating, fix mark, volume, length, type, cuts) is a second half of the
@@ -411,8 +462,8 @@ better. The gain would still be no more than the sort's 3%.
    the controller; the model and the page; what the window says.
 2. **L5 with L6,** the pool in place of the one read behind L1's parts, with the snapshot and the read-ahead in `pg_sqlite`: committed
    (`7b5e4a05`).
-3. **L4's sorted lists** (R1). Next.
-4. **The checks and measurements** R2 to R7.
+3. **L4's sorted lists** (R1): the catalog's side, committed (`22c088dd`). Their window side is dropped (LD31).
+4. **The checks and measurements** R2 to R7. Next.
 5. **L3** (R8), only if the paged grid is still far off.
 
 ## Measurements
@@ -421,8 +472,8 @@ Release builds on Windows, 12 logical cores, 64 GB of memory. **Synthetic catalo
 `first_import_probe`, with random sizes, dates and types from `list_read_probe full-made-up`. It lies in
 `D:\PhotoGallery\synthetic\grid-load-scratch`. **Real catalog:** 44.36 GB, only ever read. Outputs of M1 to M12 are in
 `D:\PhotoGallery\synthetic\`. M13 to M32 and M34 to M41 come from scratch crates, tests and a scratch copy of the app that are not in the
-repository; their figures are kept here only. M42 to M45 are the code as built in the repository. "Today" in a measurement is the app before
-`cdb72099`.
+repository; their figures are kept here only. M42 to M45 are the code as built in the repository. M46 comes from a scratch crate too.
+"Today" in a measurement is the app before `cdb72099`.
 
 **Cold and warm.** M2 to M12 did not control the cache. The old probe's "purge" opens the file with `FILE_FLAG_NO_BUFFERING`, which does
 not drop what Windows already holds. From M14 on, the bytes read from the drive were counted (`IOCTL_DISK_PERFORMANCE`), and a cold
@@ -844,7 +895,8 @@ turns were compared with a list made from nothing, and were the same every time.
 - **An older edit could replace a newer one:** a file rated through one item, and then through its other item before the first search was
   back. Found by reasoning. 80,000 random edits end right with the rule that is now in L4.
 - **The texts of LD20** were all seen as decided. Cut and crop were off until the end.
-- **A list by date** came as one part, and held the window for 95 ms. The sort's result has to go out in parts too.
+- **A list by date** came as one part, and held the window for 95 ms, the window's own layout and counts of the part. The sort's result
+  goes out in parts too (R1).
 - **A refresh moves the view to the selected photo,** also when the user has scrolled away from it: from photo 474 to 999,979 with
   today's refresh code (LD25).
 
@@ -932,6 +984,55 @@ The first sorted entries come 0.35 to 0.47 s before the end: the moves, about wh
 too short to tell from the read. Before, they came with the end (M44: the pool by size, 3.0 s in all). The whole lists take what M44 had,
 by one connection and by the pool. By name, the pool read the list in 3.6 s, the first entries after 39 ms (its connections opening).
 
+**M46. A store with views (LD31, rejected)** (`viewprobe`, a scratch crate on the repository's `pg-model`, `pg-query` and `pg-sqlite`).
+Made-up photos in chunks of 5,000, the work split over 8 threads; the synthetic catalog; and the first photos of the real catalog in name
+order, read only, through 8 connections with the read-ahead. 12.6 to 19.1 GB of memory were free, so the full library was not run at once.
+
+Made-up photos, dates random, the least of two or three runs:
+
+| | 24 million | 48 million | 72 million |
+|---|---|---|---|
+| Sorted by date, each photo's aspect carried (keys, sort, store numbers) | 1.04 s | 2.11 s | 3.10 s |
+| Laid out: the list in its own order, as today | 307 ms | 559 ms | 812 ms |
+| Laid out through the view, with the aspects it carries | 142 ms | 284 ms | 511 ms |
+| Laid out through a bare view, each aspect read from the store | 1,808 ms | 4,061 ms | — |
+| 8 files found in the store, then their places in the view | 70 + 21 ms | 164 + 55 ms | 253 + 56 ms |
+| A filter as a view: all pass, 29% pass, 1 in 40,000 | 0.32, 0.15, 0.08 s | — | 1.06, 0.48, 0.24 s |
+
+- **Other keys** (rating, with many ties; near the store's order; in it already) sorted in 0.66 to 0.83 s at 24 million, 1.47 to 1.90 at 48.
+- **The peak at a change of sort,** the process's own: 2.69 GB at 24 million with a store and two views, against 4.23 the way the list does
+  it now (the list shown, the list read and its order). Both match the arithmetic on 80 bytes a photo to 0.01 GB.
+- **A refresh's compare,** 1 chunk in 100 read anew, the others shared: 43 ms in the list's order, 89 through a view, at 24 million. Two
+  layouts' rows compared: 12 ms.
+
+The first 24,003,365 photos of the real catalog, read in 30.3 and 31.4 s:
+
+- **Keys:** 22,577,070 distinct modified times, 1,211,040 sizes, 5,568,780 dates taken. Sorted on the client by each in 1.22 to 1.45 s,
+  with the keys made on one thread. Laid out: 228 ms in name order, 123 to 138 ms through a view with the aspects, 699 to 1,583 ms through a
+  bare view.
+- **The aspect as a 32-bit float** (372,680 distinct aspects). Rows closed with it, and their cells placed with it, are off the grid's width
+  by at most 1 × 10⁻¹¹ px, as today's are. Cells placed with today's 64-bit aspect in those rows are off by up to 2 × 10⁻⁴ px. The rows
+  themselves differ from today's: at 1,900 px in name order 1,687,210 of 2,392,999, at 1,234.5 px none, at 3,839 px 597; by size 0, 22
+  and 5. A row's end is chosen by a sum compared with the width, so one end that the rounding moves moves every row after it until two ends
+  meet again (reasoned).
+- **The entry packed:** today's fields in 72 bytes, and with size, date taken, date created, frames, the duplicate flag and the import
+  status in 104. Each of the 24,003,365 photos packs and unpacks to itself. The largest values: link and file 97,672,357, size 31.5 GB,
+  frames 434,429, width 18,669, height 30,000; the dates taken run from the year 8 to 4501, in seconds.
+- **Folders,** the whole catalog: 559,434 hold photos; 438,994 of them fewer than 100, 1,942 more than 5,000, the largest 9,159,781.
+
+Reads of the synthetic catalog's 3,015,000 photos in name order, cut by folders. Warm: the least of runs. Cold: one run on a copy written
+past the cache (`robocopy /J`) for each.
+
+| Read | Warm, 1 connection | Warm, 8 | Cold, 1, no read-ahead | Cold, 8, with the read-ahead |
+|---|---|---|---|---|
+| Whole entries | 4.52 s | 1.39 s | 17.67 s | 2.25 s |
+| The link alone | 1.02 s | 0.32 s | 9.84 s | 1.05 s |
+| The link and the size | 1.15 s | 0.32 s | 10.07 s | 1.10 s |
+| The link and the date taken | 2.11 s | 0.65 s | 14.66 s | 1.59 s |
+
+Cold, 8 connections without the read-ahead: whole entries 4.21 s, the link and the size 2.45 s. So a read of a key alone saves much less
+from the drive than warm: 29 to 53% of a whole read with the pool, against 53 to 77% warm.
+
 ## Not checked
 
 - **The app on the real library.** M35, M40 and M41 had 3 million synthetic photos, and M29 read the real list without the app. A
@@ -944,5 +1045,6 @@ by one connection and by the pool. By name, the pool read the list in 3.6 s, the
 - **LD25 in the app.** It is built, and the page's tests place the view as it says, but no run had a refresh while the view was away from
   the selected photo.
 - **The snapshot on the real catalog.** It needs a commit first (LD23), and the real catalog was only to be read.
-- **A sort of the whole real library.** It takes 9.4 GB, and 11 GB were free. M26 went to 24 million made-up photos, M30 to 3 million.
+- **A sort of the whole real library.** It takes about 17 GB with the list on screen, 9.4 without (calculated), and 11 GB were free. M26
+  went to 24 million made-up photos, M30 to 3 million.
 - **The pool beside an import on the real catalog.** M32 used the synthetic one, which fits in memory.

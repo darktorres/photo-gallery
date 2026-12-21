@@ -1647,7 +1647,7 @@ dependencies = [
  "pg-thumbcache",
  "pg-thumbs",
  "rusqlite",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2120,7 +2120,7 @@ dependencies = [
  "pg-model",
  "tracing",
  "windows",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

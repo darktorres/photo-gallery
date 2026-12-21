@@ -31,7 +31,7 @@ use pg_platform::sampler::{Frame, Module, Sampler};
 use serde_json::{Value, json};
 
 use super::file;
-use super::install;
+use super::install::{self};
 use super::record::{Kind, Level, Record};
 use super::watch::SampleRequest;
 

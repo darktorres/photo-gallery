@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use super::file;
 use super::filter;
-use super::install;
+use super::install::{self};
 use super::layer::{self, Row};
 use super::read;
 use super::record::{Kind, Level, Record, unit_text};

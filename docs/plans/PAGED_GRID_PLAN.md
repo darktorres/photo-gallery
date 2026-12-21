@@ -1,7 +1,7 @@
 # Paged grid: show any folder, in any order, without reading the whole list
 
-> Record: content as of commit `10c84563`, 2026-12-17; [From the grid-load plan](#from-the-grid-load-plan) added on 2026-12-21, at
-> commit `22c088dd`.
+> Record: content as of commit `bce58b21`, 2026-12-21.
+> [From the grid-load plan](#from-the-grid-load-plan) was added on 2026-12-21, at commit `22c088dd`.
 > Nothing here is built but the import fix of 0.1. Figures are marked **measured** (a probe, a log or a query), **calculated** (from a measured
 > figure), or **reasoned** (neither run nor reproduced).
 

@@ -617,6 +617,7 @@ The 1M-row simulation of the hashes pass (random hashes) agreed with the folder 
 | **Net, without the pairs across folders** | **+415 B** | **+40.6 GB** |
 
 **The pairs across folders are the largest item, and a folder sample can't see them.** In the random sample:
+
 - 239 pairs among 40,000 files. 218 of them (91%) are between byte-identical files (same `file_hash`), the files the
   hash runs (tier 0) already group.
 - They come from a few files copied thousands of times by the crawls. One is an 8,633-B imagevenue "image removed"

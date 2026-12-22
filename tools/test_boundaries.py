@@ -180,6 +180,10 @@ class LoggingRuntimeCalls(unittest.TestCase):
         text = "use pg_log::pipeline::{read, summary};\nfn f() {\n    let _ = pg_log::pipeline::read::tail(path);\n}\n"
         self.assertEqual(self.failures(LIB, text), [])
 
+    def test_a_record_target_named_like_a_call_is_not_a_call(self):
+        text = 'fn f() {\n    Record::new(Kind::Event, Level::Warn, "pg_log::install", "x");\n}\n'
+        self.assertEqual(self.failures(LIB, text), [])
+
     def test_every_listed_caller_exists(self):
         for key in boundaries.PG_LOG_CALLERS:
             self.assertTrue((REPO / key).is_file(), key)

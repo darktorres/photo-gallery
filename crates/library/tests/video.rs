@@ -76,8 +76,12 @@ fn clips(exe: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(&to).map_err(|e| format!("make the folder {}: {e}", to.display()))?;
         for entry in std::fs::read_dir(source.join(sub))? {
             let entry = entry?;
-            std::fs::copy(entry.path(), to.join(entry.file_name()))
+            let copied = std::fs::copy(entry.path(), to.join(entry.file_name()))
                 .map_err(|e| format!("copy the clip {}: {e}", entry.path().display()))?;
+            let size = entry.metadata().map_err(|e| format!("read the clip {}: {e}", entry.path().display()))?.len();
+            if copied != size {
+                return Err(format!("the copy of {} is {copied} bytes, not {size}", entry.path().display()).into());
+            }
         }
     }
     Ok(dir)
@@ -220,8 +224,8 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
         Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
     let (mounts, root) = pg_platform::testing::located(&media).unwrap();
-    catalog.add_root(&root).unwrap();
-    pg_scan::scan(&mut catalog, &root, &mounts, &ctl).unwrap();
+    assert!(catalog.add_root(&root).unwrap(), "the clips' folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut catalog, &root, &mounts, &ctl).unwrap().complete, "the scan completes");
     let opts = opts();
     let roots = common::roots(&catalog);
     let stats = pg_import::import(&mut catalog, &mounts, &opts, &roots, &ctl).unwrap();
@@ -271,8 +275,8 @@ fn a_video_in_a_folder_ending_in_a_dot_is_read_from_that_folder() {
         std::fs::create_dir_all(verbatim(folder)).unwrap();
     }
     // The dotted folder holds the upright one (orientation 1), the plain folder the mirrored one (2).
-    std::fs::copy(verbatim(&media.join("h264.mp4")), verbatim(&dotted.join("a.mp4"))).unwrap();
-    std::fs::copy(verbatim(&media.join("mirrored.mp4")), verbatim(&plain.join("a.mp4"))).unwrap();
+    assert!(std::fs::copy(verbatim(&media.join("h264.mp4")), verbatim(&dotted.join("a.mp4"))).unwrap() > 0);
+    assert!(std::fs::copy(verbatim(&media.join("mirrored.mp4")), verbatim(&plain.join("a.mp4"))).unwrap() > 0);
     let mut analyzer = analyze::Analyzer::new().unwrap();
     let a = analyzer.video(&verbatim(&dotted.join("a.mp4")), Turns::new(0)).unwrap();
     assert_eq!(a.orientation.get(), 1, "the dotted folder's own file");

@@ -155,7 +155,9 @@ impl Catalog {
         drop(cutter);
         drop(cut);
         tx.commit()?;
-        sorter.hand_on(split, examined, &mut emit);
+        if !sorter.hand_on(split, examined, &mut emit) {
+            return Ok(());
+        }
         Ok(())
     }
 }

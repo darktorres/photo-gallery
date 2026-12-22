@@ -31,13 +31,14 @@ fn main() -> io::Result<()> {
     let repeats = count_arg(std::env::args().nth(2), "repeats", 7)?;
     let first_threads = count_arg(std::env::args().nth(3), "first pass threads", 1)?;
     let folders = folders_in(&root)?;
-    let first = timed(&folders, first_threads)?;
-    let (files, _) = list(&folders)?;
+    let (first, totals) = timed(&folders, first_threads)?;
+    let (files, bytes) = totals;
     let mut out = io::stdout();
-    writeln!(out, "{files} files in {} folders under {}", folders.len(), root.display())?;
+    writeln!(out, "{files} files ({bytes} bytes) in {} folders under {}", folders.len(), root.display())?;
     writeln!(out, "first pass on {first_threads} thread(s), the cache as it was: {:.2} ms", first.as_secs_f64() * 1e3)?;
     for threads in [1, 2, 4, 8] {
-        let mut times: Vec<Duration> = (0..repeats).map(|_| timed(&folders, threads)).collect::<io::Result<_>>()?;
+        let mut times: Vec<Duration> =
+            (0..repeats).map(|_| timed_same(&folders, threads, totals)).collect::<io::Result<_>>()?;
         times.sort();
         let median = times.get(times.len() / 2).copied().unwrap_or_default();
         let per_file = median.as_nanos() / u128::try_from(files.max(1)).unwrap_or(1);
@@ -46,22 +47,38 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-/// One listing of every folder, split round-robin across `threads`.
-fn timed(folders: &[PathBuf], threads: usize) -> io::Result<Duration> {
+/// One listing of every folder, split round-robin across `threads`: the time it took, and the files and bytes the
+/// threads listed together. The bytes are the sum of the entries' sizes, which keeps the reads from being optimized
+/// away.
+fn timed(folders: &[PathBuf], threads: usize) -> io::Result<(Duration, (usize, u64))> {
     let start = Instant::now();
-    std::thread::scope(|s| -> io::Result<()> {
+    let totals = std::thread::scope(|s| -> io::Result<(usize, u64)> {
         let handles: Vec<_> = (0..threads)
             .map(|t| {
                 let mine: Vec<PathBuf> = folders.iter().skip(t).step_by(threads).cloned().collect();
                 s.spawn(move || list(&mine))
             })
             .collect();
+        let mut totals = (0usize, 0u64);
         for h in handles {
-            h.join().map_err(|_| io::Error::other("a listing thread panicked"))??;
+            let (files, bytes) = h.join().map_err(|_| io::Error::other("a listing thread panicked"))??;
+            totals.0 += files;
+            totals.1 = totals.1.wrapping_add(bytes);
         }
-        Ok(())
+        Ok(totals)
     })?;
-    Ok(start.elapsed())
+    Ok((start.elapsed(), totals))
+}
+
+/// [`timed`], checked: a pass must list the files and bytes the first pass listed, or the probe is timing another job.
+fn timed_same(folders: &[PathBuf], threads: usize, first: (usize, u64)) -> io::Result<Duration> {
+    let (elapsed, listed) = timed(folders, threads)?;
+    if listed != first {
+        return Err(io::Error::other(format!(
+            "{threads} thread(s) listed {listed:?}, the first pass listed {first:?}"
+        )));
+    }
+    Ok(elapsed)
 }
 
 /// Every entry of each folder: how many files, and their sizes' sum (so the reads aren't optimized away).
@@ -70,13 +87,19 @@ fn list(folders: &[PathBuf]) -> io::Result<(usize, u64)> {
     let (mut files, mut bytes) = (0usize, 0u64);
     for folder in folders {
         let dir = lister.open(&units(folder))?;
-        let _listed = lister.each(&dir, |e| {
-            if !e.folder {
-                files += 1;
-                bytes = bytes.wrapping_add(e.size);
-            }
-            ControlFlow::Continue(())
-        })?;
+        // The callback never breaks, so a listing that breaks is a bug, and is reported as one.
+        if lister
+            .each(&dir, |e| {
+                if !e.folder {
+                    files += 1;
+                    bytes = bytes.wrapping_add(e.size);
+                }
+                ControlFlow::Continue(())
+            })?
+            .is_break()
+        {
+            return Err(io::Error::other("a listing that never breaks was cut short"));
+        }
     }
     Ok((files, bytes))
 }

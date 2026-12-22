@@ -153,7 +153,8 @@ mod tests {
         for round in 0..2 {
             std::fs::write(&path, [round]).unwrap();
             std::fs::write(dir.join("db.sqlite-wal"), b"wal").unwrap();
-            move_aside(&path, ".stale").unwrap();
+            let kept = move_aside(&path, ".stale").unwrap();
+            assert_eq!(kept, dir.join(if round == 0 { "db.sqlite.stale" } else { "db.sqlite.stale.1" }));
         }
         for name in ["db.sqlite", "db.sqlite.bad", "db.sqlite.stale.old", "db.sqlite.stale2"] {
             std::fs::write(dir.join(name), b"another's").unwrap();
@@ -162,7 +163,7 @@ mod tests {
         found.sort();
         let moved = ["db.sqlite.stale", "db.sqlite.stale-wal", "db.sqlite.stale.1", "db.sqlite.stale.1-wal"];
         assert_eq!(found, moved.map(|name| dir.join(name)));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The main file and its sidecars move together to the first free name, and nothing already there is overwritten.
@@ -180,7 +181,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("db.sqlite.bad.1-wal")).unwrap(), b"first wal");
         assert_eq!(std::fs::read(dir.join("db.sqlite.bad-shm")).unwrap(), b"in the way");
         assert!(!path.exists() && !dir.join("db.sqlite-wal").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -192,7 +193,7 @@ mod tests {
         remove_database(&path).unwrap();
         assert!(!path.exists() && !dir.join("db.sqlite-wal").exists());
         remove_database(&path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The replacement takes the name; the old file and its sidecars are kept under the first free name, and an earlier
@@ -213,7 +214,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("db.sqlite.replaced.1-wal")).unwrap(), b"old wal", "with its sidecar");
         assert_eq!(std::fs::read(dir.join("db.sqlite.replaced")).unwrap(), b"earlier", "an earlier kept file stays");
         assert!(!dir.join("db.sqlite-wal").exists() && !replacement.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A failure at the final rename leaves the old database at the path, with its sidecars back beside it, and no kept
@@ -239,6 +240,6 @@ mod tests {
         assert!(!dir.join("db.sqlite.replaced").exists(), "the kept name is removed");
         assert!(!dir.join("db.sqlite.replaced-wal").exists(), "the kept sidecar is removed");
         assert!(replacement.exists(), "the replacement is kept for another try");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

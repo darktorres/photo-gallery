@@ -41,13 +41,7 @@ impl ScanLease<'_> {
     /// walk that is not a first import (the next steps make the rows of a gone lease: `build_orphaned`), and only those
     /// taken over while a live walk has its own set aside.
     pub fn set_aside_indexes(&self) -> Result<Vec<String>> {
-        let span = pg_span::pg_span!(
-            tracing::Level::INFO,
-            "scan.defer",
-            scan_id = self.id().get(),
-            continued = tracing::field::Empty,
-            set_aside = tracing::field::Empty
-        );
+        let span = pg_span::pg_span!(tracing::Level::INFO, "scan.defer", scan_id = self.id().get());
         let _entered = span.enter();
         let tx = write_transaction(&self.conn)?;
         self.held().hold(&tx)?;
@@ -57,9 +51,9 @@ impl ScanLease<'_> {
         // rows its earlier walk wrote are older than its listings.
         self.began_empty.set(empty);
         let continued = !empty && deferred_ddl::first_walk_continues(&tx, self.rules, self.root())?;
-        span.record("continued", continued);
+        tracing::debug!(continued, "whether this walk continues a first import");
         if !empty && !continued {
-            span.record("set_aside", 0);
+            tracing::debug!(set_aside = 0, "indexes set aside by this walk");
             return Ok(Vec::new());
         }
         let mut names = deferred_ddl::adopt_orphaned(&tx, self.id().get())?;
@@ -76,10 +70,11 @@ impl ScanLease<'_> {
                     })
                     .optional()?;
                 let Some(sql) = sql else { continue };
-                tx.execute(
+                let owed = tx.execute(
                     "INSERT INTO deferred_ddl(name, kind, sql, scan) VALUES (?1, 'index', ?2, ?3)",
                     params![name, sql, self.id().get()],
                 )?;
+                crate::error::one_row(owed, "the index's owed row")?;
                 // The name is one of `DEFERRABLE`'s constants, not input.
                 tx.execute_batch(&format!("DROP INDEX {name}"))?;
                 names.push(name.to_string());
@@ -87,7 +82,7 @@ impl ScanLease<'_> {
         }
         tx.commit()?;
         names.sort();
-        span.record("set_aside", names.len());
+        tracing::debug!(set_aside = names.len(), "indexes set aside by this walk");
         Ok(names)
     }
 }
@@ -149,7 +144,7 @@ mod tests {
     use crate::deferred_ddl::missing;
     use crate::error::Error;
     use crate::test_support::{all_roots, begin, lease, left, one_file, p, versions};
-    use crate::types::SCAN_LEASE_SECS;
+    use crate::types::{Recorded, SCAN_LEASE_SECS};
     use crate::{Role, ScannedFile, skip_while_upgrading};
 
     const RULES: PathRules = pg_platform::native::PATH_RULES;
@@ -198,20 +193,19 @@ mod tests {
         let ext = Ext::of_name(name).unwrap();
         let file =
             ScannedFile { identity, name: &Name::from(name), ext, size: 1, mtime: 1, created: None, prior: None };
-        writer.record_file(&folder, &file, &mut left).unwrap();
+        assert_eq!(writer.record_file(&folder, &file, &mut left).unwrap(), Recorded::Changed, "a new file");
         drop(writer);
         tx.commit().unwrap();
     }
 
     /// A library folder's first walk, begun on an empty catalog, which set its indexes aside, recorded a file, and was
     /// stopped before its builds (its lease given back, its scan left unfinished): what an app closed mid-import leaves.
-    fn stopped_first_walk(c: &mut Catalog, root: &Location) -> ScanId {
+    fn stopped_first_walk(c: &mut Catalog, root: &Location) {
         assert!(c.add_root(root).unwrap());
         let scan = begin(c, root);
         assert_eq!(lease(c, scan, root).set_aside_indexes().unwrap(), all());
         record(c, scan, root, "a.jpg", 1);
         std::mem::ManuallyDrop::into_inner(lease(c, scan, root)).release().unwrap();
-        scan
     }
 
     /// A first import's walk sets its indexes aside: they are owed, not drift, so another connection opens the catalog
@@ -291,7 +285,7 @@ mod tests {
         let fresh = || {
             let mut c = Catalog::prepare(std::path::Path::new(":memory:"), versions(), RULES).unwrap();
             stopped_first_walk(&mut c, &root);
-            c.build_orphaned(NEVER).unwrap();
+            assert_eq!(c.build_orphaned(NEVER).unwrap(), all(), "the stopped walk's lease is gone");
             c
         };
 
@@ -320,7 +314,7 @@ mod tests {
         let (name, ext) = (Name::from("c.jpg"), Ext::of_name("c.jpg").unwrap());
         let identity = FileIdentity::new(root.volume() + 1, 3);
         let file = ScannedFile { identity, name: &name, ext, size: 1, mtime: 1, created: None, prior: None };
-        writer.record_file(&folder, &file, &mut left).unwrap();
+        assert_eq!(writer.record_file(&folder, &file, &mut left).unwrap(), Recorded::Changed, "a new file");
         drop(writer);
         tx.commit().unwrap();
         assert!(!continues(&c), "a file on another volume");
@@ -349,17 +343,18 @@ mod tests {
         let (path, mut c) = file_catalog("deferred-prepare");
         let root = p(RULES, r"D:\x");
         let scan = begin(&mut c, &root);
-        lease(&mut c, scan, &root).set_aside_indexes().unwrap();
+        assert_eq!(lease(&mut c, scan, &root).set_aside_indexes().unwrap(), all());
         drop(c);
         let c = Catalog::prepare(&path, versions(), RULES).unwrap();
         assert!(present(&c).is_empty(), "the walk's lease is live: its indexes are its own");
-        c.conn.execute("UPDATE scan_leases SET heartbeat = heartbeat - 2 * ?1", [SCAN_LEASE_SECS]).unwrap();
+        let expire = "UPDATE scan_leases SET heartbeat = heartbeat - 2 * ?1";
+        assert_eq!(c.conn.execute(expire, [SCAN_LEASE_SECS]).unwrap(), 1, "the one lease expires");
         drop(c);
         let c = Catalog::prepare(&path, versions(), RULES).unwrap();
         assert_eq!(present(&c), all(), "the lease expired: made at the start");
         assert!(missing(&c.conn).unwrap().is_empty());
         drop(c);
-        Catalog::open(&path, RULES, Role::Lane).unwrap();
+        assert!(Catalog::open(&path, RULES, Role::Lane).is_ok(), "the catalog opens");
     }
 
     /// The indexes of a first import stopped before its builds are left owed by `prepare` while its folder's walk is
@@ -374,7 +369,7 @@ mod tests {
         drop(c);
         let c = Catalog::prepare(&path, versions(), RULES).unwrap();
         assert!(present(&c).is_empty(), "left to the walk that continues the import");
-        Catalog::open(&path, RULES, Role::Lane).expect("owed, not drift");
+        assert!(Catalog::open(&path, RULES, Role::Lane).is_ok(), "owed, not drift");
         c.finish_scan_request(&root).unwrap();
         drop(c);
         let c = Catalog::prepare(&path, versions(), RULES).unwrap();
@@ -388,9 +383,10 @@ mod tests {
         let mut c = Catalog::prepare(std::path::Path::new(":memory:"), versions(), RULES).unwrap();
         let root = p(RULES, r"D:\x");
         let crashed = begin(&mut c, &root);
-        lease(&mut c, crashed, &root).set_aside_indexes().unwrap();
+        assert_eq!(lease(&mut c, crashed, &root).set_aside_indexes().unwrap(), all());
         assert!(c.build_orphaned(NEVER).unwrap().is_empty(), "the lease is live");
-        c.conn.execute("UPDATE scan_leases SET heartbeat = heartbeat - 2 * ?1", [SCAN_LEASE_SECS]).unwrap();
+        let expire = "UPDATE scan_leases SET heartbeat = heartbeat - 2 * ?1";
+        assert_eq!(c.conn.execute(expire, [SCAN_LEASE_SECS]).unwrap(), 1, "the one lease expires");
         assert_eq!(c.build_orphaned(NEVER).unwrap(), all());
         assert_eq!(present(&c), all());
         assert_eq!(c.indexes_built(), u64::try_from(DEFERRABLE.len()).unwrap(), "counted, so the lanes are woken");
@@ -405,7 +401,7 @@ mod tests {
         // row takes a millisecond, so the build is still running when the stop is seen.
         let (stop, armed, slow) =
             (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
-        let (stop_in, armed_in, slow_in) = (stop.clone(), armed.clone(), slow.clone());
+        let (stop_in, armed_in, slow_in) = (stop.clone(), armed, slow.clone());
         c.conn
             .create_scalar_function(
                 "trip",

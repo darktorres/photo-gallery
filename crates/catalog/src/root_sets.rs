@@ -84,40 +84,43 @@ pub(crate) fn counted_below(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 fn set_counted_below(conn: &Connection, file: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached("UPDATE meta SET value = ?1 WHERE key = ?2")?.execute(params![file, Step::RootSets.key()])?;
-    Ok(())
+    let changed = conn
+        .prepare_cached("UPDATE meta SET value = ?1 WHERE key = ?2")?
+        .execute(params![file, Step::RootSets.key()])?;
+    match changed {
+        1 => Ok(()),
+        other => Err(rusqlite::Error::StatementChangedRows(other)),
+    }
 }
 
 /// Counts the files with an id in `[lo, hi)` into their sets' rows. The caller moves the gate past them in the same write
-/// transaction.
-pub(crate) fn fill(conn: &Connection, lo: i64, hi: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached(FILL)?.execute([lo, hi])?;
-    Ok(())
+/// transaction. Returns the set rows made or changed (zero when no file in the range is linked).
+pub(crate) fn fill(conn: &Connection, lo: i64, hi: i64) -> rusqlite::Result<usize> {
+    conn.prepare_cached(FILL)?.execute([lo, hi])
 }
 
 /// Makes `folder_roots` from the rows of `folders` and `roots`: each root's folder and the folders under it, down to the next
 /// root (`migrations/v7_folder_roots.sql` made them so, and its triggers keep them). The rows there are go first.
 fn derive_folder_roots(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM folder_roots", [])?;
-    conn.execute(
-        "INSERT INTO folder_roots(folder_id, root)
+    conn.execute_batch(
+        "DELETE FROM folder_roots;
+         INSERT INTO folder_roots(folder_id, root)
          WITH RECURSIVE sub(id, root) AS (
              SELECT folder_id, id FROM roots
              UNION
              SELECT c.id, sub.root FROM sub JOIN folders c ON c.parent_id = sub.id
              WHERE NOT EXISTS (SELECT 1 FROM roots r WHERE r.folder_id = c.id))
-         SELECT id, root FROM sub",
-        [],
-    )?;
-    Ok(())
+         SELECT id, root FROM sub;",
+    )
 }
 
 /// Makes `folder_roots`, then `root_sets`, from the rows of `files`, `links`, `folders` and `roots`, the counts in one
 /// statement (a rebuild's derive). The rows there are go first, so it is repeatable, and every file is counted after it.
 pub(crate) fn backfill(conn: &Connection) -> Result<()> {
     derive_folder_roots(conn)?;
-    conn.execute("DELETE FROM root_sets", [])?;
-    fill(conn, 0, IDLE)?;
+    conn.execute_batch("DELETE FROM root_sets")?;
+    let sets = fill(conn, 0, IDLE)?;
+    tracing::debug!(sets, "root sets counted by the derive");
     set_counted_below(conn, IDLE)?;
     Ok(())
 }
@@ -136,22 +139,24 @@ struct Counts {
 
 /// Adds `counts` to the row of set `key`, making the row when the set has none.
 fn add(conn: &Connection, key: &str, counts: &Counts) -> rusqlite::Result<()> {
-    conn.prepare_cached(concat!(
-        "INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
+    let changed = conn
+        .prepare_cached(concat!(
+            "INSERT INTO root_sets(roots, present, pending, borders_due, marks, marks_run, borders_marks, borders_marks_run)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ",
-        merge_into_the_row!()
-    ))?
-    .execute(params![
-        key,
-        counts.present,
-        counts.pending,
-        counts.borders_due,
-        counts.marks,
-        counts.marks_run,
-        counts.borders_marks,
-        counts.borders_marks_run
-    ])?;
-    Ok(())
+            merge_into_the_row!()
+        ))?
+        .execute(params![
+            key,
+            counts.present,
+            counts.pending,
+            counts.borders_due,
+            counts.marks,
+            counts.marks_run,
+            counts.borders_marks,
+            counts.borders_marks_run
+        ])?;
+    // An insert or an upsert of the set's row: exactly one row either way.
+    crate::error::expect_one(changed)
 }
 
 /// What a file adds to its set's row: its state, as the view `file_scope_state` has it.
@@ -190,17 +195,22 @@ impl State {
 /// Takes a file of state `state` out of the row of set `key`: the triggers' delete rule (a mark is in the count only when it
 /// is of the row's run).
 fn leave(conn: &Connection, key: &str, state: State) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "UPDATE root_sets SET
-            present = present - 1,
-            pending = pending - ?2,
-            borders_due = borders_due - ?3,
-            marks = marks - (?2 AND ?4 IS marks_run),
-            borders_marks = borders_marks - (?3 AND ?5 IS borders_marks_run)
-         WHERE roots = ?1",
-    )?
-    .execute(params![key, state.pending, state.borders_due, state.run, state.borders_run])?;
-    Ok(())
+    // The row of the set the file is in: one row, which the file's own count is taken from.
+    let changed = conn
+        .prepare_cached(
+            "UPDATE root_sets SET
+                present = present - 1,
+                pending = pending - ?2,
+                borders_due = borders_due - ?3,
+                marks = marks - (?2 AND ?4 IS marks_run),
+                borders_marks = borders_marks - (?3 AND ?5 IS borders_marks_run)
+             WHERE roots = ?1",
+        )?
+        .execute(params![key, state.pending, state.borders_due, state.run, state.borders_run])?;
+    match changed {
+        1 => Ok(()),
+        other => Err(rusqlite::Error::StatementChangedRows(other)),
+    }
 }
 
 /// The key of the set of roots that a file reaches now: the roots of its present links' folders, ascending, built as the
@@ -237,8 +247,11 @@ pub(crate) fn across_a_move<T>(conn: &Connection, folders: &[i64], change: impl 
              be INTEGER NOT NULL, u INTEGER, bu INTEGER);
          DELETE FROM temp.moving_files;",
     )?;
+    // A file under two of the folders is taken once (`OR IGNORE`): the count is the files taken, and zero is a folder
+    // with no file under it.
+    let mut taken = 0_usize;
     for folder in folders {
-        conn.execute(
+        taken += conn.execute(
             &format!(
                 "INSERT OR IGNORE INTO temp.moving_files(file_id, roots, p, be, u, bu)
                  WITH RECURSIVE sub(id) AS (
@@ -253,6 +266,7 @@ pub(crate) fn across_a_move<T>(conn: &Connection, folders: &[i64], change: impl 
             [folder],
         )?;
     }
+    tracing::debug!(folders = folders.len(), taken, "files taken down for a move");
     set_counted_below(conn, 0)?;
     let changed = change();
     let settled = set_counted_below(conn, counted).and_then(|()| settle(conn));
@@ -284,7 +298,7 @@ fn settle(conn: &Connection) -> rusqlite::Result<()> {
     }
     drop(rows);
     drop(read);
-    conn.execute("DELETE FROM temp.moving_files", [])?;
+    conn.execute_batch("DELETE FROM temp.moving_files")?;
     Ok(())
 }
 
@@ -353,7 +367,7 @@ pub(crate) fn remap(conn: &Connection, from: &[i64], to: Option<i64>) -> Result<
 /// The state a catalog from version 4 comes to this build in: no file counted, every file owed.
 #[cfg(test)]
 pub(crate) fn owe(conn: &Connection) {
-    conn.execute("DELETE FROM root_sets", []).unwrap();
+    conn.execute_batch("DELETE FROM root_sets").unwrap();
     set_counted_below(conn, 0).unwrap();
 }
 

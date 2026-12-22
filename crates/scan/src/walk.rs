@@ -684,7 +684,15 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
             let _idle = tallies.idle.timer();
             pool.claim(ctl)
         };
-        let Some((job, progress)) = claimed else { break };
+        let (job, progress) = match claimed {
+            Ok(Some(claimed)) => claimed,
+            Ok(None) => break,
+            Err(e) => {
+                // The pool's bookkeeping failed: the walk raises it (`Pool::take_failure`), and this worker takes no more.
+                pool.fail(e);
+                break;
+            }
+        };
         listed = listed.saturating_add(1);
         pg_span::note(&format!("scan.worker_list {}", rules.display(&job.path)));
         let outcome = {
@@ -697,7 +705,8 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
             };
             let mut beat = || -> ControlFlow<()> {
                 pg_span::tick();
-                progress.fetch_add(1, Ordering::Relaxed);
+                // This worker is the progress counter's only writer, so a load and a store add up.
+                progress.store(progress.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
                 // D-8: the walk has stopped (its end, an error, a stop): it will not take this listing.
                 if pool.is_stopped() || ctl.stop_requested() {
                     return ControlFlow::Break(());
@@ -726,7 +735,10 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
             Outcome::Inline(listed) => children_ahead(rules, &job, &listed.entries, CHILDREN_AHEAD),
             _ => Vec::new(),
         };
-        pool.deliver(job, outcome, found);
+        if let Err(e) = pool.deliver(job, outcome, found) {
+            pool.fail(e);
+            break;
+        }
     }
     tracing::debug!(worker = index, folders = listed, "scan worker ended");
 }
@@ -1651,8 +1663,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                             let _check = self.tallies.check_mount.timer();
                             lister.check_mount(&units_of(&rules.join(&child)))
                         };
-                        self.mounts.insert(volume, verdict.clone());
-                        verdict
+                        self.mounts.entry(volume).or_insert(verdict).clone()
                     }
                 };
                 if let Err(reason) = verdict {
@@ -1914,16 +1925,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         let rules = self.lease.rules();
         let tallies = self.tallies;
         let shown = rules.display(&job.path);
-        let span = pg_span::pg_span!(
-            tracing::Level::DEBUG,
-            "scan.relist",
-            folder = %shown,
-            entries = tracing::field::Empty,
-            files = tracing::field::Empty,
-            changed = tracing::field::Empty,
-            unchanged = tracing::field::Empty,
-            restarts = tracing::field::Empty
-        );
+        let span = pg_span::pg_span!(tracing::Level::DEBUG, "scan.relist", folder = %shown);
         let entered = span.enter();
         let before = self.flow;
         let files_before = self.stats.files;
@@ -2025,11 +2027,11 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         // The relist is over: a failure truncated to its mark already, and the children it pushed otherwise stay.
         self.frames.end_relist();
         drop(step);
-        span.record("entries", entries);
-        span.record("files", self.stats.files.saturating_sub(files_before));
-        span.record("changed", self.flow.to_batch.saturating_sub(before.to_batch));
-        span.record("unchanged", self.flow.unchanged.saturating_sub(before.unchanged));
-        span.record("restarts", restarts);
+        // The relist's counts are known only now: they are said inside its span.
+        let files = self.stats.files.saturating_sub(files_before);
+        let changed = self.flow.to_batch.saturating_sub(before.to_batch);
+        let unchanged = self.flow.unchanged.saturating_sub(before.unchanged);
+        tracing::debug!(entries, files, changed, unchanged, restarts, "scan.relist: its counts");
         drop(entered);
         Ok((ended, entries))
     }
@@ -2102,11 +2104,11 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
 fn register_gauges() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        pg_span::gauge("scan.pool_pending", || crate::pool::PENDING.load(Ordering::Relaxed));
-        pg_span::gauge("scan.pool_taken", || crate::pool::TAKEN.load(Ordering::Relaxed));
-        pg_span::gauge("scan.pool_held", || crate::pool::HELD.load(Ordering::Relaxed));
-        pg_span::gauge("scan.frames_ram", || crate::frames::RAM_NOW.load(Ordering::Relaxed));
-        pg_span::gauge("scan.frames_spilled", || crate::frames::SPILLED_NOW.load(Ordering::Relaxed));
+        pg_span::gauge("scan.pool_pending", || crate::pool::PENDING.get());
+        pg_span::gauge("scan.pool_taken", || crate::pool::TAKEN.get());
+        pg_span::gauge("scan.pool_held", || crate::pool::HELD.get());
+        pg_span::gauge("scan.frames_ram", || crate::frames::RAM_NOW.get());
+        pg_span::gauge("scan.frames_spilled", || crate::frames::SPILLED_NOW.get());
     });
 }
 
@@ -2179,16 +2181,6 @@ pub(crate) fn walk_leased<L: Listing>(
             workers = count(pacing.workers),
             frames_ram = count(pacing.frames_ram),
             inline_entries = count(pacing.inline_entries),
-            unaccounted_ms = tracing::field::Empty,
-            folders = tracing::field::Empty,
-            changed = tracing::field::Empty,
-            unreadable = tracing::field::Empty,
-            refused_mounts = tracing::field::Empty,
-            loops = tracing::field::Empty,
-            skipped_reparse = tracing::field::Empty,
-            batches = tracing::field::Empty,
-            lock_waits = tracing::field::Empty,
-            complete = tracing::field::Empty
         )
         .entered();
         log_config(scan_id.get(), pacing);
@@ -2205,6 +2197,8 @@ pub(crate) fn walk_leased<L: Listing>(
         let mut spawned = 0usize;
         let mut ordinal: u64 = 0;
         loop {
+            // A failure of the pool's bookkeeping ends the walk with it (the workers stopped at it).
+            pool.take_failure()?;
             let popped = {
                 let _step = tallies.pop.timer();
                 walker.frames.pop(&pool)?
@@ -2332,23 +2326,30 @@ pub(crate) fn walk_leased<L: Listing>(
                 spawn_worker(scope, cx, lister.fresh(), &mut joiner);
             }
         }
+        pool.take_failure()?;
         let WalkEnd { mut stats, skipped, batches, paused } = walker.finish(lister.counts())?;
         walk.items(stats.files);
         walk.paused(paused);
-        walk.record("folders", stats.folders);
-        walk.record("changed", stats.changed);
-        walk.record("unreadable", stats.errors);
-        walk.record("refused_mounts", stats.refused_mounts);
-        walk.record("loops", stats.loops);
-        walk.record("skipped_reparse", stats.skipped_reparse);
-        walk.record("batches", batches);
-        walk.record("lock_waits", tallies.lock_waits.get());
-        walk.record("complete", complete);
         declare_balances(&walk);
         // The walk's time that no step covers: the walk's wall time less the steps that sum to it.
         let covered_ms: f64 = tallies.steps().iter().filter_map(|step| step.totals()).map(|t| t.total_ms).sum();
         let wall_ms = walk_began.elapsed().as_secs_f64() * 1e3;
-        walk.record("unaccounted_ms", (wall_ms - covered_ms).max(0.0));
+        let unaccounted_ms = (wall_ms - covered_ms).max(0.0);
+        // The walk's counts are known only now, so they are said here, inside its span (its fields are the pacing).
+        let lock_waits = tallies.lock_waits.get();
+        tracing::info!(
+            folders = stats.folders,
+            changed = stats.changed,
+            unreadable = stats.errors,
+            refused_mounts = stats.refused_mounts,
+            loops = stats.loops,
+            skipped_reparse = stats.skipped_reparse,
+            batches,
+            lock_waits,
+            complete,
+            unaccounted_ms,
+            "scan.walk: its counts"
+        );
         drop(walk);
         // The pairing needs the tree looked through for tiers 2 and replacement, so it runs them only on a complete walk,
         // and outside the folders it skipped. Each of its transactions, and the missing marks', holds the lease first, as
@@ -2383,7 +2384,7 @@ pub(crate) fn walk_leased<L: Listing>(
 mod look_ahead_tracing {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
     use pg_catalog::{Catalog, Role};
@@ -2462,23 +2463,73 @@ mod look_ahead_tracing {
         scope.all().into_iter().find(|t| t.class().name == "scan.ahead_dropped").map(|t| t.snapshot().items)
     }
 
-    /// The flow `scan.ahead_dropped` (F18) is published as the walk goes, not only at its end. With a look-ahead bound
-    /// of about one sibling's listing and four workers, a worker lists a later sibling while another is still listing a
-    /// nearer subfolder (made slow here), whose own subfolders then fill the bound nearer than the sibling: its listing
-    /// is dropped. Read from the walk's scope while the deepest folders are listed, the flow is above 0 before the walk
-    /// ends, never goes down, and the walk's end record holds at least the last reading.
+    /// What has happened in a walk, for a listing to wait for: which of its threads go first is then the test's, not the
+    /// scheduler's.
+    #[derive(Default)]
+    struct Happened {
+        seen: Mutex<BTreeSet<&'static str>>,
+        changed: Condvar,
+    }
+
+    impl Happened {
+        fn mark(&self, what: &'static str) {
+            let new = self.seen.lock().unwrap().insert(what);
+            if new {
+                self.changed.notify_all();
+            }
+        }
+
+        fn wait_for(&self, what: &'static str) {
+            let seen = self.seen.lock().unwrap();
+            let waited = self.changed.wait_timeout_while(seen, Duration::from_secs(60), |seen| !seen.contains(what));
+            assert!(!waited.unwrap().1.timed_out(), "the walk never got to: {what}");
+        }
+    }
+
+    fn on_a_worker() -> bool {
+        std::thread::current().name().is_some_and(|name| name.contains("scan-worker"))
+    }
+
+    /// The flow `scan.ahead_dropped` (F18) is published as the walk goes, not only at its end. The walk takes folders in
+    /// the reverse of their listing's order, so its first sibling is `s19`. That one is made too big to take inline: the
+    /// walk lists it itself and offers its subfolders itself. It goes on only once a worker holds the next sibling's
+    /// listing (`s18`), which alone fills the look-ahead bound; and it lists its first subfolder (`s19/c3`) only once a
+    /// worker has listed another of them, which takes dropping that listing. Read from the walk's scope while the deepest
+    /// folders are listed, the flow is above 0 before the walk ends, never goes down, and the walk's end record holds at
+    /// least the last reading.
     #[test]
     fn the_look_aheads_drops_are_published_while_the_walk_runs() {
-        let tree = tree(20);
+        let mut tree = tree(20);
+        let inline = 16;
+        for (rel, entries) in &mut tree {
+            if rel == "s19" {
+                entries.extend((0..10).map(|f| entry(&format!("x{f}.jpg"), false, 900_000 + f)));
+            }
+        }
         let readings: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let happened: Arc<Happened> = Arc::default();
         let mut lister = TreeListing::under(PATH_RULES, 1, &tree);
+        let held = Arc::clone(&happened);
+        lister = lister.after_listing("s18", move || {
+            if on_a_worker() {
+                held.mark("a worker listed s18");
+            }
+        });
         for (rel, _) in &tree {
             let readings = Arc::clone(&readings);
+            let happened = Arc::clone(&happened);
             let deepest = rel.matches('/').count() == 2;
-            let slow = rel.ends_with("/c0");
+            let (first, child_of_first) = (rel == "s19", rel.starts_with("s19/c"));
+            let first_child = rel == "s19/c3";
             lister = lister.on_listing(rel, move || {
-                if slow && std::thread::current().name().is_some_and(|name| name.contains("scan-worker")) {
-                    std::thread::sleep(Duration::from_millis(20));
+                if on_a_worker() {
+                    if child_of_first {
+                        happened.mark("a worker listed a subfolder of s19");
+                    }
+                } else if first {
+                    happened.wait_for("a worker listed s18");
+                } else if first_child {
+                    happened.wait_for("a worker listed a subfolder of s19");
                 }
                 if deepest {
                     // Read under the lock, so the readings are in the order they were made, whichever thread made them.
@@ -2489,7 +2540,9 @@ mod look_ahead_tracing {
                 }
             });
         }
-        let (stats, records) = pg_testkit::capture_records(|| walk("ahead-dropped-live", &mut lister, pacing(4, 12)));
+        // A sibling weighs 11: the bound it fills alone.
+        let paced = Pacing { inline_entries: inline, ..pacing(4, 11) };
+        let (stats, records) = pg_testkit::capture_records(|| walk("ahead-dropped-live", &mut lister, paced));
         assert!(stats.complete);
         let readings = readings.lock().unwrap().clone();
         assert!(!readings.is_empty(), "the listings read the walk's flow");
@@ -2522,13 +2575,13 @@ mod look_ahead_tracing {
     fn a_walk_with_workers_traces_their_listings_from_their_threads() {
         let tree = tree(12);
         // The threads that listed a folder as workers, by their OS ids (the trace's).
-        let workers: Arc<Mutex<BTreeSet<u64>>> = Arc::default();
+        let workers: Arc<Mutex<Vec<u64>>> = Arc::default();
         let mut lister = TreeListing::under(PATH_RULES, 1, &tree);
         for (rel, _) in &tree {
             let workers = Arc::clone(&workers);
             lister = lister.on_listing(rel, move || {
                 if std::thread::current().name().is_some_and(|name| name.contains("scan-worker")) {
-                    workers.lock().unwrap().insert(pg_platform::process::current_thread_id());
+                    workers.lock().unwrap().push(pg_platform::process::current_thread_id());
                     // A listing that takes a moment, so the folders spread over the workers.
                     std::thread::sleep(Duration::from_millis(3));
                 }
@@ -2571,13 +2624,13 @@ mod look_ahead_tracing {
         let workers = workers.lock().unwrap().clone();
         let (records, workers) = (&records, &workers);
         let by_workers = move || records.iter().filter(move |(tid, _)| workers.contains(tid)).map(|(tid, r)| (*tid, r));
-        let mut steps: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+        let mut steps: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
         for (tid, r) in by_workers().filter(|(_, r)| r.op == TraceOp::Step) {
-            steps.entry(tid).or_default().insert(name(r.name));
+            steps.entry(tid).or_default().push(name(r.name));
         }
         assert!(steps.len() >= 2, "worker steps from two threads at least: {steps:?}");
         assert!(
-            steps.values().all(|names| names.contains("scan.list") && names.contains("scan.folder_rows")),
+            steps.values().all(|names| names.contains(&"scan.list") && names.contains(&"scan.folder_rows")),
             "each worker's listings have their steps: {steps:?}"
         );
         let count =

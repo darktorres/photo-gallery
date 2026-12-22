@@ -811,7 +811,7 @@ mod tests {
     #[test]
     fn a_wait_for_a_drive_is_a_row_after_a_while_and_goes_when_its_folder_has_a_lane() {
         let wait = |since| LaneLines { unlaned: vec![unlaned(4, Unlaned::Asking { since })], ..no_lines() };
-        let fresh = wait(ASKED - Duration::from_millis(1));
+        let fresh = wait(ASKED.checked_sub(Duration::from_millis(1)).expect("a second is longer than a millisecond"));
         assert!(rows_of(&fresh, &places()).is_empty());
         assert!(asking(&fresh), "and the window looks again");
         let shown = rows_of(&wait(ASKED), &places());

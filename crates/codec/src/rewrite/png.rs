@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use crate::codecs::limits::decoded_size;
+use crate::codecs::limits::check_decoded_size;
 use crate::{Error, Result};
 use pg_container::png_chunks;
 use pg_model::num;
@@ -23,8 +23,8 @@ pub fn rewrite(bytes: &[u8], op: Op) -> Result<Vec<u8>> {
     // are unpacked to a byte): both held to the cap before either is allocated. (The png crate's own limit counts
     // one row, and `output_buffer_size` only stops at `isize::MAX`.)
     let stored = reader.output_buffer_size().ok_or_else(|| Error::invalid("the PNG is too large to decode"))?;
-    decoded_size("the PNG", &[stored])?;
-    decoded_size("the PNG", &[w, h, bits.div_ceil(8)])?;
+    check_decoded_size("the PNG", &[stored])?;
+    check_decoded_size("the PNG", &[w, h, bits.div_ceil(8)])?;
     let mut raw = zeroed(stored)?;
     let frame = reader.next_frame(&mut raw).map_err(Error::decoder)?;
     let (pixels, nw, nh) = apply_rows(&raw, frame.line_size, w, h, bits, op, |nw| (nw * bits).div_ceil(8))?;

@@ -270,16 +270,20 @@ fn main() -> ExitCode {
         None => Ok(()),
     }
     .and_then(|()| run(cli.command));
-    for failure in pg_log::pipeline::take_write_failures() {
-        // The exit status is the outcome, whether or not the message reaches the console.
-        let _ = stderr_line(format!("pg-driver: the log could not be written: {failure}"));
-    }
-    match outcome {
+    // The log's failures are lines on stderr. A stderr that refuses one is an error of the run, so the exit status shows it.
+    let logged = pg_log::pipeline::take_write_failures()
+        .iter()
+        .try_for_each(|failure| stderr_line(format!("pg-driver: the log could not be written: {failure}")));
+    match outcome.and_then(|()| logged.context("writing the log's failures to stderr")) {
         Ok(()) => ExitCode::SUCCESS,
+        // The exit status is the failure whether or not the message reaches the console. A console that cannot take the
+        // message at all gets its own status, so that the failure is not taken for an ordinary one.
         Err(error) => {
-            // The exit status is the failure whether or not the message reaches the console.
-            let _ = stderr_line(format!("pg-driver: {error:#}"));
-            ExitCode::FAILURE
+            if stderr_line(format!("pg-driver: {error:#}")).is_ok() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::from(2)
+            }
         }
     }
 }
@@ -326,7 +330,7 @@ fn run(command: Command) -> Result<()> {
                     headless.set_thumb_height(height);
                 }
                 let started = Instant::now();
-                let elapsed = headless.run(mask, timeout)?;
+                let elapsed = headless.run_timed(mask, timeout)?;
                 print_json(&json!({
                     "command": "run",
                     "height": height,
@@ -362,7 +366,9 @@ fn run(command: Command) -> Result<()> {
         }
         Command::Log { command } => log_command(command),
         Command::Borders => {
-            pg_driver::borders::serve(io::stdin().lock(), io::stdout().lock())?;
+            // Stdout carries the protocol, so the count goes to the log, not to a line of stdout.
+            let served = pg_driver::borders::serve(io::stdin().lock(), io::stdout().lock())?;
+            tracing::info!(served, "the border detector served its requests");
             Ok(())
         }
         Command::Sample { pid, tid, count, interval_ms } => sample(pid, tid, count, Duration::from_millis(interval_ms)),
@@ -402,34 +408,52 @@ fn open_home(setup: &Setup) -> Result<Headless> {
     if let Err(error) = pg_log::pipeline::attach(home.path()) {
         tracing::warn!(error = %error, "the run's log file could not be made: its records wait for the next attach");
     }
-    Ok(home.open_catalog(&Steps::default())?)
+    let steps = Steps::default();
+    let headless = home.open_catalog(&steps)?;
+    let refused = steps.refused.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some(error) = refused {
+        return Err(error).context("writing the catalog's preparation steps to stderr");
+    }
+    Ok(headless)
 }
 
 /// Says the steps of the catalog's preparation on stderr, as the window shows them: each step as it starts, and how far a
-/// long one is every [`Steps::EVERY`]. It never stops the preparation.
+/// long one is every [`Steps::EVERY`]. It never stops the preparation: a line the console refuses is kept, and the open
+/// reports it once the preparation is done.
 #[derive(Default)]
 struct Steps {
     /// The step in progress, as it was said, and when a line was last written.
     now: Mutex<Option<(String, Instant)>>,
+    /// The first line the console refused.
+    refused: Mutex<Option<io::Error>>,
 }
 
 impl Steps {
     /// How often a step in progress says how far it is.
     const EVERY: Duration = Duration::from_secs(5);
+
+    /// Keeps the first refusal of a line. The preparation goes on either way.
+    fn keep_refusal(&self, line: io::Result<()>) {
+        if let Err(error) = line {
+            let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+            if refused.is_none() {
+                *refused = Some(error);
+            }
+        }
+    }
 }
 
 impl PrepareWatch for Steps {
     fn phase(&self, phase: PreparePhase) {
         let step = pg_wording::prepare_step(phase);
-        // The preparation goes on whether or not the console takes the line.
-        let _ = stderr_line(&step);
+        self.keep_refusal(stderr_line(&step));
         *self.now.lock().unwrap_or_else(PoisonError::into_inner) = Some((step, Instant::now()));
     }
 
     fn count(&self, done: u64, total: u64, unit: PrepareUnit) {
         let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((step, said)) = now.as_mut().filter(|(_, said)| said.elapsed() >= Self::EVERY) {
-            let _ = stderr_line(format!("{step}: {}", pg_wording::prepare_count(done, total, unit)));
+            self.keep_refusal(stderr_line(format!("{step}: {}", pg_wording::prepare_count(done, total, unit))));
             *said = Instant::now();
         }
     }
@@ -589,7 +613,8 @@ fn status_json(status: &pg_driver::Status) -> Value {
     if due {
         let steps: Vec<&str> = status.upgrade.iter().map(|step| step.name()).collect();
         if let Some(object) = value.as_object_mut() {
-            object.insert("upgrade".to_string(), json!({ "steps": steps }));
+            // The object was built above with no `upgrade` key, so the insert is the first: an old value would be a bug.
+            assert!(object.insert("upgrade".to_owned(), json!({ "steps": steps })).is_none(), "the upgrade key is new");
         }
     }
     value

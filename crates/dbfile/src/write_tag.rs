@@ -39,9 +39,17 @@ mod on {
     impl Drop for WriteTag {
         fn drop(&mut self) {
             TAGS.with_borrow_mut(|tags| {
-                if let Some(at) = tags.iter().rposition(|t| *t == self.tag) {
-                    tags.remove(at);
-                }
+                // The scopes open on this thread are a few at most, so one pass is cheap. Equal tags are the same to
+                // the authorizer, so the first one found is the one this scope pushed.
+                let mut found = false;
+                tags.retain(|t| {
+                    if !found && *t == self.tag {
+                        found = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
             });
         }
     }
@@ -151,13 +159,13 @@ mod tests {
         assert!(conn.execute("UPDATE links SET missing = 1", []).is_err(), "untagged: denied");
         {
             let _tag = write_tag("test.flip");
-            conn.execute("UPDATE links SET missing = 1", []).unwrap();
+            assert_eq!(conn.execute("UPDATE links SET missing = 1", []).unwrap(), 2, "both links are written");
         }
         let missing: i64 = conn.query_row("SELECT sum(missing) FROM files", [], |r| r.get(0)).unwrap();
         assert_eq!(missing, 2, "the trigger's writes of the files' flag are allowed");
         let census = missing_writes_by_tag();
         assert!(census.iter().any(|(tag, n)| *tag == "test.flip" && *n >= 1), "{census:?}");
-        conn.execute("UPDATE files SET name = 'x'", []).unwrap();
+        assert_eq!(conn.execute("UPDATE files SET name = 'x'", []).unwrap(), 2, "both files are renamed");
     }
 
     /// The files' flag is the triggers' alone: a statement that writes it is denied, tagged or not.
@@ -181,7 +189,7 @@ mod tests {
         let sql = "UPDATE links SET missing = 1 WHERE id = 1";
         {
             let _tag = write_tag("test.once");
-            execute_write(&conn, sql, []).unwrap();
+            assert_eq!(execute_write(&conn, sql, []).unwrap(), 1, "the one link is written");
         }
         assert!(execute_write(&conn, sql, []).is_err(), "an untagged run of the same text is denied");
     }

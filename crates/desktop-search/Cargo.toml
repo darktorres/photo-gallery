@@ -1,5 +1,7 @@
 [package]
 name = "pg-desktop-search"
+# The link name of this crate's cxx-qt export (build.rs exports its interface, as `pg-desktop-media` does).
+links = "pg-desktop-search"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

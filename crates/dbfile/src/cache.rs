@@ -78,7 +78,8 @@ mod tests {
              INSERT INTO t SELECT printf('%0200d', i) FROM n;",
         )
         .unwrap();
-        let _: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        let rows: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2000, "the rows are read back");
         assert!(cache_used(&conn).unwrap() > before, "reading and writing rows grows the cache");
     }
 

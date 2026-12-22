@@ -47,6 +47,7 @@ use pg_spill::scratch::{Priority, ScratchRoot};
 use pg_spill::{SpillDir, SpillStack};
 
 use crate::error::{Error, Result};
+use crate::gauge::Gauge;
 use crate::job::{Frame, Job, Key};
 use crate::listing::DirEntry;
 use crate::pool::Pool;
@@ -59,9 +60,9 @@ const QUARTER: usize = 4;
 const POOLED: u8 = 1;
 
 /// The frames held in RAM by the walks in flight, summed: the gauge `scan.frames_ram`.
-pub(crate) static RAM_NOW: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RAM_NOW: Gauge = Gauge::new();
 /// The frames spilled by the walks in flight, summed: the gauge `scan.frames_spilled`.
-pub(crate) static SPILLED_NOW: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SPILLED_NOW: Gauge = Gauge::new();
 
 /// The spill's writes: each spill of the RAM part (items: the frames written). Nested in the step that pushed the frame.
 const SPILL: Class = Class::nested("scan.spill");
@@ -244,7 +245,7 @@ impl<D> Frames<D> {
     pub(crate) fn publish(&mut self) {
         let now = [count(self.ram.len()), self.spilled_frames];
         for ((gauge, was), now) in [&RAM_NOW, &SPILLED_NOW].into_iter().zip(self.published.iter_mut()).zip(now) {
-            move_gauge(gauge, *was, now);
+            gauge.change(*was, now);
             *was = now;
         }
     }
@@ -286,8 +287,9 @@ impl<D> Frames<D> {
         while self.ram.len() <= self.low_water() && self.refill()? {}
         let Some(child) = self.ram.pop() else { return Ok(None) };
         self.lo = self.lo.min(self.ram.len());
+        // Each finished ancestor is dropped: leaving the stack is what a folder whose subtree is done needs.
         while self.ancestors.last().is_some_and(|a| a.pending == 0) {
-            self.ancestors.pop();
+            drop(self.ancestors.pop());
         }
         let parent = self.ancestors.last_mut().ok_or_else(no_parent)?;
         parent.pending -= 1;
@@ -374,13 +376,13 @@ impl<D> Frames<D> {
     /// Withdraws the oldest offers while more than `window` wait for a worker: the pooled frame nearest `lo` is no longer
     /// offered (one a worker has taken keeps its listing, and the next is withdrawn in its place).
     fn trim(&mut self, pool: &Pool) {
-        let mut over = pool.offers_waiting().saturating_sub(self.window);
-        while over > 0 {
+        // The offers waiting are read again each time: a worker may take one meanwhile, and that one needs no withdrawing.
+        while pool.offers_waiting() > self.window {
             let Some(at) = (self.lo..self.ram.len()).find(|&i| self.ram.get(i).is_some_and(|f| f.pooled)) else {
                 break;
             };
             if let Some(key) = self.key_at(at) {
-                over = over.saturating_sub(pool.withdraw(std::slice::from_ref(&key)));
+                pool.withdraw(std::slice::from_ref(&key));
             }
             self.lo = at + 1;
         }
@@ -513,7 +515,11 @@ impl<D> Frames<D> {
                 let n = SEQ.fetch_add(1, Ordering::Relaxed);
                 let path = pg_platform::dirs::temp_folder().join(format!("pg-scan-frames-{}-{n}", std::process::id()));
                 // A folder an earlier process left under this name is removed first.
-                let _ = std::fs::remove_dir_all(&path);
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
                 Ok(SpillDir::create(&path)?)
             }
         }
@@ -524,7 +530,7 @@ impl<D> Drop for Frames<D> {
     /// The walk's share of the gauges leaves them with its frames.
     fn drop(&mut self) {
         for (gauge, was) in [&RAM_NOW, &SPILLED_NOW].into_iter().zip(self.published) {
-            move_gauge(gauge, was, 0);
+            gauge.change(was, 0);
         }
         self.published = [0; 2];
     }
@@ -533,15 +539,6 @@ impl<D> Drop for Frames<D> {
 /// A count as the gauges and the counts hold it.
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
-}
-
-/// Moves `gauge` from this walk's share `was` to `now`.
-fn move_gauge(gauge: &AtomicU64, was: u64, now: u64) {
-    if now >= was {
-        gauge.fetch_add(now - was, Ordering::Relaxed);
-    } else {
-        gauge.fetch_sub(was - now, Ordering::Relaxed);
-    }
 }
 
 /// The error of a frame pushed or popped with no folder above it: the walk pushes children only of the folder it is in.
@@ -661,7 +658,7 @@ mod tests {
             let b = frames.pop(&pool).unwrap().unwrap();
             assert_eq!(b.job.key, vec![u64::MAX - 1]);
             assert_eq!(last(&b), "bé😀");
-            assert_eq!((b.job.device, b.job.volume, b.job.chain.clone()), (Some(9), 3, vec![(3, 11)]));
+            assert_eq!((b.job.device, b.job.volume, b.job.chain), (Some(9), 3, vec![(3, 11)]));
             frames.push(&pool, child("x", 20, 0)).unwrap();
             frames.push(&pool, child("y", 21, 1)).unwrap();
             let y = frames.pop(&pool).unwrap().unwrap();
@@ -670,11 +667,7 @@ mod tests {
                 y.job.path.parts.iter().map(|n| n.display().into_owned()).collect::<Vec<_>>(),
                 ["r", "bé😀", "y"]
             );
-            assert_eq!(
-                (y.job.device, y.job.chain.clone()),
-                (Some(9), vec![(3, 11), (3, 21)]),
-                "the device is inherited"
-            );
+            assert_eq!((y.job.device, y.job.chain), (Some(9), vec![(3, 11), (3, 21)]), "the device is inherited");
             let x = frames.pop(&pool).unwrap().unwrap();
             assert_eq!((x.job.key, x.job.chain), (vec![u64::MAX - 1, u64::MAX], vec![(3, 11), (3, 20)]));
             // b and its children are done: a's parent is the root again.
@@ -737,9 +730,9 @@ mod tests {
         // A worker takes f0 (the others' offers are withdrawn first) and delivers its listing.
         let f0 = vec![u64::MAX];
         pool.withdraw(&[vec![u64::MAX - 1], vec![u64::MAX - 2], vec![u64::MAX - 3]]);
-        let (taken, _) = pool.claim(&control).expect("a folder is offered");
+        let (taken, _) = pool.claim(&control).expect("no failure").expect("a folder is offered");
         assert_eq!(taken.key, f0);
-        pool.deliver(taken, crate::job::Outcome::Streamed, Vec::new());
+        pool.deliver(taken, crate::job::Outcome::Streamed, Vec::new()).expect("the listing is delivered");
         for i in 4..9u64 {
             frames.push(&pool, child(&format!("f{i}"), 100 + i, i)).unwrap();
         }
@@ -772,10 +765,10 @@ mod tests {
                 frames.push(&pool, child(&format!("c{i}"), 100 + i, i)).unwrap();
             }
             // A worker is listing the nearest child as the relist fails.
-            let (taken, _) = pool.claim(&control).expect("a child is offered");
+            let (taken, _) = pool.claim(&control).expect("no failure").expect("a child is offered");
             assert!(taken.key.starts_with(&relisted.job.key));
             frames.truncate_to(&pool, mark).unwrap();
-            pool.deliver(taken, crate::job::Outcome::Streamed, Vec::new());
+            pool.deliver(taken, crate::job::Outcome::Streamed, Vec::new()).expect("the listing is delivered");
             assert_eq!(frames.count(), 1, "limit {limit}");
             assert_eq!(frames.counts().dropped, 12);
             let c = frames.counts();
@@ -821,7 +814,7 @@ mod tests {
                 child.push(format!("d{i}"));
                 open.push(child);
             }
-            children.insert(path, n);
+            assert!(children.insert(path, n).is_none(), "a folder is listed once");
         }
         for limit in [1, 2, 3, 5, 8, 100] {
             for window in [1, 3, 1_024] {
@@ -834,7 +827,10 @@ mod tests {
                     |job: &Job| job.path.parts.iter().skip(1).map(|n| n.display().into_owned()).collect::<Vec<_>>();
                 let note = |pool: &Pool, offered: &mut std::collections::BTreeMap<Key, Vec<String>>| {
                     for (key, job) in &pool.lock().pending {
-                        offered.insert(key.clone(), below_root(job));
+                        let path = below_root(job);
+                        if let Some(earlier) = offered.insert(key.clone(), path.clone()) {
+                            assert_eq!(earlier, path, "a folder's key is offered with its own path");
+                        }
                     }
                 };
                 while let Some(frame) = frames.pop(&pool).unwrap() {
@@ -842,7 +838,7 @@ mod tests {
                     // The walk takes the folder: its offer leaves the pool.
                     pool.withdraw(std::slice::from_ref(&frame.job.key));
                     let path = below_root(&frame.job);
-                    taken.insert(frame.job.key.clone(), path.clone());
+                    assert!(taken.insert(frame.job.key, path.clone()).is_none(), "a folder is taken once");
                     for i in 0..children[&path] {
                         let id = 1_000 + next(1_000_000);
                         frames.push(&pool, Child { pooled: i % 4 != 3, ..child(&format!("d{i}"), id, i) }).unwrap();
@@ -911,16 +907,17 @@ mod tests {
         let mut from_workers = 0u64;
         while let Some(frame) = frames.pop(&pool).unwrap() {
             for _ in 0..6 {
-                let Some((job, _)) = pool.try_claim() else { break };
+                let Some((job, _)) = pool.try_claim().expect("no failure") else { break };
                 let found = if job.key.len() == 2 {
                     (0..3).map(|at| child(&format!("p{at}"), 1, at).job_under(&job)).collect()
                 } else {
                     Vec::new()
                 };
-                pool.deliver(job, listing(WEIGHT - 1), found);
+                pool.deliver(job, listing(WEIGHT - 1), found).expect("the listing is delivered");
             }
             bounded(&pool, "walking");
-            match pool.lock().reach(&frame.job.key, &frame.job.path) {
+            let reached = pool.lock().reach(&frame.job.key, &frame.job.path);
+            match reached {
                 Reached::Listed(_) => from_workers += 1,
                 Reached::Here => {}
                 Reached::Listing(_) => panic!("no listing is in progress"),
@@ -936,8 +933,11 @@ mod tests {
         let pool = Pool::new(AHEAD_ENTRIES);
         let mut frames = walking(&pool, 2, 1);
         frames.push(&pool, child("relisted", 11, 0)).unwrap();
-        frames.pop(&pool).unwrap();
-        let _mark = frames.relist_mark();
+        let relisted = frames.pop(&pool).unwrap().unwrap();
+        assert_eq!(last(&relisted), "relisted");
+        let pending = frames.count();
+        let mark = frames.relist_mark();
+        assert_eq!(mark.frames, pending, "the mark is the frames pending when the relist begins");
         for i in 0..6u64 {
             frames.push(&pool, child(&format!("c{i}"), 100 + i, i)).unwrap();
         }

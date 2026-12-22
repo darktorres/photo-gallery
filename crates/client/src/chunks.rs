@@ -122,7 +122,8 @@ impl<T: Copy> Chunks<T> {
         let value = Arc::make_mut(&mut last.values).pop();
         last.end -= 1;
         if last.values.is_empty() {
-            self.chunks.pop();
+            let kept = self.chunks.len() - 1;
+            self.chunks.truncate(kept);
         }
         value
     }
@@ -158,7 +159,8 @@ impl<T: Copy> Chunks<T> {
             run.chunks(CHUNK).map(|c| Chunk { end: 0, values: Arc::new(c.to_vec()) }).collect()
         };
         let mut end = self.start_of(first);
-        self.chunks.splice(first..(last + 1).min(self.chunks.len()), made);
+        // The chunks taken out are dropped here, which is when the splice takes effect.
+        drop(self.chunks.splice(first..(last + 1).min(self.chunks.len()), made));
         for chunk in self.chunks.iter_mut().skip(first) {
             end += chunk.values.len();
             chunk.end = end;
@@ -290,7 +292,8 @@ mod tests {
                     }
                     _ => {
                         list.splice(at, gone, &new);
-                        plain.splice(at..(at + gone).min(plain.len()), new);
+                        // The splice puts the new values in when it is dropped here: that is the effect wanted.
+                        drop(plain.splice(at..(at + gone).min(plain.len()), new));
                     }
                 }
                 check(&list, &plain);

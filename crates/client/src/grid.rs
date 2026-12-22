@@ -222,7 +222,7 @@ impl Coming {
     pub fn catch_up(&mut self, shown: &Shown, fresh: &[Entry], hides: bool, size: Size, current: Option<usize>) {
         let rejected = |e: &&Entry| hides && e.verdict == Some(Verdict::Reject);
         let gone: BTreeSet<LinkId> = fresh.iter().filter(rejected).map(|e| e.link).collect();
-        self.refresh.patch(fresh);
+        self.refresh.patch(fresh, size);
         let taken = if gone.is_empty() { 0 } else { self.refresh.take_out(|e| gone.contains(&e.link)) };
         self.hidden += taken;
         if taken > 0 {
@@ -420,8 +420,8 @@ impl Grid {
     /// The first part of a list that replaces the one shown.
     pub fn plan_first(&self, part: Vec<Entry>) -> Plan {
         let mut next = Shown::new(self.shown.list() + 1, self.wanted);
-        next.append(part);
-        let rows = next.rows().len();
+        // The part is laid from the list's start, so the rows it inserts are all the rows there are.
+        let rows = next.append(part).inserted.end;
         let changes = Changes { shape: Shape::Reset, updates: Vec::new(), renumbered: rows..rows };
         Plan { changes, put: Put::List(Box::new(next)) }
     }
@@ -605,7 +605,7 @@ impl Grid {
         self.revision += 1;
         if let Some(noted) = &mut self.noted {
             self.edits += 1;
-            noted.insert(file, self.edits);
+            *noted.entry(file).or_default() = self.edits;
         }
     }
 
@@ -621,7 +621,7 @@ impl Grid {
         let edited = self.catch_up(file, &at);
         // Every item has it. Older edits of the file, if any wait, are waiting for a search that is on its way.
         if !search && self.seeking.get(&file).is_some_and(|all| all.len() == 1) {
-            self.seeking.remove(&file);
+            self.seeking.retain(|f, _| *f != file);
         }
         edited
     }
@@ -633,7 +633,7 @@ impl Grid {
             for &item in at {
                 if item < sought.upto && sought.done.insert(item) {
                     reshaped |= self.shown.apply(&[item], |e| sought.edit.make(e));
-                    items.insert(item);
+                    items.extend([item]);
                 }
             }
         }
@@ -675,14 +675,13 @@ impl Grid {
             if let Some(waiting) = self.seeking.get_mut(&file) {
                 waiting.retain(|sought| sought.upto > search.len());
                 if waiting.is_empty() {
-                    self.seeking.remove(&file);
+                    self.seeking.retain(|f, _| *f != file);
                 }
             }
             self.known.retain(|k| k.file != file);
             self.known.push_back(Known { file, upto: search.len(), items });
-            if self.known.len() > KNOWN {
-                self.known.pop_front();
-            }
+            // Only the oldest are let go, past the limit: the drain removes them when it is dropped here.
+            drop(self.known.drain(..self.known.len().saturating_sub(KNOWN)));
         }
         all.items.sort_unstable();
         if !all.items.is_empty() {
@@ -746,7 +745,7 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{View, entry, see, shows, tell};
+    use crate::fixtures::{View, append_part, entry, see, shows, tell};
     use crate::refresh::Sharer;
     use crate::shown::is_bordered;
     use proptest::prelude::*;
@@ -795,7 +794,7 @@ mod tests {
         assert!(late.is_empty(), "{late:?}");
         let selection = coming.selection();
         let plan = g.plan_refresh(*coming);
-        g.commit(plan);
+        assert!(!g.commit(plan).replaced.is_empty(), "the refresh replaces the list shown");
         selection
     }
 
@@ -834,28 +833,28 @@ mod tests {
     #[test]
     fn a_request_keeps_the_selection_only_for_a_refresh_of_the_list_shown() {
         let mut g = grid(squares(1..3));
-        g.request(false, false, 1);
+        assert!(g.request(false, false, 1).is_none(), "no refresh waited for the viewer");
         assert!(!g.keep() && !g.refreshes());
         // A refresh asked while a folder change is still loading doesn't keep the selection made in that folder.
-        g.request(true, true, 2);
+        assert!(g.request(true, true, 2).is_none(), "no refresh waited for the viewer");
         assert!(!g.keep());
         // Once nothing is loading, a refresh keeps it.
-        g.request(true, false, 3);
+        assert!(g.request(true, false, 3).is_none(), "no refresh waited for the viewer");
         assert!(g.keep() && g.refreshes());
         // The generation is the one given: the controller's, never one of the grid's own.
         assert_eq!(g.generation(), 3);
         // With nothing on screen a refresh comes in parts, as any list does.
         let mut empty = grid(Vec::new());
-        empty.request(true, false, 1);
+        assert!(empty.request(true, false, 1).is_none(), "no refresh waited for the viewer");
         assert!(empty.keep() && !empty.refreshes());
     }
 
     #[test]
     fn a_stale_refresh_is_dropped_and_one_under_the_viewer_is_held_until_it_closes() {
         let mut g = grid(squares(1..5));
-        g.request(true, false, 1);
+        assert!(g.request(true, false, 1).is_none(), "no refresh waited for the viewer");
         let old = refresh(&g, &squares(1..4), 0, None);
-        g.request(true, true, 2);
+        assert!(g.request(true, true, 2).is_none(), "no refresh waited for the viewer");
         assert!(matches!(g.arrive(old, false, None, []), Arrival::Stale(_)));
         let new = refresh(&g, &squares(1..6), 0, None);
         assert!(!g.is_held());
@@ -864,10 +863,10 @@ mod tests {
         let held = g.release_held().unwrap();
         assert!(!g.is_held() && g.release_held().is_none());
         let arrival = g.arrive(held, false, None, []);
-        put(&mut g, arrival);
+        assert_eq!(put(&mut g, arrival), None, "no photo was selected");
         assert_eq!(all(&g), squares(1..6));
         // A newer list is asked for: the held one is stale, and given back.
-        g.request(true, false, 3);
+        assert!(g.request(true, false, 3).is_none(), "nothing was held");
         let held = refresh(&g, &squares(1..4), 0, None);
         assert!(matches!(g.arrive(held, true, None, []), Arrival::Held));
         assert!(g.request(true, false, 4).is_some() && !g.is_held());
@@ -877,9 +876,9 @@ mod tests {
     #[test]
     fn a_refresh_selects_the_photo_after_one_that_is_gone() {
         let mut g = grid(squares(1..4));
-        g.request(true, false, 7);
+        assert!(g.request(true, false, 7).is_none(), "no refresh waited for the viewer");
         let mut left = squares(1..4);
-        left.remove(1);
+        assert_eq!(left.remove(1).id, file(2));
         let coming = refresh(&g, &left, 0, Some(1));
         let arrival = g.arrive(coming, false, Some(1), []);
         assert_eq!(put(&mut g, arrival), Some(1), "link 3");
@@ -890,7 +889,7 @@ mod tests {
     #[test]
     fn a_selection_made_meanwhile_is_the_one_kept() {
         let mut g = grid(squares(1..9));
-        g.request(true, false, 7);
+        assert!(g.request(true, false, 7).is_none(), "no refresh waited for the viewer");
         let coming = refresh(&g, &squares(3..9), 0, Some(4));
         let Arrival::Late(mut coming, files) = g.arrive(coming, false, Some(6), []) else {
             panic!("it is handed back")
@@ -905,12 +904,15 @@ mod tests {
     #[test]
     fn files_edited_while_a_refresh_loads_are_read_again_before_it_is_shown() {
         let mut g = grid(squares(1..4));
-        g.request(true, false, 7);
+        assert!(g.request(true, false, 7).is_none(), "no refresh waited for the viewer");
         let coming = refresh(&g, &squares(1..4), 0, None);
         assert_eq!(g.edit(file(2), &[1], Edit::Rated(Rating::new(5))).items, [1]);
         let Arrival::Late(mut coming, files) = g.arrive(coming, false, None, []) else { panic!("it is handed back") };
         assert_eq!(files, [file(2)]);
-        g.edit(file(1), &[0], Edit::Judged(Some(Verdict::Pick)));
+        assert_eq!(
+            g.edit(file(1), &[0], Edit::Judged(Some(Verdict::Pick))),
+            Edited { items: vec![0], reshaped: false }
+        );
         let rated = Entry { rating: Rating::new(5), ..entry(2, 100, 100) };
         coming.catch_up(g.shown(), &[rated], false, g.wanted(), None);
         let Arrival::Late(mut coming, files) = g.arrive(coming, false, None, []) else { panic!("handed back again") };
@@ -918,7 +920,7 @@ mod tests {
         let picked = Entry { verdict: Some(Verdict::Pick), ..entry(1, 100, 100) };
         coming.catch_up(g.shown(), &[picked], false, g.wanted(), None);
         let arrival = g.arrive(coming, false, None, []);
-        put(&mut g, arrival);
+        assert_eq!(put(&mut g, arrival), None, "no photo was selected");
         assert_eq!(all(&g), [picked, rated, entry(3, 100, 100)]);
     }
 
@@ -926,7 +928,7 @@ mod tests {
     #[test]
     fn a_file_with_a_turn_on_its_way_is_read_again_for_a_refresh() {
         let mut g = grid(squares(1..4));
-        g.request(true, false, 7);
+        assert!(g.request(true, false, 7).is_none(), "no refresh waited for the viewer");
         let coming = refresh(&g, &squares(1..4), 0, None);
         let Arrival::Late(mut coming, files) = g.arrive(coming, false, None, [file(3)]) else { panic!("handed back") };
         assert_eq!(files, [file(3)]);
@@ -940,15 +942,15 @@ mod tests {
         for hides in [true, false] {
             let mut g = grid(squares(1..4));
             g.set_hides_rejected(hides);
-            g.request(true, false, 7);
+            assert!(g.request(true, false, 7).is_none(), "no refresh waited for the viewer");
             let coming = refresh(&g, &squares(1..4), 3, None);
-            g.edit(file(2), &[1], Edit::Judged(Some(Verdict::Reject)));
+            assert_eq!(g.edit(file(2), &[1], Edit::Judged(Some(Verdict::Reject))).items, [1]);
             let Arrival::Late(mut coming, _) = g.arrive(coming, false, None, []) else { panic!("handed back") };
             let reject = Entry { verdict: Some(Verdict::Reject), ..entry(2, 100, 100) };
             coming.catch_up(g.shown(), &[reject], hides, g.wanted(), None);
             assert_eq!(coming.hidden(), if hides { 4 } else { 3 });
             let arrival = g.arrive(coming, false, None, []);
-            put(&mut g, arrival);
+            assert_eq!(put(&mut g, arrival), None, "no photo was selected");
             assert_eq!(all(&g).contains(&reject), !hides);
         }
     }
@@ -958,17 +960,17 @@ mod tests {
     #[test]
     fn a_refresh_that_is_late_each_time_is_put_in_and_ends() {
         let mut g = grid(squares(1..9));
-        g.request(true, false, 7);
+        assert!(g.request(true, false, 7).is_none(), "no refresh waited for the viewer");
         let mut coming = refresh(&g, &squares(1..9), 0, Some(3));
         for stars in 1..=3 {
-            g.edit(file(4), &[3], Edit::Rated(Rating::new(stars)));
+            assert_eq!(g.edit(file(4), &[3], Edit::Rated(Rating::new(stars))).items, [3]);
             let Arrival::Late(mut back, files) = g.arrive(coming, false, Some(3), []) else { panic!("try {stars}") };
             assert_eq!(files, [file(4)]);
             let read = Entry { rating: Rating::new(stars), ..entry(4, 100, 100) };
             back.catch_up(g.shown(), &[read], false, g.wanted(), Some(3));
             coming = back;
         }
-        g.edit(file(4), &[3], Edit::Rated(Rating::new(5)));
+        assert_eq!(g.edit(file(4), &[3], Edit::Rated(Rating::new(5))).items, [3]);
         let Arrival::Ready(coming, late) = g.arrive(coming, false, Some(3), []) else { panic!("it ends") };
         assert_eq!(late, [file(4)]);
         let plan = g.plan_refresh(*coming);
@@ -1015,7 +1017,7 @@ mod tests {
         let (_, revision) = g.turned_request().expect("the turn waits");
         // Rated while the read was on its way: the read predates the rating, so it is not applied, and the read is made
         // again.
-        g.edit(file(1), &[0], Edit::Rated(Rating::new(4)));
+        assert_eq!(g.edit(file(1), &[0], Edit::Rated(Rating::new(4))), Edited { items: vec![0], reshaped: false });
         assert_eq!(g.refresh_turned(revision, vec![entry(1, 100, 50)]), None);
         let (_, revision) = g.turned_request().expect("the turn still waits");
         // The turn is stored as well: the file is turned, so it shows the shape the grid already has.
@@ -1079,7 +1081,7 @@ mod tests {
         // Its items are known now, so the next edits need no search.
         assert_eq!(g.edit(file(2), &[1], Edit::Bordered(Borders::Marked)).items, [1, 2]);
         assert_eq!(g.bordered(), 0);
-        g.edit(file(2), &[1], Edit::Pressed(Turns::new(1)));
+        assert_eq!(g.edit(file(2), &[1], Edit::Pressed(Turns::new(1))).items, [1, 2]);
         assert!(!g.is_seeking() && g.search_job().is_none());
         let (ids, revision) = g.turned_request().expect("the turn waits");
         assert_eq!(ids, [file(2)]);
@@ -1099,14 +1101,18 @@ mod tests {
     fn items_take_the_edits_they_lack_in_order_and_later_items_take_none() {
         let link = |link| Entry { link: LinkId::new(link), ..entry(2, 100, 50) };
         let mut g = grid(vec![link(2), link(3)]);
-        g.edit(file(2), &[0], Edit::Pressed(Turns::new(1)));
+        assert_eq!(
+            g.edit(file(2), &[0], Edit::Pressed(Turns::new(1))),
+            Edited { items: vec![0], reshaped: true },
+            "the turn changes the photo's shape"
+        );
         let first = g.search_job().unwrap();
         assert!(g.search_job().is_none(), "one at a time");
         let part = Entry { pending_turns: Turns::new(1), ..link(4) };
         let plan = g.plan_part(vec![part]);
-        g.commit(plan);
-        g.edit(file(2), &[0], Edit::Rated(Rating::new(2)));
-        g.edit(file(2), &[0], Edit::Rated(Rating::new(3)));
+        assert!(g.commit(plan).replaced.is_empty(), "a part replaces nothing");
+        assert_eq!(g.edit(file(2), &[0], Edit::Rated(Rating::new(2))).items, [0]);
+        assert_eq!(g.edit(file(2), &[0], Edit::Rated(Rating::new(3))).items, [0]);
         assert_eq!(g.found(&first, &first.find(0..first.len())).items, [1]);
         assert!(g.is_seeking(), "the ratings are the third item's too");
         assert_eq!(search(&mut g).items, [2]);
@@ -1119,10 +1125,10 @@ mod tests {
     #[test]
     fn a_search_of_another_list_changes_nothing() {
         let mut g = grid(squares(1..4));
-        g.edit(file(2), &[], Edit::Fixed(true));
+        assert!(g.edit(file(2), &[], Edit::Fixed(true)).items.is_empty(), "no item is at hand: the search finds them");
         let search = g.search_job().unwrap();
         let plan = g.plan_first(squares(2..6));
-        g.commit(plan);
+        assert!(!g.commit(plan).replaced.is_empty(), "the list shown is replaced");
         assert_eq!(g.found(&search, &search.find(0..3)), Edited::default());
         assert!(!g.is_seeking() && g.search_job().is_none(), "the new list was read with the edit");
         assert_eq!(all(&g), squares(2..6));
@@ -1132,14 +1138,14 @@ mod tests {
     #[test]
     fn a_rejected_file_with_borders_found_is_not_bordered() {
         let mut g = grid(squares(1..3));
-        g.edit(file(1), &[0], Edit::Bordered(Borders::Found));
-        g.edit(file(2), &[1], Edit::Bordered(Borders::Found));
+        assert_eq!(g.edit(file(1), &[0], Edit::Bordered(Borders::Found)).items, [0]);
+        assert_eq!(g.edit(file(2), &[1], Edit::Bordered(Borders::Found)).items, [1]);
         assert_eq!(g.bordered(), 2);
         assert_eq!(g.edit(file(1), &[0], Edit::Judged(Some(Verdict::Reject))).items, [0]);
         assert_eq!(g.bordered(), 1);
         assert_eq!(g.files(is_bordered), [file(2)]);
         // A maybe is not a reject: the file is cut as before.
-        g.edit(file(1), &[0], Edit::Judged(Some(Verdict::Maybe)));
+        assert_eq!(g.edit(file(1), &[0], Edit::Judged(Some(Verdict::Maybe))).items, [0]);
         assert_eq!(g.bordered(), 2);
     }
 
@@ -1148,10 +1154,10 @@ mod tests {
     fn the_list_that_stays_keeps_its_hidden_count_only_while_the_hide_is_the_same() {
         let mut g = Grid::default();
         g.set_hides_rejected(true);
-        g.request(false, false, 1);
+        assert!(g.request(false, false, 1).is_none(), "no refresh waited for the viewer");
         let plan = g.plan_first(squares(1..4));
-        g.commit(plan);
-        g.request(true, false, 2);
+        assert!(!g.commit(plan).replaced.is_empty(), "the list shown is replaced");
+        assert!(g.request(true, false, 2).is_none(), "no refresh waited for the viewer");
         assert!(g.keeps_hidden(), "the hide is the one the count was taken under");
         g.set_hides_rejected(false);
         assert!(!g.keeps_hidden(), "the hide was turned off: the count is not kept");
@@ -1251,14 +1257,17 @@ mod tests {
                 // Photos come and go in the catalog, and the list is read again.
                 7 if self.way.is_none() => {
                     if n % 2 == 0 && !self.catalog.is_empty() {
-                        self.catalog.remove(at % self.catalog.len());
+                        let at = at % self.catalog.len();
+                        // The drain takes the photo out of the catalog when it is dropped here: that is the effect wanted.
+                        drop(self.catalog.drain(at..at + 1));
                     } else {
                         self.links += 1;
                         let at = at % (self.catalog.len() + 1);
                         self.catalog.insert(at, entry(self.links, 300 + 100 * u32::from(n), 600));
                     }
                     self.generation += 1;
-                    self.g.request(true, false, self.generation);
+                    // The desk never holds a refresh (its arrivals are never under a viewer), so none is given back.
+                    assert!(self.g.request(true, false, self.generation).is_none(), "the desk holds no refresh");
                     if self.g.refreshes() {
                         self.way = Some(Way::Read(self.catalog.clone()));
                     } else {
@@ -1317,7 +1326,7 @@ mod tests {
             g.set_size(Size { width: 1000.0, row_height: 150.0, spacing: 4.0 });
             let plan = g.plan_first(catalog.clone());
             let links = 1000;
-            g.commit(plan);
+            assert!(!g.commit(plan).replaced.is_empty(), "the first list replaces the empty one");
             let view = see(g.shown());
             let mut desk = Desk {
                 g, view, catalog, current: None, layout: None, search: None, way: None, generation: 1, links,
@@ -1333,7 +1342,7 @@ mod tests {
             prop_assert!(desk.way.is_none() && !desk.g.is_seeking() && desk.layout.is_none());
             prop_assert_eq!(all(&desk.g), desk.catalog.clone());
             let mut whole = Shown::new(0, desk.g.wanted());
-            whole.append(desk.catalog);
+            append_part(&mut whole, desk.catalog);
             prop_assert_eq!(see(desk.g.shown()), see(&whole), "laid out as a new list is");
             prop_assert_eq!(desk.g.bordered(), whole.bordered());
             prop_assert_eq!(desk.g.shown().pending(), whole.pending());

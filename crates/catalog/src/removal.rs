@@ -153,12 +153,17 @@ impl Catalog {
             return Ok(Begun::Pending(location));
         }
         let volumes = volumes_under(&tx, rules, &location)?;
-        tx.execute("DELETE FROM roots WHERE id = ?1", [root.get()])?;
+        // The root the lookup above found is the one deleted.
+        let deleted = tx.execute("DELETE FROM roots WHERE id = ?1", [root.get()])?;
+        if deleted != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(deleted).into());
+        }
         // The root's sets lose it (`root_sets::remap`): a set left with no root has its files counted in no row. Its links
         // are removed later, and their triggers see no root for them, so they change no count.
         crate::root_sets::remap(&tx, &[root.get()], None)?;
         release_leases(&tx, rules, &location)?;
-        tx.execute("INSERT INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
+        let begun = tx.execute("INSERT INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
+        crate::error::one_row(begun, "the removal's marker")?;
         tx.commit()?;
         Ok(Begun::Started { location, volumes })
     }
@@ -318,10 +323,10 @@ impl Catalog {
                 if overlaps_root || covered {
                     continue;
                 }
-                tx.execute(
-                    "INSERT OR IGNORE INTO root_removals(folder_id, started) VALUES (?1, unixepoch())",
-                    [folder_id],
-                )?;
+                // No marker covers it, so its row is new: a row changed other than one is an error.
+                let begun =
+                    tx.execute("INSERT INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder_id])?;
+                crate::error::one_row(begun, "an adopted folder's removal marker")?;
                 last_made = Some(folder);
                 made += 1;
             }
@@ -434,11 +439,16 @@ impl Catalog {
         // The temps are recorded as leftovers in this transaction, before the rows that name them go: a temp the caller
         // can't delete is then still known to the catalog, and is deleted at a later start (`temp_leftovers`).
         let mut located = Vec::with_capacity(temps.len());
+        let mut recorded = 0;
         for (volume, serial, temp) in &temps {
-            tx.execute("INSERT OR IGNORE INTO temp_leftovers(volume, path) VALUES (?1, ?2)", params![volume, temp])?;
+            // Zero rows for a temp that is recorded already: that is the normal case for a leftover a run has seen.
+            recorded += tx
+                .execute("INSERT OR IGNORE INTO temp_leftovers(volume, path) VALUES (?1, ?2)", params![volume, temp])?;
             located.push(stored_location(rules, *serial, temp)?);
         }
-        tx.execute("DELETE FROM links WHERE folder_id IN rarray(?1)", [Rc::new(values(&folders))])?;
+        tracing::debug!(recorded, "temp files left behind are recorded");
+        let unlinked = tx.execute("DELETE FROM links WHERE folder_id IN rarray(?1)", [Rc::new(values(&folders))])?;
+        tracing::debug!(links = unlinked, "the links of the folders being removed are deleted");
         let rows = tx.execute(DELETE_UNLINKED, [Rc::new(values(&files))])?;
         finish_folders(&tx, rules, location, marker)?;
         tx.commit()?;
@@ -461,10 +471,12 @@ impl Catalog {
 
     /// The temp file `temp` is deleted, or was gone: it is no longer left behind.
     pub fn clear_temp_leftover(&self, temp: &Location) -> Result<()> {
-        self.conn.execute(
+        // Zero rows when the temp was not recorded: the case the caller asks about either way.
+        let cleared = self.conn.execute(
             "DELETE FROM temp_leftovers WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND path = ?2",
             params![identity_to_sql(temp.volume()), self.rules.join(temp.place())],
         )?;
+        tracing::debug!(cleared, "a temp file left behind is no longer recorded");
         Ok(())
     }
 
@@ -573,8 +585,10 @@ fn drive_one(
                 }
                 let deleted = {
                     let _named = pg_span::in_statement("removal.delete");
-                    tx.prepare_cached(DELETE_LINKS)?.execute((Rc::new(values(&links)), folder))?;
-                    tx.prepare_cached(DELETE_UNLINKED)?.execute([Rc::new(values(&files))])?
+                    let unlinked = tx.prepare_cached(DELETE_LINKS)?.execute((Rc::new(values(&links)), folder))?;
+                    let files_gone = tx.prepare_cached(DELETE_UNLINKED)?.execute([Rc::new(values(&files))])?;
+                    tracing::debug!(links = unlinked, files = files_gone, "a removal batch is deleted");
+                    files_gone
                 };
                 tx.commit()?;
                 step.items(count_u64(deleted));
@@ -583,9 +597,13 @@ fn drive_one(
             // The folder is finished: the watermark moves past it, so a drive that stops here resumes after it.
             let _step = pg_span::tally_timer(WATERMARK);
             let _named = pg_span::in_statement("removal.watermark");
-            catalog
+            let moved = catalog
                 .conn
                 .execute("UPDATE root_removals SET cursor = ?2 WHERE folder_id = ?1", params![marker, folder])?;
+            if moved != 1 {
+                // The marker is gone (discarded, or finished by another drive): nothing is left to do, as at the start.
+                return Ok(true);
+            }
         }
     }
     // Every folder has been visited: the next drive starts again from the first, so a file kept for a write that has since
@@ -593,7 +611,11 @@ fn drive_one(
     {
         let _step = pg_span::tally_timer(WATERMARK);
         let _named = pg_span::in_statement("removal.watermark");
-        catalog.conn.execute("UPDATE root_removals SET cursor = 0 WHERE folder_id = ?1", [marker])?;
+        let reset = catalog.conn.execute("UPDATE root_removals SET cursor = 0 WHERE folder_id = ?1", [marker])?;
+        if reset != 1 {
+            // The marker is gone, as above: the finish below would find it so and stop too.
+            return Ok(true);
+        }
     }
     // Step D: the folders that hold no file, the walks under the folder, and the marker, once nothing is kept.
     let mut step = pg_span::tally_timer(FINISH);
@@ -617,7 +639,12 @@ fn drive_one(
     } else {
         // Folders that hold no file go even while files are kept.
         delete_empty_folders(&tx, &under)?;
-        tx.execute("UPDATE root_removals SET deferred = ?2 WHERE folder_id = ?1", params![marker, kept])?;
+        // The marker was checked above, in this transaction: it is the one row updated.
+        let deferred =
+            tx.execute("UPDATE root_removals SET deferred = ?2 WHERE folder_id = ?1", params![marker, kept])?;
+        if deferred != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(deferred).into());
+        }
     }
     tx.commit()?;
     Ok(true)
@@ -710,7 +737,11 @@ fn batch_skipped(tx: &Transaction<'_>, rules: PathRules, loc: &Location, marker:
         return Ok(true);
     }
     if overlapping_root(tx, rules, loc)?.is_some() {
-        tx.execute("DELETE FROM root_removals WHERE folder_id = ?1", [marker])?;
+        // The marker was checked above, in this transaction: it is the one row deleted.
+        let deleted = tx.execute("DELETE FROM root_removals WHERE folder_id = ?1", [marker])?;
+        if deleted != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(deleted).into());
+        }
         return Ok(true);
     }
     Ok(false)
@@ -757,7 +788,11 @@ fn scans(tx: &Transaction<'_>, rules: PathRules) -> Result<Vec<(i64, Location)>>
 fn release_leases(tx: &Transaction<'_>, rules: PathRules, loc: &Location) -> Result<()> {
     for (id, walked) in walks(tx, rules, "scan_leases", "WHERE w.kind = 'scan'")? {
         if rules.location_under(&walked, loc) {
-            tx.execute("DELETE FROM scan_leases WHERE id = ?1", [id])?;
+            // The lease the walk's listing above found is the one deleted.
+            let deleted = tx.execute("DELETE FROM scan_leases WHERE id = ?1", [id])?;
+            if deleted != 1 {
+                return Err(rusqlite::Error::StatementChangedRows(deleted).into());
+            }
         }
     }
     Ok(())
@@ -769,22 +804,33 @@ fn finish_folders(tx: &Transaction<'_>, rules: PathRules, loc: &Location, marker
     let under = under_params(rules, loc);
     for (id, walked) in scans(tx, rules)? {
         if rules.location_under(&walked, loc) {
-            tx.execute("DELETE FROM scans WHERE id = ?1", [id])?;
+            // The scan the listing above found is the one deleted.
+            let deleted = tx.execute("DELETE FROM scans WHERE id = ?1", [id])?;
+            if deleted != 1 {
+                return Err(rusqlite::Error::StatementChangedRows(deleted).into());
+            }
         }
     }
     // The ledger's failures and the parked folders under `loc` name folders that the removal is taking: the folder rows
     // below can go only once they are gone.
     for table in ["folder_failures", "write_parked_folders"] {
-        tx.execute(
+        // Zero rows when no failure or parked write is under the removal: a normal outcome.
+        let gone = tx.execute(
             &format!(
                 "DELETE FROM {table} WHERE folder_id IN (SELECT id FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2))"
             ),
             params![under.key, under.upper],
         )?;
+        tracing::debug!(table, gone, "the removal's folders lose their rows in this table");
     }
     delete_empty_folders(tx, &under)?;
-    tx.execute("DELETE FROM root_removals WHERE folder_id = ?1", [marker])?;
-    crate::tree::prune_chain(tx, marker)?;
+    // Both callers checked the marker in this transaction: it is the one row deleted.
+    let deleted = tx.execute("DELETE FROM root_removals WHERE folder_id = ?1", [marker])?;
+    if deleted != 1 {
+        return Err(rusqlite::Error::StatementChangedRows(deleted).into());
+    }
+    let pruned = crate::tree::prune_chain(tx, marker)?;
+    tracing::debug!(pruned, "the rows above the removed folder that nothing names are deleted");
     Ok(())
 }
 
@@ -798,7 +844,7 @@ fn delete_empty_folders(tx: &Transaction<'_>, under: &Subtree) -> Result<()> {
         crate::tree::UNNAMED
     );
     while tx.execute(&delete, params![under.key, under.upper])? > 0 {}
-    tx.execute("DELETE FROM mfolders WHERE NOT EXISTS (SELECT 1 FROM folders WHERE mid = mfolders.id)", [])?;
+    tx.execute_batch("DELETE FROM mfolders WHERE NOT EXISTS (SELECT 1 FROM folders WHERE mid = mfolders.id);")?;
     Ok(())
 }
 
@@ -821,16 +867,11 @@ fn volumes_under(conn: &Connection, rules: PathRules, path: &Location) -> Result
     ))?;
     let serials: Vec<Option<i64>> =
         stmt.query_map(params![under.key, under.upper], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let mut out = Volumes { volumes: Default::default(), all: serials.is_empty() };
-    for serial in serials {
-        match serial {
-            // A volume id is stored as the SQL integer of its bits (`work.rs`, `volumes_of`).
-            Some(volume) => {
-                out.volumes.insert(volume.cast_unsigned());
-            }
-            None => out.all = true,
-        }
-    }
+    // A file with no volume makes the answer `all`. A volume id is stored as the SQL integer of its bits (`work.rs`,
+    // `volumes_of`).
+    let mut out =
+        Volumes { volumes: Default::default(), all: serials.is_empty() || serials.iter().any(Option::is_none) };
+    out.volumes.extend(serials.into_iter().flatten().map(i64::cast_unsigned));
     Ok(out)
 }
 
@@ -856,9 +897,9 @@ mod tests {
             ],
         )
         .unwrap();
-        c.conn.execute("INSERT INTO ratings(file_id, rating, updated) VALUES (1, 3, 0)", []).unwrap();
-        c.conn.execute("INSERT INTO verdicts(file_id, verdict, updated) VALUES (1, 1, 0)", []).unwrap();
-        c.conn.execute("INSERT INTO fixes(file_id, marked) VALUES (2, 0)", []).unwrap();
+        assert_eq!(c.conn.execute("INSERT INTO ratings(file_id, rating, updated) VALUES (1, 3, 0)", []).unwrap(), 1);
+        assert_eq!(c.conn.execute("INSERT INTO verdicts(file_id, verdict, updated) VALUES (1, 1, 0)", []).unwrap(), 1);
+        assert_eq!(c.conn.execute("INSERT INTO fixes(file_id, marked) VALUES (2, 0)", []).unwrap(), 1);
         c
     }
 
@@ -875,7 +916,7 @@ mod tests {
     fn a_removed_folder_is_deleted_with_its_children(rules: PathRules) {
         let c = library(rules);
         begin(&c, rules);
-        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 2);
         let driven = c.drive_removals(&mut |_| true).unwrap();
         assert_eq!(driven.files, 2);
         assert_eq!(driven.deferred, 0);
@@ -906,7 +947,7 @@ mod tests {
             other => panic!("the removal did not start: {other:?}"),
         }
         assert_eq!(c.removal_volumes(&folder).unwrap(), Volumes { volumes: std::iter::once(1).collect(), all: false });
-        c.hide_pages(&folder).unwrap();
+        assert_eq!(c.hide_pages(&folder).unwrap(), 2);
         assert!(c.removal_volumes(&folder).unwrap().all, "no present file: every lane is parked");
     }
 
@@ -921,8 +962,8 @@ mod tests {
     /// adoption finds nothing.
     fn an_older_removal_is_adopted_and_finished(rules: PathRules) {
         let c = library(rules);
-        c.conn.execute("DELETE FROM roots", []).unwrap();
-        c.conn.execute("UPDATE links SET missing = 1", []).unwrap();
+        assert_eq!(c.conn.execute("DELETE FROM roots", []).unwrap(), 1, "the fixture's one root");
+        assert_eq!(c.conn.execute("UPDATE links SET missing = 1", []).unwrap(), 2);
         assert_eq!(c.adopt_hidden_folders().unwrap(), 1, "the folder's marker covers its sub-folder too");
         assert_eq!(c.removal_markers().unwrap().len(), 1);
         let driven = c.drive_removals(&mut |_| true).unwrap();
@@ -938,8 +979,8 @@ mod tests {
         let c = library(rules);
         crate::fixture::state::add_folder(&c, 3, &spelled(rules, r"D:\x")).unwrap();
         fixture::insert(&c, &[File::new(FileId::new(3), FolderId::new(3), "c.jpg", 10, 100)]).unwrap();
-        c.conn.execute("DELETE FROM roots", []).unwrap();
-        c.conn.execute("UPDATE links SET missing = 1", []).unwrap();
+        assert_eq!(c.conn.execute("DELETE FROM roots", []).unwrap(), 1, "the fixture's one root");
+        assert_eq!(c.conn.execute("UPDATE links SET missing = 1", []).unwrap(), 3);
         assert_eq!(c.adopt_hidden_folders().unwrap(), 2, "D:\\r (with its sub-folder) and D:\\x");
         let mut adopted: Vec<Location> = c.removal_markers().unwrap().into_iter().map(|m| m.location).collect();
         adopted.sort_by_key(|l| rules.location_key(l));
@@ -956,7 +997,7 @@ mod tests {
     /// A hidden file under a library folder is the scan's (a file gone from disk), not a removal's: nothing is adopted.
     fn a_hidden_file_a_library_folder_covers_is_not_adopted(rules: PathRules) {
         let c = library(rules);
-        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 1", []).unwrap();
+        assert_eq!(c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 1", []).unwrap(), 1);
         assert_eq!(c.adopt_hidden_folders().unwrap(), 0);
         assert!(c.removal_markers().unwrap().is_empty());
         assert_eq!(rows(&c, "files"), 2);
@@ -981,7 +1022,7 @@ mod tests {
         begin(&c, rules);
         assert_eq!(rows(&c, "files"), 2, "nothing is deleted before the rows are hidden");
         assert_eq!(c.removal_markers().unwrap().len(), 1);
-        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 2);
         assert_eq!(c.drive_removals(&mut |_| true).unwrap().files, 2);
         assert_eq!(rows(&c, "files"), 0);
     }
@@ -1032,7 +1073,7 @@ mod tests {
         let c = library(rules);
         queue_with_temp(&c, rules);
         begin(&c, rules);
-        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 2);
         let driven = c.drive_removals(&mut |_| true).unwrap();
         assert_eq!((driven.files, driven.deferred), (1, 1));
         assert_eq!(rows(&c, "files"), 1, "the deferred row stays");
@@ -1057,18 +1098,20 @@ mod tests {
     fn queue_with_temp(c: &Catalog, rules: PathRules) {
         let temp = p(rules, r"D:\r\.a.jpg.rating.pg-write");
         let volume = crate::types::volume_id(&c.conn, temp.volume()).unwrap();
-        c.conn
+        let inserted = c
+            .conn
             .execute(
                 "INSERT INTO file_writes(file_id, kind, value, queued, temp_volume, temp, temp_value) \
                  VALUES (1, 'rating', 3, 0, ?2, ?1, 3)",
                 params![rules.join(temp.place()), volume],
             )
             .unwrap();
+        assert_eq!(inserted, 1);
     }
 
     /// A removal's run, from the start: hide, then drive. A run after a stop or a crash is this again.
     fn resume(c: &Catalog, rules: PathRules) -> Driven {
-        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        assert!(c.hide_pages(&p(rules, r"D:\r")).is_ok(), "the hide runs");
         c.drive_removals(&mut |_| true).unwrap()
     }
 
@@ -1118,7 +1161,7 @@ mod tests {
     fn a_removal_stopped_before_its_batch_keeps_its_rows_for_the_next_run(rules: PathRules) {
         let c = library(rules);
         begin(&c, rules);
-        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 2);
         let mut batches = Vec::new();
         let stopped = c
             .drive_removals(&mut |ids| {
@@ -1147,7 +1190,8 @@ mod tests {
         crate::fixture::raw::bulk_files(&c, 100, 100 + bulk, "1", "CAST('bulk' || i || '.jpg' AS BLOB)", 1);
         let total = rows(&c, "files");
         begin(&c, rules);
-        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        let hidden = c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        assert_eq!(hidden, u64::try_from(total).unwrap(), "every file of the folder is hidden");
         let mut batches = 0;
         let stopped = c
             .drive_removals(&mut |ids| {
@@ -1240,7 +1284,7 @@ mod tests {
         assert_eq!((deferred.files, deferred.deferred), (1, 1));
         assert_eq!(c.removal_markers().unwrap()[0].deferred, 1, "the marker says what it keeps");
 
-        c.conn.execute("DELETE FROM file_writes WHERE file_id = 1", []).unwrap();
+        assert_eq!(c.conn.execute("DELETE FROM file_writes WHERE file_id = 1", []).unwrap(), 1);
         let driven = resume(&c, rules);
         assert_eq!((driven.files, driven.deferred), (1, 0));
         assert_eq!((rows(&c, "files"), rows(&c, "folders")), (0, 0));
@@ -1258,7 +1302,7 @@ mod tests {
     fn a_drive_of_some_removals_leaves_the_others(rules: PathRules) {
         let c = library(rules);
         // A second root, `D:\x`, with its own folder and file: its removal is the one the other drive must not touch.
-        c.add_root(&p(rules, r"D:\x")).unwrap();
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         crate::fixture::state::add_folder(&c, 3, &spelled(rules, r"D:\x")).unwrap();
         fixture::insert(&c, &[File::new(FileId::new(3), FolderId::new(3), "c.jpg", 10, 100)]).unwrap();
         let (r, x) = (p(rules, r"D:\r"), p(rules, r"D:\x"));
@@ -1266,8 +1310,8 @@ mod tests {
             let root = c.root_id(folder).unwrap().unwrap();
             assert!(matches!(c.begin_removal(root, folder).unwrap(), Begun::Started { .. }));
         }
-        c.hide_pages(&r).unwrap();
-        c.hide_pages(&x).unwrap();
+        assert_eq!(c.hide_pages(&r).unwrap(), 2);
+        assert_eq!(c.hide_pages(&x).unwrap(), 1);
         assert_eq!(c.removal_files_of(std::slice::from_ref(&x)).unwrap(), 1);
         // D-7: the removals' subtrees are ranges of one statement, no folder ids read; each file is counted once.
         assert_eq!(c.removal_files_of(&[r.clone(), x.clone()]).unwrap(), 3);
@@ -1325,7 +1369,7 @@ mod tests {
         let c = rooted(rules);
         crate::fixture::state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
         // Volume 1 (serial 1): the POSIX test root's, which the library folder interned first.
-        c.conn.execute("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        c.conn.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1);").unwrap();
         crate::fixture::raw::bulk_files(&c, 1, FILES, "1", "CAST(i || '.jpg' AS BLOB)", 1);
         begin(&c, rules);
         assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 25_000);
@@ -1362,13 +1406,13 @@ mod tests {
         )
         .unwrap();
         begin(&c, rules);
-        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 2);
         let driven = c.drive_removals(&mut |_| true).unwrap();
         assert_eq!((driven.files, driven.deferred), (1, 1), "b.jpg goes; a.jpg waits for its write");
         assert_eq!(c.removal_markers().unwrap(), [Marker { location: p(rules, r"D:\r"), deferred: 1 }]);
         let cursor: i64 = c.conn.query_row("SELECT cursor FROM root_removals", [], |r| r.get(0)).unwrap();
         assert_eq!(cursor, 0, "a drive that visited every folder leaves the watermark at zero");
-        c.conn.execute("DELETE FROM file_writes", []).unwrap();
+        assert_eq!(c.conn.execute("DELETE FROM file_writes", []).unwrap(), 1);
         let driven = c.drive_removals(&mut |_| true).unwrap();
         assert_eq!((driven.files, driven.deferred), (1, 0));
         assert!(c.removal_markers().unwrap().is_empty());
@@ -1382,7 +1426,7 @@ mod tests {
         let rules = PathRules::Posix;
         let c = library(rules);
         begin(&c, rules);
-        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 2);
         // The folders in path-key order: D:\r (id 1), then D:\r\sub (id 2). The drive stops at the second folder's page.
         let mut calls = 0;
         let driven = c
@@ -1414,11 +1458,11 @@ mod tests {
         for rules in [PathRules::Windows, PathRules::Posix] {
             let mut c = rooted(rules);
             let under = p(rules, &spelled(rules, r"D:\r\a"));
-            crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\b\c"))).unwrap();
-            crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\x"))).unwrap();
+            assert!(crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\b\c"))).is_ok());
+            assert!(crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\x"))).is_ok());
             let named =
                 crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\kept"))).unwrap().0;
-            c.conn.execute("INSERT INTO roots(folder_id, added) VALUES (?1, 0)", [named]).unwrap();
+            assert_eq!(c.conn.execute("INSERT INTO roots(folder_id, added) VALUES (?1, 0)", [named]).unwrap(), 1);
             let tx = c.conn.transaction().unwrap();
             delete_empty_folders(&tx, &crate::types::under_params(rules, &under)).unwrap();
             tx.commit().unwrap();

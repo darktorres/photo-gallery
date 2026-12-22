@@ -454,9 +454,32 @@ pub struct Joiner<'a> {
     checks_start: bool,
     /// The tests' counts of the tasks begun, by kind: each task calls [`Joiner::fault`] as it begins.
     #[cfg(test)]
-    sort_tasks: AtomicUsize,
-    #[cfg(test)]
-    scan_tasks: AtomicUsize,
+    begun: Mutex<Begun>,
+}
+
+/// The tests' counts of the tasks begun, one per kind (`Joiner::begun`).
+#[cfg(test)]
+#[derive(Default)]
+struct Begun {
+    sort: usize,
+    scan: usize,
+}
+
+#[cfg(test)]
+impl Begun {
+    fn bump(&mut self, kind: Kind) {
+        match kind {
+            Kind::Sort => self.sort += 1,
+            Kind::Scan => self.scan += 1,
+        }
+    }
+
+    fn of(&self, kind: Kind) -> usize {
+        match kind {
+            Kind::Sort => self.sort,
+            Kind::Scan => self.scan,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +490,12 @@ thread_local! {
     static CHECK_START: Cell<bool> = const { Cell::new(false) };
     /// Set by the tests' `start` on the thread it runs on.
     static STARTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The tests' check that a store permuted on a team's thread ran after its `start`, when `CHECK_START` is on.
+#[cfg(test)]
+fn check_permuted_after_start(checks_start: bool, on_team: bool) {
+    assert!(!(checks_start && on_team) || STARTED.get(), "the store permuted on a thread that did not run start");
 }
 
 impl<'a> Joiner<'a> {
@@ -502,10 +531,7 @@ impl<'a> Joiner<'a> {
         let (checks_start, on_team) = (CHECK_START.get(), team.is_some());
         let permute = |from: &[[Hash; ORIENTATIONS]], to: &mut [[[u64; 4]; ORIENTATIONS]]| {
             #[cfg(test)]
-            assert!(
-                !(checks_start && on_team) || STARTED.get(),
-                "the store permuted on a thread that did not run start"
-            );
+            check_permuted_after_start(checks_start, on_team);
             for (h, s) in from.iter().zip(to) {
                 *s = h.each_ref().map(permuted);
             }
@@ -564,9 +590,7 @@ impl<'a> Joiner<'a> {
             #[cfg(test)]
             checks_start,
             #[cfg(test)]
-            sort_tasks: AtomicUsize::new(0),
-            #[cfg(test)]
-            scan_tasks: AtomicUsize::new(0),
+            begun: Mutex::new(Begun::default()),
         })
     }
 
@@ -744,11 +768,7 @@ impl<'a> Joiner<'a> {
     #[cfg(test)]
     fn fault(&self, kind: Kind) {
         assert!(!self.checks_start || STARTED.get(), "a {kind:?} task on a thread that did not run start");
-        let begun = match kind {
-            Kind::Sort => &self.sort_tasks,
-            Kind::Scan => &self.scan_tasks,
-        };
-        begun.fetch_add(1, Relaxed);
+        self.begun.lock().unwrap_or_else(PoisonError::into_inner).bump(kind);
         if let Some((at, nth)) = &self.fault
             && *at == kind
             && nth.fetch_sub(1, Relaxed) == 1
@@ -760,10 +780,7 @@ impl<'a> Joiner<'a> {
     /// The tests': the tasks of `kind` that this joiner's joins have begun.
     #[cfg(test)]
     fn tasks_begun(&self, kind: Kind) -> usize {
-        match kind {
-            Kind::Sort => self.sort_tasks.load(Relaxed),
-            Kind::Scan => self.scan_tasks.load(Relaxed),
-        }
+        self.begun.lock().unwrap_or_else(PoisonError::into_inner).of(kind)
     }
 }
 
@@ -1856,7 +1873,10 @@ fn run_team<S: Schedule>(
             match member.join() {
                 Ok(result) => done.push(result),
                 Err(payload) => {
-                    panic.get_or_insert(payload);
+                    // The first panic is the one that is resumed.
+                    if panic.is_none() {
+                        panic = Some(payload);
+                    }
                 }
             }
         }
@@ -2962,7 +2982,9 @@ mod tests {
                 let (asked, refused) = (AtomicUsize::new(0), AtomicBool::new(false));
                 let control = || {
                     let go = asked.fetch_add(1, Relaxed) < after;
-                    refused.fetch_or(!go, Relaxed);
+                    if !go {
+                        refused.store(true, Relaxed);
+                    }
                     go
                 };
                 let joiner = Joiner::new(&lib.hashes, &lib.owed).unwrap().tuned(tuning);
@@ -3082,7 +3104,7 @@ mod tests {
                 let started = AtomicUsize::new(0);
                 let start = || {
                     STARTED.set(true);
-                    started.fetch_add(1, Relaxed);
+                    assert!(started.fetch_add(1, Relaxed) < 16, "{tuning:?}: start on more threads than the team has");
                 };
                 let control = || {
                     assert!(STARTED.get(), "control before start");

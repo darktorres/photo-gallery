@@ -107,10 +107,12 @@ impl Catalog {
     /// ([`Catalog::finish_scan_request`]), so a scan asked for before the app quits runs at the next start
     /// ([`Catalog::pending_scans`]). A location that is not a library folder asks for nothing.
     pub fn request_scan(&self, root: &Location) -> Result<()> {
-        self.conn.execute(
+        // Zero rows is a location that asks for nothing (not a library folder) or one already asked for: both are routine.
+        let asked = self.conn.execute(
             &format!("INSERT OR IGNORE INTO scan_requests(root) {ROOT_AT}"),
             [self.rules.location_key(root)],
         )?;
+        tracing::debug!(asked, "scan requests made: none when not a library folder, or already asked for");
         Ok(())
     }
 
@@ -132,8 +134,11 @@ impl Catalog {
 
     /// The scan request of library folder `root` is done: its complete walk ended. A folder with no request is no change.
     pub fn finish_scan_request(&self, root: &Location) -> Result<()> {
-        self.conn
+        // Zero rows is a folder with no request: no change, and routine.
+        let finished = self
+            .conn
             .execute(&format!("DELETE FROM scan_requests WHERE root = ({ROOT_AT})"), [self.rules.location_key(root)])?;
+        tracing::debug!(finished, "scan requests finished");
         Ok(())
     }
 
@@ -156,22 +161,29 @@ impl Catalog {
         for r in roots.iter().filter(|r| self.rules.location_under(&r.location, root)) {
             let folder: i64 =
                 tx.query_row("SELECT folder_id FROM roots WHERE id = ?1", [r.id.get()], |row| row.get(0))?;
-            tx.execute("DELETE FROM roots WHERE id = ?1", [r.id.get()])?;
+            // The row was read above in this transaction: removing it changes exactly that one row.
+            let deleted = tx.execute("DELETE FROM roots WHERE id = ?1", [r.id.get()])?;
+            if deleted != 1 {
+                return Err(rusqlite::Error::StatementChangedRows(deleted).into());
+            }
             replaced.push(folder);
             replaced_roots.push(r.id.get());
         }
         // The new root's folder is the chain's last row (made with the rows above it the tree lacks), and the rows of the
         // roots it replaced go unless something else names them (their files, and the rows above the new root).
         let (folder, _) = tree::ensure_place(&tx, self.rules, root)?;
-        tx.execute("INSERT INTO roots(folder_id, added) VALUES (?1, unixepoch())", [folder])?;
+        let made = tx.execute("INSERT INTO roots(folder_id, added) VALUES (?1, unixepoch())", [folder])?;
+        crate::error::one_row(made, "the new library folder's row")?;
         // The sets that named a replaced root now name the new one (`root_sets::remap`): the files under the replaced roots
         // are the files whose sets change, and no other file has a present link under a root (a removal in progress refuses
         // an overlapping add above).
         let new_root = tx.last_insert_rowid();
         crate::root_sets::remap(&tx, &replaced_roots, Some(new_root))?;
+        let mut pruned = 0_u64;
         for replaced in replaced {
-            tree::prune_chain(&tx, replaced)?;
+            pruned += tree::prune_chain(&tx, replaced)?;
         }
+        tracing::debug!(replaced = replaced_roots.len(), pruned, "library folders replaced by the new one");
         tx.commit()?;
         Ok(true)
     }
@@ -234,7 +246,9 @@ impl Catalog {
         };
         match self.begin_removal(root, &location)? {
             Begun::Started { location, .. } => {
-                self.hide_pages(&location)?;
+                // The files this call hides; the drive below counts the removal as a whole.
+                let hidden = self.hide_pages(&location)?;
+                tracing::debug!(hidden, "files hidden for a library folder's removal");
                 Ok(Some(self.drive_removal(&location, &mut |_| true)?.files))
             }
             Begun::NotFound | Begun::Changed | Begun::Pending(_) => Ok(None),
@@ -263,7 +277,12 @@ impl Catalog {
         }
         {
             let _statement = pg_span::in_statement("DELETE FROM scan_leases (expired)");
-            tx.execute("DELETE FROM scan_leases WHERE heartbeat < unixepoch() - ?1", [SCAN_LEASE_SECS])?;
+            let expired =
+                tx.execute("DELETE FROM scan_leases WHERE heartbeat < unixepoch() - ?1", [SCAN_LEASE_SECS])?;
+            // A lease with no heartbeat for SCAN_LEASE_SECS is a crashed walk's: removing one is the anomaly.
+            if expired > 0 {
+                tracing::warn!(expired, "scan leases of walks that stopped without giving them back were removed");
+            }
         }
         let held: Vec<(i64, Vec<u8>, String)> = tx
             .prepare(
@@ -291,7 +310,7 @@ impl Catalog {
             "DELETE FROM temp.pair_cursor",
         ] {
             let _statement = pg_span::in_statement(clear);
-            tx.execute(clear, [])?;
+            tx.execute_batch(clear)?;
         }
         {
             let _statement = pg_span::in_statement("begin_scan commit");
@@ -306,11 +325,12 @@ impl Catalog {
     /// the walks of that folder that were cut short before it (their rows still open) are finished with it: a resumed walk
     /// opens its own row, and the earlier one would otherwise stay open. Walks of one folder never overlap (`begin_scan`).
     pub fn finish_scan(&self, scan: ScanId) -> Result<()> {
-        self.conn.execute(
+        let finished = self.conn.execute(
             "UPDATE scans SET finished = unixepoch()
              WHERE finished IS NULL AND folder_id = (SELECT folder_id FROM scans WHERE id = ?1)",
             [scan.get()],
         )?;
+        tracing::debug!(finished, "scans finished: this walk's, and any cut short before it");
         Ok(())
     }
 
@@ -366,14 +386,16 @@ impl ScanLease<'_> {
         let _close = steps.close.timer();
         let tx = write_transaction(&self.conn)?;
         held.hold(&tx)?;
-        tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()])?;
+        // `hold` has just found the lease and written its heartbeat: the one row is this walk's.
+        let released = tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()])?;
+        crate::error::one_row(released, "the walk's lease")?;
         {
             // A clear of the whole set, which the progress handler does not step through: named for the watchdog.
             let _statement = pg_span::in_statement("DELETE FROM temp.scan_seen");
-            tx.execute("DELETE FROM temp.scan_seen", [])?;
-            tx.execute("DELETE FROM temp.scan_seen_links", [])?;
+            tx.execute_batch("DELETE FROM temp.scan_seen")?;
+            tx.execute_batch("DELETE FROM temp.scan_seen_links")?;
         }
-        tx.execute("DELETE FROM temp.scan_skips", [])?;
+        tx.execute_batch("DELETE FROM temp.scan_skips")?;
         tx.commit()?;
         self.seen.reset();
         drop(sweeping);
@@ -583,10 +605,13 @@ impl ScanLease<'_> {
         {
             let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?;
             let mut insert_link = tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
+            // A link the set has is ignored, as a file the set has is: zero new links is a batch seen again.
+            let mut links_new = 0_usize;
             for row in rows {
                 marks.count(insert.execute(params![row.file, row.unpaired])?, row.unpaired);
-                insert_link.execute([row.link])?;
+                links_new += insert_link.execute([row.link])?;
             }
+            tracing::debug!(rows = rows.len(), links_new, "rows marked seen");
         }
         tx.commit()?;
         self.seen.add(&marks);
@@ -644,12 +669,14 @@ pub(crate) fn open_walk(conn: &Connection, rules: PathRules, root: &Location, ho
     let volume = volume_id(conn, root.volume())?;
     let place = rules.join_parts(root.parts());
     let (folder, _) = tree::ensure_place(conn, rules, root)?;
-    conn.execute("INSERT INTO scans(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
+    let made = conn.execute("INSERT INTO scans(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
+    crate::error::one_row(made, "the walk's scan row")?;
     let scan = ScanId::new(conn.last_insert_rowid());
-    conn.execute(
+    let made = conn.execute(
         "INSERT INTO scan_leases(id, volume, root, holder, heartbeat) VALUES (?1, ?2, ?3, ?4, unixepoch())",
         params![scan.get(), volume, place, holder],
     )?;
+    crate::error::one_row(made, "the walk's lease")?;
     Ok(scan)
 }
 
@@ -808,11 +835,8 @@ fn sweep_ledger(
     steps: &MarkSteps,
 ) -> Result<()> {
     let under = under_params(rules, root);
-    let base = [
-        Value::Blob(under.key.clone()),
-        under.upper.clone().map_or(Value::Null, Value::Blob),
-        Value::Integer(scan.get()),
-    ];
+    let base =
+        [Value::Blob(under.key.clone()), under.upper.map_or(Value::Null, Value::Blob), Value::Integer(scan.get())];
     let keys = KeySeek::single("path_key", Dir::Asc);
     let mut unseen = SkipMerge::new(conn, rules, SkipSet::Failures);
     let mut last: Option<Vec<Value>> = None;
@@ -839,12 +863,15 @@ fn sweep_ledger(
         held.hold(&tx)?;
         {
             let mut delete = tx.prepare_cached("DELETE FROM folder_failures WHERE id = ?1")?;
+            let mut pruned = 0_u64;
             for (_, (path_key, id, folder)) in rows {
                 if !unseen.skipped(&path_key)? {
-                    delete.execute([id])?;
-                    tree::prune_chain(&tx, folder)?;
+                    // The row was read a moment ago, under this walk's lease: it is there to be deleted.
+                    crate::error::one_row(delete.execute([id])?, "the folder failure's row")?;
+                    pruned += tree::prune_chain(&tx, folder)?;
                 }
             }
+            tracing::debug!(pruned, "rows pruned with the folder failures a sweep resolved");
         }
         tx.commit()?;
     }
@@ -880,8 +907,8 @@ mod tests {
 
     /// A catalog whose library is `D:\r`.
     /// A walk of `root` that couldn't take the folders `failed` (each recorded, and skipped as the walk skips it) and
-    /// skipped `also`: complete (its end sweeps the ledger) or stopped (its lease dropped, nothing swept). Its id.
-    fn walk(c: &mut Catalog, root: &str, failed: &[(&str, FolderFailure)], also: &[Skip], complete: bool) -> ScanId {
+    /// skipped `also`: complete (its end sweeps the ledger) or stopped (its lease dropped, nothing swept).
+    fn walk(c: &mut Catalog, root: &str, failed: &[(&str, FolderFailure)], also: &[Skip], complete: bool) {
         let rules = c.rules();
         let root = p(rules, root);
         let mut lease = c.begin_scan(&root).unwrap();
@@ -900,9 +927,9 @@ mod tests {
         drop(writer);
         tx.commit().unwrap();
         if complete {
-            lease.mark_missing(&skipped).unwrap();
+            // These catalogs hold no file (`rooted`), so no file is there to be marked missing.
+            assert_eq!(lease.mark_missing(&skipped).unwrap(), 0, "no file is in the library");
         }
-        scan
     }
 
     /// The folder ledger's rows: path (as text), reason and serial, by path.
@@ -1034,7 +1061,7 @@ mod tests {
         walk(&mut c, r"D:\r", &[(r"D:\r\a", UNREADABLE)], &[reparse], true);
         assert_eq!(paths(&c), stored(rules, &[r"D:\r\a", r"D:\r\a\b"]));
         let root = c.root_id(&p(rules, r"D:\r")).unwrap().unwrap();
-        c.remove_root(root).unwrap();
+        assert!(c.remove_root(root).unwrap().is_some(), "the library folder is there to remove");
         assert!(paths(&c).is_empty(), "removed with its library folder");
         assert!(c.add_root(&p(rules, r"D:\r\s")).unwrap());
         walk(&mut c, r"D:\r\s", &[(r"D:\r\s\t", UNREADABLE)], &[], true);
@@ -1084,7 +1111,7 @@ mod tests {
         let mut lease = c.begin_scan(&root).unwrap();
         let scan = lease.id();
         let id = lease.root_id(&root).unwrap().unwrap();
-        lease.remove_root(id).unwrap();
+        assert!(lease.remove_root(id).unwrap().is_some(), "the library folder is there to remove");
         let tx = lease.tx().unwrap();
         assert!(matches!(tx.scan_writer(scan, &root).err(), Some(Error::RootRemoved { .. })));
         drop(tx);
@@ -1101,7 +1128,7 @@ mod tests {
         let (r, sub, s) = (p(rules, r"D:\r"), p(rules, r"D:\r\sub"), p(rules, r"D:\s"));
         let (of_r, of_sub, of_s) = (begin(&mut c, &r), begin(&mut c, &sub), begin(&mut c, &s));
         let id = c.root_id(&r).unwrap().unwrap();
-        c.remove_root(id).unwrap();
+        assert!(c.remove_root(id).unwrap().is_some(), "the library folder is there to remove");
         let removed = |e: Option<Error>| matches!(e, Some(Error::RootRemoved { .. }));
         {
             let tx = c.tx().unwrap();
@@ -1111,7 +1138,7 @@ mod tests {
         }
         assert!(removed(lease(&mut c, of_r, &r).mark_missing(&[]).err()), "the missing marks");
         assert!(removed(lease(&mut c, of_sub, &sub).renew().err()), "a renewal");
-        c.conn.execute("DELETE FROM scan_leases WHERE id = ?1", [of_s.get()]).unwrap();
+        assert_eq!(c.conn.execute("DELETE FROM scan_leases WHERE id = ?1", [of_s.get()]).unwrap(), 1);
         assert!(matches!(lease(&mut c, of_s, &s).renew(), Err(Error::LeaseLost { .. })), "an expired lease");
     }
 
@@ -1128,7 +1155,7 @@ mod tests {
         let root = p(rules, r"D:\r");
         let first = c.begin_scan(&root).unwrap().id().get();
         let id = c.root_id(&root).unwrap().unwrap();
-        c.remove_root(id).unwrap();
+        assert!(c.remove_root(id).unwrap().is_some(), "the library folder is there to remove");
         assert!(c.add_root(&root).unwrap());
         let next = c.begin_scan(&root).unwrap().id().get();
         assert!(next > first, "the next walk has {next}, after the removed walk's {first}");
@@ -1171,7 +1198,7 @@ mod tests {
             rows.iter().map(|r| (r.0.as_str(), r.1.as_str())).collect::<Vec<_>>(),
             [(place(rules, r"D:\r").as_str(), "refused")]
         );
-        lease.mark_missing(&[]).unwrap();
+        assert_eq!(lease.mark_missing(&[]).unwrap(), 0, "no file is in the library");
         assert_eq!(ledger(&lease).len(), 1, "the walk running when it was refused doesn't resolve it");
         drop(lease);
         walk(&mut c, r"D:\r", &[], &[], true);
@@ -1225,7 +1252,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let mut a = Catalog::prepare(&path, versions(), rules).unwrap();
         let mut b = Catalog::open(&path, rules, crate::role::Role::Keeper).unwrap();
-        a.add_root(&p(rules, r"D:\r")).unwrap();
+        assert!(a.add_root(&p(rules, r"D:\r")).unwrap());
         let scans = |c: &Catalog| raw::rows_of(c, "SELECT count(*) FROM scans", [], |r| r.get::<_, i64>(0)).remove(0);
         // The holder's folder when `b`'s walk of `text` is refused; `None` when it may begin (it ends at once).
         let busy = |b: &mut Catalog, text: &str| -> Option<pg_model::location::Location> {
@@ -1253,7 +1280,7 @@ mod tests {
         }
         assert_eq!(busy(&mut b, r"D:\r"), None, "given back when dropped");
         let lease = a.begin_scan(&p(rules, r"D:\r")).unwrap();
-        lease.mark_missing(&[]).unwrap();
+        assert_eq!(lease.mark_missing(&[]).unwrap(), 0, "no file is in the library");
         assert_eq!(busy(&mut b, r"D:\r"), None, "given back at the end of a complete walk");
         drop(lease);
         a.begin_scan(&p(rules, r"D:\r")).unwrap().release().unwrap();
@@ -1261,7 +1288,9 @@ mod tests {
         // The heartbeat.
         let mut lease = a.begin_scan(&p(rules, r"D:\r")).unwrap();
         let stale = |c: &Catalog| {
-            c.conn.execute("UPDATE scan_leases SET heartbeat = heartbeat - ?1", [SCAN_LEASE_SECS + 1]).unwrap();
+            let aged =
+                c.conn.execute("UPDATE scan_leases SET heartbeat = heartbeat - ?1", [SCAN_LEASE_SECS + 1]).unwrap();
+            assert_eq!(aged, 1, "the one lease ages");
         };
         stale(&b);
         lease.renew().unwrap();
@@ -1277,7 +1306,7 @@ mod tests {
         assert!(matches!(lease.renew(), Err(Error::LeaseLost { .. })), "the expired lease is gone");
         drop(lease);
         drop((a, b));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     under_both_rules!(
@@ -1320,18 +1349,21 @@ mod tests {
         assert_eq!(elsewhere, [Some(Prior { size: 10, mtime: 100 }), None]);
         // Unless that row changed after the folder's rows were read, its listing begun: a write-back through the row's
         // own name can have rewritten the file the folder listed. It has no row to compare with then, and is only seen.
-        c.conn.execute("UPDATE links SET mtime = 101 WHERE file_id = ?1", [id.get()]).unwrap();
+        assert_eq!(c.conn.execute("UPDATE links SET mtime = 101 WHERE file_id = ?1", [id.get()]).unwrap(), 1);
         assert_eq!(c.prior_states(&rows, &[(identity, &a)]).unwrap(), [None]);
         assert_eq!(found(&mut c, scan, 10, 100, None), Recorded::Same);
         assert_eq!(raw::file_row(&c).2, 101, "the write-back's row is kept");
         // A row of the folder itself was read before the listing, so it is as it was then, whatever changed since.
         let rows = c.folder_rows(&root).unwrap();
-        c.conn.execute("UPDATE links SET mtime = 100 WHERE file_id = ?1", [id.get()]).unwrap();
+        assert_eq!(c.conn.execute("UPDATE links SET mtime = 100 WHERE file_id = ?1", [id.get()]).unwrap(), 1);
         assert_eq!(c.prior_states(&rows, &[(identity, &a)]).unwrap(), [Some(Prior { size: 10, mtime: 101 })]);
         // Listed, then rewritten by the app before the batch: the row is the newer.
         let prior = listed(&c);
         assert_eq!(prior, Some(Prior { size: 10, mtime: 100 }));
-        c.conn.execute("UPDATE links SET size = 12, mtime = 102 WHERE file_id = ?1", [id.get()]).unwrap();
+        assert_eq!(
+            c.conn.execute("UPDATE links SET size = 12, mtime = 102 WHERE file_id = ?1", [id.get()]).unwrap(),
+            1
+        );
         assert_eq!(found(&mut c, scan, 10, 100, prior), Recorded::Same);
         assert_eq!(raw::file_size(&c, id), 12);
         // Listed, then imported, retried and a new import version: none is a change on disk.
@@ -1339,7 +1371,7 @@ mod tests {
         fixture::state::stub_analysis_of_all(&c).unwrap();
         let failure =
             Failure { file_id: id, mtime: 102, size: 12, turns: Turns::NONE, error: "no".into(), retry: false };
-        c.record_failures(FilePass::Thumbs, &[failure], 1).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure], 1).unwrap(), "a new failure is recorded");
         c.retry_failures(FilePass::Thumbs).unwrap();
         raw::older_import_version(&c);
         raw::start_import_version(&c);
@@ -1372,7 +1404,7 @@ mod tests {
             fixture::state::add_folder(&c, id, &format!("/r/f{id}")).unwrap();
         }
         // Volume 1 (serial 1): the POSIX test root's, which the library folder interned first.
-        c.conn.execute("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        c.conn.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)").unwrap();
         fixture::raw::bulk_files(&c, 1, FILES, &format!("(i % {FOLDERS} + 1)"), "CAST(i || '.jpg' AS BLOB)", 1);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);
@@ -1410,7 +1442,7 @@ mod tests {
         let tx = c.tx().unwrap();
         let mut writer = tx.scan_writer(scan, &root).unwrap();
         let folder = writer.folder(&root).unwrap();
-        writer.record_file(&folder, &file(10), &mut crate::test_support::left).unwrap();
+        assert_eq!(writer.record_file(&folder, &file(10), &mut crate::test_support::left).unwrap(), Recorded::Changed);
         drop(writer);
         tx.commit().unwrap();
         let rows = c.folder_rows(&root).unwrap();
@@ -1444,8 +1476,29 @@ mod tests {
         the_walks_count_follows_the_rows_its_set_takes_posix
     );
 
-    /// Records the file `name` (identity `file_ref`, volume 1) in `folder` of the walk `scan` of `root`, in its own batch.
+    /// Records the new file `name` (identity `file_ref`, volume 1) in `folder` of the walk `scan` of `root`, in its own
+    /// batch: a change.
     fn record_in(c: &mut Catalog, scan: ScanId, root: &str, folder: &str, name: &str, file_ref: u64) {
+        assert_eq!(
+            record_as(c, scan, root, folder, name, file_ref),
+            Recorded::Changed,
+            "a new file is recorded as a change"
+        );
+    }
+
+    /// Records the file `name` (identity `file_ref`, volume 1) in `folder` again, as the walk `scan` of `root` lists it
+    /// after its record: unchanged, so the same.
+    fn record_again_in(c: &mut Catalog, scan: ScanId, root: &str, folder: &str, name: &str, file_ref: u64) {
+        assert_eq!(
+            record_as(c, scan, root, folder, name, file_ref),
+            Recorded::Same,
+            "a file that is as it was recorded is the same"
+        );
+    }
+
+    /// Records the file `name` (identity `file_ref`, volume 1) in `folder` of the walk `scan` of `root`, in its own batch,
+    /// and returns what the record was.
+    fn record_as(c: &mut Catalog, scan: ScanId, root: &str, folder: &str, name: &str, file_ref: u64) -> Recorded {
         let rules = c.rules();
         let identity = FileIdentity::new(1, file_ref);
         let prior = listed(c, &p(rules, folder), &[(identity, name)]).remove(0);
@@ -1455,9 +1508,10 @@ mod tests {
         let ext = Ext::of_name(name).unwrap();
         let name = Name::from(name);
         let file = ScannedFile { identity, name: &name, ext, size: 1, mtime: 1, created: None, prior };
-        writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
+        let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
         drop(writer);
         tx.commit().unwrap();
+        recorded
     }
 
     /// A write's marks count when its transaction commits: one dropped without a commit (rolled back, as an error leaves
@@ -1484,7 +1538,7 @@ mod tests {
                 created: None,
                 prior: None,
             };
-            writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
+            assert_eq!(writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap(), Recorded::Changed);
             drop(writer);
         }
         assert_eq!((c.seen.seen(), c.seen.fresh()), (0, 0), "rolled back: nothing counted");
@@ -1522,18 +1576,20 @@ mod tests {
         let ((), records) =
             pg_testkit::capture(|| with_ceiling(19, || record_in(&mut c, first, r"D:\r", r"D:\r", "a.jpg", 7)));
         assert_eq!(held_at(19, &records), 1, "the walk's batch");
-        lease(&mut c, first, &root).mark_missing(&[]).unwrap();
+        assert_eq!(lease(&mut c, first, &root).mark_missing(&[]).unwrap(), 0, "the walk saw its one file");
 
         // D:\r holds a link now: the next walk's new file is the pairing's.
         let second = begin(&mut c, &root);
-        record_in(&mut c, second, r"D:\r", r"D:\r", "a.jpg", 7);
+        record_again_in(&mut c, second, r"D:\r", r"D:\r", "a.jpg", 7);
         record_in(&mut c, second, r"D:\r", r"D:\r", "b.jpg", 8);
         let coverage = crate::pair::Coverage { complete: true, skipped: &[] };
         let (paired, records) =
             pg_testkit::capture(|| with_ceiling(23, || lease(&mut c, second, &root).pair_after_scan(coverage)));
-        paired.unwrap();
+        if let Err(failed) = &paired {
+            panic!("the pairing ends: {}", failed.error);
+        }
         assert!(held_at(23, &records) >= 1, "the pairing's page");
-        lease(&mut c, second, &root).mark_missing(&[]).unwrap();
+        assert_eq!(lease(&mut c, second, &root).mark_missing(&[]).unwrap(), 0, "the walk saw both files");
 
         // A walk that saw neither file: the sweep marks them.
         let third = begin(&mut c, &root);
@@ -1581,14 +1637,16 @@ mod tests {
 
         // The second walk sees the file in `one` only; the link in `two` is not seen by a complete walk.
         let second = begin(&mut c, &root);
-        record_in(&mut c, second, r"D:\r", r"D:\r\one", "a.jpg", 42);
-        lease(&mut c, second, &root).mark_missing(&[]).unwrap();
+        record_again_in(&mut c, second, r"D:\r", r"D:\r\one", "a.jpg", 42);
+        let marked = lease(&mut c, second, &root).mark_missing(&[]).unwrap();
+        assert_eq!(marked, 0, "a deleted link is not marked");
         assert_eq!(link_rows(&c), 1, "the unseen link goes: its file has a present link");
         assert_eq!((missing_links(&c), missing_files(&c)), (0, 0));
 
         // A third complete walk sees nothing: the file's last link stays, missing.
         let third = begin(&mut c, &root);
-        lease(&mut c, third, &root).mark_missing(&[]).unwrap();
+        let marked = lease(&mut c, third, &root).mark_missing(&[]).unwrap();
+        assert_eq!(marked, 1, "the file's last link is marked missing");
         assert_eq!(link_rows(&c), 1, "the file's last link is kept");
         assert_eq!((missing_links(&c), missing_files(&c)), (1, 1));
     }
@@ -1649,7 +1707,7 @@ mod tests {
         holder.execute_batch("ROLLBACK").unwrap();
         assert!(c.add_root(&p(rules, r"D:\r")).unwrap());
         drop((c, holder));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // `remove_root` over a folder of more files than one write batch: every row under it is deleted, the root and the
@@ -1679,9 +1737,9 @@ mod tests {
         );
         fixture::insert(&c, &files).unwrap();
         let (r, sub, s) = (p(rules, r"D:\r"), p(rules, r"D:\r\sub"), p(rules, r"D:\s"));
-        begin(&mut c, &r);
-        begin(&mut c, &sub);
-        begin(&mut c, &s);
+        let walks = [begin(&mut c, &r), begin(&mut c, &sub), begin(&mut c, &s)];
+        let held: i64 = c.conn.query_row("SELECT count(*) FROM scan_leases", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, i64::try_from(walks.len()).unwrap(), "a lease for each walk begun");
         let root = c.root_id(&r).unwrap().unwrap();
         assert_eq!(c.remove_root(root).unwrap(), Some(2_500), "every file under the root is hidden");
         assert!(c.root_id(&r).unwrap().is_none(), "the root is gone");
@@ -1761,11 +1819,13 @@ mod tests {
         for (id, key, _) in ledger {
             let below = subtrees.iter().any(|s| key > s.key && s.upper.as_ref().is_none_or(|u| key < *u));
             if !below {
-                tx.execute("DELETE FROM folder_failures WHERE id = ?1", [id]).unwrap();
+                let deleted = tx.execute("DELETE FROM folder_failures WHERE id = ?1", [id]).unwrap();
+                assert_eq!(deleted, 1, "a ledger row the walk read");
             }
         }
-        tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()]).unwrap();
-        tx.execute("DELETE FROM temp.scan_seen", []).unwrap();
+        let released = tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()]).unwrap();
+        assert_eq!(released, 1, "the walk's lease");
+        tx.execute_batch("DELETE FROM temp.scan_seen").unwrap();
         tx.commit().unwrap();
         lease.seen.reset();
         marked
@@ -1928,7 +1988,7 @@ mod tests {
         let mut c = rooted(rules);
         state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
         // Volume 1 (serial 1): the POSIX test root's, which the library folder interned first.
-        c.conn.execute("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        c.conn.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)").unwrap();
         crate::fixture::raw::bulk_files(&c, 1, FILES, "1", "CAST(i || '.jpg' AS BLOB)", 1);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);
@@ -1948,7 +2008,8 @@ mod tests {
         let guid = r"\\?\Volume{a}\";
         // No row for the volume yet: nothing to name, and the caller retries once there is one.
         assert_eq!(c.name_volume(7, Some("Photos"), guid).unwrap(), 0, "no row: nothing changes");
-        crate::types::volume_id(&c.conn, 7).unwrap();
+        let id = crate::types::volume_id(&c.conn, 7).unwrap();
+        assert_eq!(crate::types::volume_id(&c.conn, 7).unwrap(), id, "a serial is interned to one id");
         assert_eq!(c.name_volume(7, Some("Photos"), guid).unwrap(), 1, "the new name is one changed row");
         assert_eq!(c.name_volume(7, Some("Photos"), guid).unwrap(), 0, "the same name again changes nothing");
         // A label that could not be read, and a GUID path not known, keep what is stored.

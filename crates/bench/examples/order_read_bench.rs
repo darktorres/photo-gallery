@@ -42,7 +42,6 @@ mod windows {
     use std::num::NonZeroUsize;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use pg_jobs::control::Control;
@@ -86,13 +85,13 @@ mod windows {
         let mut items = load(Path::new(list))?;
         let mut lookup = Duration::ZERO;
         let mut read = Duration::ZERO;
-        let tally = Tally::default();
+        let mut tally = Tally::default();
         if order == "record" {
-            read += read_all(&items.iter().collect::<Vec<_>>(), readers, &tally)?;
+            read += read_all(&items.iter().collect::<Vec<_>>(), readers, &mut tally)?;
         } else if let Some(file) = order.strip_prefix("sweep:") {
             let clusters = swept(Path::new(file), &items)?;
             items.sort_by_key(|item| place(item, clusters.get(&item.file_ref).copied()));
-            read += read_all(&items.iter().collect::<Vec<_>>(), readers, &tally)?;
+            read += read_all(&items.iter().collect::<Vec<_>>(), readers, &mut tally)?;
         } else if let Some(rest) = order.strip_prefix("lookup:") {
             let (chunk, volume) = rest.split_once(':').ok_or("lookup:<chunk>:<X:>")?;
             let chunk: usize = chunk.parse()?;
@@ -105,13 +104,13 @@ mod windows {
                 keyed.sort_by_key(|(at, _)| *at);
                 lookup += looking.elapsed();
                 let ranked: Vec<&Item> = keyed.into_iter().map(|(_, item)| item).collect();
-                read += read_all(&ranked, readers, &tally)?;
+                read += read_all(&ranked, readers, &mut tally)?;
             }
         } else if order == "serial-path" {
-            read += serial(&items, |item| pg_platform::file::open_path_keep_times(&item.path, None, None), &tally);
+            read += serial(&items, |item| pg_platform::file::open_path_keep_times(&item.path, None, None), &mut tally);
         } else if let Some(letter) = order.strip_prefix("serial-id:") {
             let root = open_root(&format!("{letter}:"))?;
-            read += serial(&items, |item| open_by_id(&root, item.file_ref), &tally);
+            read += serial(&items, |item| open_by_id(&root, item.file_ref), &mut tally);
         } else if let Some(rest) = order.strip_prefix("check:") {
             // No read: the sweep's position of each listed file against its lookup by file ID.
             let (letter, file) = rest.split_once(':').ok_or("check:<letter>:<positions file>")?;
@@ -141,11 +140,7 @@ mod windows {
             return Err(format!("no order {order}").into());
         }
         let total = (lookup + read).as_secs_f64();
-        let (files, bytes, failed) = (
-            tally.files.load(Ordering::Relaxed),
-            tally.bytes.load(Ordering::Relaxed),
-            tally.failed.load(Ordering::Relaxed),
-        );
+        let (files, bytes, failed) = (tally.files, tally.bytes, tally.failed);
         println!(
             "{order}\t{readers}\t{files}\t{bytes}\t{failed}\t{:.2}\t{:.2}\t{:.1}\t{:.2}",
             lookup.as_secs_f64(),
@@ -191,8 +186,8 @@ mod windows {
             }
             let (r, c) = row.split_at(8);
             let file_ref = i64::from_le_bytes(r.try_into()?);
-            if wanted.contains(&file_ref) {
-                found.insert(file_ref, i64::from_le_bytes(c.try_into()?));
+            if wanted.contains(&file_ref) && found.insert(file_ref, i64::from_le_bytes(c.try_into()?)).is_some() {
+                return Err(format!("the sweep gives file ref {file_ref} twice").into());
             }
         }
         Ok(found)
@@ -201,13 +196,13 @@ mod windows {
     /// What the reads came to, over every chunk.
     #[derive(Default)]
     struct Tally {
-        files: AtomicU64,
-        bytes: AtomicU64,
-        failed: AtomicU64,
+        files: u64,
+        bytes: u64,
+        failed: u64,
     }
 
     /// Reads `items` in their order through the pipeline, with `readers` readers and the import's read of each.
-    fn read_all(items: &[&Item], readers: NonZeroUsize, tally: &Tally) -> Result<Duration> {
+    fn read_all(items: &[&Item], readers: NonZeroUsize, tally: &mut Tally) -> Result<Duration> {
         let opts = Options::sized(Readers::Fixed(readers), NonZeroUsize::MIN.saturating_add(1), Priority::Normal)?;
         let ctl = Control::new();
         let start = Instant::now();
@@ -223,12 +218,10 @@ mod windows {
             |_, result, read| {
                 match result {
                     Ok(_) => {
-                        tally.files.fetch_add(1, Ordering::Relaxed);
-                        tally.bytes.fetch_add(u64::try_from(read).unwrap_or(0), Ordering::Relaxed);
+                        tally.files += 1;
+                        tally.bytes += u64::try_from(read).unwrap_or(0);
                     }
-                    Err(_) => {
-                        tally.failed.fetch_add(1, Ordering::Relaxed);
-                    }
+                    Err(_) => tally.failed += 1,
                 }
                 Ok(true)
             },
@@ -238,19 +231,17 @@ mod windows {
 
     /// Reads `items` one at a time in the list's order, each opened by `open`, its first 16 KiB read, then closed: the
     /// serial orders, which differ from each other only in how a file is opened.
-    fn serial(items: &[Item], open: impl Fn(&Item) -> std::io::Result<std::fs::File>, tally: &Tally) -> Duration {
+    fn serial(items: &[Item], open: impl Fn(&Item) -> std::io::Result<std::fs::File>, tally: &mut Tally) -> Duration {
         let start = Instant::now();
         let mut buf = Vec::with_capacity(16 * usize::KIB);
         for item in items {
             buf.clear();
             match open(item).and_then(|file| file.take(16 * u64::KIB).read_to_end(&mut buf)) {
                 Ok(n) => {
-                    tally.files.fetch_add(1, Ordering::Relaxed);
-                    tally.bytes.fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
+                    tally.files += 1;
+                    tally.bytes += u64::try_from(n).unwrap_or(0);
                 }
-                Err(_) => {
-                    tally.failed.fetch_add(1, Ordering::Relaxed);
-                }
+                Err(_) => tally.failed += 1,
             }
         }
         start.elapsed()

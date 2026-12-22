@@ -175,13 +175,7 @@ fn build_each(
         if stop() {
             return Ok(built);
         }
-        let span = pg_span::pg_span!(
-            tracing::Level::INFO,
-            "scan.index",
-            index = %name,
-            ms = tracing::field::Empty,
-            stopped = tracing::field::Empty
-        );
+        let span = pg_span::pg_span!(tracing::Level::INFO, "scan.index", index = %name);
         let _entered = span.enter();
         let began = Instant::now();
         let tx = write_transaction(conn)?;
@@ -195,16 +189,22 @@ fn build_each(
             match interruptible(&tx, stop, || Ok(tx.execute_batch(&sql)?)) {
                 // Interrupted by the stop: the transaction (dropped here) rolls back, and the row stays owed.
                 Err(Error::Interrupted) if stop() => {
-                    span.record("stopped", true);
-                    tracing::info!(index = %name, "an index build was stopped with its walk; it stays owed");
+                    tracing::info!(
+                        index = %name,
+                        stopped = true,
+                        "an index build was stopped with its walk; it stays owed"
+                    );
                     return Ok(built);
                 }
                 ran => ran?,
             }
         }
-        tx.execute("DELETE FROM deferred_ddl WHERE name = ?1", [&name])?;
+        let owed_row = tx.execute("DELETE FROM deferred_ddl WHERE name = ?1", [&name])?;
+        crate::error::one_row(owed_row, "the built index's owed row")?;
         tx.commit()?;
-        span.record("ms", u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX));
+        // The build's time is known only now, so it is the span's event rather than a field of the span.
+        let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(index = %name, ms, "scan.index.built");
         if let Err(error) = checkpoint_truncate_by(conn, "scan.index") {
             tracing::info!(index = %name, error = %error, "the WAL after an index build was not emptied; the next checkpoint merges it");
         }

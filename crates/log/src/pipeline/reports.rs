@@ -13,7 +13,6 @@
 //!   CPU, memory and I/O, the tallies and gauges asked for, and its threads' waits. It keeps one number between rows.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
@@ -57,10 +56,9 @@ pub fn steps_report(path: &Path, older_ms: u64) -> io::Result<String> {
     for_each_record(path, &mut |record| match kind(&record) {
         Some("snapshot") => snapshot = Some(record),
         Some("stacks") => {
-            stacks.push_back(record);
-            if stacks.len() > STACKS_LISTED {
-                let _ = stacks.pop_front();
-            }
+            // Newest first: the cut at the back then drops the oldest.
+            stacks.push_front(record);
+            stacks.truncate(STACKS_LISTED);
         }
         _ => {}
     })?;
@@ -71,11 +69,10 @@ pub fn steps_report(path: &Path, older_ms: u64) -> io::Result<String> {
     }
     if !stacks.is_empty() {
         out.push_str("\nstack samples (newest last):\n");
-        for record in &stacks {
+        for record in stacks.iter().rev() {
             let f = fields(record);
-            let _ = writeln!(
-                out,
-                "  tid {} {} ({}): {} samples{}{}",
+            out.push_str(&format!(
+                "  tid {} {} ({}): {} samples{}{}\n",
                 int(f, "tid"),
                 text(f, "name"),
                 text(f, "reason"),
@@ -85,9 +82,9 @@ pub fn steps_report(path: &Path, older_ms: u64) -> io::Result<String> {
                     .map(|file| format!(", {file} at byte {}", int(f, "offset")))
                     .unwrap_or_default(),
                 f.get("error").and_then(Value::as_str).map(|e| format!(", error: {e}")).unwrap_or_default(),
-            );
+            ));
             if let Some(top) = f.get("top").and_then(Value::as_array).and_then(|top| top.first()) {
-                let _ = writeln!(out, "    {} x {}", int(top, "count"), text(top, "stack"));
+                out.push_str(&format!("    {} x {}\n", int(top, "count"), text(top, "stack")));
             }
         }
     }
@@ -121,13 +118,13 @@ fn write_steps(out: &mut String, snapshot: &Value, older_ms: u64) {
             }
             let mut line = format!("{:>10.1} s  {:<28} {who}", pg_model::num::size(age) / 1000.0, text(step, "name"));
             if !span.is_empty() {
-                let _ = write!(line, " in {span}");
+                line.push_str(&format!(" in {span}"));
             }
             if let Some(unit) = step.get("unit").and_then(Value::as_str) {
-                let _ = write!(line, ", unit {unit}");
+                line.push_str(&format!(", unit {unit}"));
             }
             if let Some(items) = step.get("items").and_then(Value::as_u64) {
-                let _ = write!(line, ", {items} items");
+                line.push_str(&format!(", {items} items"));
             }
             if step.get("nested").is_some() {
                 line.push_str(" (nested)");
@@ -136,17 +133,16 @@ fn write_steps(out: &mut String, snapshot: &Value, older_ms: u64) {
         }
     }
     open.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    let _ = writeln!(
-        out,
-        "open steps at least {} s old, in the newest snapshot ({} ms interval):",
+    out.push_str(&format!(
+        "open steps at least {} s old, in the newest snapshot ({} ms interval):\n",
         older_ms / 1000,
         int(f, "dt_ms")
-    );
+    ));
     if open.is_empty() {
         out.push_str("  none\n");
     }
     for (_, line) in &open {
-        let _ = writeln!(out, "  {line}");
+        out.push_str(&format!("  {line}\n"));
     }
     let mut times = String::new();
     for span in spans {
@@ -155,24 +151,22 @@ fn write_steps(out: &mut String, snapshot: &Value, older_ms: u64) {
         if steps.is_none_or(serde_json::Map::is_empty) && unaccounted == 0 {
             continue;
         }
-        let _ = writeln!(
-            times,
-            "  {} (sid {}): active {:.1} s, unaccounted {:.1} s",
+        times.push_str(&format!(
+            "  {} (sid {}): active {:.1} s, unaccounted {:.1} s\n",
             text(span, "name"),
             int(span, "sid"),
             pg_model::num::size(int(span, "active_ms")) / 1000.0,
             pg_model::num::size(unaccounted) / 1000.0
-        );
+        ));
         let mut rows: Vec<(&String, &Value)> = steps.map(|s| s.iter().collect()).unwrap_or_default();
         rows.sort_by_key(|row| std::cmp::Reverse(int(row.1, "wall_ms")));
         for (name, time) in rows {
-            let _ = writeln!(
-                times,
-                "    {:<28} wall {:>8.1} s  cpu {:>8.1} s",
+            times.push_str(&format!(
+                "    {:<28} wall {:>8.1} s  cpu {:>8.1} s\n",
                 name,
                 pg_model::num::size(int(time, "wall_ms")) / 1000.0,
                 num(time, "cpu_ms") / 1000.0
-            );
+            ));
         }
     }
     if !times.is_empty() {
@@ -248,10 +242,14 @@ pub fn units_report(path: &Path, top: usize) -> io::Result<String> {
     }
     let mut out = format!("{:<32} {:>8} {:>12} {:>12}\n", "unit class", "slow", "total s", "max s");
     for (class, total) in &classes {
-        let _ =
-            writeln!(out, "{class:<32} {:>8} {:>12.3} {:>12.3}", total.count, total.ms / 1000.0, total.max_ms / 1000.0);
+        out.push_str(&format!(
+            "{class:<32} {:>8} {:>12.3} {:>12.3}\n",
+            total.count,
+            total.ms / 1000.0,
+            total.max_ms / 1000.0
+        ));
     }
-    let _ = writeln!(out, "\n{:>10} {:>9}  {:<24} {:<24} label  [steps]", "ms", "cpu ms", "class", "unit");
+    out.push_str(&format!("\n{:>10} {:>9}  {:<24} {:<24} label  [steps]\n", "ms", "cpu ms", "class", "unit"));
     for slow in &slowest {
         out.push_str(&slow.line);
         out.push('\n');
@@ -273,7 +271,7 @@ pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[Str
         "t s", "dt s", "items", "rate/s", "cores", "priv MB", "io MB", "active s", "unacct s"
     );
     for name in tallies.iter().chain(gauges) {
-        let _ = write!(out, " {:>w$}", name, w = name.len().max(9));
+        out.push_str(&format!(" {:>w$}", name, w = name.len().max(9)));
     }
     out.push_str("  waits\n");
     let mut last_items: Option<u64> = None;
@@ -301,8 +299,7 @@ pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[Str
         // The span's threads' active time in the window, and the part of it no exclusive step covered.
         let active_s: f64 = ours.iter().map(|s| num(s, "active_ms")).sum::<f64>() / 1000.0;
         let unaccounted_s: f64 = ours.iter().map(|s| num(s, "unaccounted_ms")).sum::<f64>() / 1000.0;
-        let _ = write!(
-            out,
+        out.push_str(&format!(
             "{:>8.1} {:>6.1} {:>12} {:>8.0} {:>6.2} {:>7.0} {:>7.0} {:>8.1} {:>8.1}",
             num(&record, "mono_ms") / 1000.0,
             dt_s,
@@ -313,7 +310,7 @@ pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[Str
             mb(int(process, "io_delta")),
             active_s,
             unaccounted_s,
-        );
+        ));
         for name in tallies {
             let mut value = 0.0;
             for s in &ours {
@@ -324,11 +321,11 @@ pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[Str
                     num(tally, "total_ms") / 1000.0
                 };
             }
-            let _ = write!(out, " {:>w$.1}", value, w = name.len().max(9));
+            out.push_str(&format!(" {:>w$.1}", value, w = name.len().max(9)));
         }
         let read = f.get("gauges").unwrap_or(&Value::Null);
         for name in gauges {
-            let _ = write!(out, " {:>w$.0}", num(read, name), w = name.len().max(9));
+            out.push_str(&format!(" {:>w$.0}", num(read, name), w = name.len().max(9)));
         }
         // The reasons this span's threads waited for, as the snapshot found them.
         let sids: Vec<u64> = ours.iter().map(|s| int(s, "sid")).collect();
@@ -349,7 +346,7 @@ pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[Str
             }
         }
         let waits: Vec<String> = reasons.iter().map(|(reason, n)| format!("{reason} x{n}")).collect();
-        let _ = writeln!(out, "  {}", waits.join(", "));
+        out.push_str(&format!("  {}\n", waits.join(", ")));
         rows += 1;
     })?;
     if rows == 0 {

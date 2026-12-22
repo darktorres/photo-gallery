@@ -108,7 +108,10 @@ mod probe {
             return f64::NAN;
         };
         // SAFETY: the current process handle is always valid, and `counters` is a PROCESS_MEMORY_COUNTERS of `size` bytes.
-        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+        let read = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+        if read == 0 {
+            return f64::NAN;
+        }
         count(counters.PeakWorkingSetSize) / f64::MIB
     }
 
@@ -425,7 +428,9 @@ mod probe {
             while order.get(j).and_then(|&k| parent_of(&rows, index(k))) == Some(parent) {
                 j += 1;
             }
-            runs.insert(parent, (i, j));
+            if runs.insert(parent, (i, j)).is_some() {
+                return Err("a folder's rows are not in one run of the order".into());
+            }
             i = j;
         }
         let widest = runs.values().map(|&(a, b)| b - a).max().unwrap_or(0);

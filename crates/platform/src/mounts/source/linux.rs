@@ -29,16 +29,21 @@ struct Watch {
     degraded: Arc<AtomicBool>,
 }
 
-impl Watching for Watch {
-    fn stop(&mut self) -> bool {
-        let Some(cancel) = self.cancel.take() else { return false };
-        // Dropping the writer raises POLLHUP on the reader, which the loop takes as a stop.
+impl Watch {
+    /// Ends the watch whose cancellation is `cancel`, and joins its thread. An error when the thread panicked.
+    fn end(&mut self, cancel: std::io::PipeWriter) -> io::Result<()> {
+        // Dropping the writer is the stop: it raises POLLHUP on the reader, which the loop takes as one.
         drop(cancel);
-        if let Some(thread) = self.thread.take() {
-            // The loop does nothing that can block once it is woken, so the join is prompt.
-            let _ = thread.join();
-        }
-        true
+        let Some(thread) = self.thread.take() else { return Ok(()) };
+        // The loop does nothing that can block once it is woken, so the join is prompt.
+        thread.join().map_err(|_| io::Error::other("the mount table watch's thread panicked"))
+    }
+}
+
+impl Watching for Watch {
+    fn stop(&mut self) -> io::Result<()> {
+        let Some(cancel) = self.cancel.take() else { return Ok(()) };
+        self.end(cancel)
     }
 
     fn degraded(&self) -> bool {
@@ -48,7 +53,10 @@ impl Watching for Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.stop();
+        // A drop finds the watch stopped already more often than not, and then there is nothing to end.
+        if let Err(error) = self.stop() {
+            crate::diag::failure("mount_watch_thread_panicked", &error.to_string());
+        }
     }
 }
 
@@ -146,8 +154,8 @@ mod tests {
         let (read, _write) = std::io::pipe().unwrap();
         let (sink, _out) = events();
         let mut watch = spawn_watch(read, libc::POLLIN, sink).unwrap();
-        assert!(watch.stop());
-        assert!(!watch.stop());
+        watch.stop().expect("the watch stops, its thread not having panicked");
+        watch.stop().expect("a second stop does nothing and is not an error");
         assert!(!watch.degraded());
     }
 
@@ -188,15 +196,16 @@ mod tests {
         // SAFETY: `bytes` is readable for its length, and `fd` is open until the close below.
         let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
         let error = io::Error::last_os_error();
-        // SAFETY: `fd` is ours and is closed once.
-        unsafe { libc::close(fd) };
-        if usize::try_from(written).ok() == Some(bytes.len()) {
-            Ok(())
-        } else if written < 0 {
-            Err(error)
-        } else {
-            Err(io::Error::from_raw_os_error(libc::EIO))
+        // SAFETY: `fd` is ours and is closed once. A close that fails can be the write's failure, so it is an error
+        // too.
+        let closed = unsafe { libc::close(fd) };
+        if usize::try_from(written).ok() != Some(bytes.len()) {
+            return Err(if written < 0 { error } else { io::Error::from_raw_os_error(libc::EIO) });
         }
+        if closed != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// The child's half: the watch opens the table of this namespace, a tmpfs is mounted on `target` in it, and the source
@@ -224,7 +233,7 @@ mod tests {
             table.lines().any(|line| line.contains(&needle)),
             "step 4 (the table shows the mount on {needle}) failed"
         );
-        assert!(watch.stop(), "step 5 (stop the watch) failed");
+        watch.stop().expect("step 5 (stop the watch) failed");
     }
 
     /// A mount in a new mount namespace is seen by the source. The mount is made in a child that owns the namespace. The
@@ -241,8 +250,9 @@ mod tests {
         let dir = crate::testing::run_folder("scratch_platform", "mount-ns").expect("a scratch folder");
         let target = dir.join("mnt");
         std::fs::create_dir_all(&target).expect("the mount point");
-        let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
-        child.args(["--exact", NAMESPACE_TEST, "--nocapture", "--test-threads=1"]).env(CHILD_TARGET, &target);
+        let mut command = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        let child =
+            command.args(["--exact", NAMESPACE_TEST, "--nocapture", "--test-threads=1"]).env(CHILD_TARGET, &target);
         // The outer ids are read here, and the map lines are formatted here, so the closure below allocates nothing.
         // SAFETY: getuid and getgid take no arguments and cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -261,12 +271,10 @@ mod tests {
         };
         // SAFETY: the closure runs in the forked child before exec, where the fork left a single thread. It makes only
         // unshare, open, write and close, and allocates nothing.
-        unsafe {
-            child.pre_exec(map_namespace);
-        }
+        let child = unsafe { child.pre_exec(map_namespace) };
         // The child's output is kept, so a failing step is named in this test's failure.
         let out = child.output().expect("step 0 (the child starts: unshare, its uid and gid maps, then exec) failed");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
         assert!(
             out.status.success(),
             "the child failed ({}); unprivileged user namespaces must be allowed.\n--- child stdout\n{}\n--- child stderr\n{}",
@@ -304,7 +312,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             run(fd, libc::POLLIN, cancel_read, sink, thread_degraded);
-            let _ = done_tx.send(());
+            done_tx.send(()).expect("the test waits for the loop to end");
         });
         assert!(
             done_rx.recv_timeout(Duration::from_millis(100)).is_err(),

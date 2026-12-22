@@ -32,7 +32,9 @@ fn change_prefs(change: impl FnOnce(&mut pg_app::Prefs)) {
 pub fn save_prefs(prefs: &pg_app::PrefStore, change: impl FnOnce(&mut pg_app::Prefs)) {
     let save = prefs.change(change);
     worker::run(move || {
-        let _ = save.write();
+        if let Err(e) = save.write() {
+            tracing::warn!("the preferences were not saved: {e}");
+        }
     });
 }
 

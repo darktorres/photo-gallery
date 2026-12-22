@@ -946,19 +946,19 @@ mod tests {
         assert_eq!(pass_status(&p, rules), "Importing 1,500 of 4,000 · 100/s · 25 s left");
         assert_eq!(pass_failed(&p), "2 failed");
         let height = pg_model::size::ThumbHeight::new(256).expect("a height in range");
-        let thumbs = Progress { phase: PassPhase::Thumbs { height }, failed: 0, ..p.clone() };
+        let thumbs = Progress { phase: PassPhase::Thumbs { height }, failed: 0, ..p };
         assert_eq!(pass_status(&thumbs, rules), "Thumbnails at 256 px 1,500 of 4,000 · 100/s · 25 s left");
         assert_eq!(pass_failed(&thumbs), "");
         let folder = at(r"D:\Photos");
-        let scan = Progress { phase: PassPhase::Scan { folder }, done: 1234, total: 0, ..p.clone() };
+        let scan = Progress { phase: PassPhase::Scan { folder }, done: 1234, total: 0, ..p };
         assert_eq!(pass_status(&scan, rules), "Scanning D:\\Photos · 1,234 images found");
         assert_eq!(pass_failed(&scan), "", "a scan's failures are its notice's");
         assert_eq!(pass_name(&scan.phase, rules), "Scanning D:\\Photos");
         assert_eq!(pass_status(&Progress { phase: PassPhase::Idle, ..p }, rules), "");
         // A pass with no total known (the upgrade's) says its name only, not "0 of 0"; a total of its own shows its count.
-        let unknown = Progress { phase: PassPhase::Upgrade, done: 0, total: 0, failed: 0, ..p.clone() };
+        let unknown = Progress { phase: PassPhase::Upgrade, done: 0, total: 0, failed: 0, ..p };
         assert_eq!(pass_status(&unknown, rules), "Upgrading the catalog", "an unknown total says its name only");
-        let known = Progress { phase: PassPhase::Upgrade, ..p.clone() };
+        let known = Progress { phase: PassPhase::Upgrade, ..p };
         assert_eq!(pass_status(&known, rules), "Upgrading the catalog 1,500 of 4,000 · 100/s · 25 s left");
     }
 

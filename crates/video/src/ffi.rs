@@ -62,10 +62,12 @@ pub(crate) fn error_text(code: c_int) -> String {
     };
     let mut buf: [c_char; 256] = [0; 256];
     // SAFETY: the buffer is 256 bytes, and av_strerror writes a NUL-terminated string into it.
-    unsafe {
-        (api.av_strerror)(code, buf.as_mut_ptr(), buf.len());
-        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+    let ret = unsafe { (api.av_strerror)(code, buf.as_mut_ptr(), buf.len()) };
+    if ret < 0 {
+        tracing::trace!(code, ret, "video.ffi: FFmpeg gave no text for the error");
     }
+    // SAFETY: av_strerror writes a NUL-terminated string into the buffer, whatever it returned.
+    unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() }
 }
 
 /// The codec's name (`h264`, `hevc`, `av1`…) for its id: FFmpeg's own, static text.
@@ -111,17 +113,22 @@ impl Input {
     /// opened as given: a caller passes the verbatim form (`pg_platform::native::verbatim`), so a folder name that
     /// Windows would change (a trailing dot or space) reaches the file it names and not a sibling's.
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        api()?;
+        let api = api()?;
         // Opened as every original is: FFmpeg's reads leave its last-access time alone.
         let file = pg_platform::file::open_path_keep_times(path, None, None).map_err(|e| unreadable(path, e))?;
         let len = file.metadata().map_err(|e| unreadable(path, e))?.len();
-        Self::from_source(path, file, len)
+        Self::from_source(api, path, file, len)
     }
 
     /// Opens an input over `reader`, `len` bytes long, as the file at `path` (the path is the name a read's error
-    /// gives, and the name the format probe is given). A read that fails, at the open or after it, is `Error::Unreadable`.
-    pub(crate) fn from_source(path: &Path, reader: impl Read + Seek + 'static, len: u64) -> Result<Self> {
-        let api = api()?;
+    /// gives, and the name the format probe is given), through the loaded FFmpeg `api`. A read that fails, at the open or
+    /// after it, is `Error::Unreadable`.
+    pub(crate) fn from_source(
+        api: &'static Api,
+        path: &Path,
+        reader: impl Read + Seek + 'static,
+        len: u64,
+    ) -> Result<Self> {
         let source = Box::into_raw(Box::new(Source { reader: Box::new(reader), len, error: None }));
         // SAFETY: `av_malloc` gives a buffer of `IO_BUFFER` bytes; the I/O context takes it over (see `free_io`).
         let buffer = unsafe { (api.av_malloc)(IO_BUFFER) }.cast::<u8>();
@@ -435,7 +442,10 @@ impl Decoder {
     /// Tells the decoder there are no more packets, so it outputs what it holds.
     pub(crate) fn send_eof(&mut self) {
         // SAFETY: a null packet is FFmpeg's end-of-stream.
-        unsafe { (self.api.avcodec_send_packet)(self.ptr, ptr::null()) };
+        let ret = unsafe { (self.api.avcodec_send_packet)(self.ptr, ptr::null()) };
+        if ret < 0 {
+            tracing::trace!(ret, "video.ffi: the decoder refused the end of stream");
+        }
     }
 
     /// The next decoded frame, into `frame`. False when there is none (more input is needed, or the end).

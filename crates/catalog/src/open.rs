@@ -485,9 +485,10 @@ impl<'a> Prepare<'a> {
             watch.phase(PreparePhase::Index);
             pg_span::note("making the indexes a walk set aside");
             let told = |made: usize, of: usize| watch.count(count_u64(made), count_u64(of), PrepareUnit::Parts);
-            crate::deferred_ddl::build_orphaned(&conn, &|| watch.stopped(), &told).map_err(|e| {
+            let made = crate::deferred_ddl::build_orphaned(&conn, &|| watch.stopped(), &told).map_err(|e| {
                 Error::step(format!("catalog {}: making the indexes a walk set aside", path.display()), e)
             })?;
+            pg_span::note(&format!("made {} of the indexes a walk set aside", made.len()));
             // A stop leaves the indexes that are not made owed, and returns the others as made.
             go_on(watch)?;
         }

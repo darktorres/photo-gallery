@@ -58,7 +58,7 @@ impl Stream {
     /// A file was edited and its write is committed, whether the list shows the file yet or not.
     pub fn edited(&mut self, file: FileId) {
         self.edit += 1;
-        self.edits.insert(file, self.edit);
+        *self.edits.entry(file).or_default() = self.edit;
     }
 
     /// A part came in.

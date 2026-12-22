@@ -158,11 +158,11 @@ fn stored_mark<T: rusqlite::types::FromSql>(conn: &Connection, key: &str) -> Res
 /// Write the `meta` row `key` as `value`, made when there is none.
 #[cfg(test)]
 fn write_mark<T: rusqlite::ToSql>(conn: &Connection, key: &str, value: &T) -> Result<()> {
-    conn.execute(
+    let written = conn.execute(
         "INSERT INTO meta(key, value) VALUES (?2, ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         rusqlite::params![value, key],
     )?;
-    Ok(())
+    crate::error::one_row(written, "a meta mark")
 }
 
 /// Set the integer mark `key` to `current` and, when it moved, make the rows follow it: `recompute` runs in the same
@@ -246,7 +246,7 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
 /// state SQLite can name for other connections to read at (`ListPool`), and a clean close leaves the log empty. The keeper
 /// that made it stays open as long as the app, so the log keeps one.
 pub(crate) fn begin_run(conn: &Connection) -> Result<()> {
-    conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'run'", [])?;
+    conn.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'run';")?;
     Ok(())
 }
 
@@ -266,11 +266,13 @@ impl crate::core::Catalog {
 
     /// Pauses (`paused`) or resumes the lanes of `disk` (D-L27). Resuming a disk that is not paused changes nothing.
     pub fn set_disk_paused(&mut self, disk: &str, paused: bool) -> crate::error::Result<()> {
-        if paused {
-            self.conn.execute("INSERT OR IGNORE INTO paused_disks(disk) VALUES (?1)", [disk])?;
+        // Zero rows is normal here (pausing a paused disk, resuming one that is not paused): the count is logged.
+        let changed = if paused {
+            self.conn.execute("INSERT OR IGNORE INTO paused_disks(disk) VALUES (?1)", [disk])?
         } else {
-            self.conn.execute("DELETE FROM paused_disks WHERE disk = ?1", [disk])?;
-        }
+            self.conn.execute("DELETE FROM paused_disks WHERE disk = ?1", [disk])?
+        };
+        tracing::debug!(disk, paused, changed, "the disk's pause is set");
         Ok(())
     }
 }
@@ -332,16 +334,18 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
         pg_span::tick();
         let key = rules.location_key(location);
         if key != *stored_key {
-            tx.execute(
+            let set = tx.execute(
                 "UPDATE folders SET path_key = ?1 WHERE id = ?2",
                 rusqlite::params![placeholder(0xFE, *id), id],
             )?;
+            crate::error::one_row(set, "a folder's path key")?;
         }
         if *name_key != *stored_name {
-            tx.execute(
+            let set = tx.execute(
                 "UPDATE folders SET name_key = ?1 WHERE id = ?2",
                 rusqlite::params![placeholder(0xFD, *id), id],
             )?;
+            crate::error::one_row(set, "a folder's name key")?;
         }
     }
     for (id, location, _, _, name_key) in &places {
@@ -354,21 +358,25 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
             .optional()?;
         if let Some(holder) = holder {
             let (keep, drop) = if holder < *id { (holder, *id) } else { (*id, holder) };
-            crate::tree::merge_folder(tx, rules, keep, drop)?;
-            tracing::warn!(folder = drop, kept = keep, "the same folder under another case; merged into it");
+            let links = crate::tree::merge_folder(tx, rules, keep, drop)?;
+            tracing::warn!(folder = drop, kept = keep, links, "the same folder under another case; merged into it");
             if drop == *id {
                 continue;
             }
         }
         let mid = crate::tree::merged_folder(tx, &rules.folder_key(location.parts()))?;
-        tx.execute(
+        let set = tx.execute(
             "UPDATE folders SET path_key = ?1, name_key = ?2, mid = ?3 WHERE id = ?4",
             rusqlite::params![key, name_key, mid, id],
         )?;
-        tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", rusqlite::params![mid, id])?;
+        crate::error::one_row(set, "a folder's keys and merged id")?;
+        // A folder with no links, or whose links are already on its merged id, moves none: zero is normal here.
+        let moved =
+            tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", rusqlite::params![mid, id])?;
+        tracing::debug!(folder = id, links = moved, "the folder's links follow its merged id");
     }
     // The merged folders no folder is in any more: a key of the old algorithm, or a merged folder's last folder merged.
-    tx.execute("DELETE FROM mfolders WHERE id NOT IN (SELECT mid FROM folders)", [])?;
+    tx.execute_batch("DELETE FROM mfolders WHERE id NOT IN (SELECT mid FROM folders);")?;
     Ok(())
 }
 
@@ -431,7 +439,7 @@ pub(crate) fn temp_on_another_volume(path: &Path) -> Option<std::path::PathBuf> 
 
 /// The folder whose volume holds the catalog file at `path`.
 fn folder_of(path: &Path) -> &Path {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
 /// The catalog file's size (`None` when its metadata can't be read).
@@ -515,7 +523,9 @@ pub(crate) fn vacuum_if_owed(
     match compacted {
         Err(e) if e.is_stop() && watch.stopped() => Err(e),
         Ok(()) => {
-            conn.execute("UPDATE meta SET value = 0 WHERE key = 'vacuum_owed'", [])?;
+            // The mark read above is the one row this clears.
+            let cleared = conn.execute("UPDATE meta SET value = 0 WHERE key = 'vacuum_owed'", [])?;
+            crate::error::one_row(cleared, "the vacuum mark")?;
             Ok(())
         }
         Err(e) => {
@@ -545,9 +555,11 @@ pub(crate) fn mark_unheld_missing(conn: &Connection) -> Result<()> {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut mark = tx.prepare("UPDATE links SET missing = 1 WHERE ext = ?1 AND missing = 0")?;
+        let mut marked = 0;
         for ext in exts.iter().filter(|&&ext| Ext::from_code(ext).is_none()) {
-            mark.execute([ext])?;
+            marked += mark.execute([ext])?;
         }
+        tracing::debug!(marked, "the links of the extensions this build doesn't hold are marked missing");
         Ok(())
     })
 }
@@ -557,8 +569,11 @@ pub(crate) fn mark_unheld_missing(conn: &Connection) -> Result<()> {
 /// so a build that holds fewer looks for them at its next start (`mark_unheld_missing`). Writes nothing when the set
 /// is this build's already.
 pub(crate) fn stamp_held_exts(tx: &Connection) -> Result<()> {
-    tx.prepare_cached("UPDATE meta SET value = ?1 WHERE key = 'held_exts' AND value IS NOT ?1")?
+    // Zero rows when the set is this build's already: the normal case for every write after the first.
+    let stamped = tx
+        .prepare_cached("UPDATE meta SET value = ?1 WHERE key = 'held_exts' AND value IS NOT ?1")?
         .execute([pg_model::media::held_exts()])?;
+    tracing::debug!(stamped, "the held extensions are stamped");
     Ok(())
 }
 
@@ -574,7 +589,7 @@ pub(crate) fn set_borders_version(conn: &Connection, current: i64) -> Result<Mar
             "), 0)"
         ))?;
         // Every file is looked at again by the new detector: what the old one failed on is not known to fail.
-        tx.execute("DELETE FROM file_failures WHERE pass = 'borders'", [])?;
+        tx.execute_batch("DELETE FROM file_failures WHERE pass = 'borders';")?;
         Ok(())
     })
 }
@@ -592,11 +607,12 @@ pub(crate) fn set_pairing_version(conn: &Connection, current: i64) -> Result<Mar
 /// change makes it (`set_pairing_version`), and `Catalog::pairs_again` does too.
 pub(crate) fn owe_pairs_again(tx: &Transaction) -> Result<u64> {
     // Only the rows not owed already are written: an analysis that owes its pairs keeps its row.
-    tx.execute(
+    let newly = tx.execute(
         "INSERT OR IGNORE INTO pairs_owed(file_id)
          SELECT file_id FROM analysis WHERE pdq_dihedral IS NOT NULL AND pdq_quality >= ?1",
         [pg_model::pdq::MIN_QUALITY],
     )?;
+    tracing::debug!(newly, "analyses newly owe their pairs");
     tx.execute_batch("DELETE FROM pdq_pairs;")?;
     tx.execute_batch(next_seq!())?;
     Ok(tx.query_row("SELECT count(*) FROM pairs_owed", [], |r| r.get(0))?)
@@ -677,9 +693,9 @@ fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> 
         conn.query_row("SELECT seq FROM files_log ORDER BY seq DESC LIMIT 1 OFFSET ?1", [keep.max(0)], |r| r.get(0))
             .optional()?
     };
-    span.record("owed", over_keep.is_some());
+    // `Span::record` returns the span it was called on, so the record chains into `items`: nothing is pruned yet.
+    span.record("owed", over_keep.is_some()).items(0);
     if over_keep.is_none() {
-        span.items(0);
         return Ok(0);
     }
     // The newest row that goes: the one just older than the newest `to`, which stay.
@@ -712,7 +728,9 @@ fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> 
             let _statement = pg_span::in_statement("scan.prune_log.delete");
             tx.execute("DELETE FROM files_log WHERE seq <= ?1", [newest])?
         };
-        tx.execute("UPDATE meta SET value = max(value, ?1) WHERE key = 'log_horizon'", [newest])?;
+        // The baseline seeds the horizon: the one row this moves.
+        let horizon = tx.execute("UPDATE meta SET value = max(value, ?1) WHERE key = 'log_horizon'", [newest])?;
+        crate::error::one_row(horizon, "the log horizon")?;
         tx.commit()?;
         pruned += count_u64(deleted);
         pages += 1;
@@ -722,8 +740,7 @@ fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> 
             break;
         }
     }
-    span.record("pages", pages);
-    span.items(pruned);
+    span.record("pages", pages).items(pruned);
     Ok(pruned)
 }
 
@@ -735,12 +752,14 @@ mod log_prune_tests {
 
     /// A log of the seqs `1..=n`, each a removal of link 1.
     fn log_of(conn: &Connection, n: i64) {
-        conn.execute(
-            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
-             INSERT INTO files_log(seq, link_id, kind) SELECT i, 1, 'removed' FROM k",
-            [n],
-        )
-        .unwrap();
+        let inserted = conn
+            .execute(
+                "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+                 INSERT INTO files_log(seq, link_id, kind) SELECT i, 1, 'removed' FROM k",
+                [n],
+            )
+            .unwrap();
+        assert_eq!(inserted, usize::try_from(n).unwrap());
     }
 
     fn horizon(conn: &Connection) -> i64 {
@@ -786,13 +805,15 @@ mod log_prune_tests {
     #[test]
     fn a_log_with_gaps_keeps_its_newest_rows() {
         let c = rooted(PathRules::Posix);
-        c.conn
+        let inserted = c
+            .conn
             .execute(
                 "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 30)
                  INSERT INTO files_log(seq, link_id, kind) SELECT i * 10, 1, 'removed' FROM k",
                 [],
             )
             .unwrap();
+        assert_eq!(inserted, 30);
         assert_eq!(prune_log(&c.conn, 20, 5, 7).unwrap(), 25);
         assert_eq!(seqs(&c.conn), (26..=30).map(|i| i * 10).collect::<Vec<i64>>());
         assert_eq!(horizon(&c.conn), 250);
@@ -812,8 +833,12 @@ mod log_prune_tests {
         // rows while it runs); a prune that owed nothing can be any test's, and one is this test's.
         let prunes: Vec<_> =
             records.iter().filter(|r| r.kind == pg_testkit::Kind::Close && r.name == "scan.prune_log").collect();
-        let owed = prunes.iter().find(|r| r.field("items") == Some("13")).expect("the owed prune's span");
-        assert_eq!(owed.field("owed"), Some("true"));
+        // The rows deleted are a counter, an event of its own (`Span::items`), not a field of the span's close.
+        let counted = records.iter().any(|r| {
+            r.kind == pg_testkit::Kind::Event && r.target == pg_span::COUNT_TARGET && r.field("items") == Some("13")
+        });
+        assert!(counted, "the owed prune's rows: {prunes:?}");
+        let owed = prunes.iter().find(|r| r.field("owed") == Some("true")).expect("the owed prune's span");
         assert_eq!(owed.field("pages"), Some("4"), "pages of 4, 4, 4 and 1 rows");
         assert!(prunes.iter().any(|r| r.field("owed") == Some("false")), "the prune under its keep: {prunes:?}");
     }
@@ -836,10 +861,11 @@ mod key_version_tests {
     /// without the mark is refused as one that predates it, so the test that means to carry its rows seeds it. The
     /// mark is this build's, so the carry copies it and no key is recomputed.
     pub(crate) fn seed_key_version(path: &std::path::Path) {
-        Connection::open(path)
+        let seeded = Connection::open(path)
             .unwrap()
             .execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('key_version', ?1)", [key_version_text()])
             .unwrap();
+        assert_eq!(seeded, 1);
     }
 
     /// The stored keys: each folder's path key and its merged folder's key, by id, then each link's merged folder's key
@@ -899,10 +925,12 @@ mod key_version_tests {
         use pg_model::versions::{BORDERS_VERSION, THUMBS_VERSION};
         let (path, _) = catalog_with_files("pass-marks");
         let raw = Connection::open(&path).unwrap();
-        raw.execute("UPDATE meta SET value = ?1 WHERE key = 'thumbs_version'", [THUMBS_VERSION + 1]).unwrap();
+        let bumped = raw.execute("UPDATE meta SET value = ?1 WHERE key = 'thumbs_version'", [THUMBS_VERSION + 1]);
+        assert_eq!(bumped.unwrap(), 1);
         assert!(!crate::writers::pass_mark_is_ours(&raw, FilePass::Thumbs).unwrap());
         assert!(crate::writers::pass_mark_is_ours(&raw, FilePass::Borders).unwrap());
-        raw.execute("UPDATE meta SET value = ?1 WHERE key = 'borders_version'", [BORDERS_VERSION + 1]).unwrap();
+        let bumped = raw.execute("UPDATE meta SET value = ?1 WHERE key = 'borders_version'", [BORDERS_VERSION + 1]);
+        assert_eq!(bumped.unwrap(), 1);
         assert!(!crate::writers::pass_mark_is_ours(&raw, FilePass::Borders).unwrap());
     }
 
@@ -921,7 +949,7 @@ mod key_version_tests {
         drop(raw);
         let c = Catalog::prepare(&path, versions(), PATH_RULES).unwrap();
         // The preparation only starts the keys step: its batches make the keys this build's.
-        c.run_upgrades(&|| false).unwrap();
+        assert!(c.run_upgrades(&|| false).is_ok(), "the keys step runs");
         assert_eq!(keys_of(&c), keys, "the keys are this build's again");
         assert_eq!(super::meta_text(&c.conn, "key_version").as_deref(), Some(key_version_text().as_str()));
         let stale: i64 = c.conn.query_row("SELECT count(*) FROM mfolders WHERE key = x'00'", [], |r| r.get(0)).unwrap();
@@ -960,7 +988,7 @@ mod key_version_tests {
         state::add_scan(&c, 1, &spelled(PATH_RULES, r"D:\p")).unwrap();
         state::add_folder(&c, 1, &spelled(PATH_RULES, r"D:\p")).unwrap();
         let tx = c.conn.unchecked_transaction().unwrap();
-        tx.execute("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        tx.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1);").unwrap();
         {
             let jpg = pg_model::media::Ext::of("jpg").unwrap().code();
             let mut file = tx
@@ -976,8 +1004,8 @@ mod key_version_tests {
                 )
                 .unwrap();
             for n in 0..FILES {
-                file.execute([n + 1]).unwrap();
-                link.execute(params![n + 1, format!("f{n:06}.jpg").as_bytes(), jpg]).unwrap();
+                assert_eq!(file.execute([n + 1]).unwrap(), 1);
+                assert_eq!(link.execute(params![n + 1, format!("f{n:06}.jpg").as_bytes(), jpg]).unwrap(), 1);
             }
         }
         tx.commit().unwrap();
@@ -995,7 +1023,7 @@ mod key_version_tests {
             .unwrap();
         drop(c);
         let c = Catalog::prepare(&path, versions(), PATH_RULES).unwrap();
-        c.run_upgrades(&|| false).unwrap();
+        assert!(c.run_upgrades(&|| false).is_ok(), "the keys step runs");
         let wrong: i64 = c
             .conn
             .query_row(
@@ -1041,9 +1069,9 @@ mod tests {
         BASELINE, Hooks, MIGRATIONS, SchemaSet, bring_to, current_expected, current_version, mismatch,
     };
     use crate::test_support::*;
-    use crate::types::RootSet;
     use crate::types::TAKEN_ZONE_QUERY;
     use crate::types::rules_name;
+    use crate::types::{Recorded, RootSet};
     use crate::work::pending_import_sql;
     use pg_model::notice::Carried;
 
@@ -1103,7 +1131,7 @@ mod tests {
             .to_string();
         assert!(refused.contains("path_name_key"), "{refused}");
         drop(bare);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     /// `pairs_again` merges the WAL into the file, the writes made before it included, so the pass that follows does not
@@ -1115,13 +1143,14 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let mut c = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
         for i in 0..200 {
-            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap();
+            let set = c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]);
+            assert_eq!(set.unwrap(), 1);
         }
         assert!(c.wal_bytes().unwrap() > 0, "the writes are in the WAL");
-        c.pairs_again().unwrap();
+        assert!(c.pairs_again().is_ok(), "the pairs are owed again");
         assert_eq!(c.wal_bytes().unwrap(), 0, "the WAL is still in the -wal file after `pairs_again`");
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     // The layout tests below read the file on disk through their own connection (`raw::on_disk`): what they check
@@ -1191,7 +1220,7 @@ mod tests {
             .unwrap();
         assert!(c.rebuilt().is_some(), "with a table that was read, the earlier layout is rebuilt");
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     // Windows-only: the earlier layout is a Windows catalog, its rows are `D:\` paths recorded as `windows`.
@@ -1251,7 +1280,7 @@ mod tests {
         drop(moved);
         drop(disk);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     /// A catalog that differs from this build's schema only by an index it shouldn't have is rebuilt with its rows: the
@@ -1294,7 +1323,7 @@ mod tests {
         assert_eq!(c.roots().unwrap().len(), 1);
         drop(disk);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1365,7 +1394,7 @@ mod tests {
         assert!(c.rebuilt().is_some(), "moved aside, and its rows carried");
         drop(c);
         assert!(folder.join("catalog.sqlite").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     /// Rows stored under other rules are not carried into a catalog of these: their paths don't read as its own.
@@ -1384,7 +1413,7 @@ mod tests {
         assert_eq!(r.carried, Carried::Nothing { reason: "made with the windows path rules".to_string() });
         assert!(c.roots().unwrap().is_empty());
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     fn a_catalog_with_the_earlier_source_trigger_or_view_is_moved_aside(rules: PathRules) {
@@ -1429,7 +1458,7 @@ mod tests {
         assert!(dir.join("catalog.sqlite.replaced").exists());
         drop(disk);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1462,13 +1491,17 @@ mod tests {
         drop(moved);
         // Another one moved aside later keeps the first: the new catalog made in the first one's place goes first.
         for part in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(dir.join(format!("catalog.sqlite{part}")));
+            let file = dir.join(format!("catalog.sqlite{part}"));
+            // The side files are there only when SQLite made them: a missing one is not a removal to make.
+            if file.exists() {
+                std::fs::remove_file(&file).expect("the old catalog file is removed");
+            }
         }
         old_layout(&path);
         drop(Catalog::prepare(&path, versions(), rules).unwrap());
         assert!(dir.join("catalog.sqlite.replaced.1").exists());
         assert!(dir.join("catalog.sqlite.replaced").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1498,7 +1531,7 @@ mod tests {
         drop(moved);
         // The new catalog records its rules, so it opens again.
         drop(Catalog::prepare(&path, versions(), rules).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1531,12 +1564,12 @@ mod tests {
         assert!(matches!(again.refusal(), Some((_, pg_model::refusal::CatalogRefusal::PathRules { .. }))), "{again:?}");
         assert!(!dir.join("catalog.sqlite.replaced").exists());
         // Its rules row gone is not this build's schema: it is moved aside, and the new catalog is made.
-        raw::on_disk(&path).execute("DELETE FROM meta WHERE key = 'path_rules'", []).unwrap();
+        assert_eq!(raw::on_disk(&path).execute("DELETE FROM meta WHERE key = 'path_rules'", []).unwrap(), 1);
         assert!(Catalog::open(&path, PathRules::Windows, Role::Keeper).is_err());
         let c = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
         assert!(c.rebuilt().is_some());
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     #[test]
@@ -1591,7 +1624,7 @@ mod tests {
         assert!(again.rebuilt().is_none());
         drop(again);
         assert!(!dir.join("catalog.sqlite.replaced").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1615,7 +1648,7 @@ mod tests {
             assert!(why.contains(named), "{name}: {why}");
             assert!(is_current(&raw::on_disk(&path)).unwrap());
             drop(c);
-            let _ = std::fs::remove_dir_all(&dir);
+            pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
         }
     }
 
@@ -1638,7 +1671,7 @@ mod tests {
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
         assert!(c.rebuilt().is_none(), "a comment moved the catalog aside");
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1656,7 +1689,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         {
             let mut c = Catalog::prepare(&path, versions(), rules).unwrap();
-            c.add_root(&p(rules, r"D:\x")).unwrap();
+            assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
             let scan = begin(&mut c, &p(rules, r"D:\x"));
             for (n, name) in ["a.jpg", "b.jpg"].into_iter().enumerate() {
                 let tx = c.tx().unwrap();
@@ -1671,17 +1704,19 @@ mod tests {
                     created: None,
                     prior: None,
                 };
-                writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
+                let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
+                assert_eq!(recorded, Recorded::Changed, "a new file");
                 drop(writer);
                 tx.commit().unwrap();
             }
             // What a build that holds `xyz` leaves: its row (its code, past this build's table), and its set in the mark
             // (its scan stamped it).
-            c.conn.execute("UPDATE links SET ext = ?2 WHERE name = ?1", params![b"b.jpg".to_vec(), LATER_EXT]).unwrap();
-            c.conn.execute("UPDATE meta SET value = 'jpg,xyz;mp4' WHERE key = 'held_exts'", []).unwrap();
+            let sql = "UPDATE links SET ext = ?2 WHERE name = ?1";
+            assert_eq!(c.conn.execute(sql, params![b"b.jpg".to_vec(), LATER_EXT]).unwrap(), 1);
+            assert_eq!(c.conn.execute("UPDATE meta SET value = 'jpg,xyz;mp4' WHERE key = 'held_exts'", []).unwrap(), 1);
         }
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
-        c.run_upgrades(&|| false).unwrap();
+        assert!(c.run_upgrades(&|| false).is_ok(), "the keys step runs");
         let missing: (i64, i64) = c
             .conn
             .query_row(
@@ -1703,7 +1738,7 @@ mod tests {
         assert_eq!(counts.total, 1);
         assert!(counts.exts.iter().all(|(ext, _)| ext != "xyz"), "{:?}", counts.exts);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1731,12 +1766,12 @@ mod tests {
         let other = "jpg,xyz;mp4";
         let mut c = Catalog::prepare(&path, versions(), rules).unwrap();
         assert_eq!(mark(&c), pg_model::media::held_exts(), "a new catalog's first start looks, and marks");
-        c.add_root(&p(rules, r"D:\x")).unwrap();
+        assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         // A walk whose new rows the pairing decides, so the pairing writes (a settling walk's leaves it nothing to do).
         let scan = begin_unsettled(&mut c, &p(rules, r"D:\x"));
         for (n, name) in ["a.jpg", "b.jpg"].into_iter().enumerate() {
             // Each batch of the scan runs while the other build's set is the mark: its writer stamps this build's.
-            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap();
+            assert_eq!(c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap(), 1);
             let tx = c.tx().unwrap();
             let mut writer = tx.scan_writer(scan, &p(rules, r"D:\x")).unwrap();
             let folder = writer.folder(&p(rules, r"D:\x")).unwrap();
@@ -1749,33 +1784,37 @@ mod tests {
                 created: None,
                 prior: None,
             };
-            writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
+            let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
+            assert_eq!(recorded, Recorded::Changed, "a new file");
             drop(writer);
             tx.commit().unwrap();
             assert_eq!(mark(&c), pg_model::media::held_exts(), "the scan's writer stamps the mark");
         }
         // The pairing after the scan stamps it too (its rebinds revive rows).
-        c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap();
+        assert_eq!(c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap(), 1);
         let coverage = crate::pair::Coverage { complete: true, skipped: &[] };
-        lease(&mut c, scan, &p(rules, r"D:\x")).pair_after_scan(coverage).unwrap();
+        assert!(lease(&mut c, scan, &p(rules, r"D:\x")).pair_after_scan(coverage).is_ok(), "the pairing ran");
         assert_eq!(mark(&c), pg_model::media::held_exts(), "the pairing after the scan stamps the mark");
         // The other build records a row of an extension this one doesn't hold, and stamps its set.
-        c.conn.execute("UPDATE links SET ext = ?2 WHERE name = ?1", params![b"b.jpg".to_vec(), LATER_EXT]).unwrap();
-        c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap();
+        let sql = "UPDATE links SET ext = ?2 WHERE name = ?1";
+        assert_eq!(c.conn.execute(sql, params![b"b.jpg".to_vec(), LATER_EXT]).unwrap(), 1);
+        assert_eq!(c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap(), 1);
         drop(c);
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
-        c.run_upgrades(&|| false).unwrap();
+        assert!(c.run_upgrades(&|| false).is_ok(), "the keys step runs");
         assert!(!present(&c, "b.jpg") && present(&c, "a.jpg"), "another build's set: looked for, and marked missing");
         assert_eq!(mark(&c), pg_model::media::held_exts());
         // With this build's set as the mark, a start reads no file: a row it doesn't hold is left as it is.
-        c.conn
+        let relabelled = c
+            .conn
             .execute("UPDATE links SET ext = ?2, missing = 0 WHERE name = ?1", params![b"a.jpg".to_vec(), LATER_EXT])
             .unwrap();
+        assert_eq!(relabelled, 1);
         drop(c);
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
         assert!(present(&c, "a.jpg"), "this build's set: not looked for");
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1798,7 +1837,7 @@ mod tests {
         assert_eq!(kept.query_row("SELECT x FROM notes", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
         drop(kept);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1815,7 +1854,7 @@ mod tests {
         assert_eq!(rebuilt_why(&c).as_deref(), Some("not a catalog"));
         assert_eq!(std::fs::read(dir.join("catalog.sqlite.replaced")).unwrap(), vec![b'x'; 8192]);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1832,7 +1871,7 @@ mod tests {
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
         assert_eq!(rebuilt_why(&c).as_deref(), Some("application id 7, not this file's owner's"));
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1848,7 +1887,7 @@ mod tests {
         raw::on_disk(&path).execute_batch("CREATE TABLE extra(x INTEGER);").unwrap();
         let e = Catalog::open(&path, rules, Role::Keeper).err().expect("refused");
         assert!(e.to_string().contains("extra"), "{e}");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1873,7 +1912,7 @@ mod tests {
             .collect();
         let moved: Vec<bool> = threads.into_iter().map(|t| t.join().unwrap().unwrap()).collect();
         assert_eq!(moved.iter().filter(|m| **m).count(), 1, "{moved:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     under_both_rules!(
@@ -1907,8 +1946,8 @@ mod tests {
 
         // A `taken` left from another zone, and a fingerprint no zone has (a UTC system's own is "0,0,0,0", so a
         // numeric stand-in could match it and hide the change): the next prepare recomputes it.
-        c.conn.execute("UPDATE analysis SET taken = 0 WHERE file_id = 1", []).unwrap();
-        c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [NO_ZONE]).unwrap();
+        assert_eq!(c.conn.execute("UPDATE analysis SET taken = 0 WHERE file_id = 1", []).unwrap(), 1);
+        assert_eq!(c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [NO_ZONE]).unwrap(), 1);
         set_taken_zone(&c.conn).unwrap();
         assert_eq!(taken_columns(&c), (Some(local_of(&c, instant)), Some(instant)));
         let current: String = c.conn.query_row(TAKEN_ZONE_QUERY, [], |r| r.get(0)).unwrap();
@@ -1929,7 +1968,7 @@ mod tests {
         assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let item = next_work(&c);
         store_taken(&mut c, &item, Some(Taken::Wall(1_700_000_000)));
-        c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [NO_ZONE]).unwrap();
+        assert_eq!(c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [NO_ZONE]).unwrap(), 1);
         set_taken_zone(&c.conn).unwrap();
         assert_eq!(taken_columns(&c), (Some(1_700_000_000), None));
     }
@@ -2011,7 +2050,7 @@ mod tests {
             super::ensure_room_to_migrate(&path, false, Some(&|_: &std::path::Path| None)).is_ok(),
             "unknown space"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     /// A `VACUUM` makes the new file as a temporary one and then writes it through the catalog's log: each volume has room
@@ -2055,6 +2094,6 @@ mod tests {
         let owed: i64 = other.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap();
         assert_eq!(owed, 0, "done once nothing holds the file");
         drop(other);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 }

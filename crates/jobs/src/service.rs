@@ -259,7 +259,7 @@ impl Service {
         let handle = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
         if finished {
             if let Some(thread) = handle {
-                let _ = thread.join();
+                logged_join(thread);
             }
         } else {
             drop(handle);
@@ -271,9 +271,18 @@ impl Service {
     /// ([`Service::stop_within`]) timed out is detached, and is not waited for.
     pub fn stop(&self) {
         self.quit();
-        if let Some(thread) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let _ = thread.join();
+        let thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(thread) = thread {
+            logged_join(thread);
         }
+    }
+}
+
+/// Waits for a body's thread to end. A body that panicked is logged here: `stop`, `stop_within` and the drop return
+/// nothing a caller could act on, and the panic is the body's own failure, not the stopper's.
+fn logged_join(thread: JoinHandle<()>) {
+    if let Err(payload) = thread.join() {
+        tracing::error!(panic = crate::panics::message(&*payload), "service.body_panicked");
     }
 }
 
@@ -285,27 +294,33 @@ impl Drop for Service {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     use super::*;
 
+    /// Waits for the test's release of the body: a message, or the sender dropped, which releases it as well. The body
+    /// goes on either way, so both results are the same to it.
+    fn released(rx: &mpsc::Receiver<()>) {
+        rx.recv().unwrap_or(());
+    }
+
     #[test]
     fn the_body_runs_for_each_wake_and_returns_on_quit() {
-        let runs = Arc::new(AtomicUsize::new(0));
+        // One entry per run of the body: the body's thread is the only writer, and the test reads the count.
+        let runs = Arc::new(Mutex::new(Vec::new()));
         let counted = runs.clone();
         let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             while waker.wait(None) == Woke::Work {
-                counted.fetch_add(1, Ordering::SeqCst);
+                counted.lock().unwrap().push(());
             }
         })
         .unwrap();
         // The first wait returns at once (started woken); the others wait for a wake.
-        pg_testkit::wait_until(Duration::from_secs(5), || "the body ran once", || runs.load(Ordering::SeqCst) >= 1);
+        pg_testkit::wait_until(Duration::from_secs(5), || "the body ran once", || !runs.lock().unwrap().is_empty());
         service.wake();
         service.wake();
         assert!(service.stop_within(Duration::from_secs(5)));
-        assert!(runs.load(Ordering::SeqCst) >= 1);
+        assert!(!runs.lock().unwrap().is_empty());
     }
 
     /// A service is idle only once its body is back in its wait: not from a wake on, however long the work it starts takes.
@@ -315,8 +330,8 @@ mod tests {
         let (end_tx, end_rx) = mpsc::channel::<()>();
         let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             while waker.wait(None) == Woke::Work {
-                let _ = begun_tx.send(());
-                let _ = end_rx.recv();
+                begun_tx.send(()).expect("the test holds the receiver until it has stopped the body");
+                released(&end_rx);
             }
         })
         .unwrap();
@@ -344,18 +359,19 @@ mod tests {
         let (notifier_tx, notifier_rx) = mpsc::channel();
         let (woke_tx, woke_rx) = mpsc::channel();
         let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
-            let _ = notifier_tx.send(waker.notifier());
+            notifier_tx.send(waker.notifier()).expect("the test waits for the notifier");
             // The first wait returns for the start's own wake; the second is the one the notifier makes.
-            let _first = waker.wait(Some(Duration::from_secs(5)));
-            let _ = woke_tx.send(waker.wait(Some(Duration::from_secs(5))));
+            assert_eq!(waker.wait(Some(Duration::from_secs(5))), Woke::Work, "the start's own wake");
+            woke_tx.send(waker.wait(Some(Duration::from_secs(5)))).expect("the test waits for the second wake");
         })
         .unwrap();
         let notifier = notifier_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let other = notifier.clone();
-        std::thread::spawn(move || other.wake());
+        let other = notifier;
+        let waker = std::thread::spawn(move || other.wake());
         // The second wait returns as Work from the notifier's wake, not as Idle after the five seconds.
         let woke = woke_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(woke, Woke::Work);
+        waker.join().unwrap();
         drop(service);
     }
 
@@ -367,13 +383,13 @@ mod tests {
         let (seen_tx, seen_rx) = mpsc::channel();
         let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             let first = waker.wait(None);
-            let _ = seen_tx.send((first, waker.woken_by(), waker.wakes()));
+            seen_tx.send((first, waker.woken_by(), waker.wakes())).expect("the test reads each wake");
             // The test wakes twice while the body waits for its go, so the next wait takes both at once.
-            let _ = go_rx.recv();
+            released(&go_rx);
             let second = waker.wait_for(None, "test");
-            let _ = seen_tx.send((second, waker.woken_by(), waker.wakes()));
+            seen_tx.send((second, waker.woken_by(), waker.wakes())).expect("the test reads each wake");
             let third = waker.wait(Some(Duration::from_millis(5)));
-            let _ = seen_tx.send((third, waker.woken_by(), waker.wakes()));
+            seen_tx.send((third, waker.woken_by(), waker.wakes())).expect("the test reads each wake");
         })
         .unwrap();
         let five = Duration::from_secs(5);
@@ -392,7 +408,7 @@ mod tests {
         let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             let first = waker.wait(Some(Duration::from_millis(5)));
             let second = waker.wait(Some(Duration::from_millis(5)));
-            let _ = tx.send((first, second));
+            tx.send((first, second)).expect("the test waits for both waits");
         })
         .unwrap();
         // Started woken: the first wait is Work, the second, with nothing asked for, is Idle.
@@ -404,7 +420,7 @@ mod tests {
     fn a_body_that_is_stuck_is_left_running_past_a_bounded_stop() {
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
-            let _ = release_rx.recv();
+            released(&release_rx);
         })
         .unwrap();
         assert!(!service.stop_within(Duration::from_millis(20)));
@@ -419,18 +435,18 @@ mod tests {
     fn dropping_a_service_whose_bounded_stop_timed_out_does_not_wait_for_the_stuck_body() {
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
-            let _ = release_rx.recv();
+            released(&release_rx);
         })
         .unwrap();
         assert!(!service.stop_within(Duration::from_millis(20)));
         let (dropped_tx, dropped_rx) = mpsc::channel();
         let dropper = std::thread::spawn(move || {
             drop(service);
-            dropped_tx.send(()).ok();
+            dropped_tx.send(()).unwrap();
         });
         let returned = dropped_rx.recv_timeout(Duration::from_secs(5));
         // Released whether or not the drop returned, so a failure does not leave the body blocked.
-        release_tx.send(()).ok();
+        release_tx.send(()).unwrap();
         assert!(returned.is_ok(), "the drop waited for a body that was stuck");
         dropper.join().expect("the drop ended");
     }
@@ -446,7 +462,7 @@ mod tests {
     fn a_body_is_running_until_it_returns() {
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
-            let _ = release_rx.recv();
+            released(&release_rx);
         })
         .unwrap();
         assert!(service.is_running());

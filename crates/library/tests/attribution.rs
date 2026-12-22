@@ -35,8 +35,8 @@ fn no_span_of_the_real_scan_and_import_is_flagged_unattributed() {
     let mut c =
         Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let (mounts, root) = pg_platform::testing::located(&images).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &mounts, &ctl).unwrap();
+    assert!(c.add_root(&root).unwrap());
+    assert!(pg_scan::scan(&mut c, &root, &mounts, &ctl).unwrap().complete, "the scan completes");
     let opts = Options::new(Priority::Normal);
     let roots: Vec<pg_model::ids::RootId> = c.roots().unwrap().iter().map(|root| root.id).collect();
     let stats = pg_import::import(&mut c, &mounts, &opts, &roots, &ctl).unwrap();

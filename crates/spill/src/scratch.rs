@@ -179,6 +179,26 @@ fn has_ended(folder: &Path) -> bool {
     }
 }
 
+/// Whether `path` is a catalog's scratch root that still holds a live claim: a folder named `<catalog>.scratch` with a claim
+/// folder (`<root>/<owner>/<claim>`, as the sweep reads them) whose liveness sidecar is locked (the sweep's `has_ended` judges the same). A root
+/// whose claims have all ended holds nothing in use, so it is an ordinary folder to remove; the test kit's run-folder
+/// cleanup tells the two apart with this.
+pub fn is_live_root(path: &Path) -> bool {
+    let named = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(SCRATCH_SUFFIX));
+    if !named || !path.is_dir() {
+        return false;
+    }
+    Owner::ALL.iter().any(|owner| {
+        let Ok(entries) = fs::read_dir(path.join(owner.folder())) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let folder = entry.path();
+            folder.is_dir() && liveness(&folder.join(SIDECAR)) == Liveness::Live
+        })
+    })
+}
+
 /// Removes a folder and everything in it. A folder that can't be removed (another process holds a file in it) is counted.
 fn remove_quietly(folder: &Path) {
     if let Err(error) = fs::remove_dir_all(folder)
@@ -194,7 +214,7 @@ mod tests {
 
     /// A catalog path in a fresh test folder: the catalog itself need not exist, only its scratch root beside it.
     fn catalog(name: &str) -> PathBuf {
-        pg_testkit::run_folder("spill", name).unwrap().join("catalog.sqlite")
+        pg_platform::testing::run_folder("spill", name).unwrap().join("catalog.sqlite")
     }
 
     // A claim the disk can't hold is refused before any folder is made.

@@ -254,8 +254,10 @@ impl LogRust {
 
     /// Sends a request to the reader thread. Nothing is sent before the reader runs, and a request after it has ended is dropped.
     pub fn ask(&self, request: Request) {
-        if let Some(tx) = &self.requests {
-            let _ = tx.send(request);
+        if let Some(tx) = &self.requests
+            && tx.send(request).is_err()
+        {
+            tracing::debug!("a log request after the reader ended is dropped");
         }
     }
 }

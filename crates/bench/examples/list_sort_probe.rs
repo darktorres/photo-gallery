@@ -44,7 +44,10 @@ fn peak_bytes() -> u64 {
         return 0;
     };
     // SAFETY: the current process handle is always valid, and `counters` is a PROCESS_MEMORY_COUNTERS of `size` bytes.
-    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    let read = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    if read == 0 {
+        return 0;
+    }
     u64::try_from(counters.PeakWorkingSetSize).unwrap_or(0)
 }
 
@@ -53,6 +56,7 @@ fn peak_bytes() -> u64 {
     0
 }
 
+#[expect(clippy::use_debug, reason = "this probe prints the drive's kind for a developer, as Debug")]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: list_sort_probe <catalog.sqlite> <all|largest> [key,key,...]";
@@ -115,11 +119,11 @@ fn main() -> Result<()> {
         let split = GridSplit { first: 500, rest: 5000 };
         catalog.listed_grid_parts(&folder, recursive, &Query::default(), sort, split, |part| {
             let now = started.elapsed().as_secs_f64() * 1e3;
-            if !part.entries.is_empty() {
-                shown_at.get_or_insert(now);
+            if !part.entries.is_empty() && shown_at.is_none() {
+                shown_at = Some(now);
             }
-            if part.totals.is_some() {
-                totals_at.get_or_insert(now);
+            if part.totals.is_some() && totals_at.is_none() {
+                totals_at = Some(now);
             }
             in_parts += part.entries.len();
             parts += 1;
@@ -141,11 +145,11 @@ fn main() -> Result<()> {
         let (mut shown_at, mut totals_at, mut in_parts, mut parts) = (None, None, 0, 0_usize);
         pool.listed_grid_parts(&folder, recursive, &Query::default(), sort, split, |part| {
             let now = started.elapsed().as_secs_f64() * 1e3;
-            if !part.entries.is_empty() {
-                shown_at.get_or_insert(now);
+            if !part.entries.is_empty() && shown_at.is_none() {
+                shown_at = Some(now);
             }
-            if part.totals.is_some() {
-                totals_at.get_or_insert(now);
+            if part.totals.is_some() && totals_at.is_none() {
+                totals_at = Some(now);
             }
             in_parts += part.entries.len();
             parts += 1;

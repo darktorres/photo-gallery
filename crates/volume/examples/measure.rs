@@ -119,6 +119,7 @@ fn read_all(
     let mut returns = Vec::new();
     let mut first_error: Option<Box<dyn Error>> = None;
     std::thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::new();
         for (reader, handle) in handles.iter().enumerate() {
             let (ret_tx, ret_rx) = mpsc::channel::<AlignedBuf>();
             for _ in 0..2 {
@@ -127,7 +128,7 @@ fn read_all(
             returns.push(ret_tx);
             let done_tx = done_tx.clone();
             let next = &next;
-            scope.spawn(move || {
+            workers.push(scope.spawn(move || {
                 while let Ok(mut buf) = ret_rx.recv() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(read) = reads.get(i) else { break };
@@ -136,7 +137,7 @@ fn read_all(
                         break;
                     }
                 }
-            });
+            }));
         }
         drop(done_tx);
         for (reader, i, result) in done_rx.iter() {
@@ -149,15 +150,24 @@ fn read_all(
                         }
                     }
                     if first_error.is_none() {
-                        let _ = returns.get(reader).map(|r| r.send(buf));
+                        // A reader that has finished takes no more buffers: its send fails, and the buffer is let go here.
+                        drop(returns.get(reader).map(|r| r.send(buf)));
                     } else {
                         returns.clear();
                     }
                 }
                 Err(e) => {
-                    first_error.get_or_insert_with(|| format!("read {i}: {e}").into());
+                    if first_error.is_none() {
+                        first_error = Some(format!("read {i}: {e}").into());
+                    }
                     returns.clear();
                 }
+            }
+        }
+        // Every reader has ended: the results' channel closes only when the last reader's sender is gone.
+        for worker in workers {
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
             }
         }
         Ok(())
@@ -405,6 +415,7 @@ fn positions(args: &[String]) -> Result<()> {
 }
 
 /// `records <X:> <in flight> <first record> <records> <out>`.
+#[expect(clippy::use_debug, reason = "this tool prints the measured tally as a developer's debug dump")]
 fn records(args: &[String]) -> Result<()> {
     let root = root(args)?;
     let inflight = inflight(args)?;
@@ -455,7 +466,7 @@ fn rows(dir: &Path, prefix: &str, width: usize) -> Result<Vec<Vec<u8>>> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if name.starts_with(prefix) && name.ends_with(".bin") {
+        if name.starts_with(prefix) && name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bin")) {
             out.extend(fs::read(&path)?.chunks_exact(width).map(<[u8]>::to_vec));
         }
     }
@@ -487,7 +498,10 @@ fn access(args: &[String]) -> Result<()> {
     while at < bytes.len() {
         let end = (at + block).min(bytes.len());
         for d in sds::block_entries(bytes.get(at..end).ok_or("short")?, u64::try_from(at)?)? {
-            descriptors.entry(d.id).or_insert_with(|| d.bytes.to_vec());
+            // Each security ID is in `$SDS` once (the mirrors are skipped): a repeat means a bad stream.
+            if descriptors.insert(d.id, d.bytes.to_vec()).is_some() {
+                return Err(format!("security ID {} is in $SDS twice", d.id).into());
+            }
         }
         at += 2 * block;
     }
@@ -499,7 +513,8 @@ fn access(args: &[String]) -> Result<()> {
         match checker.granted(sd, LIST_FOLDER) {
             Ok(true) => {}
             Ok(false) => {
-                denied.insert(id);
+                let added = denied.insert(id);
+                debug_assert!(added, "each descriptor's id is visited once");
             }
             Err(_) => failed += 1,
         }

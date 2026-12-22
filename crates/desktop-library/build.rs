@@ -24,5 +24,5 @@ fn main() {
         "src/bridges/notices_bridge.rs",
         "src/bridges/path_rows_bridge.rs",
     ]);
-    builder.build();
+    builder.build().export();
 }

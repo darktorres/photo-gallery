@@ -288,9 +288,11 @@ impl Tree {
             // The rows shown under `n` when it is open (its children's own expansion is remembered).
             let mut below = Vec::with_capacity(plan.rows.len());
             self.visible_under(Some(n), &mut below);
-            self.visible.splice(plan.rows.start..plan.rows.start, below);
+            // The splice puts the rows in when it is dropped here: that is the effect wanted.
+            drop(self.visible.splice(plan.rows.start..plan.rows.start, below));
         } else {
-            self.visible.drain(plan.rows);
+            // The drain takes the rows out when it is dropped here: that is the effect wanted.
+            drop(self.visible.drain(plan.rows));
         }
     }
 
@@ -512,7 +514,7 @@ mod tests {
         assert_eq!(shown(&t), ["", "a", "e"]);
         // Opening `a` (row 1) shows its two children.
         let plan = t.plan_toggle(1).unwrap();
-        assert_eq!((plan.expand, plan.rows.clone()), (true, 2..4));
+        assert_eq!((plan.expand, plan.rows), (true, 2..4));
         t.toggle(1);
         assert_eq!(shown(&t), ["", "a", r"a\b", r"a\d", "e"]);
         // `b` opens too, and keeps its state while `a` closes: closing `a` takes `b`, `c` and `d` (three rows).
@@ -653,7 +655,7 @@ mod tests {
         }
         // Closing `a` takes its three rows below it, whatever order they showed in.
         let plan = t.plan_toggle(2).unwrap();
-        assert_eq!((plan.expand, plan.rows.clone()), (false, 3..6));
+        assert_eq!((plan.expand, plan.rows), (false, 3..6));
         t.toggle(2);
         assert_eq!(shown(&t), ["", "e", "a"]);
     }

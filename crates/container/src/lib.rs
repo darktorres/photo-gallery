@@ -451,7 +451,9 @@ struct Positioned<'a, R> {
 
 impl<R: Read + Seek> Positioned<'_, R> {
     fn read(&mut self, at: usize, len: usize) -> io::Result<Vec<u8>> {
-        self.file.seek(SeekFrom::Start(u64::try_from(at).unwrap_or(u64::MAX)))?;
+        let target = u64::try_from(at).unwrap_or(u64::MAX);
+        let landed = self.file.seek(SeekFrom::Start(target))?;
+        debug_assert_eq!(landed, target, "a seek from the start lands on the offset asked for");
         let mut bytes = vec![0; len];
         self.file.read_exact(&mut bytes)?;
         Ok(bytes)
@@ -1221,8 +1223,9 @@ mod tests {
         assert_eq!(jpeg_header_end(&file[..100]), JpegHeader::Needs(2 + 18 + 5004 + 4));
         assert_eq!(jpeg_header_end(&file[..2]), JpegHeader::Needs(3));
         // Fill bytes before a marker are passed over.
-        let mut filled = file.clone();
-        filled.splice(2..2, [0xFF, 0xFF, 0xFF]);
+        let mut filled = file;
+        // The splice is made when its `Splice` is dropped: dropping it is the insert.
+        drop(filled.splice(2..2, [0xFF, 0xFF, 0xFF]));
         assert_eq!(jpeg_header_end(&filled), JpegHeader::Ends(end + 3));
     }
 
@@ -1238,7 +1241,8 @@ mod tests {
         assert_eq!(jpeg_header_end(&no_frame), JpegHeader::Unread);
         let mut short_scan = jpeg_of(&[], 10);
         let sos = short_scan.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
-        short_scan.splice(sos + 2..sos + 4, [0, 6]);
+        // The splice is made when its `Splice` is dropped: dropping it is the replacement.
+        drop(short_scan.splice(sos + 2..sos + 4, [0, 6]));
         assert_eq!(jpeg_header_end(&short_scan), JpegHeader::Unread);
     }
 
@@ -1374,7 +1378,7 @@ mod tests {
         let mut junk = file.clone();
         junk.extend(noise(700_000, 9));
         gathered_as_the_whole(&junk);
-        let mut appended = file.clone();
+        let mut appended = file;
         appended.extend(png_of(&[(b"eXIf", 100)], &[[30_000; 20].as_slice(), &[777]].concat(), &[(b"eXIf", 50)]));
         gathered_as_the_whole(&appended);
     }

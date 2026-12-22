@@ -62,9 +62,9 @@ proptest! {
         let mut grid = Grid::default();
         grid.set_size(Size { width, row_height, spacing });
         let plan = grid.plan_first(entries);
-        grid.commit(plan);
+        prop_assert!(!grid.commit(plan).replaced.is_empty(), "the first list replaces the empty one");
         let plan = grid.plan_part(rest);
-        grid.commit(plan);
+        prop_assert!(grid.commit(plan).replaced.is_empty(), "a part replaces nothing");
 
         let rows: Vec<Row> = grid.rows().iter().copied().collect();
         prop_assert!(!rows.is_empty());

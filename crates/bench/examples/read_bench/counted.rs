@@ -3,29 +3,43 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use pg_platform::file::{ReadHint, open_read_hinted};
 use pg_platform::native::{NativePath, set_os_str};
 
-pub(crate) static READ_BYTES: AtomicU64 = AtomicU64::new(0);
-pub(crate) static READ_CALLS: AtomicU64 = AtomicU64::new(0);
+/// The reads of one thread's files: the bytes read and the calls that read them.
+#[derive(Default)]
+pub(crate) struct Reads {
+    pub(crate) bytes: u64,
+    pub(crate) calls: u64,
+}
 
-/// A file whose reads are counted.
-pub(crate) struct Counted(File);
+impl Reads {
+    /// Adds `other` to these reads.
+    pub(crate) fn merge(&mut self, other: &Reads) {
+        self.bytes += other.bytes;
+        self.calls += other.calls;
+    }
+}
 
-impl Read for Counted {
+/// A file whose reads are counted into the thread's `Reads`.
+pub(crate) struct Counted<'a> {
+    file: File,
+    reads: &'a mut Reads,
+}
+
+impl Read for Counted<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.read(buf)?;
-        READ_BYTES.fetch_add(u64::try_from(n).unwrap_or(0), Relaxed);
-        READ_CALLS.fetch_add(1, Relaxed);
+        let n = self.file.read(buf)?;
+        self.reads.bytes += u64::try_from(n).unwrap_or(0);
+        self.reads.calls += 1;
         Ok(n)
     }
 }
 
-impl Seek for Counted {
+impl Seek for Counted<'_> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.0.seek(pos)
+        self.file.seek(pos)
     }
 }
 
@@ -40,17 +54,18 @@ pub(crate) fn hint_from_flags() -> io::Result<Option<ReadHint>> {
     }
 }
 
-/// The file at `path`, opened with `hint` (`None`: the plain open), its reads counted.
-pub(crate) fn open(path: &Path, hint: Option<ReadHint>) -> io::Result<Counted> {
+/// The file at `path`, opened with `hint` (`None`: the plain open), its reads counted into `reads`.
+pub(crate) fn open<'a>(path: &Path, hint: Option<ReadHint>, reads: &'a mut Reads) -> io::Result<Counted<'a>> {
     let mut native = NativePath::default();
     set_os_str(&mut native, path.as_os_str());
-    Ok(Counted(open_read_hinted(&native, hint)?))
+    Ok(Counted { file: open_read_hinted(&native, hint)?, reads })
 }
 
-/// The whole file, read from its start.
-pub(crate) fn whole(file: &mut Counted) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// The whole file, read from its start into `bytes` (replacing its contents); gives the bytes read.
+pub(crate) fn whole(file: &mut Counted, bytes: &mut Vec<u8>) -> io::Result<u64> {
+    if file.seek(SeekFrom::Start(0))? != 0 {
+        return Err(io::Error::other("the seek to the start did not reach the start"));
+    }
+    bytes.clear();
+    Ok(u64::try_from(file.read_to_end(bytes)?).unwrap_or(0))
 }

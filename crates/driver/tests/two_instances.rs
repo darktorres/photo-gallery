@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use pg_log::pipeline::read;
 
+use pg_testkit::RunFolder;
+
 /// How long each process may take: generous, so a loaded machine does not fail the test.
 const WAIT: Duration = Duration::from_secs(180);
 
@@ -32,8 +34,19 @@ struct Driver(Child);
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        match self.0.try_wait() {
+            // Still running: killed, and reaped so that none is left behind. A child that has ended needs nothing.
+            Ok(None) => {
+                if let Err(error) = self.0.kill() {
+                    pg_platform::testing::say(&format!("could not kill a driver process: {error}"));
+                }
+                if let Err(error) = self.0.wait() {
+                    pg_platform::testing::say(&format!("could not reap a driver process: {error}"));
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(error) => pg_platform::testing::say(&format!("could not look at a driver process: {error}")),
+        }
     }
 }
 
@@ -87,6 +100,7 @@ fn run_files(logs: &Path) -> Vec<(String, Vec<serde_json::Value>)> {
 #[test]
 fn two_instances_on_one_home_mark_a_dead_run_once_and_say_it_once() {
     let dir = pg_testkit::run_folder_with("pg_driver_tests", "two-instances", &["home", "images"]).unwrap();
+    let dir = RunFolder::new(dir);
     let (width, height) = PICTURE;
     for i in 0..PICTURES {
         // Each picture is the same texture turned by its index, so no two have the same content.
@@ -153,5 +167,4 @@ fn two_instances_on_one_home_mark_a_dead_run_once_and_say_it_once() {
         .map(|(name, _)| name.as_str())
         .collect();
     assert!(marked_live.is_empty(), "a run that was not dead was marked died: {marked_live:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }

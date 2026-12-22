@@ -151,11 +151,11 @@ fn a_file_is_shown_turned_by_what_the_catalog_has_not_yet_put_in_its_pixels(rule
     assert_eq!(c.file_source(FileId::new(1)).unwrap().unwrap().state, state());
     assert_eq!((turns(), c.placeholder(FileId::new(1)).unwrap().unwrap().hash), (Turns::NONE, ThumbHash::new(&[1])));
     // A turn asked for, not yet written.
-    c.queue_rotation(FileId::new(1), Turns::new(3)).unwrap();
+    assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(3)).unwrap().0, Turns::new(3), "the queued turns now");
     assert_eq!((state().pending_turns, turns()), (Turns::new(3), Turns::new(3)));
-    // One kept in the catalog since the analysis, and one more asked for.
+    // One kept in the catalog since the analysis, and two more asked for: three queued plus two is one.
     raw::set_rotation(&c, FileId::new(1), Turns::new(1));
-    c.queue_rotation(FileId::new(1), Turns::new(2)).unwrap();
+    assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(2)).unwrap().0, Turns::new(1), "the queued turns now");
     assert_eq!((state().turns, state().pending_turns, turns()), (Turns::new(1), Turns::new(1), Turns::new(2)));
     // Being written into the file.
     assert!(!state().writing);
@@ -167,7 +167,7 @@ fn a_file_is_shown_turned_by_what_the_catalog_has_not_yet_put_in_its_pixels(rule
     };
     let temp = fixture::location(rules, &spelled(rules, r"D:\p\b.jpg.tmp")).unwrap();
     let record = queue::TempRecord { hash: pg_model::analysis::FileHash([1; 32]), before: (10, 1) };
-    c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(1)), record).unwrap();
+    assert!(c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(1)), record).unwrap());
     assert!(state().writing);
     assert_eq!(c.file_state(FileId::new(99)).unwrap(), None);
     assert!(c.placeholder(FileId::new(99)).unwrap().is_none());
@@ -651,7 +651,7 @@ fn real_names_sort_and_scope_as_the_reference() {
         let key = order_key_of(folder_text, "a").0;
         let blob = |v: &Value| match v {
             Value::Blob(b) => b.clone(),
-            _ => unreachable!(),
+            _ => panic!("the key is a blob"),
         };
         key >= blob(&values[0]) && values.get(1).is_none_or(|hi| key < blob(hi))
     };
@@ -683,7 +683,7 @@ fn scopes_are_key_ranges() {
         let key = order_key_of(file.0, file.1).0;
         let bound = |v: &Value| match v {
             Value::Blob(b) => b.clone(),
-            _ => unreachable!(),
+            _ => panic!("the bound is a blob"),
         };
         let lo = bound(&values[0]);
         let hi = values.get(1).map(bound);
@@ -862,7 +862,9 @@ fn on_disk(
 ) -> (std::path::PathBuf, std::path::PathBuf, Catalog) {
     let dir = pg_testkit::run_folder("scratch_catalog", name).unwrap();
     let path = dir.join("catalog.sqlite");
-    c.conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+    // VACUUM INTO returns no rows: the statement is run to its end, and the file is the result.
+    let mut vacuum = c.conn.prepare("VACUUM INTO ?1").unwrap();
+    assert!(vacuum.query([path.to_str().unwrap()]).unwrap().next().unwrap().is_none());
     let keeper = Catalog::open(&path, rules, Role::Keeper).unwrap();
     if commit {
         crate::lifecycle::begin_run(&keeper.conn).unwrap();
@@ -914,7 +916,7 @@ fn a_list_read_through_the_pool_is_the_list(rules: PathRules) {
         pool.release_memory().unwrap();
     }
     drop(keeper);
-    let _ = std::fs::remove_dir_all(&dir);
+    pg_testkit::remove_app_folder(&dir).unwrap();
 }
 
 under_both_rules!(
@@ -954,7 +956,7 @@ fn the_pool_reads_one_state_while_the_keeper_writes() {
     assert_eq!(listed, before.entries.len() + usize::try_from(written).unwrap(), "the next list has the files written");
     drop(pool);
     drop(keeper);
-    let _ = std::fs::remove_dir_all(&dir);
+    pg_testkit::remove_app_folder(&dir).unwrap();
 }
 
 /// A piece that fails keeps its place: the parts before it are handed on, then its error, and nothing after it. The next list
@@ -986,7 +988,7 @@ fn a_failure_in_the_pool_keeps_its_place() {
     check_parts("after the failures", &parts, &whole, whole.entries.len(), split, Sort::default());
     drop(pool);
     drop(keeper);
-    let _ = std::fs::remove_dir_all(&dir);
+    pg_testkit::remove_app_folder(&dir).unwrap();
 }
 
 /// A cancel stops the list with the interrupt, and the pool reads the next list once it is cleared.
@@ -1019,7 +1021,7 @@ fn a_cancel_stops_the_pools_list() {
     }
     drop(pool);
     drop(keeper);
-    let _ = std::fs::remove_dir_all(&dir);
+    pg_testkit::remove_app_folder(&dir).unwrap();
 }
 
 /// A catalog whose log has had no commit since it was opened has no state to share (LD23): the list is read on one connection,
@@ -1044,7 +1046,7 @@ fn without_a_commit_in_the_log_the_list_is_read_on_one_connection() {
     check_parts("the pool", &parts, &whole, links, split, Sort::default());
     drop(pool);
     drop(keeper);
-    let _ = std::fs::remove_dir_all(&dir);
+    pg_testkit::remove_app_folder(&dir).unwrap();
 }
 
 /// The hidden count R is the rejected links the list leaves out: under the same scope and other filters, a hard-linked
@@ -1067,14 +1069,17 @@ fn the_hidden_count_is_the_rejects_the_list_leaves_out(rules: PathRules) {
     let narrowed = listed(&unrated(true));
     assert_eq!(narrowed.hidden, rejected(&listed(&unrated(false)).entries), "the other filters narrow the count");
     // A hard link: a second name of the rejected file, in its folder, is a second link the hide leaves out.
-    c.conn
-        .execute(
-            "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
-             SELECT 99, file_id, folder_id, mid, CAST('copy.jpg' AS BLOB), ext, size, mtime, missing, changed
-             FROM links WHERE file_id = 3",
-            [],
-        )
-        .unwrap();
+    assert_eq!(
+        c.conn
+            .execute(
+                "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT 99, file_id, folder_id, mid, CAST('copy.jpg' AS BLOB), ext, size, mtime, missing, changed
+                 FROM links WHERE file_id = 3",
+                [],
+            )
+            .unwrap(),
+        1
+    );
     assert_eq!(listed(&Query::default()).hidden, rejected(&listed(&all_files()).entries), "each link counts");
     // With no reject in the library the count is 0.
     c.set_verdict(FileId::new(3), None).unwrap();
@@ -1109,7 +1114,10 @@ fn the_stored_counts_are_the_links_after_every_write(rules: PathRules) {
         let folders = ids("SELECT id FROM folders WHERE parent_id IS NOT NULL ORDER BY id");
         let (links, files) = (ids("SELECT id FROM links ORDER BY id"), ids("SELECT id FROM files ORDER BY id"));
         let folder = pick(&mut rng, &folders);
-        let run = |sql: &str, values: &[i64]| c.conn.execute(sql, params_from_iter(values.iter())).unwrap();
+        let run = |sql: &str, values: &[i64]| {
+            // Each statement names one row by its id (or inserts one), so at most one changes.
+            assert!(c.conn.execute(sql, params_from_iter(values.iter())).unwrap() <= 1);
+        };
         match rng.below(if links.is_empty() { 1 } else { 9 }) {
             0 | 1 => {
                 let name = format!("n{next}.jpg").leak();
@@ -1159,7 +1167,8 @@ fn the_stored_counts_are_the_links_after_every_write(rules: PathRules) {
                     fixture::insert(&c, &[fixture::File::new(FileId::new(next), FolderId::new(next), name, 1, 1)])
                         .unwrap();
                 }
-                crate::tree::move_folder(&c.conn, rules, sub, &fixture::location(rules, &target).unwrap()).unwrap();
+                let moved = crate::tree::move_folder(&c.conn, rules, sub, &fixture::location(rules, &target).unwrap());
+                assert_eq!(moved.unwrap().0, sub, "the folder keeps its row");
             }
         }
         let tree = |sql: &str| {
@@ -1241,7 +1250,7 @@ fn lists_read_the_order_index(rules: PathRules) {
             }
             // The cut reads the two indexes and no table.
             let cut = cut_sql(&scope, sort == by(SortKey::Name, true));
-            let plan = raw::query_plan(&c, &cut, params_from_iter(values.clone()));
+            let plan = raw::query_plan(&c, &cut, params_from_iter(values));
             assert!(plan.contains("SEARCH l USING COVERING INDEX links_mn"), "{plan}");
             assert!(!plan.contains("TEMP B-TREE") && !plan.contains("SCAN"), "{plan}");
         }
@@ -1379,17 +1388,17 @@ fn the_duplicates_filter_equals_the_exists_reference(rules: PathRules) {
 
     raw::set_missing(&c, FileId::new(6));
     assert_eq!(check(&c, "a present file's twin goes missing"), [6, 8, 9, 10, 11, 12, 13, 19]);
-    c.conn.execute("DELETE FROM files WHERE id = 5", []).unwrap();
+    assert_eq!(c.conn.execute("DELETE FROM files WHERE id = 5", []).unwrap(), 1);
     assert_eq!(check(&c, "a present file with a missing twin is deleted"), [8, 9, 10, 11, 12, 13, 19]);
-    c.conn.execute("DELETE FROM files WHERE id = 8", []).unwrap();
+    assert_eq!(c.conn.execute("DELETE FROM files WHERE id = 8", []).unwrap(), 1);
     assert_eq!(check(&c, "a missing file with a present twin is deleted"), [9, 10, 11, 12, 13, 19]);
-    c.conn.execute("DELETE FROM files WHERE id = 12", []).unwrap();
+    assert_eq!(c.conn.execute("DELETE FROM files WHERE id = 12", []).unwrap(), 1);
     assert_eq!(check(&c, "one of three is deleted"), [9, 10, 11, 13, 19]);
-    c.conn.execute("UPDATE analysis SET file_hash = NULL WHERE file_id = 13", []).unwrap();
+    assert_eq!(c.conn.execute("UPDATE analysis SET file_hash = NULL WHERE file_id = 13", []).unwrap(), 1);
     assert_eq!(check(&c, "a hash taken off an analysis"), [9, 10, 19]);
     raw::set_missing(&c, FileId::new(18));
     assert_eq!(check(&c, "both pixel twins missing"), [9, 10]);
-    c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 19", []).unwrap();
+    assert!(c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 19", []).unwrap() > 0);
     assert_eq!(check(&c, "a missing twin comes back"), [9, 10, 18]);
     raw::set_missing(&c, FileId::new(10));
     assert_eq!(check(&c, "a present twin goes missing"), [10, 18]);
@@ -1465,17 +1474,17 @@ fn no_duplicates_waits_for_the_pairing_pass(rules: PathRules) {
     };
     assert_eq!(no_duplicates(&c), [6, 5]);
     assert!(!waits(&c));
-    c.conn.execute("INSERT INTO pairs_owed(file_id) VALUES (2)", []).unwrap();
+    assert_eq!(c.conn.execute("INSERT INTO pairs_owed(file_id) VALUES (2)", []).unwrap(), 1);
     assert!(waits(&c));
     // Owed by a missing file, or a pending one: the pass can't pair it yet, so it does not hold the list back.
-    c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
+    assert!(c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap() > 0);
     assert!(!waits(&c));
-    c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap();
-    c.mark_pending(&[pg_model::ids::FileId::new(2)]).unwrap();
+    assert!(c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap() > 0);
+    assert_eq!(c.mark_pending(&[pg_model::ids::FileId::new(2)]).unwrap(), 1);
     assert!(!waits(&c));
-    c.conn.execute("UPDATE files SET pending = 0 WHERE id = 2", []).unwrap();
+    assert_eq!(c.conn.execute("UPDATE files SET pending = 0 WHERE id = 2", []).unwrap(), 1);
     assert!(waits(&c));
-    c.conn.execute("DELETE FROM pairs_owed WHERE file_id = 2", []).unwrap();
+    assert_eq!(c.conn.execute("DELETE FROM pairs_owed WHERE file_id = 2", []).unwrap(), 1);
     assert_eq!(no_duplicates(&c), [6, 5]);
 }
 
@@ -1493,9 +1502,9 @@ fn owed_hashes_are_not_listed_as_not_duplicates(rules: PathRules) {
     let no_duplicates =
         |c: &crate::Catalog| ids(c, "", true, &Query { duplicates: Some(false), ..Query::default() }, Sort::default());
     assert_eq!(no_duplicates(&c), [6, 5]);
-    c.conn.execute("INSERT INTO hashes_owed(file_id) VALUES (5)", []).unwrap();
+    assert_eq!(c.conn.execute("INSERT INTO hashes_owed(file_id) VALUES (5)", []).unwrap(), 1);
     assert!(no_duplicates(&c).is_empty(), "an owed picture is not known to be unique, so none is");
-    c.conn.execute("DELETE FROM hashes_owed WHERE file_id = 5", []).unwrap();
+    assert_eq!(c.conn.execute("DELETE FROM hashes_owed WHERE file_id = 5", []).unwrap(), 1);
     assert_eq!(no_duplicates(&c), [6, 5]);
 }
 
@@ -1615,20 +1624,20 @@ under_both_rules!(
 #[test]
 fn the_folder_join_is_a_key_search_after_the_file_in_all_three_reads() {
     let c = library(PathRules::Windows);
-    let by_key = |sql: &str, params: Vec<Value>| {
-        let plan = raw::query_plan(&c, sql, params_from_iter(params));
+    let plan_of = |sql: &str, params: Vec<Value>| raw::query_plan(&c, sql, params_from_iter(params));
+    let by_key = |plan: &str| {
         assert!(plan.contains("SEARCH fo USING INTEGER PRIMARY KEY") && !plan.contains("SCAN fo"), "{plan}");
         let file = plan.find("SEARCH f ").unwrap_or_else(|| panic!("no file search in {plan}"));
         let folder = plan.find("SEARCH fo ").unwrap();
         assert!(folder > file, "the folder follows the file: {plan}");
-        plan
     };
-    by_key(super::entry::ENTRY_SQL, vec![Value::Integer(1)]);
-    by_key(super::entry::ENTRIES_SQL, vec![Value::Text("[1]".into())]);
+    by_key(&plan_of(super::entry::ENTRY_SQL, vec![Value::Integer(1)]));
+    by_key(&plan_of(super::entry::ENTRIES_SQL, vec![Value::Text("[1]".into())]));
     let scope = scope(c.rules(), &folder_of(&c, ""), true);
     let cond = condition(&Query::default());
     let list =
-        by_key(&grid_sql(&scope.0, &cond.sql, Sort::default()), scope.1.iter().cloned().chain(cond.params).collect());
+        plan_of(&grid_sql(&scope.0, &cond.sql, Sort::default()), scope.1.iter().cloned().chain(cond.params).collect());
+    by_key(&list);
     assert!(!list.contains("SCAN v"), "the list's other joins are unchanged: {list}");
 }
 
@@ -1883,7 +1892,7 @@ fn a_file_keeps_its_exact_name(rules: PathRules) {
     // A name with no UTF-8 form: a lone surrogate (WTF-8, as Windows holds it; the same bytes are a non-UTF-8 name
     // on Unix). The path the readers give is that name, exactly.
     let name = Name::from_raw(b"x\xED\xA0\x80.jpg");
-    c.conn.execute("UPDATE links SET name = ?1 WHERE file_id = 1", [name.as_bytes()]).unwrap();
+    assert!(c.conn.execute("UPDATE links SET name = ?1 WHERE file_id = 1", [name.as_bytes()]).unwrap() > 0);
     let location = c.file_location(FileId::new(1)).unwrap().unwrap();
     assert_eq!(location.parts().last(), Some(&name));
     assert_eq!(c.file_source(FileId::new(1)).unwrap().unwrap().location, location);

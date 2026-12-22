@@ -32,13 +32,13 @@ mod wal;
 mod write_tag;
 
 pub use cache::{cache_size, cache_used, connection_id, set_attached_cache_size, set_cache_size};
-pub use config::{STMT_JOURNAL_MEMORY, configure_sqlite};
+pub use config::{
+    ConfigError, SQLITE_SETTINGS, STMT_JOURNAL_MEMORY, SqliteSettings, configure_sqlite, try_configure_sqlite,
+};
 pub use copy::open_copy_wal;
 pub use holder::WriteHolder;
 pub use judge::{Damage, Expected, Found, judge_conn};
 pub use lock::{BUSY_TIMEOUT, Live, Lock};
-#[cfg(feature = "instrumented")]
-pub use progress::progress_calls;
 pub use progress::{
     DEFAULT_WAL_AUTOCHECKPOINT, install_progress, set_wal_autocheckpoint, wal_high_water, wal_lag_frames,
 };

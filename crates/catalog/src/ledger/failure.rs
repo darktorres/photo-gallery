@@ -52,7 +52,9 @@ pub(crate) fn relist_failures(
     tx.execute_batch(next_seq!())?;
     // A failure a pass found before this retry is not recorded after it: the pass's buffered ones are refused by the count.
     tx.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'failure_retries';")?;
-    list(tx)?;
-    tx.execute("DELETE FROM file_failures WHERE pass = ?1", [pass_code])?;
+    // A pass with no failures has none to list or clear: zero is normal, so both counts are logged.
+    let listed = list(tx)?;
+    let cleared = tx.execute("DELETE FROM file_failures WHERE pass = ?1", [pass_code])?;
+    tracing::debug!(pass = pass_code, listed, cleared, "failures.relisted");
     Ok(())
 }

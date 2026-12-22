@@ -105,7 +105,9 @@ impl Tail {
     /// Puts them in the place of the last row.
     fn put(self, rows: &mut Chunks<Row>) {
         if !self.rows.is_empty() {
-            rows.pop();
+            if let Some(last) = rows.len().checked_sub(1) {
+                rows.splice(last, 1, &[]);
+            }
             rows.push(self.rows);
         }
     }
@@ -261,7 +263,7 @@ impl Shown {
     }
 
     /// Changes the items at `at`, and keeps the counts. `true`: one changed its shape, so the rows are laid out again
-    /// (`relay_near`, or a whole layout).
+    /// (`put_near`, or a whole layout).
     pub fn apply(&mut self, at: &[usize], change: impl Fn(&mut Entry)) -> bool {
         let mut reshaped = false;
         for &item in at {
@@ -273,9 +275,9 @@ impl Shown {
             }
             self.items.edit(item, |slot| *slot = now);
             self.count(item, Some(&was), &now);
-            if now.aspect() != was.aspect() {
+            if now.aspect().to_bits() != was.aspect().to_bits() {
                 reshaped = true;
-                self.unlaid.insert(item);
+                self.unlaid.extend([item]);
             }
         }
         if reshaped {
@@ -293,16 +295,16 @@ impl Shown {
                 if let Some(n) = all.get_mut(&now.id) {
                     *n -= 1;
                     if *n == 0 {
-                        all.remove(&now.id);
+                        all.retain(|file, _| *file != now.id);
                     }
                 }
             }
             _ => {}
         }
         if now.pending_turns != Turns::NONE {
-            Arc::make_mut(&mut self.pending).insert(now.link, item);
+            *Arc::make_mut(&mut self.pending).entry(now.link).or_default() = item;
         } else if was.is_some_and(|e| e.pending_turns != Turns::NONE) {
-            Arc::make_mut(&mut self.pending).remove(&now.link);
+            Arc::make_mut(&mut self.pending).retain(|link, _| *link != now.link);
         }
     }
 
@@ -343,19 +345,12 @@ impl Shown {
         Some(NearRows { near: Near { at, removed: passed, inserted: made.len() }, item, rows: made, whole })
     }
 
-    /// `lay_near`, put in.
-    pub(crate) fn relay_near(&mut self, item: usize, limit: usize) -> Option<Near> {
-        let rows = self.lay_near(item, limit)?;
-        self.put_near(&rows);
-        Some(rows.near)
-    }
-
     /// Puts in the rows `lay_near` made.
     pub(crate) fn put_near(&mut self, rows: &NearRows) {
         self.rows.splice(rows.near.at, rows.near.removed, &rows.rows);
         self.laid += 1;
         // It is said of this item only: another may wait for its rows, and an uneven list stays one.
-        self.unlaid.remove(&rows.item);
+        self.unlaid.retain(|&item| item != rows.item);
         self.uneven |= !rows.whole;
     }
 
@@ -390,7 +385,7 @@ impl Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{entry, shown_in_parts};
+    use crate::fixtures::{append_part, entry, relay_near, shown_in_parts};
     use proptest::prelude::*;
 
     /// Items of these shapes: some bordered, some with a turn that waits, each file at two links now and then.
@@ -416,7 +411,7 @@ mod tests {
     fn is_whole(shown: &Shown, items: &[Entry]) {
         assert_eq!(shown.items().iter().copied().collect::<Vec<_>>(), items);
         let mut whole = Shown::new(shown.list(), shown.size());
-        whole.append(items.to_vec());
+        append_part(&mut whole, items.to_vec());
         assert_eq!(rows(shown), rows(&whole), "the rows");
         let mut plain = Vec::new();
         let Size { width, row_height, spacing } = shown.size();
@@ -427,7 +422,11 @@ mod tests {
     }
 
     fn rows(shown: &Shown) -> Vec<Row> {
-        shown.rows().iter().copied().collect()
+        rows_of(shown.rows())
+    }
+
+    fn rows_of(chunks: &Chunks<Row>) -> Vec<Row> {
+        chunks.iter().copied().collect()
     }
 
     proptest! {
@@ -455,12 +454,15 @@ mod tests {
                 if let Some(row) = changed {
                     view[row] = now[row];
                 }
-                view.splice(inserted.start..inserted.start, now[inserted.clone()].iter().copied());
+                // The splice puts the rows in the view when it is dropped here: that is the effect wanted.
+                drop(view.splice(inserted.start..inserted.start, now[inserted].iter().copied()));
                 prop_assert_eq!(&view, &now, "the view is told of every row that changed");
                 waiting = match waiting.take() {
                     None => Some((shown.clone().relay(*size), *parts)),
                     Some((relaid, 0)) => {
-                        shown.put_relaid(relaid);
+                        let before = rows(&shown);
+                        let replaced = rows_of(&shown.put_relaid(relaid));
+                        prop_assert_eq!(replaced, before, "the rows put in replace the rows before");
                         view = rows(&shown);
                         None
                     }
@@ -494,9 +496,10 @@ mod tests {
                     continue;
                 }
                 let mut view = rows(&shown);
-                let near = shown.relay_near(at, if low { 2 } else { 1000 }).unwrap();
+                let near = relay_near(&mut shown, at, if low { 2 } else { 1000 }).unwrap();
                 let now = rows(&shown);
-                view.splice(near.at..near.at + near.removed, now[near.at..near.at + near.inserted].iter().copied());
+                // The splice puts the rows in the view when it is dropped here: that is the effect wanted.
+                drop(view.splice(near.at..near.at + near.removed, now[near.at..near.at + near.inserted].iter().copied()));
                 prop_assert_eq!(&view, &now, "no other row changed");
                 let mut next = 0;
                 for row in &now {
@@ -507,7 +510,9 @@ mod tests {
                 if shown.is_stale() {
                     prop_assert!(low, "only the limit leaves a whole layout to make");
                     let relaid = shown.clone().relay(size);
-                    shown.put_relaid(relaid);
+                    let before = rows(&shown);
+                    let replaced = rows_of(&shown.put_relaid(relaid));
+                    prop_assert_eq!(replaced, before, "the rows put in replace the rows before");
                 }
                 is_whole(&shown, &items);
             }
@@ -518,19 +523,29 @@ mod tests {
     fn a_layout_of_another_list_is_not_put_in() {
         let size = Size { width: 300.0, row_height: 100.0, spacing: 0.0 };
         let mut shown = Shown::new(1, size);
-        shown.append((1..=4).map(|i| entry(i, 100, 100)).collect());
+        assert_eq!(
+            shown.append((1..=4).map(|i| entry(i, 100, 100)).collect()),
+            Appended { changed: None, inserted: 0..2 },
+            "four squares of 300 make two rows"
+        );
         let relaid = shown.clone().relay(Size { width: 200.0, ..size });
         let mut next = Shown::new(2, size);
-        next.append((1..=3).map(|i| entry(i, 100, 100)).collect());
+        assert_eq!(
+            next.append((1..=3).map(|i| entry(i, 100, 100)).collect()),
+            Appended { changed: None, inserted: 0..1 },
+            "three squares make one row"
+        );
         assert!(relaid.is_of(&shown) && !relaid.is_of(&next));
         // The shape that changed after the layout was asked for is not in it: another is wanted.
         assert!(
             shown.apply(&[0], |e| e.pending_turns = Turns::new(1)) || !shown.is_stale(),
             "a square keeps its shape"
         );
-        shown.apply(&[0], |e| e.width = 400);
-        shown.put_relaid(relaid);
-        assert!(shown.is_stale() && shown.size().width == 200.0);
+        assert!(shown.apply(&[0], |e| e.width = 400), "the square is now a rectangle");
+        let before = rows(&shown);
+        let replaced = rows_of(&shown.put_relaid(relaid));
+        assert_eq!(replaced, before, "the rows put in replace the rows before");
+        assert!(shown.is_stale() && (shown.size().width - 200.0).abs() < f64::EPSILON);
     }
 
     /// Laying out near one item says nothing of the rest of the list: a whole layout that was wanted stays wanted, and so does
@@ -540,28 +555,40 @@ mod tests {
         let size = Size { width: 300.0, row_height: 100.0, spacing: 0.0 };
         let squares = || (1..=30).map(|i| entry(i, 100, 100)).collect::<Vec<_>>();
         let mut shown = Shown::new(1, size);
-        shown.append(squares());
+        assert_eq!(
+            shown.append(squares()),
+            Appended { changed: None, inserted: 0..10 },
+            "thirty squares of 300 make ten rows"
+        );
         // A layout made before an item changed its shape is put in, and then an item far from it is laid out.
         let old = shown.relay(size);
         assert!(shown.apply(&[2], |e| e.width = 200));
-        shown.relay_near(2, 1000);
-        shown.put_relaid(old);
+        assert!(relay_near(&mut shown, 2, 1000).is_some(), "item 2 is in a row");
+        let before = rows(&shown);
+        let replaced = rows_of(&shown.put_relaid(old));
+        assert_eq!(replaced, before, "the rows put in replace the rows before");
         assert!(shown.is_stale());
         assert!(shown.apply(&[20], |e| e.width = 200));
-        shown.relay_near(20, 1000);
+        assert!(relay_near(&mut shown, 20, 1000).is_some(), "item 20 is in a row");
         assert!(shown.is_stale(), "the first item's shape is in no row");
         let whole = shown.relay(size);
-        shown.put_relaid(whole);
+        let before = rows(&shown);
+        let replaced = rows_of(&shown.put_relaid(whole));
+        assert_eq!(replaced, before, "the rows put in replace the rows before");
         assert!(!shown.is_stale());
 
         // Two items changed at once are laid out one after the other, from either end.
         for order in [[3, 25], [25, 3]] {
             let mut shown = Shown::new(1, size);
-            shown.append(squares());
+            assert_eq!(
+                shown.append(squares()),
+                Appended { changed: None, inserted: 0..10 },
+                "thirty squares of 300 make ten rows"
+            );
             assert!(shown.apply(&order, |e| e.width = 200));
-            shown.relay_near(order[0], 1000);
+            assert!(relay_near(&mut shown, order[0], 1000).is_some(), "{order:?}: the first is in a row");
             assert!(shown.is_stale(), "{order:?}: the other one waits");
-            shown.relay_near(order[1], 1000);
+            assert!(relay_near(&mut shown, order[1], 1000).is_some(), "{order:?}: the second is in a row");
             assert!(!shown.is_stale());
             let items: Vec<Entry> = shown.items().iter().copied().collect();
             is_whole(&shown, &items);
@@ -573,9 +600,9 @@ mod tests {
         let mut shown = Shown::new(1, Size::default());
         let appended = shown.append((1..=4).map(|i| entry(i, 100, 100)).collect());
         assert_eq!((appended, shown.rows().len()), (Appended { changed: None, inserted: 0..0 }, 0));
-        assert_eq!(shown.relay_near(0, 10), None);
+        assert_eq!(relay_near(&mut shown, 0, 10), None);
         let relaid = shown.relay(Size { width: 300.0, row_height: 100.0, spacing: 0.0 });
-        shown.put_relaid(relaid);
+        assert!(shown.put_relaid(relaid).is_empty(), "no rows were there to replace");
         assert_eq!(shown.rows().len(), 2);
         assert_eq!((shown.row_of(2), shown.row_of(3), shown.row_of(9)), (0, 1, 2));
     }

@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"cut");
         assert!(!temp.exists(), "the temp is removed once the copy is in");
         assert_eq!(after, pg_platform::file::stat(&path).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // An original changed since it was read is not written; nor is it touched when the temp can't be written.
@@ -121,7 +121,7 @@ mod tests {
         let err = replace(&path, &native, &blocked, b"cut", before).unwrap_err();
         assert!(matches!(err, ReplaceError::Untouched(_)), "{err:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"original bytes");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // An original another program holds open with a share mode that denies writers is not opened for the copy: the
@@ -139,6 +139,6 @@ mod tests {
         assert!(!temp.exists(), "the temp is removed");
         drop(holder);
         assert_eq!(std::fs::read(&path).unwrap(), b"original bytes");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

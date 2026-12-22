@@ -352,7 +352,9 @@ mod windows_probe {
         let build_locale = locales.first().ok_or("no locale")?.1.clone();
         let rebuild_locale = locales.get(1).map_or_else(|| build_locale.clone(), |l| l.1.clone());
         let db_path = folder.join("name_order_probe.db");
-        let _ = std::fs::remove_file(&db_path);
+        if db_path.exists() {
+            std::fs::remove_file(&db_path)?;
+        }
         let mut conn = Connection::open(&db_path)?;
         let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
         conn.create_scalar_function("upcase_key", 1, flags, |ctx| {
@@ -374,7 +376,9 @@ mod windows_probe {
         {
             let mut insert = tx.prepare("INSERT INTO files (name, mid, missing) VALUES (?1, ?2, 0)")?;
             for (i, name) in names.iter().enumerate() {
-                insert.execute(params![name.as_bytes(), i64::try_from(i % 50)?])?;
+                if insert.execute(params![name.as_bytes(), i64::try_from(i % 50)?])? != 1 {
+                    return Err(format!("the file {i} was not inserted").into());
+                }
             }
         }
         tx.commit()?;

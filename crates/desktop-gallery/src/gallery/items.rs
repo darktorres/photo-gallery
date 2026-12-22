@@ -263,7 +263,7 @@ impl qobject::GalleryModel {
     /// of `Orientation::parts`). A video's own rotation tag is applied by the player, so a video gets the catalog and
     /// pending turns alone, never a mirror.
     pub(super) fn player_turns(&self, item: i32) -> PlayerTurns {
-        self.entry(item).map_or(PlayerTurns::default(), |e| {
+        self.entry(item).map_or_else(PlayerTurns::default, |e| {
             PlayerTurns::of(e.media_type(), e.exif_orientation, e.turns.plus(e.pending_turns))
         })
     }

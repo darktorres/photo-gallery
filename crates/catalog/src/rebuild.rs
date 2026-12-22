@@ -153,7 +153,7 @@ pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64, watch: &dyn 
 /// Flushes the entries of the folder of the catalog at `path`, so a rename made in it (`after` what) is durable. A folder
 /// that can't be flushed undoes nothing, so it is logged.
 fn flush_folder_of(path: &Path, after: &str) {
-    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     if let Err(e) = sync_folder(dir) {
         tracing::warn!(path = %path.display(), error = %e, "catalog folder not flushed after {after}");
     }
@@ -164,7 +164,7 @@ fn flush_folder_of(path: &Path, after: &str) {
 /// anything, so it is removed; nobody is writing it, since only a preparation makes one, under the lock the caller holds.
 /// A folder or a file that can't be read is logged, and the preparation goes on.
 pub(crate) fn note_kept_copies(path: &Path) {
-    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return };
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -240,6 +240,12 @@ fn copy_flushed(from: &Path, to: &Path, watch: &dyn PrepareWatch) -> Result<()> 
 /// (`pg_platform::sqlite::openable_folder`).
 pub(crate) fn db_file(path: &Path) -> PathBuf {
     path.to_path_buf()
+}
+
+/// Attaches the file `uri` (from [`attach_uri`], bound as a BLOB) as `carried`. ATTACH changes no rows, so the count
+/// `execute` returns is not read: it would be stale. Only the statement's error is kept.
+fn attach_carried(conn: &Connection, uri: &[u8]) -> rusqlite::Result<()> {
+    conn.execute("ATTACH DATABASE ?1 AS carried", [uri]).map(|_stale_count| ())
 }
 
 /// Whether a rebuild of the catalog at `path` is under way: its manifest is there. `Catalog::prepare` resumes it
@@ -393,7 +399,9 @@ impl Manifest {
         let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
         for line in lines {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            fields.insert(key, value);
+            if fields.insert(key, value).is_some() {
+                return Err(format!("the field {key} twice"));
+            }
         }
         let phase = Phase::parse(manifest_field(&fields, "phase")?).ok_or_else(|| "an unknown phase".to_string())?;
         let carry = match manifest_field(&fields, "carry")? {
@@ -706,12 +714,12 @@ fn is_done(conn: &Connection, step: &str) -> rusqlite::Result<bool> {
 
 /// Writes `step`'s progress row: `rows` more rows done, and the step done when `done`.
 fn note_step(conn: &Connection, step: &str, rows: i64, done: bool) -> rusqlite::Result<()> {
-    conn.execute(
+    // An insert or an upsert of the step's row: exactly one row either way.
+    crate::error::expect_one(conn.execute(
         "INSERT INTO rebuild_progress(step, done, rows) VALUES (?1, ?2, ?3) \
          ON CONFLICT(step) DO UPDATE SET done = excluded.done, rows = rebuild_progress.rows + excluded.rows",
         params![step, i64::from(done), rows],
-    )?;
-    Ok(())
+    )?)
 }
 
 /// The keyset cursor `step` has stored: the key of the last row it did, or `None` before its first batch.
@@ -723,12 +731,15 @@ fn read_cursor(conn: &Connection, step: &str) -> rusqlite::Result<Option<Vec<Val
 
 /// Stores `step`'s keyset cursor, replacing the one it had.
 fn write_cursor(conn: &Connection, step: &str, values: &[Value]) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM rebuild_cursor WHERE step = ?1", [step])?;
+    // Zero rows is the first batch's case; the count is what the batch replaced.
+    let replaced = conn.execute("DELETE FROM rebuild_cursor WHERE step = ?1", [step])?;
+    tracing::debug!(step, replaced, "a step's cursor replaced");
     for (pos, value) in values.iter().enumerate() {
-        conn.execute(
+        let made = conn.execute(
             "INSERT INTO rebuild_cursor(step, pos, value) VALUES (?1, ?2, ?3)",
             params![step, i64::try_from(pos).unwrap_or(i64::MAX), value],
         )?;
+        crate::error::expect_one(made)?;
     }
     Ok(())
 }
@@ -908,13 +919,10 @@ fn carry_places(
             .map(|c| if *c == "folder_id" { folder_value("folder_id", names) } else { format!("s.{c}") })
             .collect();
         let folders = folder_filter(table, "folder_id", names, key).unwrap_or_else(|| "1".to_string());
-        tx.execute(
-            &format!(
-                "INSERT INTO main.{table} ({cols}) SELECT {} FROM carried.{source} AS s WHERE {guard} AND {folders}",
-                values.join(", ")
-            ),
-            [],
-        )?;
+        tx.execute_batch(&format!(
+            "INSERT INTO main.{table} ({cols}) SELECT {} FROM carried.{source} AS s WHERE {guard} AND {folders}",
+            values.join(", ")
+        ))?;
         return Ok(());
     }
     // A place whose row has a row of this table already (a second spelling of one place, in an older layout): one row per
@@ -932,6 +940,7 @@ fn carry_places(
         .collect::<rusqlite::Result<_>>()?;
     let cols = columns.join(", ");
     let mut dropped = 0_u64;
+    let mut excluded = 0_u64;
     for (key_value, path_value, serial_value) in rows {
         let location = match (bytes_of(&path_value), &serial_value) {
             (Some(bytes), Value::Integer(volume)) => rules.parse_location(volume.cast_unsigned(), bytes),
@@ -943,13 +952,21 @@ fn carry_places(
             continue;
         };
         let (folder, _) = tree::ensure_place(tx, rules, &location)?;
-        tx.execute(
+        let placed = tx.execute(
             &format!(
                 "INSERT INTO main.{table} (folder_id, {cols}) SELECT ?1, {cols} FROM carried.{source} \
                  WHERE {key} = ?2 AND {guard}{one_per_folder}"
             ),
             params![folder, key_value],
         )?;
+        // The key is the source's primary key, so a row is placed once or not at all; zero rows is the guard or the one
+        // row per folder leaving it out.
+        if placed == 0 {
+            excluded += 1;
+        }
+    }
+    if excluded > 0 {
+        tracing::debug!(table, rows = excluded, "rows not carried: a root not carried, or a second row of a folder");
     }
     if dropped > 0 {
         tracing::warn!(table, rows = dropped, "rows not carried: their place is not located");
@@ -1255,7 +1272,7 @@ impl<'a> Run<'a> {
     /// A point a rebuild can stop at (a commit, a manifest write, a rename): it goes on from there at the next start. It
     /// does stop here when the one that watches it says so. Counted, and a test's `fail_at` fails it.
     fn point(&mut self, what: &str) -> Result<()> {
-        let _ = what;
+        tracing::debug!(point = what, "rebuild point reached");
         self.points += 1;
         #[cfg(test)]
         {
@@ -1576,10 +1593,11 @@ impl<'a> Run<'a> {
         let tx = conn.transaction()?;
         tx.execute_batch(REBUILD_TABLES)?;
         for (seq, (kind, name, sql)) in saved.iter().enumerate() {
-            tx.execute(
+            let made = tx.execute(
                 "INSERT INTO rebuild_ddl(seq, kind, name, sql) VALUES (?1, ?2, ?3, ?4)",
                 params![i64::try_from(seq).unwrap_or(i64::MAX), kind, name, sql],
             )?;
+            crate::error::one_row(made, "a saved schema object's row")?;
             let object = if kind == "index" { "INDEX" } else { "TRIGGER" };
             tx.execute_batch(&format!("DROP {object} \"{}\"", name.replace('"', "\"\"")))?;
         }
@@ -1619,7 +1637,7 @@ impl<'a> Run<'a> {
         let kept = beside(self.path, &m.kept);
         let uri = attach_uri(&kept, AttachMode::Ro)
             .map_err(|e| Error::step(format!("the kept catalog {}", kept.display()), e))?;
-        conn.execute("ATTACH DATABASE ?1 AS carried", [uri])
+        attach_carried(conn, &uri)
             .map_err(|e| Error::step(format!("attaching the kept catalog {}", kept.display()), e))?;
         // The attached file's own page cache (each attached database has its pager).
         pg_dbfile::set_attached_cache_size(conn, "carried", SOURCE_CACHE)?;
@@ -1649,7 +1667,8 @@ impl<'a> Run<'a> {
                          guid_path = CASE WHEN excluded.guid_path <> '' THEN excluded.guid_path ELSE guid_path END",
                 )?;
                 for (serial, label, guid_path) in locator.volumes() {
-                    stmt.execute(params![serial.cast_signed(), label, guid_path])?;
+                    let made = stmt.execute(params![serial.cast_signed(), label, guid_path])?;
+                    crate::error::one_row(made, "a located volume's row")?;
                 }
                 Ok(())
             })?;
@@ -1707,9 +1726,8 @@ impl<'a> Run<'a> {
         // migrations' conversions, and the id high-water marks.
         self.once(conn, "copy:borders", |tx| {
             if table_columns(tx, "carried", "analysis")?.iter().any(|c| c == "borders_due") {
-                tx.execute(
+                tx.execute_batch(
                     "UPDATE main.files SET borders_due = 1 WHERE id IN (SELECT file_id FROM carried.analysis WHERE borders_due = 1)",
-                    [],
                 )?;
             }
             Ok(())
@@ -1747,15 +1765,14 @@ impl<'a> Run<'a> {
         match table {
             "meta" => self.copy_meta(conn, &step),
             "mfolders" => self.once(conn, &step, |tx| {
-                tx.execute("INSERT OR IGNORE INTO mfolders(key) VALUES (x'00')", [])?;
+                tx.execute_batch("INSERT OR IGNORE INTO mfolders(key) VALUES (x'00')")?;
                 Ok(())
             }),
             "volumes" if !old_has_volumes => self.once(conn, &step, |tx| {
                 if table_columns(tx, "carried", "files")?.iter().any(|c| c == "volume") {
-                    tx.execute(
+                    tx.execute_batch(
                         "INSERT OR IGNORE INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files \
                          WHERE volume IS NOT NULL",
-                        [],
                     )?;
                 }
                 Ok(())
@@ -1832,13 +1849,10 @@ impl<'a> Run<'a> {
         let tx = conn.transaction()?;
         if !columns.is_empty() {
             let list = columns.join(", ");
-            tx.execute(
-                &format!(
-                    "INSERT OR REPLACE INTO main.meta ({list}) SELECT {list} FROM carried.meta \
-                     WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')"
-                ),
-                [],
-            )?;
+            tx.execute_batch(&format!(
+                "INSERT OR REPLACE INTO main.meta ({list}) SELECT {list} FROM carried.meta \
+                 WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')"
+            ))?;
         }
         note_step(&tx, step, 0, true)?;
         tx.commit()?;
@@ -2067,13 +2081,14 @@ impl<'a> Run<'a> {
                 self.point(step)?;
                 break;
             };
-            tx.execute(
+            let counted = tx.execute(
                 "UPDATE folders SET present = (SELECT count(*) FROM links AS l WHERE l.folder_id = folders.id AND l.missing = 0) \
                  WHERE id > ?1 AND id <= ?2",
                 params![after, upto],
             )?;
             write_cursor(&tx, step, &[Value::Integer(upto)])?;
-            note_step(&tx, step, 0, false)?;
+            // The folders this batch recounted are the rows the step has done.
+            note_step(&tx, step, i64::try_from(counted).unwrap_or(i64::MAX), false)?;
             tx.commit()?;
             self.point(step)?;
         }
@@ -2082,7 +2097,9 @@ impl<'a> Run<'a> {
         self.once(conn, "derive:counts", |tx| Ok(counts::derive(tx)?))?;
         for (kind, column) in [(0_i64, "file_hash"), (1_i64, "pixel_hash")] {
             self.once(conn, &format!("derive:hash_runs:{kind}"), |tx| {
-                tx.execute("DELETE FROM hash_runs WHERE kind = ?1", [kind])?;
+                // The kind's runs are derived whole: zero rows is a first derive, and the count is what it replaces.
+                let replaced = tx.execute("DELETE FROM hash_runs WHERE kind = ?1", [kind])?;
+                tracing::debug!(kind, replaced, "a hash kind's runs replaced");
                 derive_hash_runs_kind(tx, kind, column)
             })?;
         }
@@ -2221,7 +2238,7 @@ impl<'a> Run<'a> {
         // A size that can't be read is a file not made yet: the whole room is asked for.
         let built = std::fs::metadata(building_path(self.path)).map_or(0, |m| m.len());
         let needed = room_left(phase, kept_size, built);
-        let folder = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let folder = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let free = match self.free_space {
             Some(space) => space(folder),
             None => pg_platform::volume::space(folder).map(|s| s.free),
@@ -2288,16 +2305,20 @@ fn carry_sequences(tx: &Transaction<'_>) -> Result<()> {
     for (table, from) in
         [("scans", "scans"), ("files", "files"), ("links", links_from), ("folders", "folders"), ("roots", "roots")]
     {
-        tx.execute(
-            "UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT seq FROM carried.sqlite_sequence WHERE name = ?2)) \
-             WHERE name = ?1 AND EXISTS (SELECT 1 FROM carried.sqlite_sequence WHERE name = ?2)",
-            [table, from],
-        )?;
-        tx.execute(
-            "INSERT INTO main.sqlite_sequence(name, seq) SELECT ?1, seq FROM carried.sqlite_sequence WHERE name = ?2 \
-             AND NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = ?1)",
-            [table, from],
-        )?;
+        let Some(seq) = tx
+            .query_row("SELECT seq FROM carried.sqlite_sequence WHERE name = ?1", [from], |r| r.get::<_, i64>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        // The copy's row for the table is raised, or made when the copy has none: one row changes either way.
+        let raised =
+            tx.execute("UPDATE main.sqlite_sequence SET seq = max(seq, ?2) WHERE name = ?1", params![table, seq])?;
+        let changed = match raised {
+            0 => tx.execute("INSERT INTO main.sqlite_sequence(name, seq) VALUES (?1, ?2)", params![table, seq])?,
+            n => n,
+        };
+        crate::error::expect_one(changed)?;
     }
     Ok(())
 }
@@ -2406,11 +2427,11 @@ fn derive_hash_runs_kind(tx: &Transaction<'_>, kind: i64, column: &str) -> Resul
 }
 
 fn insert_hash_run(tx: &Transaction<'_>, kind: i64, hash: &[u8], total: i64, present: i64, xor: i64) -> Result<()> {
-    tx.execute(
+    let made = tx.execute(
         "INSERT INTO main.hash_runs(kind, hash, total, present, present_xor) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![kind, hash, total, present, xor],
     )?;
-    Ok(())
+    crate::error::one_row(made, "a hash run's row")
 }
 
 #[cfg(test)]
@@ -2427,9 +2448,8 @@ mod oracle {
         set: &SchemaSet<'_>,
         rules: PathRules,
     ) -> Result<()> {
-        let bound = pg_platform::sqlite::attach_bytes(old).map_err(|e| Error::step("the old catalog", e))?;
-        conn.execute("ATTACH DATABASE ?1 AS carried", [bound])
-            .map_err(|e| Error::step("attaching the old catalog", e))?;
+        let uri = attach_uri(old, AttachMode::Ro).map_err(|e| Error::step("the old catalog", e))?;
+        attach_carried(conn, &uri).map_err(|e| Error::step("attaching the old catalog", e))?;
         let copied = copy_tables_oracle(conn, set, rules);
         conn.execute_batch("DETACH DATABASE carried")?;
         copied
@@ -2458,11 +2478,12 @@ mod oracle {
         let mut placeholder = None;
         if let Some(locator) = &locator {
             for (serial, label, guid_path) in locator.volumes() {
-                tx.execute(
+                // The locator's serials are distinct, and the copy's volumes are empty before them: each one is new.
+                crate::error::expect_one(tx.execute(
                     "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)
                      ON CONFLICT(serial) DO NOTHING",
                     params![serial.cast_signed(), label, guid_path],
-                )?;
+                )?)?;
             }
         }
         // The copy's order as it was: the links and the queued writes in the first pass, then the keys (the Upgrade's
@@ -2496,7 +2517,7 @@ mod oracle {
             }
             if *table == "volumes" && !old_has_volumes {
                 if table_columns(&tx, "carried", "files")?.iter().any(|c| c == "volume") {
-                    tx.execute("INSERT INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files WHERE volume IS NOT NULL", [])?;
+                    tx.execute_batch("INSERT INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files WHERE volume IS NOT NULL")?;
                 }
                 continue;
             }
@@ -2505,14 +2526,11 @@ mod oracle {
                 let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, full_paths, mid)?;
                 let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
                 let values: Vec<&str> = pairs.iter().map(|(_, v)| v.as_str()).collect();
-                tx.execute(
-                    &format!(
-                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table} AS s{filter}",
-                        columns.join(", "),
-                        values.join(", ")
-                    ),
-                    [],
-                )?;
+                tx.execute_batch(&format!(
+                    "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table} AS s{filter}",
+                    columns.join(", "),
+                    values.join(", ")
+                ))?;
                 continue;
             }
             let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, full_paths, None)?;
@@ -2522,36 +2540,28 @@ mod oracle {
             let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
             let values: Vec<&str> = pairs.iter().map(|(_, v)| v.as_str()).collect();
             if *table == "meta" {
-                tx.execute(
-                    &format!(
-                        "INSERT OR REPLACE INTO main.meta ({0}) SELECT {0} FROM carried.meta \
-                         WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')",
-                        columns.join(", ")
-                    ),
-                    [],
-                )?;
+                tx.execute_batch(&format!(
+                    "INSERT OR REPLACE INTO main.meta ({0}) SELECT {0} FROM carried.meta \
+                     WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')",
+                    columns.join(", ")
+                ))?;
             } else {
-                tx.execute(
-                    &format!(
-                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source} AS s{filter}",
-                        columns.join(", "),
-                        values.join(", ")
-                    ),
-                    [],
-                )?;
+                tx.execute_batch(&format!(
+                    "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source} AS s{filter}",
+                    columns.join(", "),
+                    values.join(", ")
+                ))?;
             }
         }
         if table_columns(&tx, "carried", "analysis")?.iter().any(|c| c == "borders_due") {
-            tx.execute(
+            tx.execute_batch(
                 "UPDATE main.files SET borders_due = 1 WHERE id IN (SELECT file_id FROM carried.analysis WHERE borders_due = 1)",
-                [],
             )?;
         }
-        tx.execute("UPDATE main.links SET missing = 1 WHERE ext < 0 AND missing = 0", [])?;
-        tx.execute(
+        tx.execute_batch("UPDATE main.links SET missing = 1 WHERE ext < 0 AND missing = 0")?;
+        tx.execute_batch(
             "UPDATE main.files SET missing = 1 WHERE missing = 0 \
              AND NOT EXISTS (SELECT 1 FROM main.links WHERE file_id = files.id AND missing = 0)",
-            [],
         )?;
         for step in set.migrations.iter().flat_map(|migration| migration.steps.iter()) {
             if let Step::Rust(convert) = *step {
@@ -2585,16 +2595,15 @@ mod oracle {
 
     /// Sets every folder's `present` to its count of present links, in one pass.
     fn derive_folder_presence(tx: &Transaction<'_>) -> Result<()> {
-        tx.execute(
+        tx.execute_batch(
             "UPDATE main.folders SET present = (SELECT count(*) FROM main.links l WHERE l.folder_id = folders.id AND l.missing = 0)",
-            [],
         )?;
         Ok(())
     }
 
     /// Rebuilds `hash_runs` for both kinds, in one pass each.
     fn derive_hash_runs(tx: &Transaction<'_>) -> Result<()> {
-        tx.execute("DELETE FROM main.hash_runs", [])?;
+        tx.execute_batch("DELETE FROM main.hash_runs")?;
         derive_hash_runs_kind(tx, 0, "file_hash")?;
         derive_hash_runs_kind(tx, 1, "pixel_hash")
     }
@@ -2617,7 +2626,7 @@ mod tests {
             let deep = crate::browse::fixtures::spelled(rules, r"D:\r\a\b");
             let b = tree::ensure_place(&c.conn, rules, &crate::test_support::p(rules, &deep)).unwrap().0;
             verify_tree(&c.conn, rules).unwrap();
-            c.conn.execute("UPDATE folders SET path = CAST('x' AS BLOB) WHERE id = ?1", [b]).unwrap();
+            assert_eq!(c.conn.execute("UPDATE folders SET path = CAST('x' AS BLOB) WHERE id = ?1", [b]).unwrap(), 1);
             assert!(
                 verify_tree(&c.conn, rules).is_err(),
                 "a row whose path is not its parent's path and name is refused"
@@ -2631,9 +2640,9 @@ mod tests {
         let path = dir.join("absent.sqlite");
         let conn = Connection::open_in_memory().unwrap();
         let uri = pg_platform::sqlite::attach_uri(&path, pg_platform::sqlite::AttachMode::Ro).unwrap();
-        assert!(conn.execute("ATTACH DATABASE ?1 AS carried", [uri]).is_err(), "an absent file is not attached");
+        assert!(attach_carried(&conn, &uri).is_err(), "an absent file is not attached");
         assert!(!path.exists(), "nothing was created");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A fresh catalog file at `path`, made as `prepare` makes one: with incremental auto-vacuum when `incremental`, and
@@ -2721,9 +2730,10 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         drop(made(&path, false));
         assert_eq!(vacuum_owed(&Connection::open(&path).unwrap()), 1, "the old file owes a vacuum");
-        rebuild_in_place(&path, BATCH_ROWS).unwrap();
+        let rebuilt = rebuild_in_place(&path, BATCH_ROWS).unwrap();
+        assert!(carried_rows(&rebuilt).is_some(), "the old rows were carried, so the copy is a rebuild of them");
         assert_eq!(vacuum_owed(&Connection::open(&path).unwrap()), 0, "the copy did not carry the old file's mark");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A row the layout refuses (its value out of its kind's range: the CHECK) is a data error: the copy starts again with no
@@ -2748,7 +2758,7 @@ mod tests {
         let rows: i64 =
             Connection::open(&path).unwrap().query_row("SELECT count(*) FROM file_writes", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A file whose folder is not in the old catalog is an orphan, found by the verify phase: a data error, so nothing is
@@ -2775,7 +2785,7 @@ mod tests {
         let rows: i64 =
             Connection::open(&path).unwrap().query_row("SELECT count(*) FROM analysis", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0, "the copy starts again without the rows");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// Two files with one identity are a duplicate: the named unique index refuses it in the index phase, a data error, so
@@ -2805,7 +2815,7 @@ mod tests {
             Carried::Nothing { reason } => assert!(reason.contains("UNIQUE"), "{reason}"),
             Carried::Rows { .. } => panic!("the duplicate's rows were carried"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The carry of a layout before links keeps the rows that name its roots, scans, folder failures and notices, with the
@@ -2880,7 +2890,8 @@ mod tests {
         let carried = crate::counts::read(&conn).unwrap();
         crate::counts::derive(&conn).unwrap();
         assert_eq!(crate::counts::read(&conn).unwrap(), carried, "the carried counters equal a recount of the rows");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(conn);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A catalog of the layout before links (its files held their folder, merged folder, name and extension, and its log
@@ -2969,7 +2980,7 @@ mod tests {
             "the folder counts its present links"
         );
         drop(conn);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The old catalog's rows for the oracle: a catalog with folders, files (some missing), analyses with duplicate hashes, and
@@ -3057,7 +3068,7 @@ mod tests {
         let dir = run_folder("scratch_catalog", "oracle").unwrap();
         let old = populated_old(&dir, "old.sqlite");
         let oracle_source = dir.join("oracle-source.sqlite");
-        std::fs::copy(&old, &oracle_source).unwrap();
+        assert!(std::fs::copy(&old, &oracle_source).unwrap() > 0);
         let oracle_path = dir.join("oracle.sqlite");
         {
             let mut oracle = made(&oracle_path, true);
@@ -3068,11 +3079,12 @@ mod tests {
         let expected = dump(&oracle_path);
         for batch in [1, 2, 7, BATCH_ROWS] {
             let path = dir.join(format!("batch-{batch}.sqlite"));
-            std::fs::copy(&old, &path).unwrap();
-            rebuild_in_place(&path, batch).unwrap();
+            assert!(std::fs::copy(&old, &path).unwrap() > 0);
+            let outcome = rebuild_in_place(&path, batch).unwrap();
+            assert!(carried_rows(&outcome).is_some(), "batch size {batch}: the rows were carried");
             assert_eq!(dump(&path), expected, "batch size {batch}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A rebuilt catalog has the lane totals the old one's triggers kept (LANE_TOTALS_PLAN, Phase 1), its marks included: they
@@ -3104,7 +3116,8 @@ mod tests {
         let before = rows(&conn);
         assert_eq!(before.len(), 3, "files in each root alone, and in both: {before:?}");
         drop(conn);
-        rebuild_in_place(&path, 7).unwrap();
+        let outcome = rebuild_in_place(&path, 7).unwrap();
+        assert!(carried_rows(&outcome).is_some(), "the rows were carried");
         let rebuilt = Connection::open(&path).unwrap();
         assert_eq!(rows(&rebuilt), before);
         // And so has each folder the count of its present links, which the tree and the grid's total read.
@@ -3118,7 +3131,7 @@ mod tests {
             .unwrap();
         assert_eq!(wrong, 0);
         drop(rebuilt);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The copy makes the folders (their keys, their merges, their tree) before it copies a link or any other row that
@@ -3130,10 +3143,11 @@ mod tests {
         let dir = run_folder("scratch_catalog", "folders-first").unwrap();
         let old = populated_old(&dir, "old.sqlite");
         let whole = dir.join("whole.sqlite");
-        std::fs::copy(&old, &whole).unwrap();
+        assert!(std::fs::copy(&old, &whole).unwrap() > 0);
         let mut run = test_run(&whole);
         run.batch = 2;
-        run.rebuild(Connection::open(&whole).unwrap(), "a test's difference".to_string(), true).unwrap();
+        let outcome = run.rebuild(Connection::open(&whole).unwrap(), "a test's difference".to_string(), true).unwrap();
+        assert!(carried_rows(&outcome).is_some(), "the rows were carried");
         let step = |name: &str| run.reached.iter().position(|what| what == name).unwrap_or_else(|| panic!("{name}"));
         let made = step("copy:mfolders-unused");
         for (table, _, _) in folders::FOLDER_NAMERS {
@@ -3144,7 +3158,7 @@ mod tests {
         assert!(step("index:folders_path_key") < step("copy:tree"), "the tree looks the rows up by key");
 
         let path = dir.join("stopped.sqlite");
-        std::fs::copy(&old, &path).unwrap();
+        assert!(std::fs::copy(&old, &path).unwrap() > 0);
         let mut stopped = test_run(&path);
         stopped.batch = 2;
         stopped.fail_at = Some(u64::try_from(made + 1).unwrap());
@@ -3170,7 +3184,10 @@ mod tests {
             folders += 1;
         }
         assert_eq!(folders, 3, "every folder, each in its merged folder");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(rows);
+        drop(read);
+        drop(building);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// Two folders that are one place under this build's keys (`a` and `A` under the Windows rules, stored under keys
@@ -3231,7 +3248,7 @@ mod tests {
         assert_eq!(ids("SELECT parked_folder FROM file_writes"), [1], "the write is parked under the kept folder");
         assert_eq!(ids("SELECT present FROM folders WHERE id = 1"), [3], "the kept folder counts the three links");
         drop(conn);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// Every column of the schema that names a folder is one the copy reads through the folders it made
@@ -3270,7 +3287,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let earlier = SchemaSet { baseline: crate::schema::BASELINE, migrations: &[] };
         drop(crate::core::Catalog::preparing(&path, versions(), PATH_RULES).schemas(&earlier).run().unwrap());
-        Connection::open(&path).unwrap().execute("INSERT INTO volumes(serial) VALUES (7)", []).unwrap();
+        Connection::open(&path).unwrap().execute_batch("INSERT INTO volumes(serial) VALUES (7)").unwrap();
         let before = dump(&path);
         let mut run = test_run(&path);
         run.batch = 2;
@@ -3306,7 +3323,7 @@ mod tests {
         assert!(!pending(&path).unwrap() && !building_path(&path).exists(), "nothing of the rebuild is left");
         assert!(!beside(&path, KEPT_MARK).exists(), "the kept file is the catalog again");
         assert!(!backup_path(&path, crate::schema::BASELINE_SCHEMA).exists(), "no copy aside");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The give-up stopped at each of its points ends, at the next try, with the old file back as it was. A rebuild whose
@@ -3319,7 +3336,7 @@ mod tests {
         let owed = |_: &Path| -> Result<bool> { Ok(true) };
         assert!(!test_run(&path).give_up_if_unowed(&owed).unwrap(), "an owed rebuild goes on");
         assert!(pending(&path).unwrap() && building_path(&path).exists(), "and nothing of it is undone");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
         let mut point = 1;
         loop {
             let dir = run_folder("scratch_catalog", &format!("give-up-{point}")).unwrap();
@@ -3330,7 +3347,7 @@ mod tests {
                 Ok(given_up) => {
                     assert!(given_up);
                     assert_given_up(&path, &before);
-                    let _ = std::fs::remove_dir_all(&dir);
+                    pg_testkit::remove_app_folder(&dir).unwrap();
                     break;
                 }
                 Err(_) => {
@@ -3341,7 +3358,7 @@ mod tests {
                     assert_given_up(&path, &before);
                 }
             }
-            let _ = std::fs::remove_dir_all(&dir);
+            pg_testkit::remove_app_folder(&dir).unwrap();
             point += 1;
         }
         assert_eq!(point, 4, "the building file's removal, the manifest, the move back, then the end");
@@ -3362,7 +3379,8 @@ mod tests {
             )
             .unwrap();
         }
-        rebuild_in_place(&path, 7).unwrap();
+        let outcome = rebuild_in_place(&path, 7).unwrap();
+        assert!(carried_rows(&outcome).is_some(), "the old rows were carried");
         let count = |table: &str| -> i64 {
             Connection::open(&path)
                 .unwrap()
@@ -3372,7 +3390,7 @@ mod tests {
         assert_eq!((count("files"), count("analysis")), (60, 60), "the files and their analyses are all carried");
         assert_eq!(count("verdicts"), 15, "every verdict the rules admit, and none of the two refused");
         assert_eq!(count("fixes"), 12);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A rebuild stopped at each of its points, and resumed, ends with the catalog the uninterrupted rebuild makes: the
@@ -3382,13 +3400,14 @@ mod tests {
         let dir = run_folder("scratch_catalog", "fail-after").unwrap();
         let old = populated_old(&dir, "old.sqlite");
         let reference = dir.join("reference.sqlite");
-        std::fs::copy(&old, &reference).unwrap();
-        rebuild_in_place(&reference, 7).unwrap();
+        assert!(std::fs::copy(&old, &reference).unwrap() > 0);
+        let outcome = rebuild_in_place(&reference, 7).unwrap();
+        assert!(carried_rows(&outcome).is_some(), "the reference rebuild carried the old rows");
         let expected = dump(&reference);
         let mut point = 1;
         loop {
             let path = dir.join(format!("point-{point}.sqlite"));
-            std::fs::copy(&old, &path).unwrap();
+            assert!(std::fs::copy(&old, &path).unwrap() > 0);
             let mut run = test_run(&path);
             run.batch = 7;
             run.fail_at = Some(point);
@@ -3400,13 +3419,14 @@ mod tests {
             assert!(pending(&path).unwrap(), "point {point}: the manifest is kept");
             let mut resumed = test_run(&path);
             resumed.batch = 7;
-            resumed.resume().unwrap_or_else(|e| panic!("point {point}: {e}"));
+            let outcome = resumed.resume().unwrap_or_else(|e| panic!("point {point}: {e}"));
+            assert!(carried_rows(&outcome).is_some(), "point {point}: the resumed rebuild carried the old rows");
             assert!(!pending(&path).unwrap(), "point {point}: the manifest is removed by the swap");
             assert_eq!(dump(&path), expected, "point {point}");
             point += 1;
         }
         assert!(point > 10, "the rebuild has more than a few points");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A rebuild counts each phase whose size it can tell: the counts only grow and end at their total, from the first row
@@ -3421,7 +3441,8 @@ mod tests {
             (run.batch, run.fail_at) = (7, fail_at);
             let reached = |run: Run<'_>| run.reached;
             if pending(path).unwrap() {
-                run.resume().unwrap();
+                let outcome = run.resume().unwrap();
+                assert!(carried_rows(&outcome).is_some(), "the resumed rebuild carried the old rows");
             } else {
                 let ended = run.rebuild(Connection::open(path).unwrap(), "a test's difference".to_string(), true);
                 assert_eq!(ended.is_err(), fail_at.is_some());
@@ -3435,7 +3456,7 @@ mod tests {
             (PreparePhase::Derive, PrepareUnit::Parts),
         ];
         let path = dir.join("whole.sqlite");
-        std::fs::copy(&old, &path).unwrap();
+        assert!(std::fs::copy(&old, &path).unwrap() > 0);
         let recorder = crate::progress::tests::Recorder::default();
         let reached = run_of(&path, &recorder, None);
         assert_eq!(recorder.check_counts(), counted);
@@ -3444,12 +3465,15 @@ mod tests {
 
         let in_links = reached.iter().rposition(|what| what == "copy:links").expect("a batch of links");
         let path = dir.join("resumed.sqlite");
-        std::fs::copy(&old, &path).unwrap();
-        run_of(&path, &crate::progress::UNWATCHED, Some(u64::try_from(in_links).unwrap()));
+        assert!(std::fs::copy(&old, &path).unwrap() > 0);
+        // A failure at the point numbered `fail_at` (1-based) is reached after `fail_at` points: the stop is counted there.
+        let stopped = run_of(&path, &crate::progress::UNWATCHED, Some(u64::try_from(in_links).unwrap()));
+        assert_eq!(stopped.len(), in_links, "the stop is at the point it was asked for");
         let recorder = crate::progress::tests::Recorder::default();
-        run_of(&path, &recorder, None);
+        let goes_on = run_of(&path, &recorder, None);
+        assert!(goes_on.len() < reached.len(), "a rebuild that goes on does not run the points it had done");
         assert_eq!(recorder.check_counts(), counted, "a rebuild that goes on");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The manifest of the rebuild of the catalog at `path`.
@@ -3473,14 +3497,15 @@ mod tests {
             )
             .unwrap();
         let whole = dir.join("whole.sqlite");
-        std::fs::copy(&old, &whole).unwrap();
+        assert!(std::fs::copy(&old, &whole).unwrap() > 0);
         let mut run = test_run(&whole);
-        run.rebuild(Connection::open(&whole).unwrap(), "a test's difference".to_string(), true).unwrap();
+        let outcome = run.rebuild(Connection::open(&whole).unwrap(), "a test's difference".to_string(), true).unwrap();
+        assert!(carried_rows(&outcome).is_none(), "the orphan's rows are not carried");
         let removed =
             run.reached.iter().position(|what| what == "the building file removed for a new copy").expect("a new copy");
 
         let path = dir.join("stopped.sqlite");
-        std::fs::copy(&old, &path).unwrap();
+        assert!(std::fs::copy(&old, &path).unwrap() > 0);
         let mut stopped = test_run(&path);
         stopped.fail_at = Some(u64::try_from(removed + 1).unwrap());
         assert!(stopped.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).is_err());
@@ -3497,7 +3522,7 @@ mod tests {
             dump(path).into_iter().filter(|row| !row.contains("\"catalog_id\"")).collect()
         };
         assert_eq!(but_its_id(&path), but_its_id(&whole), "the catalog the unbroken rebuild makes");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A building file that is gone, or empty (as a start that found none used to leave it), at any phase after the copy
@@ -3507,19 +3532,23 @@ mod tests {
         let dir = run_folder("scratch_catalog", "building-gone").unwrap();
         let old = populated_old(&dir, "old.sqlite");
         let reference = dir.join("reference.sqlite");
-        std::fs::copy(&old, &reference).unwrap();
+        assert!(std::fs::copy(&old, &reference).unwrap() > 0);
         let mut whole = test_run(&reference);
-        whole.rebuild(Connection::open(&reference).unwrap(), "a test's difference".to_string(), true).unwrap();
+        let outcome =
+            whole.rebuild(Connection::open(&reference).unwrap(), "a test's difference".to_string(), true).unwrap();
+        assert!(carried_rows(&outcome).is_some(), "the reference rebuild carried the old rows");
         let expected = dump(&reference);
         // A stop at each manifest write: the manifest then names the phase it was written for.
         let mut met = Vec::new();
         for (at, _) in whole.reached.iter().enumerate().filter(|(_, what)| *what == "the manifest") {
             for empty in [false, true] {
                 let path = dir.join(format!("gone-{at}-{empty}.sqlite"));
-                std::fs::copy(&old, &path).unwrap();
+                assert!(std::fs::copy(&old, &path).unwrap() > 0);
                 let mut run = test_run(&path);
                 run.fail_at = Some(u64::try_from(at + 1).unwrap());
-                run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).unwrap_err();
+                assert!(
+                    run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).is_err()
+                );
                 let phase = manifest(&path).phase;
                 if !(Phase::Index..=Phase::Finish).contains(&phase) {
                     continue;
@@ -3529,13 +3558,14 @@ mod tests {
                 if empty {
                     std::fs::write(building_path(&path), b"").unwrap();
                 }
-                test_run(&path).resume().unwrap_or_else(|e| panic!("{phase:?}, empty {empty}: {e}"));
+                let outcome = test_run(&path).resume().unwrap_or_else(|e| panic!("{phase:?}, empty {empty}: {e}"));
+                assert!(carried_rows(&outcome).is_some(), "{phase:?}, empty {empty}: the old rows were carried");
                 assert_eq!(dump(&path), expected, "{phase:?}, empty {empty}");
             }
         }
         met.dedup();
         assert_eq!(met, [Phase::Index, Phase::Verify, Phase::Derive, Phase::Finish]);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A process that dies inside a batch leaves the batch's journal beside the building file. The next start rolls the
@@ -3545,19 +3575,21 @@ mod tests {
         let dir = run_folder("scratch_catalog", "hot-journal").unwrap();
         let old = populated_old(&dir, "old.sqlite");
         let reference = dir.join("reference.sqlite");
-        std::fs::copy(&old, &reference).unwrap();
+        assert!(std::fs::copy(&old, &reference).unwrap() > 0);
         let mut whole = test_run(&reference);
         whole.batch = 7;
-        whole.rebuild(Connection::open(&reference).unwrap(), "a test's difference".to_string(), true).unwrap();
+        let outcome =
+            whole.rebuild(Connection::open(&reference).unwrap(), "a test's difference".to_string(), true).unwrap();
+        assert!(carried_rows(&outcome).is_some(), "the reference rebuild carried the old rows");
         let in_copy = whole.reached.iter().position(|what| what == "copy:files").expect("a batch of files");
         let in_index = whole.reached.iter().position(|what| what == "index:links_mn").expect("an index");
         for at in [in_copy, in_index] {
             let path = dir.join(format!("killed-{at}.sqlite"));
-            std::fs::copy(&old, &path).unwrap();
+            assert!(std::fs::copy(&old, &path).unwrap() > 0);
             let mut run = test_run(&path);
             run.batch = 7;
             run.fail_at = Some(u64::try_from(at + 1).unwrap());
-            run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).unwrap_err();
+            assert!(run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).is_err());
             // The files as they are on the disk in the middle of a batch: the database, and its journal.
             let building = building_path(&path);
             let journal = beside(&building, "-journal");
@@ -3565,9 +3597,9 @@ mod tests {
             {
                 let mut conn = test_run(&path).open_building(COPY_CACHE).unwrap();
                 let tx = conn.transaction().unwrap();
-                tx.execute("UPDATE files SET size = size + 1000", []).unwrap();
-                std::fs::copy(&building, &db_copy).unwrap();
-                std::fs::copy(&journal, &journal_copy).unwrap();
+                tx.execute_batch("UPDATE files SET size = size + 1000").unwrap();
+                assert!(std::fs::copy(&building, &db_copy).unwrap() > 0);
+                assert!(std::fs::copy(&journal, &journal_copy).unwrap() > 0);
             }
             pg_dbfile::remove_database(&building).unwrap();
             std::fs::rename(&db_copy, &building).unwrap();
@@ -3576,11 +3608,12 @@ mod tests {
 
             let mut resumed = test_run(&path);
             resumed.batch = 7;
-            resumed.resume().unwrap();
+            let outcome = resumed.resume().unwrap();
+            assert!(carried_rows(&outcome).is_some(), "point {at}: the resumed rebuild carried the old rows");
             assert!(!resumed.reached.iter().any(|what| what == "the building file's schema"), "not made again");
             assert_eq!(dump(&path), dump(&reference), "point {at}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// What is left of a rebuild asks for less room as it goes on: what its own file holds is not asked for again, and
@@ -3629,7 +3662,7 @@ mod tests {
         for name in files {
             assert_eq!(dir.join(name).exists(), name != "catalog.sqlite.pre-v12.bak.partial", "{name}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// An earlier layout's copy needs the mount table as it was read: a resume with a table nobody read is refused in the
@@ -3666,9 +3699,10 @@ mod tests {
         let mut read = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::UNWATCHED)
             .mounts(Some(Arc::new(MountTable::empty(PathRules::Windows))));
         read.batch = 7;
-        read.resume().unwrap();
+        let outcome = read.resume().unwrap();
+        assert!(carried_rows(&outcome).is_some(), "the old rows were carried once the table was read");
         assert!(!pending(&path).unwrap(), "a table that was read finishes the rebuild");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A kept file changed while the rebuild is under way is `KeptChanged`, and the copy starts again from it.
@@ -3677,7 +3711,7 @@ mod tests {
         let dir = run_folder("scratch_catalog", "kept-changed").unwrap();
         let old = populated_old(&dir, "old.sqlite");
         let path = dir.join("catalog.sqlite");
-        std::fs::copy(&old, &path).unwrap();
+        assert!(std::fs::copy(&old, &path).unwrap() > 0);
         let mut run = test_run(&path);
         run.batch = 7;
         // Stop after the first copy batch, then write to the kept file.
@@ -3698,8 +3732,9 @@ mod tests {
         assert_eq!(m.phase, Phase::Copy);
         let mut again = test_run(&path);
         again.batch = 7;
-        again.resume().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        let outcome = again.resume().unwrap();
+        assert!(carried_rows(&outcome).is_some(), "the copy started again carried the old rows");
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// After the swap there is no journal beside the catalog, no manifest, and no building file.
@@ -3714,7 +3749,7 @@ mod tests {
         assert!(!building_path(&path).exists());
         assert!(!manifest_path(&path).exists());
         assert_eq!(carried_rows(&rebuilt), Some(0));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A rebuild made while a file of the building's name is in the way is refused, and that file is kept.
@@ -3727,7 +3762,7 @@ mod tests {
         let err = rebuild_in_place(&path, BATCH_ROWS).expect_err("blocked");
         assert!(matches!(err, Error::RebuildBlocked { .. }), "{err}");
         assert_eq!(std::fs::read(building_path(&path)).unwrap(), b"someone else's");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The old layout's text forms are converted as they were: a `converted` column's expression names its old column.
@@ -3749,6 +3784,6 @@ mod tests {
         back_up(&conn, &path, 1, &crate::progress::UNWATCHED).unwrap();
         assert_eq!(std::fs::read(backup_path(&path, 1)).unwrap(), b"earlier copy");
         drop(conn);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

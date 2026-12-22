@@ -105,7 +105,9 @@ pub fn read_keep_times(path: &Path) -> io::Result<Vec<u8>> {
     let mut file = open_path_keep_times(path, Some(ReadHint::Sequential), None)?;
     let size = usize::try_from(file.metadata()?.len()).unwrap_or(0);
     let mut bytes = Vec::with_capacity(size);
-    file.read_to_end(&mut bytes)?;
+    let read = file.read_to_end(&mut bytes)?;
+    // The count is the number of bytes appended, which is `bytes.len()`: checked, and returned as the bytes.
+    debug_assert_eq!(read, bytes.len(), "read_to_end counts the bytes it appends");
     Ok(bytes)
 }
 
@@ -176,7 +178,7 @@ impl KeepTimes {
     /// `volume`'s files are opened as `opening` from now on.
     fn learn(&self, volume: Option<u64>, opening: Opening) {
         if let Some(volume) = volume {
-            self.volumes.write().unwrap_or_else(PoisonError::into_inner).insert(volume, opening);
+            *self.volumes.write().unwrap_or_else(PoisonError::into_inner).entry(volume).or_insert(opening) = opening;
         }
     }
 
@@ -329,9 +331,8 @@ impl KeepTimes {
 
     /// Elsewhere, the plain open by the path's bytes (no hint is given to the system).
     #[cfg(all(unix, not(target_os = "linux")))]
-    pub(crate) fn open_as(&self, path: &NativePath, target: Target, volume: Option<u64>) -> io::Result<File> {
+    pub(crate) fn open_as(&self, path: &NativePath, _target: Target, _volume: Option<u64>) -> io::Result<File> {
         use std::os::unix::ffi::OsStrExt;
-        let _ = (target, volume);
         File::open(std::ffi::OsStr::from_bytes(path.units()))
     }
 }
@@ -1035,7 +1036,7 @@ mod tests {
         // A NUL is a name the OS refuses: its stat fails (not NotFound), so it is an error and not an absent file.
         assert!(free_mark(&dir.join("bad\0name"), &[""], ".bad").is_err(), "a name that can't be checked is not free");
         assert_eq!(free_mark(&dir.join("gallery.json"), &[""], ".bad").unwrap(), ".bad", "a clean answer is as before");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // A move whose part can't be checked moves nothing: the parts moved before it go back to their names.
@@ -1049,7 +1050,7 @@ mod tests {
         assert!(err.to_string().contains("can't check"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"main", "the file is back at its name");
         assert!(!dir.join("db.sqlite.moved").exists(), "nothing is left half moved");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // The open's errors: those that end the read are not retried, and only the volume's own refusals are remembered (a
@@ -1104,7 +1105,9 @@ mod tests {
         let mut native = NativePath::default();
         crate::native::set_os_str(&mut native, path.as_os_str());
         let mut bytes = Vec::new();
-        keep.open(&native, Some(ReadHint::Sequential), volume).unwrap().read_to_end(&mut bytes).unwrap();
+        let mut file = keep.open(&native, Some(ReadHint::Sequential), volume).unwrap();
+        let read = file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(read, bytes.len(), "the read's count is the bytes read");
         bytes
     }
 
@@ -1119,7 +1122,8 @@ mod tests {
         set_access_back(&path);
         let before = times_of(&path);
         let mut plain = Vec::new();
-        File::open(&path).unwrap().read_to_end(&mut plain).unwrap();
+        let read = File::open(&path).unwrap().read_to_end(&mut plain).unwrap();
+        assert_eq!(read, 64 * usize::KIB, "the plain read gets the whole file");
         if times_of(&path).0 == before.0 {
             eprintln!("skipped: a plain read doesn't update last-access times on {} here", dir.display());
             return;
@@ -1135,7 +1139,7 @@ mod tests {
         keep.learn(Some(2), Opening::Plain);
         assert_eq!(read_through(&keep, &path, Some(2)).len(), 64 * usize::KIB);
         assert_ne!(times_of(&path).0, before.0, "a volume known to be plain gets the plain open");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // A file whose ACL denies writing its attributes is still read (the plain open), and that refusal, the file's own, is
@@ -1165,7 +1169,7 @@ mod tests {
         assert_eq!(read_through(&keep, &path, Some(3)), b"denied");
         assert_eq!(keep.known(Some(3)), None, "a file's own refusal is not the volume's");
         icacls(&["/remove:d", "*S-1-1-0"]);
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // On Linux a read through the opener (O_NOATIME) leaves the file's last-access time as it was, once a plain read is
@@ -1183,7 +1187,7 @@ mod tests {
         let accessed = || std::fs::metadata(&path).unwrap().accessed().unwrap();
         set_back();
         let before = accessed();
-        std::fs::read(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().len(), 64 * usize::KIB, "the plain read gets the whole file");
         if accessed() == before {
             eprintln!("skipped: a plain read doesn't update last-access times on {} here", dir.display());
             return;
@@ -1194,11 +1198,12 @@ mod tests {
         let mut native = NativePath::default();
         crate::native::set_os_str(&mut native, path.as_os_str());
         let mut bytes = Vec::new();
-        keep.open(&native, Some(ReadHint::Sequential), Some(6)).unwrap().read_to_end(&mut bytes).unwrap();
+        let read = keep.open(&native, Some(ReadHint::Sequential), Some(6)).unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(read, bytes.len(), "the read's count is the bytes read");
         assert_eq!(bytes.len(), 64 * usize::KIB);
         assert_eq!(accessed(), before, "the last-access time is as it was");
         assert_eq!(keep.known(Some(6)), None, "nothing is learnt from an open that kept it");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // On Linux a file the user doesn't own refuses O_NOATIME (EPERM): it is read plainly, and that refusal, the file's
@@ -1222,7 +1227,8 @@ mod tests {
         let mut native = NativePath::default();
         crate::native::set_os_str(&mut native, path.as_os_str());
         let mut bytes = Vec::new();
-        keep.open(&native, None, Some(5)).unwrap().read_to_end(&mut bytes).unwrap();
+        let read = keep.open(&native, None, Some(5)).unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(read, bytes.len(), "the read's count is the bytes read");
         assert!(!bytes.is_empty(), "the file is read");
         assert_eq!(keep.known(Some(5)), None, "a file's owner's refusal is not the volume's");
     }
@@ -1236,7 +1242,7 @@ mod tests {
         let keep = KeepTimes::new();
         assert_eq!(keep.open(&native, None, Some(4)).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(keep.known(Some(4)), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // The video player's reads keep the file's last-access time: the player's device (`desktop-media`'s
@@ -1257,7 +1263,7 @@ mod tests {
         std::fs::write(&path, vec![9u8; 256 * usize::KIB]).unwrap();
         set_access_back(&path);
         let before = times_of(&path);
-        std::fs::read(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().len(), 256 * usize::KIB, "the plain read gets the whole file");
         if times_of(&path).0 == before.0 {
             eprintln!("skipped: a plain read doesn't update last-access times on {} here", dir.display());
             return;
@@ -1283,7 +1289,7 @@ mod tests {
         assert_eq!(unsafe { _close(fd) }, 0);
         assert_eq!(total, 256 * usize::KIB, "the whole file is read through the descriptor");
         assert_eq!(times_of(&path), before, "the last-access and change times are as they were");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // The video player's handle is the file, open for reading, through a folder whose name ends in a dot.
@@ -1320,15 +1326,15 @@ mod tests {
             assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err(), "another writer is refused");
         }
         let mut read = String::new();
-        std::fs::File::open(&path).unwrap().read_to_string(&mut read).unwrap();
-        assert_eq!(read, "before", "a reader is let in");
+        let n = std::fs::File::open(&path).unwrap().read_to_string(&mut read).unwrap();
+        assert_eq!((n, read.as_str()), (6, "before"), "a reader is let in");
         file.write_all(b"after!").unwrap();
         drop(file);
         assert_eq!(std::fs::read(&path).unwrap(), b"after!");
         // A missing file is the open's error, as std's.
         crate::native::set_os_str(&mut native, dir.join("missing.bin").as_os_str());
         assert_eq!(open_for_copy(&native).unwrap_err().kind(), io::ErrorKind::NotFound);
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // A temporary is removed when its guard drops, unless it was persisted; one never made is no error.
@@ -1346,7 +1352,7 @@ mod tests {
         guard.persist();
         assert_eq!(std::fs::read(&path).unwrap(), b"whole", "persisted: kept");
         drop(TempFile::new(&dir.join("never-made.tmp")));
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // A crashed temporary is swept; a temporary another handle holds is not, and nothing else in the folder is touched.
@@ -1384,7 +1390,7 @@ mod tests {
         }
         assert_eq!(std::fs::read(&target).unwrap(), b"new", "dropped uncommitted: the target is as it was");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "and no temporary is left");
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     // A positional write leaves the bytes around it alone, and a read past the end is an `UnexpectedEof`.
@@ -1402,6 +1408,6 @@ mod tests {
         assert_eq!(head, [0u8; 5], "the bytes before the write read as zeros");
         let mut past = [0u8; 4];
         assert_eq!(read_at(&file, &mut past, 6).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 }

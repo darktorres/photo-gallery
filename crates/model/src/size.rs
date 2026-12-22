@@ -50,7 +50,9 @@ pub enum RowHeightError {
 impl core::fmt::Display for RowHeightError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::OutOfRange(px) => write!(f, "row height {px} is outside {ROW_HEIGHT:?}"),
+            Self::OutOfRange(px) => {
+                write!(f, "row height {px} is outside {}..={}", ROW_HEIGHT.start(), ROW_HEIGHT.end())
+            }
         }
     }
 }
@@ -120,7 +122,9 @@ pub enum ThumbHeightError {
 impl core::fmt::Display for ThumbHeightError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::OutOfRange(px) => write!(f, "thumbnail height {px} is outside {THUMB_HEIGHT:?}"),
+            Self::OutOfRange(px) => {
+                write!(f, "thumbnail height {px} is outside {}..={}", THUMB_HEIGHT.start(), THUMB_HEIGHT.end())
+            }
         }
     }
 }

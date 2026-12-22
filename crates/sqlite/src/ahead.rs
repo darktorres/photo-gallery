@@ -194,23 +194,34 @@ fn read_around(file: *mut ffi::sqlite3_file, ours: &Methods, at: i64) {
     let Ok(length) = usize::try_from(ours.block) else { return };
     let block = at.div_euclid(ours.block);
     let key: Block = (file.addr(), ours.block, block);
-    let _ = RECENT.try_with(|recent| {
-        let Ok(mut recent) = recent.try_borrow_mut() else { return };
-        let Recent { blocks, next, scratch } = &mut *recent;
-        if blocks.contains(&key) {
-            return;
-        }
-        if let Some(slot) = blocks.get_mut(*next % REMEMBERED) {
-            *slot = key;
-        }
-        *next = next.wrapping_add(1);
-        if scratch.len() < length {
-            scratch.resize(length, 0);
-        }
-        // SAFETY: `file` is the open file SQLite is reading, used by this thread alone during the read; the buffer holds `size`
-        // bytes, and the offset is the start of a block within the range of a file offset.
-        unsafe { (ours.read)(file, scratch.as_mut_ptr().cast(), size, block.saturating_mul(ours.block)) };
-    });
+    // A thread whose thread-local is being torn down reads no block ahead: only the read-ahead is lost.
+    if RECENT
+        .try_with(|recent| {
+            let Ok(mut recent) = recent.try_borrow_mut() else { return };
+            let Recent { blocks, next, scratch } = &mut *recent;
+            if blocks.contains(&key) {
+                return;
+            }
+            if let Some(slot) = blocks.get_mut(*next % REMEMBERED) {
+                *slot = key;
+            }
+            *next = next.wrapping_add(1);
+            if scratch.len() < length {
+                scratch.resize(length, 0);
+            }
+            // SAFETY: `file` is the open file SQLite is reading, used by this thread alone during the read; the buffer holds `size`
+            // bytes, and the offset is the start of a block within the range of a file offset.
+            let code =
+                unsafe { (ours.read)(file, scratch.as_mut_ptr().cast(), size, block.saturating_mul(ours.block)) };
+            // A block past the end reads short, which is normal; any other failure is met again by the page's own read.
+            if code != ffi::SQLITE_OK && code != ffi::SQLITE_IOERR_SHORT_READ {
+                tracing::debug!(code, "a read-ahead block failed; the page's own read will meet it");
+            }
+        })
+        .is_err()
+    {
+        tracing::debug!("the read-ahead state is gone (the thread is ending); no block is read ahead");
+    }
 }
 
 /// How many blocks this thread has read ahead, for the tests.
@@ -261,6 +272,6 @@ mod tests {
             );
         }
         drop(plain);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

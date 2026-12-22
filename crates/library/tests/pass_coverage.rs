@@ -36,14 +36,14 @@ fn mention(records: &[serde_json::Value], text: &str) -> bool {
 }
 
 #[test]
-fn the_import_passes_steps_cover_their_time_and_their_flows_balance() -> Result<()> {
-    let (mut c, ctl, _dir) = pictures("pass-coverage")?;
+fn the_import_passes_steps_cover_their_time_and_their_flows_balance() {
+    let (mut c, ctl, _dir) = pictures("pass-coverage").unwrap();
     let roots = common::roots(&c);
     let mounts = common::mounts();
 
     let (imported, records) =
         pg_testkit::capture_records(|| pg_import::import_while(&mut c, &mounts, &opts(), &roots, &|| true, &ctl));
-    let imported = imported?;
+    let imported = imported.unwrap();
     assert!(imported.complete && imported.files == 16, "{imported:?}");
     assert!(mention(&records, "import.run"), "the import's span is in the records");
     assert!(mention(&records, "import.sunk"), "the import's flows are recorded");
@@ -53,7 +53,7 @@ fn the_import_passes_steps_cover_their_time_and_their_flows_balance() -> Result<
 
     let (hashed, records) =
         pg_testkit::capture_records(|| pg_import::hashes::hash(&mut c, &mounts, &opts(), &roots, &|| true, &ctl));
-    let hashed = hashed?;
+    let hashed = hashed.unwrap();
     assert!(hashed.complete && hashed.stored == 16, "{hashed:?}");
     assert!(mention(&records, "pending.hashes"), "the owed count is said");
     assert!(mention(&records, "cursor.build"), "the owed set's build is a span of its own");
@@ -62,20 +62,19 @@ fn the_import_passes_steps_cover_their_time_and_their_flows_balance() -> Result<
     pg_testkit::assert_coverage(&records, "hashes.run", MIN_COVERAGE);
 
     let (paired, records) = pg_testkit::capture_records(|| pg_import::pairs::pair(&mut c, &opts(), &ctl));
-    let paired = paired?;
+    let paired = paired.unwrap();
     assert!(paired.complete && paired.files > 0, "{paired:?}");
     assert!(mention(&records, "pairing.loaded"), "the load's sizes are said");
     assert!(mention(&records, "pairing.join"), "the join is a step");
     assert!(!mention(&records, "flow imbalance"), "the pairing's flows balance");
     pg_testkit::assert_coverage(&records, "pairing.run", MIN_COVERAGE);
-    Ok(())
 }
 
 /// An import told after its first batch that it is no longer wanted ends there, and its flows still balance: the items
 /// the feed gave are the ones run plus the ones stopped.
 #[test]
-fn a_stopped_pass_still_balances_its_flows() -> Result<()> {
-    let (mut c, ctl, _dir) = pictures("pass-stopped")?;
+fn a_stopped_pass_still_balances_its_flows() {
+    let (mut c, ctl, _dir) = pictures("pass-stopped").unwrap();
     let roots = common::roots(&c);
     let mounts = common::mounts();
     let wanted = std::sync::atomic::AtomicBool::new(true);
@@ -90,7 +89,8 @@ fn a_stopped_pass_still_balances_its_flows() -> Result<()> {
             &ctl,
         )
     });
-    imported?;
+    // The stopped import's counts are not checked here beyond this: the flows below are what this test is about.
+    let imported = imported.unwrap();
+    assert!(imported.complete || imported.stopped > 0, "a pass that did not complete left files unrun: {imported:?}");
     assert!(!mention(&records, "flow imbalance"), "a pass ended early balances its flows");
-    Ok(())
 }

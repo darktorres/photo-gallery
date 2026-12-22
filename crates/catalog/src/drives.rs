@@ -95,7 +95,7 @@ mod tests {
             Arc::new(MountTable::unknown(PathRules::Windows))
         }
         fn wait(&self, _stopped: &dyn Fn() -> bool) -> Arc<MountTable> {
-            self.waits.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(self.waits.fetch_add(1, Ordering::SeqCst), 0, "the drives are waited for once");
             if self.comes { Arc::new(MountTable::empty(PathRules::Windows)) } else { self.now() }
         }
     }

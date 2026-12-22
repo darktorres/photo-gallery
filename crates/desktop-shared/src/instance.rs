@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(claim(&dir), Claim::Held);
         assert_eq!(claim(&dir), Claim::Held);
         *held() = None;
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         assert_eq!(name_of(&sub), name_of(&sub.join("..").join("catalog")));
         assert_ne!(name_of(&sub), name_of(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

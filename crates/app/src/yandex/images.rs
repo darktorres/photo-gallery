@@ -56,8 +56,9 @@ pub trait Fetch: Send + Sync {
     /// The gate whose slots the fetches take. The images subscribe to it, so a freed slot wakes their schedulers.
     fn gate(&self) -> &Arc<Gate>;
 
-    /// Fetches the file at `url`, with the slot of its server.
-    fn fetch(&self, url: &ResultUrl, permit: Permit, cancel: &AtomicBool) -> Result<Download, SourceError>;
+    /// Fetches the file at `url`, with the slot of its server. The slot comes back with the file, and the caller releases
+    /// it once the body is counted in the decode backlog; a fetch that fails releases it.
+    fn fetch(&self, url: &ResultUrl, permit: Permit, cancel: &AtomicBool) -> Result<(Download, Permit), SourceError>;
 }
 
 impl Fetch for Fetcher {
@@ -65,9 +66,9 @@ impl Fetch for Fetcher {
         Fetcher::gate(self)
     }
 
-    fn fetch(&self, url: &ResultUrl, permit: Permit, cancel: &AtomicBool) -> Result<Download, SourceError> {
+    fn fetch(&self, url: &ResultUrl, permit: Permit, cancel: &AtomicBool) -> Result<(Download, Permit), SourceError> {
         match self.download(url, permit, cancel) {
-            Ok(download) => Ok(download),
+            Ok(downloaded) => Ok(downloaded),
             // A download the close cut short is not a file that failed: the caller is told the images are closed.
             Err(_) if cancel.load(Ordering::Relaxed) => Err(SourceError::Closed),
             Err(e) => Err(e.into()),
@@ -197,7 +198,7 @@ impl Marks {
         if let Some(dir) = &self.dir {
             save_file(dir, picture)?;
         }
-        self.set().insert(picture.hash);
+        self.set().extend([picture.hash]);
         Ok(())
     }
 
@@ -234,7 +235,7 @@ impl Marks {
             }
             if let Err(e) = fs::remove_file(entry.path()) {
                 tracing::warn!("the marked picture {} is not removed, so it stays marked: {e}", entry.path().display());
-                stuck.insert(hash);
+                stuck.extend([hash]);
             }
         }
         *user = stuck;
@@ -269,8 +270,11 @@ fn save_file(dir: &Path, picture: &Fetched) -> io::Result<()> {
     let name = format!("{}.{}", picture.hash.to_hex(), picture.format.extension());
     let partial = dir.join(format!(".{name}.part"));
     let written = fs::write(&partial, &picture.file.bytes).and_then(|()| fs::rename(&partial, dir.join(&name)));
-    if written.is_err() {
-        let _ = fs::remove_file(&partial);
+    if written.is_err()
+        && let Err(e) = fs::remove_file(&partial)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, file = %partial.display(), "a partial file couldn't be removed");
     }
     written
 }
@@ -303,9 +307,11 @@ pub struct Measured {
     pub orientation: Orientation,
 }
 
-/// Where a result's file is.
+/// Where a result's file is. The default is only the placeholder that an insert into `Table::slots` overwrites at once.
+#[derive(Default)]
 enum State {
     /// Waiting for a server to have room for it.
+    #[default]
     Queued,
     /// Being fetched now, by the scheduler or by a request that asked for it.
     Fetching,
@@ -313,6 +319,7 @@ enum State {
     Dead(SourceError),
 }
 
+#[derive(Default)]
 struct Slot {
     /// The address the file is at, when it is one the app fetches. A result without one is dead from the start.
     url: Option<ResultUrl>,
@@ -508,7 +515,7 @@ fn not_web_address() -> SourceError {
 
 /// Marks a result dead, with its reason, and reports it as dead.
 fn kill(t: &mut Table, id: u64, error: SourceError) {
-    t.slots.insert(id, Slot { url: None, state: State::Dead(error) });
+    *t.slots.entry(id).or_default() = Slot { url: None, state: State::Dead(error) };
     t.dead.push(id);
 }
 
@@ -526,10 +533,18 @@ fn wake_all(waiters: Vec<Box<dyn Waiter>>) {
     }
 }
 
+/// Takes the result `id` out of the queue at `pos`, where the caller found it under the same lock. The removal is of `id`:
+/// anything else there is a bug, which is logged.
+fn take_queued(queue: &mut VecDeque<u64>, pos: usize, id: u64) {
+    if queue.remove(pos) != Some(id) {
+        tracing::error!(id, pos, "a queued result was not at the place it was found");
+    }
+}
+
 /// Moves a queued result to the front of the queue: the next one to start, once its server has room.
 fn promote(t: &mut Table, id: u64) {
     if let Some(pos) = t.queue.iter().position(|&queued| queued == id) {
-        let _ = t.queue.remove(pos);
+        take_queued(&mut t.queue, pos, id);
     }
     t.queue.push_front(id);
 }
@@ -576,7 +591,7 @@ impl Images {
             for (id, text) in results {
                 match ResultUrl::parse(&text) {
                     Some(url) => {
-                        t.slots.insert(id, Slot { url: Some(url), state: State::Queued });
+                        *t.slots.entry(id).or_default() = Slot { url: Some(url), state: State::Queued };
                         t.queue.push_back(id);
                     }
                     None => {
@@ -663,7 +678,7 @@ impl Images {
             };
             // A result that is no longer queued (it was fetched, or died) leaves the queue.
             let Some((server, url)) = candidate else {
-                let _ = t.queue.remove(i);
+                take_queued(&mut t.queue, i, id);
                 continue;
             };
             if refused.contains(&server) {
@@ -672,14 +687,14 @@ impl Images {
             }
             match gate.try_acquire(&server) {
                 Some(permit) => {
-                    let _ = t.queue.remove(i);
+                    take_queued(&mut t.queue, i, id);
                     if let Some(slot) = t.slots.get_mut(&id) {
                         slot.state = State::Fetching;
                     }
                     return Some(Job { id, url, permit });
                 }
                 None => {
-                    refused.insert(server);
+                    refused.extend([server]);
                     i += 1;
                 }
             }
@@ -699,7 +714,7 @@ impl Images {
         };
         let permit = self.fetch.gate().try_acquire(&server)?;
         if let Some(pos) = t.queue.iter().position(|&queued| queued == id) {
-            let _ = t.queue.remove(pos);
+            take_queued(&mut t.queue, pos, id);
         }
         if let Some(slot) = t.slots.get_mut(&id) {
             slot.state = State::Fetching;
@@ -765,13 +780,15 @@ impl Images {
     /// check makes a grid picture of. A decode waits for one of the [`DECODERS`], and the body counts as backlog until it
     /// is decoded.
     fn fetch_checked(&self, url: &ResultUrl, permit: Permit) -> Result<Arc<Fetched>, SourceError> {
-        let file = self.fetch.fetch(url, permit, &self.cancel)?;
+        let (file, permit) = self.fetch.fetch(url, permit, &self.cancel)?;
         let hash = FileHash::of(&file.bytes);
         // A picture the user marked is not decoded at all.
         if self.marks.contains(&hash) {
             return Err(SourceError::Marked);
         }
         let _backlog = Backlog::enter(self);
+        // Only now: a scheduler that finds this slot free finds the body counted, so no fetch starts past the backlog.
+        drop(permit);
         let _decode = self.decoders.enter(&self.cancel)?;
         let format = file.format.ok_or(SourceError::Undecodable("not a format this app knows"))?;
         let Picture { grid, size, animated, orientation } =
@@ -854,7 +871,7 @@ impl Images {
                 Seen::Fetching => {}
                 Seen::Unknown => match url {
                     Some(url) => {
-                        t.slots.insert(id, Slot { url: Some(url), state: State::Queued });
+                        *t.slots.entry(id).or_default() = Slot { url: Some(url), state: State::Queued };
                         t.queue.push_front(id);
                     }
                     None => {
@@ -900,7 +917,8 @@ impl Images {
                 }
             }
             let t = lock(&self.table);
-            let _ = self.settled.wait_timeout(t, WAIT).unwrap_or_else(PoisonError::into_inner);
+            // The pause is the wait itself: the lock it returns is let go at once.
+            drop(self.settled.wait_timeout(t, WAIT).unwrap_or_else(PoisonError::into_inner));
         }
     }
 
@@ -1087,7 +1105,6 @@ pub(crate) fn grid_picture(makers: &Makers, bytes: &[u8], height: RowHeight) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -1098,7 +1115,7 @@ mod tests {
 
     /// A fetch that serves `body` for every URL except those in `fail`, and counts the fetches. Its gate is its own.
     struct Counting {
-        calls: AtomicUsize,
+        calls: Mutex<usize>,
         fail: Vec<&'static str>,
         gate: Arc<Gate>,
     }
@@ -1108,18 +1125,22 @@ mod tests {
             &self.gate
         }
 
-        fn fetch(&self, url: &ResultUrl, permit: Permit, _cancel: &AtomicBool) -> Result<Download, SourceError> {
-            drop(permit);
-            self.calls.fetch_add(1, Ordering::SeqCst);
+        fn fetch(
+            &self,
+            url: &ResultUrl,
+            permit: Permit,
+            _cancel: &AtomicBool,
+        ) -> Result<(Download, Permit), SourceError> {
+            *self.calls.lock().unwrap_or_else(PoisonError::into_inner) += 1;
             if self.fail.contains(&url.original()) {
                 return Err(YandexError::FileStatus(404).into());
             }
-            Ok(Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) })
+            Ok((Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) }, permit))
         }
     }
 
     fn counting(fail: Vec<&'static str>) -> Arc<Counting> {
-        Arc::new(Counting { calls: AtomicUsize::new(0), fail, gate: Gate::new(PER_SERVER) })
+        Arc::new(Counting { calls: Mutex::new(0), fail, gate: Gate::new(PER_SERVER) })
     }
 
     /// The check that makes every file a picture of 810×1080: a `Check`, which is what the images take.
@@ -1145,10 +1166,17 @@ mod tests {
             &self.gate
         }
 
-        fn fetch(&self, _url: &ResultUrl, permit: Permit, _cancel: &AtomicBool) -> Result<Download, SourceError> {
-            drop(permit);
-            let _ = self.release.lock().unwrap_or_else(PoisonError::into_inner).recv();
-            Ok(Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) })
+        fn fetch(
+            &self,
+            _url: &ResultUrl,
+            permit: Permit,
+            _cancel: &AtomicBool,
+        ) -> Result<(Download, Permit), SourceError> {
+            let release = self.release.lock().unwrap_or_else(PoisonError::into_inner);
+            match release.recv() {
+                Ok(()) | Err(_) => {}
+            }
+            Ok((Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) }, permit))
         }
     }
 
@@ -1166,17 +1194,19 @@ mod tests {
         };
         thread::sleep(Duration::from_millis(50));
         let (answer, answered) = mpsc::channel();
-        {
+        let probe = {
             let images = images.clone();
-            thread::spawn(move || answer.send(images.kept(1).is_none()));
-        }
+            thread::spawn(move || answer.send(images.kept(1).is_none()))
+        };
         assert_eq!(
             answered.recv_timeout(Duration::from_secs(5)),
             Ok(true),
             "kept answers at once, with nothing kept, while the download runs"
         );
+        probe.join().unwrap().unwrap();
         release.send(()).unwrap();
-        fetching.join().unwrap().unwrap();
+        let fetched = fetching.join().unwrap().unwrap();
+        assert_eq!(fetched.size, (810, 1080), "the picture the check accepted is the one fetched");
         assert!(images.kept(1).is_some(), "once the file is in, kept has it");
     }
 
@@ -1209,8 +1239,8 @@ mod tests {
     fn marking_a_picture_takes_its_kept_results_off_the_grid() {
         let marks: Arc<Marks> = Arc::default();
         let images = Images::new(counting(vec![]), accepting(), changes(), marks.clone());
-        images.get(1, "https://a.example/1.jpg").unwrap();
-        images.get(2, "https://b.example/2.jpg").unwrap();
+        assert!(images.get(1, "https://a.example/1.jpg").is_ok());
+        assert!(images.get(2, "https://b.example/2.jpg").is_ok());
         let picture = images.get_known(1).unwrap();
         let hash = picture.hash;
         marks.insert(&picture).unwrap();
@@ -1338,7 +1368,7 @@ mod tests {
         assert_eq!(first.grid, b"grid");
         assert!(Arc::ptr_eq(&first, &again));
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(fetch.calls.load(Ordering::SeqCst), 1, "one fetch for the file");
+        assert_eq!(*fetch.calls.lock().unwrap(), 1, "one fetch for the file");
     }
 
     /// A kept file is reported once with the size its bytes decode to (the check's), and a dead one is not.
@@ -1352,7 +1382,7 @@ mod tests {
             [Measured { id: 1, size: (810, 1080), animated: false, orientation: Orientation::UPRIGHT }]
         );
         assert!(images.take_sized().is_empty(), "reported once");
-        images.get(1, "https://a.example/1.jpg").unwrap();
+        assert!(images.get(1, "https://a.example/1.jpg").is_ok());
         assert!(images.take_sized().is_empty(), "a kept file asked for again is not reported again");
     }
 
@@ -1383,7 +1413,7 @@ mod tests {
         assert_eq!(images.get_known(9).unwrap_err().to_string(), "the search is no longer shown");
         assert_eq!(images.get(9, "https://a.example/9.jpg").unwrap().file.bytes, b"picture");
         assert_eq!(images.get_known(9).unwrap().file.bytes, b"picture");
-        assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*fetch.calls.lock().unwrap(), 1);
     }
 
     /// An address that is not a web address is dead from the start, once, for `prefetch` and for `get` alike.
@@ -1401,8 +1431,8 @@ mod tests {
     struct Holding {
         gate: Arc<Gate>,
         hold: Arc<AtomicBool>,
-        in_flight: AtomicUsize,
-        peak: AtomicUsize,
+        in_flight: Mutex<usize>,
+        peak: Mutex<usize>,
     }
 
     impl Fetch for Holding {
@@ -1410,20 +1440,31 @@ mod tests {
             &self.gate
         }
 
-        fn fetch(&self, _url: &ResultUrl, permit: Permit, _cancel: &AtomicBool) -> Result<Download, SourceError> {
-            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak.fetch_max(now, Ordering::SeqCst);
+        fn fetch(
+            &self,
+            _url: &ResultUrl,
+            permit: Permit,
+            _cancel: &AtomicBool,
+        ) -> Result<(Download, Permit), SourceError> {
+            let now = {
+                let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+                *in_flight += 1;
+                *in_flight
+            };
+            {
+                let mut peak = self.peak.lock().unwrap_or_else(PoisonError::into_inner);
+                *peak = (*peak).max(now);
+            }
             while self.hold.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            drop(permit);
-            Ok(Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) })
+            *self.in_flight.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+            Ok((Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) }, permit))
         }
     }
 
     fn holding(gate: Arc<Gate>, hold: Arc<AtomicBool>) -> Arc<Holding> {
-        Arc::new(Holding { gate, hold, in_flight: AtomicUsize::new(0), peak: AtomicUsize::new(0) })
+        Arc::new(Holding { gate, hold, in_flight: Mutex::new(0), peak: Mutex::new(0) })
     }
 
     /// Ten results of one server are fetched at most [`PER_SERVER`] at a time, and that many at once.
@@ -1435,16 +1476,16 @@ mod tests {
         let results: Vec<(u64, String)> = (1..=10).map(|id| (id, format!("https://a.example/{id}.jpg"))).collect();
         images.prefetch(results);
         let started = Instant::now();
-        while fetch.peak.load(Ordering::SeqCst) < PER_SERVER && started.elapsed() < Duration::from_secs(10) {
+        while *fetch.peak.lock().unwrap() < PER_SERVER && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(fetch.peak.load(Ordering::SeqCst), PER_SERVER, "the limit is reached, and not passed");
+        assert_eq!(*fetch.peak.lock().unwrap(), PER_SERVER, "the limit is reached, and not passed");
         hold.store(false, Ordering::SeqCst);
         for id in 1..=10 {
             assert!(images.get(id, &format!("https://a.example/{id}.jpg")).is_ok());
         }
-        assert_eq!(fetch.peak.load(Ordering::SeqCst), PER_SERVER);
+        assert_eq!(*fetch.peak.lock().unwrap(), PER_SERVER);
     }
 
     /// Images that share a gate: a result queued behind the other images' fetch starts once that fetch ends, without
@@ -1455,18 +1496,18 @@ mod tests {
         let hold = Arc::new(AtomicBool::new(true));
         let first = images(holding(gate.clone(), hold.clone()), accepting());
         let second_hold = Arc::new(AtomicBool::new(false));
-        let second = images(holding(gate.clone(), second_hold), accepting());
+        let second = images(holding(gate, second_hold), accepting());
         first.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         std::thread::sleep(Duration::from_millis(50));
         second.prefetch(vec![(2, "https://a.example/2.jpg".into())]);
         let (tx, rx) = mpsc::channel();
-        let waiting = second.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(waiting.get(2, "https://a.example/2.jpg").is_ok());
+        let requester = std::thread::spawn(move || {
+            tx.send(second.get(2, "https://a.example/2.jpg").is_ok()).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "the other search holds the slot");
         hold.store(false, Ordering::SeqCst);
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
+        requester.join().unwrap();
     }
 
     /// The scheduler cannot start: a request starts its own result all the same.
@@ -1497,16 +1538,17 @@ mod tests {
     fn a_stopped_image_set_gives_closed_to_a_waiting_request() {
         let gate = Gate::new(1);
         let hold = Arc::new(AtomicBool::new(true));
-        let images = images(holding(gate.clone(), hold.clone()), accepting());
+        let images = images(holding(gate, hold.clone()), accepting());
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         let (tx, rx) = mpsc::channel();
         let waiting = images.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(waiting.get(2, "https://a.example/2.jpg").err());
+        let requester = std::thread::spawn(move || {
+            tx.send(waiting.get(2, "https://a.example/2.jpg").err()).unwrap();
         });
         std::thread::sleep(Duration::from_millis(50));
         images.stop();
         assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Some(SourceError::Closed))));
+        requester.join().unwrap();
         hold.store(false, Ordering::SeqCst);
     }
 
@@ -1535,12 +1577,15 @@ mod tests {
         );
         let results: Vec<(u64, String)> = (1..=20).map(|id| (id, format!("https://a.example/{id}.jpg"))).collect();
         images.prefetch(results);
-        std::thread::sleep(Duration::from_millis(300));
-        let started = fetch.calls.load(Ordering::SeqCst);
-        assert!(
-            (DECODE_BACKLOG..=DECODE_BACKLOG + PER_SERVER).contains(&started),
-            "{started} fetches started while the decodes are held"
+        pg_testkit::wait_until(
+            Duration::from_secs(60),
+            || "the backlog to fill",
+            || *fetch.calls.lock().unwrap() >= DECODE_BACKLOG,
         );
+        // Time for fetches past the bound to start, were there nothing to hold them.
+        std::thread::sleep(Duration::from_millis(300));
+        let started = *fetch.calls.lock().unwrap();
+        assert!(started <= DECODE_BACKLOG + PER_SERVER, "{started} fetches started while the decodes are held");
         hold.store(false, Ordering::SeqCst);
         for id in 1..=20 {
             assert!(images.get(id, &format!("https://a.example/{id}.jpg")).is_ok());
@@ -1559,9 +1604,13 @@ mod tests {
             &self.gate
         }
 
-        fn fetch(&self, _url: &ResultUrl, permit: Permit, _cancel: &AtomicBool) -> Result<Download, SourceError> {
-            drop(permit);
-            Ok(Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) })
+        fn fetch(
+            &self,
+            _url: &ResultUrl,
+            permit: Permit,
+            _cancel: &AtomicBool,
+        ) -> Result<(Download, Permit), SourceError> {
+            Ok((Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) }, permit))
         }
     }
 
@@ -1603,7 +1652,7 @@ mod tests {
             (3, "https://a.example/3.jpg".into()),
         ]);
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(fetch.calls.load(Ordering::SeqCst), 0, "nothing was run: no thread would run it");
+        assert_eq!(*fetch.calls.lock().unwrap(), 0, "nothing was run: no thread would run it");
         assert!(images.take_dead().is_empty(), "a result that cannot start is not dead");
         assert_eq!(images.get(2, "https://a.example/2.jpg").unwrap().file.bytes, b"picture");
         assert_eq!(images.get(1, "https://a.example/1.jpg").unwrap().file.bytes, b"picture");
@@ -1615,12 +1664,13 @@ mod tests {
         let images = images(counting(vec![]), accepting());
         let kick = Arc::clone(&images.kick);
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let closer = std::thread::spawn(move || {
             kick.wait();
-            let _ = tx.send(());
+            tx.send(()).unwrap();
         });
         drop(images);
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(()));
+        closer.join().unwrap();
     }
 
     /// A decode waiting for one of the decoding places ends with `Closed` when the images stop, not when a place frees up.
@@ -1630,13 +1680,14 @@ mod tests {
         let held: Vec<DecodeSlot<'_>> = (0..DECODERS).map(|_| images.decoders.enter(&images.cancel).unwrap()).collect();
         let (tx, rx) = mpsc::channel();
         let waiting = images.clone();
-        std::thread::spawn(move || {
+        let decoder = std::thread::spawn(move || {
             let outcome = waiting.decoders.enter(&waiting.cancel).err();
-            let _ = tx.send(outcome);
+            tx.send(outcome).unwrap();
         });
         std::thread::sleep(Duration::from_millis(50));
         images.stop();
         assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Some(SourceError::Closed))));
+        decoder.join().unwrap();
         drop(held);
     }
 
@@ -1649,7 +1700,7 @@ mod tests {
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         assert_eq!(lock(&images.table).scheduler, Scheduler::NotStarted);
         assert!(matches!(images.get(1, "https://a.example/1.jpg"), Err(SourceError::Closed)));
-        assert_eq!(fetch.calls.load(Ordering::SeqCst), 0, "nothing was fetched");
+        assert_eq!(*fetch.calls.lock().unwrap(), 0, "nothing was fetched");
     }
 
     /// A pass that unwinds after taking a job, before its thread starts, gives the job back: the result is queued again
@@ -1664,7 +1715,8 @@ mod tests {
         let images = Images::with_spawner(fetch.clone(), accepting(), changes(), Arc::default(), spawn);
         {
             let mut t = lock(&images.table);
-            t.slots.insert(1, Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued });
+            let slot = Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued };
+            assert!(t.slots.insert(1, slot).is_none(), "a new table holds no slot 1");
             t.queue.push_back(1);
         }
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| images.pump(None)));
@@ -1681,13 +1733,13 @@ mod tests {
     /// A waiter that counts its wakes, and whose cancel the test sets.
     #[derive(Default)]
     struct Counter {
-        woken: Arc<AtomicUsize>,
+        woken: Arc<Mutex<usize>>,
         cancelled: Arc<AtomicBool>,
     }
 
     impl Waiter for Counter {
         fn wake(self: Box<Self>) {
-            self.woken.fetch_add(1, Ordering::SeqCst);
+            *self.woken.lock().unwrap() += 1;
         }
 
         fn cancelled(&self) -> bool {
@@ -1709,12 +1761,12 @@ mod tests {
     }
 
     /// Waits until `count` reaches `want`, or gives up after a few seconds.
-    fn wait_until(count: &AtomicUsize, want: usize) -> bool {
+    fn wait_until(count: &Mutex<usize>, want: usize) -> bool {
         let started = Instant::now();
-        while count.load(Ordering::SeqCst) < want && started.elapsed() < Duration::from_secs(5) {
+        while *count.lock().unwrap() < want && started.elapsed() < Duration::from_secs(5) {
             thread::sleep(Duration::from_millis(5));
         }
-        count.load(Ordering::SeqCst) >= want
+        *count.lock().unwrap() >= want
     }
 
     /// A kept result is answered at once, and no waiter is registered for it.
@@ -1722,11 +1774,11 @@ mod tests {
     fn a_kept_result_is_answered_at_once_without_a_waiter() {
         let images = images(counting(vec![]), accepting());
         images.prefetch(vec![(2, "https://a.example/2.jpg".into())]);
-        images.get(2, "https://a.example/2.jpg").unwrap();
+        assert!(images.get(2, "https://a.example/2.jpg").is_ok());
         let waiter = Counter::default();
         let woken = waiter.woken.clone();
         assert!(matches!(images.image_or_wake(2, Box::new(waiter)), Some(Ok(_))));
-        assert_eq!(woken.load(Ordering::SeqCst), 0);
+        assert_eq!(*woken.lock().unwrap(), 0);
         assert!(lock(&images.table).waiters.is_empty(), "nothing was registered");
     }
 
@@ -1740,11 +1792,11 @@ mod tests {
         let waiter = Counter::default();
         let woken = waiter.woken.clone();
         assert!(images.image_or_wake(1, Box::new(waiter)).is_none(), "the file is not in: the waiter is registered");
-        assert_eq!(woken.load(Ordering::SeqCst), 0, "not woken before the result settles");
+        assert_eq!(*woken.lock().unwrap(), 0, "not woken before the result settles");
         release.send(()).unwrap();
         assert!(wait_until(&woken, 1), "woken when the file settles");
         thread::sleep(Duration::from_millis(20));
-        assert_eq!(woken.load(Ordering::SeqCst), 1, "woken exactly once");
+        assert_eq!(*woken.lock().unwrap(), 1, "woken exactly once");
         assert!(matches!(images.image_or_wake(1, Box::new(Counter::default())), Some(Ok(_))));
     }
 
@@ -1759,7 +1811,7 @@ mod tests {
         let woken = waiter.woken.clone();
         assert!(images.image_or_wake(1, Box::new(waiter)).is_none());
         images.stop();
-        assert_eq!(woken.load(Ordering::SeqCst), 1, "stop wakes the waiter");
+        assert_eq!(*woken.lock().unwrap(), 1, "stop wakes the waiter");
         assert!(matches!(images.image_or_wake(1, Box::new(Counter::default())), Some(Err(SourceError::Closed))));
     }
 
@@ -1780,7 +1832,7 @@ mod tests {
         assert_eq!(lock(&images.table).waiters.get(&1).map(Vec::len), Some(1), "only the live waiter is kept");
         release.send(()).unwrap();
         assert!(wait_until(&second_woken, 1));
-        assert_eq!(first_woken.load(Ordering::SeqCst), 0, "the cancelled waiter is never woken");
+        assert_eq!(*first_woken.lock().unwrap(), 0, "the cancelled waiter is never woken");
     }
 
     /// An id no search has is `NoSearch`: no slot is made for it, nothing is reported dead, and nothing is registered.
@@ -1793,7 +1845,7 @@ mod tests {
         assert_eq!(images.count(), 0, "no slot is made for an id no search has");
         assert!(images.take_dead().is_empty(), "nothing is reported dead");
         assert!(lock(&images.table).waiters.is_empty());
-        assert_eq!(woken.load(Ordering::SeqCst), 0);
+        assert_eq!(*woken.lock().unwrap(), 0);
     }
 
     /// A waiter that panics when woken does not stop the others on its result from being woken.
@@ -1808,7 +1860,7 @@ mod tests {
         let woken = waiter.woken.clone();
         assert!(images.image_or_wake(1, Box::new(waiter)).is_none());
         images.stop();
-        assert_eq!(woken.load(Ordering::SeqCst), 1, "the waiter after the panicking one is woken");
+        assert_eq!(*woken.lock().unwrap(), 1, "the waiter after the panicking one is woken");
     }
 
     /// When the scheduler cannot start, a waiter is woken, and its request still starts the file's own fetch on a thread.
@@ -1819,16 +1871,17 @@ mod tests {
             ThreadKind::Fetch => thread::Builder::new().name(name.to_string()).spawn(work).map(drop),
         });
         let fetch = counting(vec![]);
-        let images = Images::with_spawner(fetch.clone(), accepting(), changes(), Arc::default(), spawn);
+        let images = Images::with_spawner(fetch, accepting(), changes(), Arc::default(), spawn);
         {
             let mut t = lock(&images.table);
-            t.slots.insert(1, Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued });
+            let slot = Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued };
+            assert!(t.slots.insert(1, slot).is_none(), "a new table holds no slot 1");
             t.queue.push_back(1);
         }
         let waiter = Counter::default();
         let woken = waiter.woken.clone();
         assert!(images.image_or_wake(1, Box::new(waiter)).is_none());
-        assert_eq!(woken.load(Ordering::SeqCst), 1, "the failed scheduler wakes the waiter at once");
+        assert_eq!(*woken.lock().unwrap(), 1, "the failed scheduler wakes the waiter at once");
         let started = Instant::now();
         while images.kept(1).is_none() && started.elapsed() < Duration::from_secs(5) {
             thread::sleep(Duration::from_millis(5));

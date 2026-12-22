@@ -133,7 +133,7 @@ impl View {
     /// A new image of this size. Returns whether the view was reset (it is, when fitted and the size changed). A zoomed
     /// view keeps its place and is clamped to the new size, so its offsets stay on screen.
     pub fn set_media(&mut self, fw: f64, fh: f64, real_size: bool) -> bool {
-        let resized = fw != self.fw || fh != self.fh;
+        let resized = fw.to_bits() != self.fw.to_bits() || fh.to_bits() != self.fh.to_bits();
         self.fw = fw;
         self.fh = fh;
         if resized && self.fitted {
@@ -233,9 +233,9 @@ mod tests {
     /// A 1000×500 still in a 500×400 window at 1× (fit: 0.5).
     fn view() -> View {
         let mut v = View::new();
-        v.set_window(500.0, 400.0, 1.0, false);
+        assert!(v.set_window(500.0, 400.0, 1.0, false), "a fitted view is reset by a window change");
         v.set_still(true);
-        v.set_media(1000.0, 500.0, false);
+        assert!(v.set_media(1000.0, 500.0, false), "a fitted view is reset by a new image size");
         v
     }
 
@@ -253,9 +253,9 @@ mod tests {
     #[test]
     fn a_small_image_is_enlarged_to_fit_and_its_min_zoom_is_1_to_1() {
         let mut v = View::new();
-        v.set_window(500.0, 400.0, 1.0, false);
+        assert!(v.set_window(500.0, 400.0, 1.0, false), "a fitted view is reset by a window change");
         v.set_still(true);
-        v.set_media(100.0, 50.0, false);
+        assert!(v.set_media(100.0, 50.0, false), "a fitted view is reset by a new image size");
         assert_eq!(v.fit_zoom(), 5.0);
         assert_eq!(v.min_zoom(), 1.0);
     }

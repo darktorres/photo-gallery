@@ -52,8 +52,8 @@ pub fn generate(rules: PathRules, root: &RulePath, folders: usize, files: usize,
                 }
             })
             .collect();
-        library.insert(units_of(&rules.join(&path)), entries);
+        assert!(library.insert(units_of(&rules.join(&path)), entries).is_none(), "each folder is listed once");
     }
-    library.insert(units_of(&rules.join(root)), top);
+    assert!(library.insert(units_of(&rules.join(root)), top).is_none(), "the root is listed once");
     TreeListing::new(rules, 1, library)
 }

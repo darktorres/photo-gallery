@@ -5,7 +5,7 @@
 //! names the first thing that differs. SQLite keeps a `CREATE` statement's text as it was written, comments and all,
 //! so two texts that differ only in comments, whitespace or keyword case are the same: [`canonical`] decides that.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rusqlite::Connection;
@@ -71,14 +71,11 @@ impl Schema {
             "SELECT type, name, tbl_name, sql FROM main.sqlite_schema
              WHERE sql IS NOT NULL AND substr(name, 1, 7) <> 'sqlite_' ORDER BY type, name",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), Object { table: r.get(2)?, sql: r.get(3)? }))
-        })?;
-        let mut objects = BTreeMap::new();
-        for row in rows {
-            let (key, object) = row?;
-            objects.insert(key, object);
-        }
+        let objects = stmt
+            .query_map([], |r| {
+                Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), Object { table: r.get(2)?, sql: r.get(3)? }))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
         let mut seed_keys = BTreeMap::new();
         for &(table, column) in seeds {
             // A file of an older layout may lack the column: its keys can't be read, and the objects' comparison
@@ -93,7 +90,7 @@ impl Schema {
             // The names are the caller's constants (the seeds of `pg-catalog` and `pg-thumbcache`), not input.
             let mut keys = conn.prepare(&format!("SELECT quote({column}) FROM main.{table} ORDER BY {column}"))?;
             let values = keys.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            seed_keys.insert(format!("{table}.{column}"), values);
+            *seed_keys.entry(format!("{table}.{column}")).or_default() = values;
         }
         Ok(Schema { objects, seeds: seed_keys })
     }
@@ -107,10 +104,11 @@ impl Schema {
     /// expected of a file that set them aside for a while (a catalog's walk drops some indexes for its run). A name the
     /// schema doesn't have is passed over.
     pub fn without<'n>(&self, left_out: impl IntoIterator<Item = (&'n str, &'n str)>) -> Schema {
+        let left_out: BTreeSet<(String, String)> =
+            left_out.into_iter().map(|(kind, name)| (kind.to_string(), name.to_string())).collect();
+        // The clone above is linear in the schema already, so one pass over its objects keeps the cost.
         let mut schema = self.clone();
-        for (kind, name) in left_out {
-            schema.objects.remove(&(kind.to_string(), name.to_string()));
-        }
+        schema.objects.retain(|key, _| !left_out.contains(key));
         schema
     }
 
@@ -160,16 +158,14 @@ pub fn canonical(sql: &str) -> String {
     while let Some(c) = chars.next() {
         match c {
             c if c.is_whitespace() => {}
-            '-' if chars.peek() == Some(&'-') => {
-                chars.next();
+            '-' if chars.next_if_eq(&'-').is_some() => {
                 for d in chars.by_ref() {
                     if d == '\n' {
                         break;
                     }
                 }
             }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
+            '/' if chars.next_if_eq(&'*').is_some() => {
                 let mut prev = '\0';
                 for d in chars.by_ref() {
                     if prev == '*' && d == '/' {
@@ -183,9 +179,8 @@ pub fn canonical(sql: &str) -> String {
             c if is_word(c) => {
                 let mut word = String::new();
                 word.push(c.to_ascii_lowercase());
-                while let Some(d) = chars.peek().copied().filter(|&d| is_word(d)) {
+                while let Some(d) = chars.next_if(|&d| is_word(d)) {
                     word.push(d.to_ascii_lowercase());
-                    chars.next();
                 }
                 tokens.push(word);
             }
@@ -341,6 +336,6 @@ mod tests {
         let err = Schema::read(&conn, &[]).unwrap_err();
         assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::NotADatabase));
         drop(conn);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

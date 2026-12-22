@@ -26,7 +26,8 @@ const SCALE_1: Scale = Scale::new(1.0).expect("a positive scale");
 /// A controller at scale 1 (the window's scale arrives as the first size event, as the desktop sends it).
 fn scaled(listing: Listing) -> Controller {
     let mut c = controller(listing);
-    c.update(0, Event::Size(size::Event::Scale(SCALE_1)));
+    let scale = c.update(0, Event::Size(size::Event::Scale(SCALE_1)));
+    assert!(c.grid_size().thumb_height().is_some(), "the scale arrived: {scale:?}");
     c
 }
 
@@ -89,7 +90,12 @@ proptest! {
         let mut now = 0u64;
         for event in events {
             now += 10;
-            c.update(now, Event::Size(event));
+            let commands = c.update(now, Event::Size(event));
+            for command in &commands {
+                if let Command::Relayout { row_height, .. } = command {
+                    prop_assert!(pg_model::size::ROW_HEIGHT.contains(&row_height.get()), "{command:?}");
+                }
+            }
             let r = c.grid_size().row_height().get();
             prop_assert!(pg_model::size::ROW_HEIGHT.contains(&r));
         }
@@ -116,7 +122,7 @@ proptest! {
         let mut now = 0u64;
         for gap in gaps {
             now += gap;
-            c.update(now, Event::QueryEdited);
+            prop_assert!(c.update(now, Event::QueryEdited).is_empty());
         }
         prop_assert_eq!(c.next_deadline(), Some(now + 300));
         let early = c.update(now + 299, Event::Timeout);
@@ -175,9 +181,9 @@ proptest! {
     #[test]
     fn item_keys_act_on_the_current_item_only(key in item_key(), item in 0usize..50) {
         let mut c = controller(listing(""));
-        c.update(0, Event::ListShown { count: 60, generation: None });
+        prop_assert!(c.update(0, Event::ListShown { count: 60, generation: None }).is_empty(), "nothing is shown yet");
         prop_assert!(c.update(1, Event::Key(key)).is_empty());
-        c.update(2, Event::CurrentChanged(Some(item)));
+        prop_assert!(c.update(2, Event::CurrentChanged(Some(item))).is_empty());
         let acted = c.update(3, Event::Key(key));
         prop_assert_eq!(acted.len(), 1);
         prop_assert!(matches!(acted[0], Command::OnCurrent(_)), "unexpected {:?}", acted[0]);
@@ -232,9 +238,9 @@ fn saves_and_lists(commands: &[Command]) -> (usize, usize, usize) {
 /// A controller whose start is over: the tree and the first list are in and placed.
 fn started(listing: Listing) -> Controller {
     let mut c = controller(listing);
-    c.update(0, Event::TreeLoaded);
-    c.update(0, Event::ListShown { count: 10, generation: None });
-    c.update(0, Event::ListPositioned);
+    assert!(c.update(0, Event::TreeLoaded).is_empty(), "the tree alone does not finish the start");
+    assert!(c.update(0, Event::ListShown { count: 10, generation: None }).is_empty(), "the list is shown, not placed");
+    assert!(c.update(0, Event::ListPositioned).contains(&Command::Started));
     assert!(c.started());
     c
 }
@@ -244,7 +250,7 @@ fn started(listing: Listing) -> Controller {
 #[test]
 fn nothing_is_saved_before_the_start_is_over() {
     let mut c = controller(listing(""));
-    c.update(0, Event::CurrentChanged(Some(3)));
+    assert!(c.update(0, Event::CurrentChanged(Some(3))).is_empty(), "a selection is saved only at a flush");
     let flushed = c.update(1, Event::Flush);
     assert_eq!(saves_and_lists(&flushed), (0, 0, 0), "{flushed:?}");
 }
@@ -282,12 +288,13 @@ fn an_applied_view_is_remembered_once_the_start_is_over() {
 #[test]
 fn a_pending_selection_save_is_made_at_the_close_with_the_last_file() {
     let mut c = started(listing(""));
-    c.update(1, Event::CurrentChanged(Some(3)));
+    assert!(c.update(1, Event::CurrentChanged(Some(3))).is_empty());
     let flushed = c.update(2, Event::Flush);
     assert_eq!(saves_and_lists(&flushed), (0, 1, 0), "{flushed:?}");
     let mut c = started(listing(""));
-    c.update(1, Event::Listing(Box::new(listing_event::Event::OpenFolder(folder("beta")))));
-    c.update(2, Event::CurrentChanged(Some(3)));
+    let opened = c.update(1, Event::Listing(Box::new(listing_event::Event::OpenFolder(folder("beta")))));
+    assert_eq!(saves_and_lists(&opened).2, 1, "the folder's list is opened: {opened:?}");
+    assert!(c.update(2, Event::CurrentChanged(Some(3))).is_empty());
     let flushed = c.update(3, Event::Flush);
     assert_eq!(saves_and_lists(&flushed).0, 1, "{flushed:?}");
 }
@@ -297,11 +304,11 @@ fn a_pending_selection_save_is_made_at_the_close_with_the_last_file() {
 #[test]
 fn a_selection_made_before_the_start_is_over_is_remembered_when_it_is() {
     let mut c = controller(listing(""));
-    c.update(0, Event::CurrentChanged(Some(3)));
-    c.update(1500, Event::Timeout);
+    assert!(c.update(0, Event::CurrentChanged(Some(3))).is_empty());
+    assert!(c.update(1500, Event::Timeout).is_empty(), "the save waits for the start");
     let out = c.update(1500, Event::TreeLoaded);
     assert!(out.is_empty(), "the tree alone does not finish the start: {out:?}");
-    c.update(1501, Event::ListShown { count: 10, generation: None });
+    assert!(c.update(1501, Event::ListShown { count: 10, generation: None }).is_empty());
     let out = c.update(1502, Event::ListPositioned);
     assert_eq!(saves_and_lists(&out), (0, 1, 0), "{out:?}");
     assert!(out.contains(&Command::Started), "{out:?}");
@@ -312,8 +319,8 @@ fn a_selection_made_before_the_start_is_over_is_remembered_when_it_is() {
 fn a_pending_query_is_saved_at_the_close_without_a_list() {
     let mut c = started(listing(""));
     let query = Query { name: "beach".into(), ..Query::default() };
-    c.update(0, Event::Listing(Box::new(listing_event::Event::QueryChanged(query.clone()))));
-    c.update(0, Event::QueryEdited);
+    assert!(c.update(0, Event::Listing(Box::new(listing_event::Event::QueryChanged(query.clone())))).is_empty());
+    assert!(c.update(0, Event::QueryEdited).is_empty());
     let flushed = c.update(100, Event::Flush);
     assert_eq!(saves_and_lists(&flushed).0, 1, "{flushed:?}");
     assert_eq!(saves_and_lists(&flushed).2, 0, "{flushed:?}");
@@ -328,12 +335,10 @@ fn a_pending_query_is_saved_at_the_close_without_a_list() {
 #[test]
 fn a_pending_query_and_session_save_make_one_save_at_the_close() {
     let mut c = started(listing(""));
-    c.update(1, Event::CurrentChanged(Some(3)));
-    c.update(
-        2,
-        Event::Listing(Box::new(listing_event::Event::QueryChanged(Query { name: "x".into(), ..Query::default() }))),
-    );
-    c.update(2, Event::QueryEdited);
+    assert!(c.update(1, Event::CurrentChanged(Some(3))).is_empty());
+    let typed = Query { name: "x".into(), ..Query::default() };
+    assert!(c.update(2, Event::Listing(Box::new(listing_event::Event::QueryChanged(typed)))).is_empty());
+    assert!(c.update(2, Event::QueryEdited).is_empty());
     let flushed = c.update(3, Event::Flush);
     assert_eq!(saves_and_lists(&flushed), (1, 1, 0), "{flushed:?}");
     assert!(c.next_deadline().is_none(), "nothing is left waiting");
@@ -352,7 +357,7 @@ fn a_rating_in_the_viewer_rates_and_does_not_advance() {
 #[test]
 fn the_zero_key_takes_the_rating_away() {
     let mut c = started(listing(""));
-    c.update(0, Event::CurrentChanged(Some(3)));
+    assert!(c.update(0, Event::CurrentChanged(Some(3))).is_empty());
     let out = c.update(3, Event::Key(GridKey::Rate(0)));
     // The key acts on the current item on the model lane (UI-037), so the command carries no item.
     assert!(out.contains(&Command::OnCurrent(pg_client::controller::CurrentAct::Rate(None))), "{out:?}");
@@ -405,7 +410,7 @@ fn the_icon_keys_act_on_the_current_item_only() {
     let mut c = started(listing(""));
     assert!(c.update(1, Event::Key(GridKey::SetVerdict(Verdict::Pick))).is_empty());
     assert!(c.update(1, Event::Key(GridKey::ToggleFix)).is_empty());
-    c.update(2, Event::CurrentChanged(Some(3)));
+    assert!(c.update(2, Event::CurrentChanged(Some(3))).is_empty());
     assert_eq!(
         c.update(3, Event::Key(GridKey::SetVerdict(Verdict::Pick))),
         vec![Command::OnCurrent(pg_client::controller::CurrentAct::SetVerdict(Verdict::Pick))]
@@ -442,7 +447,8 @@ fn a_listing_of_failures_closes_the_inbox_and_an_open_viewer_only() {
     let closed = c.update(1, Event::Listing(Box::new(listing_event::Event::FailedImports)));
     assert!(closed.contains(&Command::ClosePanel(PanelKind::Inbox)), "{closed:?}");
     assert!(!closed.contains(&Command::CloseViewer), "{closed:?}");
-    c.update(2, Event::Panel(PanelEvent::SetViewerOpen(true)));
+    let viewer = c.update(2, Event::Panel(PanelEvent::SetViewerOpen(true)));
+    assert!(c.panels().viewer_open(), "{viewer:?}");
     let with_viewer = c.update(3, Event::Listing(Box::new(listing_event::Event::FailedImports)));
     assert!(with_viewer.contains(&Command::CloseViewer), "{with_viewer:?}");
 }

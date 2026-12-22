@@ -200,7 +200,7 @@ impl qobject::GalleryModel {
         let len = self.grid.len();
         let Looked { upto, found } = self.looked.get(&file).copied().unwrap_or_default();
         let found = found.or_else(|| self.grid.look_for(file).find(upto..len).first().copied());
-        self.as_mut().rust_mut().looked.insert(file, Looked { upto: len, found });
+        *self.as_mut().rust_mut().looked.entry(file).or_default() = Looked { upto: len, found };
         to_row(found)
     }
 }

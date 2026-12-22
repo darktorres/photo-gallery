@@ -39,7 +39,9 @@ pub fn start() -> std::io::Result<()> {
             let _job = pg_span::pg_span!(tracing::Level::DEBUG, "writes.job", tally_scope = true).entered();
             // A write that panics is the panic hook's to report (the log, and its box). The writes queued behind it are
             // still carried out: a panic that unwound this thread would drop them with the queue.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)).is_err() {
+                tracing::warn!("a window write panicked; the panic hook reported it, and the writes after it go on");
+            }
         }
     })?;
     let worker = Worker { queue: Mutex::new(Some(queue)), thread: Mutex::new(Some(thread)) };
@@ -71,7 +73,8 @@ const STOP_WAIT: Duration = Duration::from_secs(2);
 /// is open on it) is left to finish on its own, and the exit goes on.
 pub fn stop() {
     let Some(worker) = WORKER.get() else { return };
-    worker.queue.lock().unwrap_or_else(PoisonError::into_inner).take();
+    // The queue's sender is dropped here: with it gone the thread ends once the writes asked for are done.
+    drop(worker.queue.lock().unwrap_or_else(PoisonError::into_inner).take());
     let thread = worker.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
     let Some(thread) = thread else { return };
     let deadline = Instant::now() + STOP_WAIT;

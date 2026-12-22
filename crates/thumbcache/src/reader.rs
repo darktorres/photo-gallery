@@ -136,6 +136,7 @@ struct Checkout<'a> {
 }
 
 impl Checkout<'_> {
+    #[expect(clippy::unreachable, reason = "only `Drop` takes the connection out, and nothing reads it after that")]
     fn connection(&self) -> &Connection {
         match &self.conn {
             Some(conn) => conn,
@@ -216,10 +217,16 @@ mod checkpoint_tests {
     fn a_walk_is_not_a_checkpoint_and_is_read_back() {
         let conn = checkpoints();
         let key: Vec<u8> = (0u8..16).collect();
-        conn.execute("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 1, 40, ?1)", [&key]).unwrap();
-        conn.execute("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 2, 30, ?1)", [&[1u8, 2][..]])
-            .unwrap();
-        conn.execute("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 3, 20, NULL)", []).unwrap();
+        assert_eq!(
+            conn.execute("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 1, 40, ?1)", [&key]).unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.execute("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 2, 30, ?1)", [&[1u8, 2][..]])
+                .unwrap(),
+            1
+        );
+        conn.execute_batch("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 3, 20, NULL);").unwrap();
         assert_eq!(checkpoint_since(&conn, 100, &[1]).unwrap(), None, "a walk is not a checkpoint");
         assert_eq!(checkpoint_since(&conn, 100, &[3]).unwrap(), Some(20), "a completed row is");
         let walks = walks_of(&conn, 100, &[1, 2, 3]).unwrap();

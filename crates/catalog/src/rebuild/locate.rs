@@ -92,12 +92,11 @@ impl Locator {
     pub(super) fn volumes(&self) -> Vec<(u64, String, String)> {
         let mut out: BTreeMap<u64, (String, String)> = BTreeMap::new();
         for serials in self.by_anchor.values() {
-            for &serial in serials.keys() {
-                out.entry(serial).or_default();
-            }
+            // Every serial starts with an empty pair; the mounts below fill the ones they name.
+            out.extend(serials.keys().map(|&serial| (serial, (String::new(), String::new()))));
         }
         for mount in self.table.mounts() {
-            out.insert(mount.volume, (mount.label.clone(), mount.guid_path.clone()));
+            *out.entry(mount.volume).or_default() = (mount.label.clone(), mount.guid_path.clone());
         }
         out.into_iter().map(|(serial, (label, guid))| (serial, label, guid)).collect()
     }

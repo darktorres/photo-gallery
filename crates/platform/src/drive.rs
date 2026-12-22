@@ -118,14 +118,14 @@ fn find<T: Ord + Copy>(parent: &mut BTreeMap<T, T>, x: T) -> T {
         return x;
     }
     let root = find(parent, p);
-    parent.insert(x, root);
+    *parent.entry(x).or_insert(x) = root;
     root
 }
 
 fn union<T: Ord + Copy>(parent: &mut BTreeMap<T, T>, a: T, b: T) {
     let (ra, rb) = (find(parent, a), find(parent, b));
     if ra != rb {
-        parent.insert(rb, ra);
+        *parent.entry(rb).or_insert(rb) = ra;
     }
 }
 
@@ -477,7 +477,9 @@ mod windows {
             }
         };
         // SAFETY: `find` came from FindFirstVolumeW and is closed only here.
-        unsafe { FindVolumeClose(find) };
+        if unsafe { FindVolumeClose(find) } == 0 {
+            crate::diag::failure("find_volume_close", &io::Error::last_os_error().to_string());
+        }
         result
     }
 
@@ -502,7 +504,7 @@ mod windows {
             }
             match extents_of(&path) {
                 Ok(disks) if disks.contains(&number) => {
-                    found.insert(guid);
+                    found.extend([guid]);
                 }
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(ERROR_NOT_READY) => {}
@@ -803,7 +805,7 @@ mod linux {
             let uuid = value(&text, "ID_PART_ENTRY_UUID")
                 .and_then(parse_guid)
                 .ok_or_else(|| io::Error::other(format!("partition {} has no UUID in udev", part.display())))?;
-            out.insert(uuid);
+            out.extend([uuid]);
         }
         Ok(out)
     }
@@ -1622,7 +1624,10 @@ mod elevated {
     impl Drop for Attached {
         fn drop(&mut self) {
             let commands = format!("select vdisk file=\"{}\"\ndetach vdisk\n", self.vhd.display());
-            let _ = diskpart(&self.dir, "detach", &commands);
+            if let Err(err) = diskpart(&self.dir, "detach", &commands) {
+                // A disk that stays attached is seen by the tests that run after: the failure is counted.
+                crate::diag::failure("vhd_detach_failed", &format!("{}: {err}", self.vhd.display()));
+            }
         }
     }
 
@@ -1646,7 +1651,7 @@ mod elevated {
         let placed = SystemDrives.of(&mount).unwrap();
         assert!(matches!(placed.key, DriveKey::Unsupported(_)), "a virtual disk's root is unsupported");
         drop(attached);
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 
     /// A virtual disk inside another virtual disk is unsupported too: its root's disk is file-backed.
@@ -1672,7 +1677,7 @@ mod elevated {
         )
         .unwrap();
         // Detached in reverse order of attaching: the inner disk first, as the outer one can't go while it is attached.
-        let outer_guard = Attached { dir: dir.clone(), vhd: outer.clone() };
+        let outer_guard = Attached { dir: dir.clone(), vhd: outer };
         diskpart(
             &dir,
             "inner-make",
@@ -1684,11 +1689,11 @@ mod elevated {
             ),
         )
         .unwrap();
-        let inner_guard = Attached { dir: dir.clone(), vhd: inner.clone() };
+        let inner_guard = Attached { dir: dir.clone(), vhd: inner };
         let nested = SystemDrives.of(&inner_mount).unwrap();
         assert!(matches!(nested.key, DriveKey::Unsupported(_)), "a nested virtual disk's root is unsupported");
         drop(inner_guard);
         drop(outer_guard);
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 }

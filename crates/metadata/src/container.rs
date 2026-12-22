@@ -308,7 +308,8 @@ mod tests {
                 let rest = &file[r.clone()][JPEG_XMP_EXTENSION.len()..];
                 let full = pg_model::num::index(u32::from_be_bytes(rest[32..36].try_into().unwrap()));
                 let offset = pg_model::num::index(u32::from_be_bytes(rest[36..40].try_into().unwrap()));
-                maps.entry(&rest[..32]).or_insert((full, BTreeMap::new())).1.insert(offset, &rest[40..]);
+                let chunks = &mut maps.entry(&rest[..32]).or_insert((full, BTreeMap::new())).1;
+                *chunks.entry(offset).or_default() = &rest[40..];
             }
             let want: Vec<Vec<u8>> = maps
                 .into_values()
@@ -377,7 +378,8 @@ mod tests {
         }
         png.extend(png_chunk(b"IEND", b""));
         let mut scratch = MetaScratch::default();
-        Container::walk(&png, Format::Png, &mut scratch);
+        let container = Container::walk(&png, Format::Png, &mut scratch);
+        assert!(container.exif.is_none(), "the PNG has no EXIF block");
         assert!(scratch.assembled.len() <= max_inflated(), "{}", scratch.assembled.len());
         let inflated = scratch.packets.iter().filter(|p| matches!(p, Packet::Assembled(_))).count();
         assert_eq!(inflated, max_inflated() / packet.len());

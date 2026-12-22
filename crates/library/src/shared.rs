@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pg_catalog::VolumeSet;
@@ -147,13 +146,14 @@ fn blocks(parked: &Volumes, set: &VolumeSet) -> bool {
 impl Parks {
     /// Parks the lanes of `volumes` under `key`. Parking again under the same key replaces the volumes.
     pub(crate) fn park(&self, key: &str, volumes: Volumes) {
-        self.parked.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_owned(), volumes);
+        *self.parked.lock().unwrap_or_else(PoisonError::into_inner).entry(key.to_owned()).or_default() = volumes;
     }
 
     /// Releases `key`'s parks. The lanes waiting for them are woken by the caller after this (`Lanes::release_parks`),
     /// and then may start their rounds.
     pub(crate) fn release(&self, key: &str) {
-        self.parked.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
+        // The parks are few (one per removal), so a scan for this key is as cheap as a lookup.
+        self.parked.lock().unwrap_or_else(PoisonError::into_inner).retain(|held, _| held.as_str() != key);
     }
 
     /// The volumes parked under `key`, if any (the coordinator's own parks, for the lanes it parks itself).
@@ -219,33 +219,40 @@ pub(crate) struct TestHooks {
     parked: Mutex<Option<ParkedHook>>,
     pop: Mutex<Option<PopHook>>,
     delete: Mutex<Option<DeleteHook>>,
-    /// The hide job's passes finished so far (`count_hide_pass`): the job's first pass is at its start, not at a wake.
-    hide_passes: std::sync::atomic::AtomicUsize,
-    /// The times a lane found its next round parked (`count_parked_round`): its thread is at that admission, so every round
-    /// it had before is over and reported.
-    parked_rounds: std::sync::atomic::AtomicUsize,
+    /// The counts the hooks keep (see [`HookCounts`]).
+    counts: Mutex<HookCounts>,
+}
+
+/// What the test hooks count: the hide job's passes finished (`count_hide_pass`: the job's first pass is at its start, not
+/// at a wake), and the times a lane found its next round parked (`count_parked_round`: its thread is at that admission, so
+/// every round it had before is over and reported).
+#[cfg(test)]
+#[derive(Default)]
+struct HookCounts {
+    hide_passes: usize,
+    parked_rounds: usize,
 }
 
 #[cfg(test)]
 impl TestHooks {
     /// Counts a lane's look at a park that blocks its next round.
     pub(crate) fn count_parked_round(&self) {
-        self.parked_rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner).parked_rounds += 1;
     }
 
     /// The times a lane found its next round parked.
     pub(crate) fn parked_rounds(&self) -> usize {
-        self.parked_rounds.load(std::sync::atomic::Ordering::SeqCst)
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner).parked_rounds
     }
 
     /// Counts a pass of the hide job, after the pass has finished.
     pub(crate) fn count_hide_pass(&self) {
-        self.hide_passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner).hide_passes += 1;
     }
 
     /// The hide job's passes finished so far.
     pub(crate) fn hide_passes(&self) -> usize {
-        self.hide_passes.load(std::sync::atomic::Ordering::SeqCst)
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner).hide_passes
     }
 
     /// Runs `hook` in each of the coordinator's rounds, between its read of the scans asked for and its read of the roots.
@@ -384,9 +391,8 @@ pub(crate) struct Shared {
     /// The test hooks (none in a build that is not a test).
     #[cfg(test)]
     pub(crate) hooks: Arc<TestHooks>,
-    scans_done: AtomicU64,
-    imports_done: AtomicU64,
-    pub(crate) rounds: AtomicU64,
+    /// The totals the job has made (`Generation`, `rounds_ended`): only ever incremented, under this one lock.
+    totals: Mutex<Totals>,
     /// The volumes each live lane reads, by the lane's number (D18: the volumes of its roots). The coordinator writes it when it
     /// gives a lane its roots, and forgets it when the lane has ended; the lane reads it for its parks and its round's span.
     /// A lane with no entry reads no volume.
@@ -398,6 +404,15 @@ pub(crate) struct Shared {
     /// Called when a lane's round has ended. The coordinator sets it: a group that waits on the disks a lane gave up wakes
     /// it then (D-L26), so the wait ends without a timer.
     pub(crate) on_lane_round_end: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// The job's totals of what it has done, under one lock: the walks and the imports that changed the catalog (`Generation`),
+/// and the lanes' rounds that have ended (`rounds_ended`).
+#[derive(Default)]
+struct Totals {
+    scans: u64,
+    imports: u64,
+    rounds: u64,
 }
 
 impl Shared {
@@ -429,9 +444,7 @@ impl Shared {
             #[cfg(test)]
             hooks: Arc::default(),
             pairing: PairGate::default(),
-            scans_done: AtomicU64::new(0),
-            imports_done: AtomicU64::new(0),
-            rounds: AtomicU64::new(0),
+            totals: Mutex::new(Totals::default()),
             lane_volumes: Mutex::new(BTreeMap::new()),
             lane_rounds: Mutex::new(BTreeMap::new()),
             on_lane_round_end: OnceLock::new(),
@@ -446,7 +459,8 @@ impl Shared {
 
     /// Sets the volumes lane `number` reads: the coordinator's, when it gives the lane its roots.
     pub(crate) fn set_lane_volumes(&self, number: usize, set: VolumeSet) {
-        self.lane_volumes.lock().unwrap_or_else(PoisonError::into_inner).insert(number, set);
+        let mut volumes = self.lane_volumes.lock().unwrap_or_else(PoisonError::into_inner);
+        *volumes.entry(number).or_insert(VolumeSet::Only(Vec::new())) = set;
     }
 
     /// Lane `number`'s round generation: the count of its rounds that have ended (see `lane_rounds`). 0 for a lane not known.
@@ -456,19 +470,20 @@ impl Shared {
 
     /// Forgets lane `number`, once it has ended: its volumes and its round generation.
     pub(crate) fn forget_lane(&self, number: usize) {
-        self.lane_volumes.lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
-        self.lane_rounds.lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
+        // The lanes are few (one per drive), so a scan of each map is as cheap as a lookup.
+        self.lane_volumes.lock().unwrap_or_else(PoisonError::into_inner).retain(|&held, _| held != number);
+        self.lane_rounds.lock().unwrap_or_else(PoisonError::into_inner).retain(|&held, _| held != number);
     }
 
     /// A walk changed the catalog.
     pub(crate) fn scanned(&self) {
-        self.scans_done.fetch_add(1, Ordering::Relaxed);
+        self.totals.lock().unwrap_or_else(PoisonError::into_inner).scans += 1;
         self.changes.publish(Change::Scanned);
     }
 
     /// A pass changed what the views show.
     pub(crate) fn imported(&self) {
-        self.imports_done.fetch_add(1, Ordering::Relaxed);
+        self.totals.lock().unwrap_or_else(PoisonError::into_inner).imports += 1;
         self.changes.publish(Change::Imported);
     }
 
@@ -480,18 +495,21 @@ impl Shared {
             let mut rounds = self.lane_rounds.lock().unwrap_or_else(PoisonError::into_inner);
             *rounds.entry(lane).or_insert(0) += 1;
         }
-        self.rounds.fetch_add(1, Ordering::Relaxed);
+        self.totals.lock().unwrap_or_else(PoisonError::into_inner).rounds += 1;
         self.changes.publish(Change::Round);
         if let Some(hook) = self.on_lane_round_end.get() {
             hook();
         }
     }
 
+    /// The rounds that have ended, over every lane (the runner's `rounds`).
+    pub(crate) fn rounds_ended(&self) -> u64 {
+        self.totals.lock().unwrap_or_else(PoisonError::into_inner).rounds
+    }
+
     pub(crate) fn generation(&self) -> Generation {
-        Generation {
-            scans: self.scans_done.load(Ordering::Relaxed),
-            imports: self.imports_done.load(Ordering::Relaxed),
-        }
+        let totals = self.totals.lock().unwrap_or_else(PoisonError::into_inner);
+        Generation { scans: totals.scans, imports: totals.imports }
     }
 }
 

@@ -234,7 +234,9 @@ fn decode_frame(
     if at_ms > 0 {
         // To the keyframe at or before it (AV_TIME_BASE = µs); decoding goes on from there. A file that can't
         // seek (the seek says so) is decoded from the start.
-        input.seek(at_ms * 1000)?;
+        if !input.seek(at_ms * 1000)? {
+            tracing::trace!(at_ms, "video.decode: the file can't seek: decoding from the start");
+        }
     }
 
     let mut picker = Picker { at_ms, start, time_base: tb, found: None, last: None };
@@ -246,12 +248,16 @@ fn decode_frame(
         // A threaded decoder refuses a packet while its frames wait to be read: they are taken, and the packet is sent
         // again. A packet still refused is damaged, and only loses its frames.
         if !decoder.send_packet(&packet) {
-            if picker.take(&mut decoder)? {
+            picker.take(&mut decoder)?;
+            if picker.found.is_some() {
                 break 'packets;
             }
-            decoder.send_packet(&packet);
+            if !decoder.send_packet(&packet) {
+                tracing::trace!("video.decode: a packet is refused twice: it is damaged, and loses its frames");
+            }
         }
-        if picker.take(&mut decoder)? {
+        picker.take(&mut decoder)?;
+        if picker.found.is_some() {
             break;
         }
     }
@@ -283,8 +289,8 @@ struct Picker {
 }
 
 impl Picker {
-    /// Takes the decoder's frames until it has no more (or until it has the target). True once it has the target.
-    fn take(&mut self, decoder: &mut Decoder) -> Result<bool> {
+    /// Takes the decoder's frames until it has no more, or until it has the target: `found` is then set.
+    fn take(&mut self, decoder: &mut Decoder) -> Result<()> {
         let mut decoded = Frame::new()?;
         while decoder.receive_frame(&mut decoded) {
             let t = decoded
@@ -293,11 +299,11 @@ impl Picker {
             let f = std::mem::replace(&mut decoded, Frame::new()?);
             if t >= self.at_ms {
                 self.found = Some(f);
-                return Ok(true);
+                return Ok(());
             }
             self.last = Some(f);
         }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -426,7 +432,7 @@ mod tests {
         let (fa, fb) = (frame(&plain, 500, Turns::NONE).unwrap(), frame(&odd, 500, Turns::NONE).unwrap());
         assert_eq!((fb.width, fb.height), (64, 48));
         assert_eq!(fa.pixels, fb.pixels, "the same frame, read from the same bytes");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // A file that is not a video, and a file that isn't there, are errors (the reader's open fails cleanly).
@@ -437,7 +443,7 @@ mod tests {
         std::fs::write(&junk, b"not a video at all ".repeat(64)).unwrap();
         assert!(probe(&junk).is_err());
         assert!(probe(&dir.join("missing.mp4")).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A source that reads as a file does, until `fail_at` bytes: a read past them is an I/O error, as a drive that
@@ -472,9 +478,10 @@ mod tests {
     #[test]
     fn a_source_that_fails_mid_stream_is_unreadable_and_gives_no_frame() {
         let len = u64::try_from(SAMPLE.len()).unwrap();
+        let api = ffi::api().unwrap();
         for fail_at in [0, 16, len / 2] {
             let source = FailsAfter { bytes: io::Cursor::new(SAMPLE.to_vec()), fail_at };
-            let result = Input::from_source(Path::new("sample.mp4"), source, len).and_then(|input| {
+            let result = Input::from_source(api, Path::new("sample.mp4"), source, len).and_then(|input| {
                 decode_frame(input, 10_000, Turns::NONE, MinSize::Full, &mut Rgb::default(), &mut Vec::new())
             });
             assert!(matches!(result, Err(Error::Unreadable { .. })), "failing after {fail_at} bytes: {result:?}");

@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Params, params, params_from_iter};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// One step of a query plan: one row of `EXPLAIN QUERY PLAN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +87,7 @@ pub fn steps_of(plan: &Plan) -> Vec<String> {
         .iter()
         .map(|s| {
             let d = depth.get(&s.parent).map_or(0, |p| p + 1);
-            depth.insert(s.id, d);
+            depth.extend([(s.id, d)]);
             format!("{}{}", "  ".repeat(d), s.detail)
         })
         .collect()
@@ -195,18 +195,18 @@ pub fn write_fanout<P: Params>(conn: &Connection, sql: &str, params: P) -> Resul
     Ok(Fanout { primary, total })
 }
 
-/// Asserts that the write `sql` (with `params`) changes at most `max_per_row` rows for each row it changes itself, its
+/// Checks that the write `sql` (with `params`) changes at most `max_per_row` rows for each row it changes itself, its
 /// triggers included: [`write_fanout`]'s `total <= max_per_row * primary`. The write is rolled back. Returns the
-/// measurement, so a test can also check its exact counts.
+/// measurement, so a test can also check its exact counts; a write over the limit is an error that says so.
 pub fn assert_write_fanout<P: Params>(conn: &Connection, sql: &str, params: P, max_per_row: u64) -> Result<Fanout> {
     let fanout = write_fanout(conn, sql, params)?;
     let limit = max_per_row.saturating_mul(fanout.primary);
-    assert!(
-        fanout.total <= limit,
-        "{sql}: {} rows changed in all, for the {} rows it changed itself (at most {max_per_row} per row)",
-        fanout.total,
-        fanout.primary
-    );
+    if fanout.total > limit {
+        return Err(Error::Invalid(format!(
+            "{sql}: {} rows changed in all, for the {} rows it changed itself (at most {max_per_row} per row)",
+            fanout.total, fanout.primary
+        )));
+    }
     Ok(fanout)
 }
 
@@ -242,11 +242,17 @@ pub fn with_billion_stats<T>(
 /// Writes `stats` into `sqlite_stat1` (creating it through an `ANALYZE` of `table`) and loads them into the planner.
 fn load_stats(conn: &Connection, table: &str, stats: &[Stat<'_>]) -> Result<()> {
     conn.execute_batch(&format!("ANALYZE {table}"))?;
+    // The ANALYZE above wrote the rows it has: a name with none left has none to clear, which is normal, so the count is logged.
+    let mut cleared = 0;
     for &(name, _, _) in stats {
-        conn.execute("DELETE FROM sqlite_stat1 WHERE tbl = ?1", params![name])?;
+        cleared += conn.execute("DELETE FROM sqlite_stat1 WHERE tbl = ?1", params![name])?;
     }
+    tracing::debug!(cleared, "fixture.stats.cleared");
     for &(name, index, stat) in stats {
-        conn.execute("INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?1, ?2, ?3)", params![name, index, stat])?;
+        crate::error::changed_rows(
+            conn.execute("INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?1, ?2, ?3)", params![name, index, stat])?,
+            1,
+        )?;
     }
     conn.execute_batch("ANALYZE sqlite_stat1")?;
     Ok(())
@@ -254,8 +260,6 @@ fn load_stats(conn: &Connection, table: &str, stats: &[Stat<'_>]) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     use super::*;
 
     /// A table with an index (`t`), one without (`u`), a table `a` whose insert a trigger writes into `log`.
@@ -327,8 +331,7 @@ mod tests {
         let fanout = assert_write_fanout(&conn, "INSERT INTO a(v) VALUES ('x')", [], 2).unwrap();
         assert_eq!(fanout, Fanout { primary: 1, total: 2 });
         assert_eq!(fanout.triggered(), 1);
-        let refused =
-            catch_unwind(AssertUnwindSafe(|| assert_write_fanout(&conn, "INSERT INTO a(v) VALUES ('y')", [], 1)));
+        let refused = assert_write_fanout(&conn, "INSERT INTO a(v) VALUES ('y')", [], 1);
         assert!(refused.is_err(), "one trigger row per row is more than 1");
         let rows: i64 = conn.query_row("SELECT count(*) FROM a", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0, "the measured writes are rolled back");

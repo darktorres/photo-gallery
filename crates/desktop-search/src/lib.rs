@@ -6,6 +6,10 @@
 
 // The cxx-qt and cxx bridges and the state they hold (bridges.rs). cxx-qt's generated code writes `unsafe` glue for each bridge.
 #[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
+#[expect(
+    clippy::float_cmp,
+    reason = "cxx-qt's generated setters compare each f64 property exactly, to skip a set that changes nothing"
+)]
 pub mod bridges;
 pub mod facet_choices;
 pub mod filters;

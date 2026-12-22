@@ -165,22 +165,28 @@ pub(crate) fn note_skips(conn: &Connection, rules: PathRules, skipped: &[Skip]) 
     let tx = conn.unchecked_transaction()?;
     {
         let _statement = pg_span::in_statement("DELETE FROM temp.scan_skips (note_skips)");
-        tx.execute("DELETE FROM temp.scan_skips", [])?;
+        tx.execute_batch("DELETE FROM temp.scan_skips")?;
     }
     {
         let mut insert = tx.prepare_cached(
             "INSERT OR IGNORE INTO temp.scan_skips(path_key, volume, path, failure) VALUES (?1, ?2, ?3, ?4)",
         )?;
+        let mut ignored = 0_usize;
         for skip in skipped {
             let failure = matches!(skip.reason, SkipReason::Unreadable | SkipReason::RefusedMount);
             let location = &skip.location;
-            insert.execute(params![
+            let added = insert.execute(params![
                 rules.location_key(location),
                 identity_to_sql(location.volume()),
                 rules.join(location.place()),
                 failure
             ])?;
+            // A folder already in the set (listed again under the rules' folding) is ignored: zero rows, and logged.
+            if added == 0 {
+                ignored += 1;
+            }
         }
+        tracing::debug!(listed = skipped.len(), ignored, "skipped folders written to the walk's set");
     }
     tx.commit()?;
     Ok(())
@@ -485,7 +491,7 @@ mod tests {
                 let root = p(rules, root);
                 let subtree = under_params(rules, &root);
                 let upper = subtree.upper.clone().map_or(Value::Null, Value::Blob);
-                let params = [Value::Blob(subtree.key.clone()), upper];
+                let params = [Value::Blob(subtree.key), upper];
                 let want = oracle_ids(
                     &c,
                     concat!("SELECT id FROM folders WHERE ", under_range!(), " ORDER BY path_key"),
@@ -670,7 +676,7 @@ mod tests {
         let c = library(rules);
         ensure_seen(&c.conn).unwrap();
         let root = under_params(rules, &p(rules, r"D:\r"));
-        let base = [Value::Blob(root.key.clone()), root.upper.clone().map_or(Value::Null, Value::Blob)];
+        let base = [Value::Blob(root.key.clone()), root.upper.map_or(Value::Null, Value::Blob)];
         let after = [Value::Blob(rules.location_key(&p(rules, r"D:\r\a")))];
         let folders = KeySeek::single("path_key", Dir::Asc);
         let (sql, values) = folders.page_statement(

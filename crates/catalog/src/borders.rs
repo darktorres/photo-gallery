@@ -9,6 +9,7 @@ use rusqlite::params;
 
 use crate::core::Catalog;
 use crate::current::{IS_CURRENT, query_current};
+use crate::error::one_row;
 use crate::error::{Error, Result};
 use crate::types::{DELETE_FIX, DELETE_VERDICT, SET_FIX, SET_VERDICT};
 use crate::work::work_item;
@@ -39,8 +40,11 @@ impl Catalog {
         if !present {
             return Ok(());
         }
-        // The cut is new content: the file is a content generation up, whatever its mtime says.
-        crate::queue::rewrite_links(&tx, file_id, after)?;
+        // The cut is new content: the file is a content generation up, whatever its mtime says. The file was found present
+        // above, in this transaction, so it has generations to step.
+        if crate::queue::rewrite_links(&tx, file_id, after)?.is_none() {
+            return Err(Error::NotInCatalog { id: file_id.get() });
+        }
         // The file as it is now, which the detection is stored for, and the stored size its analysis has (a detection of
         // none has no cut, whatever that size is).
         let item = work_item(&tx, file_id)?.ok_or(Error::NotInCatalog { id: file_id.get() })?;
@@ -70,10 +74,16 @@ impl Catalog {
     pub fn set_border_mark(&self, file_id: FileId, marked: bool) -> Result<()> {
         let tx = crate::transaction::durable_transaction(&self.conn)?;
         if marked {
-            tx.prepare_cached("INSERT OR REPLACE INTO border_marks(file_id, marked) VALUES (?1, unixepoch())")?
-                .execute([file_id.get()])?;
+            // A replace always writes exactly one row.
+            one_row(
+                tx.prepare_cached("INSERT OR REPLACE INTO border_marks(file_id, marked) VALUES (?1, unixepoch())")?
+                    .execute([file_id.get()])?,
+                "a border mark",
+            )?;
         } else {
-            tx.prepare_cached("DELETE FROM border_marks WHERE file_id = ?1")?.execute([file_id.get()])?;
+            // Clearing a mark that is not there is a normal outcome (the review may repeat), so zero rows is not an error.
+            let removed = tx.prepare_cached("DELETE FROM border_marks WHERE file_id = ?1")?.execute([file_id.get()])?;
+            tracing::debug!(file = file_id.get(), removed, "border.mark.clear");
         }
         tx.commit()?;
         Ok(())
@@ -84,10 +94,12 @@ impl Catalog {
     /// hard-linked photo shares it.
     pub fn set_verdict(&self, file_id: FileId, verdict: Option<Verdict>) -> Result<()> {
         let tx = crate::transaction::durable_transaction(&self.conn)?;
-        match verdict {
+        // Zero rows is a normal outcome here: a set to the verdict the file already has, or a clear of no verdict.
+        let changed = match verdict {
             Some(verdict) => tx.prepare_cached(SET_VERDICT)?.execute(params![file_id.get(), verdict.code()])?,
             None => tx.prepare_cached(DELETE_VERDICT)?.execute([file_id.get()])?,
         };
+        tracing::debug!(file = file_id.get(), changed, "border.verdict.set");
         tx.commit()?;
         Ok(())
     }
@@ -96,11 +108,14 @@ impl Catalog {
     /// alone, and nothing is queued for the file.
     pub fn set_fix(&self, file_id: FileId, marked: bool) -> Result<()> {
         let tx = crate::transaction::durable_transaction(&self.conn)?;
-        if marked {
-            tx.prepare_cached(SET_FIX)?.execute([file_id.get()])?;
+        // Zero rows is a normal outcome here: a repeat set changes nothing (`ON CONFLICT DO NOTHING`), and a clear of a
+        // file with no mark deletes nothing.
+        let changed = if marked {
+            tx.prepare_cached(SET_FIX)?.execute([file_id.get()])?
         } else {
-            tx.prepare_cached(DELETE_FIX)?.execute([file_id.get()])?;
-        }
+            tx.prepare_cached(DELETE_FIX)?.execute([file_id.get()])?
+        };
+        tracing::debug!(file = file_id.get(), marked, changed, "border.fix.set");
         tx.commit()?;
         Ok(())
     }
@@ -188,12 +203,15 @@ mod tests {
     /// source and is no gap (nothing to crop, as a marked file has none), while a maybe is cropped as before.
     fn a_file_rejected_after_its_borders_were_found_is_not_cropped(rules: PathRules) {
         let c = library(rules);
-        c.conn
-            .execute(
-                "UPDATE analysis SET orientation = 1, cut_left = 1, cut_top = 2, cut_right = 3, cut_bottom = 4 WHERE file_id = 1",
-                [],
-            )
-            .unwrap();
+        assert_eq!(
+            c.conn
+                .execute(
+                    "UPDATE analysis SET orientation = 1, cut_left = 1, cut_top = 2, cut_right = 3, cut_bottom = 4 WHERE file_id = 1",
+                    [],
+                )
+                .unwrap(),
+            1
+        );
         let mut paths = pg_model::path::PathArena::default();
         c.set_verdict(FileId::new(1), Some(Verdict::Maybe)).unwrap();
         assert!(c.crop_source(FileId::new(1), &mut paths).unwrap().is_some(), "a maybe is cropped");

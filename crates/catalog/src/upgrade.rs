@@ -51,7 +51,7 @@ use pg_model::rules::PathRules;
 use crate::batch::WriteBatch;
 use crate::core::Catalog;
 use crate::counts::IDLE;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, expect_one};
 use crate::transaction::write_transaction;
 use crate::types::{SCAN_LEASE_SECS, TAKEN_ZONE_QUERY, Versions, key_version_text};
 
@@ -194,7 +194,7 @@ impl Catalog {
                 return Ok(Progress::Busy);
             }
             crate::ledger::failure::relist_thumbs_panics(&tx)?;
-            tx.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![IDLE, step.key()])?;
+            expect_one(tx.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![IDLE, step.key()])?)?;
             tx.commit()?;
             return Ok(Progress::Batch { step, rows: 0 });
         }
@@ -256,7 +256,7 @@ pub(crate) fn begin_marks(conn: &Connection, versions: Versions) -> Result<()> {
     let import = raise_int(&tx, "import_version", versions.import, Step::Import, rows)?;
     if import {
         // The thumbnail pass looks at every file again (the epoch it reads, D20).
-        tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'thumb_epoch'", [])?;
+        tx.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'thumb_epoch'")?;
     }
     let zone: String = tx.query_row(TAKEN_ZONE_QUERY, [], |r| r.get(0))?;
     let raised = [
@@ -303,27 +303,24 @@ fn raise_text(conn: &Connection, mark: &str, current: &str, step: Step, rows: bo
 }
 
 fn put_int(conn: &Connection, key: &str, value: i64) -> rusqlite::Result<()> {
-    conn.execute(
+    expect_one(conn.execute(
         "INSERT INTO meta(key, value) VALUES (?2, ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![value, key],
-    )?;
-    Ok(())
+    )?)
 }
 
 fn put_text(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    conn.execute(
+    expect_one(conn.execute(
         "INSERT INTO meta(key, value) VALUES (?2, ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![value, key],
-    )?;
-    Ok(())
+    )?)
 }
 
 /// Starts `step` at its first batch (phase 0, cursor 0) when the catalog has rows for it to pass; with none, the step is not due
 /// (IDLE): there is nothing to recompute, and a cursor an earlier run left would be meaningless.
 fn begin_step(conn: &Connection, step: Step, rows: bool) -> rusqlite::Result<()> {
     let value = if rows { pack(0, 0) } else { IDLE };
-    conn.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![value, step.key()])?;
-    Ok(())
+    expect_one(conn.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![value, step.key()])?)
 }
 
 /// The key a step holds: `phase << 48 | cursor`.
@@ -409,20 +406,22 @@ fn hold(conn: &Connection, holder: &str) -> rusqlite::Result<bool> {
     {
         return Ok(false);
     }
-    conn.execute(
+    expect_one(conn.execute(
         "INSERT INTO scan_leases(id, root, holder, heartbeat, kind) VALUES (?1, x'', ?2, ?3, 'upgrade')
          ON CONFLICT(id) DO UPDATE SET holder = excluded.holder, heartbeat = excluded.heartbeat",
         params![UPGRADE_LEASE, holder, now],
-    )?;
+    )?)?;
     Ok(true)
 }
 
-/// Gives the upgrade's lease back, when `holder` has it.
+/// Gives the upgrade's lease back, when `holder` has it. The rows deleted are the lease (one) or none (another holder's, or
+/// none's): either is the answer the caller needs, so the count is only logged.
 fn release(conn: &Connection, holder: &str) -> Result<()> {
-    conn.execute(
+    let given = conn.execute(
         "DELETE FROM scan_leases WHERE id = ?1 AND kind = 'upgrade' AND holder = ?2",
         params![UPGRADE_LEASE, holder],
     )?;
+    tracing::debug!(given, "the upgrade's lease given back: none when another holder has it");
     Ok(())
 }
 
@@ -458,14 +457,13 @@ fn run_batch(tx: &Transaction<'_>, step: Step, holder: &str, rules: PathRules, b
         // Run by `upgrade_step_sized` in a transaction of its own; never a batch.
         Step::Thumbs => (IDLE, 0),
     };
-    tx.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![next, step.key()])?;
+    expect_one(tx.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![next, step.key()])?)?;
     Ok(Outcome::Ran(rows))
 }
 
 /// Sets `counts.bulk`: the stamps the Upgrade's passes would otherwise write stand down (`baseline.sql`'s Upgrade section).
 fn set_bulk(tx: &Connection, on: bool) -> rusqlite::Result<()> {
-    tx.execute("UPDATE counts SET bulk = ?1 WHERE id = 1", [i64::from(on)])?;
-    Ok(())
+    expect_one(tx.execute("UPDATE counts SET bulk = ?1 WHERE id = 1", [i64::from(on)])?)
 }
 
 /// The import's flags. Phase 0 (Pass A): every file's flag as the new version gives it: 0 when it has an analysis at this
@@ -497,10 +495,12 @@ fn borders(tx: &Transaction<'_>, phase: i64, lo: i64, batch: i64) -> rusqlite::R
     let (hi, more) = span(tx, "files", "id", lo, batch)?;
     set_bulk(tx, true)?;
     let rows = if phase == 0 {
-        tx.execute(
+        // The failures forgotten here are not counted: the batch's rows are the borders' own writes below.
+        let forgotten = tx.execute(
             "DELETE FROM file_failures WHERE pass = 'borders' AND file_id >= ?1 AND file_id < ?2",
             params![lo, hi],
         )?;
+        tracing::debug!(forgotten, "border failures forgotten in a batch: the detector is new");
         tx.execute(
             concat!(
                 "UPDATE files SET borders_due = CASE WHEN missing = 0 AND pending = 0
@@ -546,12 +546,14 @@ fn pairing(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)>
     let (hi, more) = span(tx, "analysis", "file_id", lo, batch)?;
     let dropped =
         tx.execute("DELETE FROM pdq_pairs WHERE (a >= ?1 AND a < ?2) OR (b >= ?1 AND b < ?2)", params![lo, hi])?;
-    tx.execute(
+    // The owed rows inserted are not counted: `OR IGNORE` makes their number depend on the rows already owed. Logged only.
+    let owed = tx.execute(
         "INSERT OR IGNORE INTO pairs_owed(file_id)
          SELECT file_id FROM analysis WHERE pdq_dihedral IS NOT NULL AND pdq_quality >= ?3 AND file_id >= ?1 AND file_id < ?2",
         params![lo, hi, pg_model::pdq::MIN_QUALITY],
     )?;
-    tx.execute(next_seq!(), [])?;
+    tracing::debug!(dropped, owed, "pairs dropped and owed again in a batch");
+    tx.execute_batch(next_seq!())?;
     Ok((after(0, hi, more, 0), count(dropped)))
 }
 
@@ -566,7 +568,7 @@ fn held(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
     };
     let _tag = pg_dbfile::write_tag("upgrade.held");
     for id in &ids {
-        tx.execute("UPDATE links SET missing = 1 WHERE id = ?1", [id])?;
+        expect_one(tx.execute("UPDATE links SET missing = 1 WHERE id = ?1", [id])?)?;
     }
     Ok((after(0, hi, more, 0), count(ids.len())))
 }
@@ -576,7 +578,8 @@ fn held(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
 /// so the files made later are the triggers' from the start.
 fn root_sets(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
     let (hi, more) = span(tx, "files", "id", lo, batch)?;
-    crate::root_sets::fill(tx, lo, hi)?;
+    let sets = crate::root_sets::fill(tx, lo, hi)?;
+    tracing::debug!(sets, "root sets counted in a batch");
     let files: i64 =
         tx.query_row("SELECT count(*) FROM files WHERE id >= ?1 AND id < ?2", params![lo, hi], |r| r.get(0))?;
     Ok((after(0, hi, more, 0), count(files)))
@@ -626,17 +629,17 @@ fn keys_placeholders(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64
         let Some(location) = location else { continue };
         let name_key = name_key_of(rules, &location);
         if rules.location_key(&location) != stored_key {
-            tx.execute(
+            expect_one(tx.execute(
                 "UPDATE folders SET path_key = ?1 WHERE id = ?2",
                 params![placeholder(PLACEHOLDER_FOLDER, id), id],
-            )?;
+            )?)?;
             moved += 1;
         }
         if name_key != stored_name_key {
-            tx.execute(
+            expect_one(tx.execute(
                 "UPDATE folders SET name_key = ?1 WHERE id = ?2",
                 params![placeholder(PLACEHOLDER_NAME, id), id],
-            )?;
+            )?)?;
         }
     }
     Ok((after(0, hi, more, KEYS_LAST), count(moved)))
@@ -713,12 +716,18 @@ fn keys_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64) -> R
         // algorithm's is not written. Each row's keys come from its own path, so the rows under it need no change here.
         let name_key = name_key_of(rules, &location);
         if key != stored || name_key != stored_name {
-            tx.execute("UPDATE folders SET path_key = ?1, name_key = ?2 WHERE id = ?3", params![key, name_key, id])?;
+            expect_one(tx.execute(
+                "UPDATE folders SET path_key = ?1, name_key = ?2 WHERE id = ?3",
+                params![key, name_key, id],
+            )?)?;
         }
         if merged != stored_merged {
             let mid = crate::tree::merged_folder(tx, &merged)?;
-            tx.execute("UPDATE folders SET mid = ?1 WHERE id = ?2", params![mid, id])?;
-            tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", params![mid, id])?;
+            expect_one(tx.execute("UPDATE folders SET mid = ?1 WHERE id = ?2", params![mid, id])?)?;
+            // The links re-pointed are not counted: how many there are depends on the folder's files. Logged only.
+            let repointed =
+                tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", params![mid, id])?;
+            tracing::debug!(folder = id, repointed, "links re-pointed to their folder's merged folder");
         }
     }
     Ok((after(1, hi, more, KEYS_LAST), count(moved)))
@@ -786,7 +795,7 @@ mod tests {
     /// Every fourth file is missing. The steps have run on the empty catalog first, so the marks are settled.
     fn library(n: i64) -> Catalog {
         let c = Catalog::prepare(std::path::Path::new(":memory:"), versions(), PathRules::Posix).unwrap();
-        c.run_upgrades(&|| false).unwrap();
+        assert_eq!(c.run_upgrades(&|| false).unwrap(), Progress::Done);
         state::add_scan(&c, 1, &spelled(PathRules::Posix, "D:")).unwrap();
         state::add_folder(&c, 1, &spelled(PathRules::Posix, r"D:\x")).unwrap();
         let files: Vec<fixture::File> =
@@ -797,7 +806,9 @@ mod tests {
                 raw::insert_analysis(&c, &raw::AnalysisRow::image(i, 10 + i, 100 + i));
             }
             if i % 4 == 0 {
-                c.conn.execute("UPDATE analysis SET version = version + 1 WHERE file_id = ?1", [i]).unwrap();
+                let changed =
+                    c.conn.execute("UPDATE analysis SET version = version + 1 WHERE file_id = ?1", [i]).unwrap();
+                assert_eq!(changed, 1, "file {i} has the analysis it was given");
             }
             if i % 5 == 0 {
                 raw::set_missing(&c, FileId::new(i));
@@ -827,7 +838,10 @@ mod tests {
     /// The Import pass's oracle: today's whole-table statement (`set_import_version`) on a library, its flags as it leaves them.
     fn oracle_import(n: i64) -> Catalog {
         let c = library(n);
-        lifecycle::set_import_version(&c.conn, import_bumped().import).unwrap();
+        assert_eq!(
+            lifecycle::set_import_version(&c.conn, import_bumped().import).unwrap(),
+            lifecycle::MarkChange::Raised
+        );
         c
     }
 
@@ -852,15 +866,18 @@ mod tests {
         let a = library(40);
         let b = {
             let c = library(40);
-            lifecycle::set_import_version(&c.conn, import_bumped().import + 1).unwrap();
+            assert_eq!(
+                lifecycle::set_import_version(&c.conn, import_bumped().import + 1).unwrap(),
+                lifecycle::MarkChange::Raised
+            );
             c
         };
         begin_marks(&a.conn, import_bumped()).unwrap();
         for _ in 0..3 {
-            a.upgrade_step_sized("test", 5).unwrap();
+            assert!(matches!(a.upgrade_step_sized("test", 5).unwrap(), Progress::Batch { .. }), "a batch ran");
         }
         begin_marks(&a.conn, moved(|v| v.import += 2)).unwrap();
-        run_to_end(&a, 5);
+        assert!(run_to_end(&a, 5) >= 1, "the pass ran again");
         assert_eq!(flags(&a), flags(&b));
     }
 
@@ -918,7 +935,7 @@ mod tests {
         assert!(matches!(c.gate(Need::Import), Err(Error::UpgradePending { steps }) if steps == [Step::Import]));
         assert!(matches!(c.gate(Need::Hashes), Err(Error::UpgradePending { steps }) if steps == [Step::Import]));
         assert!(matches!(c.gate(Need::Pairing), Err(Error::UpgradePending { steps }) if steps == [Step::Import]));
-        run_to_end(&c, 1);
+        assert!(run_to_end(&c, 1) >= 1, "the import ran");
         c.gate(Need::Import).unwrap();
         c.gate(Need::Borders).unwrap();
         c.gate(Need::Pairing).unwrap();
@@ -943,7 +960,7 @@ mod tests {
         assert_eq!(crate::root_sets::counted_below(&c.conn).unwrap(), IDLE);
 
         told.clear();
-        c.run_upgrades_telling(&|| false, &mut || told.push(due())).unwrap();
+        assert_eq!(c.run_upgrades_telling(&|| false, &mut || told.push(due())).unwrap(), Progress::Done);
         assert_eq!(told, [(vec![], IDLE)], "a run with nothing due says so too: the steps may be another's work");
     }
 
@@ -953,14 +970,13 @@ mod tests {
         let c = library(3);
         begin_marks(&c.conn, import_bumped()).unwrap();
         c.conn
-            .execute(
+            .execute_batch(
                 "INSERT INTO scan_leases(id, root, holder, heartbeat, kind) VALUES (-1, x'', 'elsewhere', unixepoch(), 'upgrade')",
-                [],
             )
             .unwrap();
         assert_eq!(c.upgrade_step_sized("mine", 1).unwrap(), Progress::Busy);
-        c.conn.execute("DELETE FROM scan_leases WHERE id = -1", []).unwrap();
-        run_to_end(&c, 1);
+        c.conn.execute_batch("DELETE FROM scan_leases WHERE id = -1").unwrap();
+        assert!(run_to_end(&c, 1) >= 1, "the pass runs once the lease is free");
     }
 
     /// The keys step, at every stop and at size 1, ends with the keys the whole-table recompute gives, and the folder keys
@@ -977,7 +993,7 @@ mod tests {
                 state::add_folder(&c, i, &spelled(rules, &format!(r"D:\d{i}"))).unwrap();
             }
             garbage(&c);
-            c.conn.execute("UPDATE meta SET value = 'older' WHERE key = 'key_version'", []).unwrap();
+            c.conn.execute_batch("UPDATE meta SET value = 'older' WHERE key = 'key_version'").unwrap();
             c
         };
         let a = build();
@@ -989,7 +1005,7 @@ mod tests {
             tx.commit().unwrap();
         }
         begin_marks(&a.conn, versions()).unwrap();
-        run_to_end(&a, 1);
+        assert!(run_to_end(&a, 1) >= 1, "the keys ran");
         let keyed = |c: &Catalog| -> Vec<(i64, Vec<u8>, Vec<u8>)> {
             let mut read = c
                 .conn
@@ -1051,12 +1067,12 @@ mod tests {
         let a = library(6);
         let b = library(6);
         for c in [&a, &b] {
-            c.conn.execute("UPDATE links SET ext = 250 WHERE file_id = 2", []).unwrap();
-            c.conn.execute("UPDATE meta SET value = 'older' WHERE key = 'held_exts'", []).unwrap();
+            c.conn.execute_batch("UPDATE links SET ext = 250 WHERE file_id = 2").unwrap();
+            c.conn.execute_batch("UPDATE meta SET value = 'older' WHERE key = 'held_exts'").unwrap();
         }
         lifecycle::mark_unheld_missing(&b.conn).unwrap();
         begin_marks(&a.conn, versions()).unwrap();
-        run_to_end(&a, 2);
+        assert!(run_to_end(&a, 2) >= 1, "the held step ran");
         let missing = |c: &Catalog| -> Vec<(i64, i64)> {
             let mut read = c.conn.prepare("SELECT id, missing FROM files ORDER BY id").unwrap();
             read.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()

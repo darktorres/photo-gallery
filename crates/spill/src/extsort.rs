@@ -12,7 +12,7 @@ use pg_model::bytes::ByteUnits;
 
 use crate::dir::SpillDir;
 use crate::error::{Error, Result};
-use crate::record::{read_len, record_len};
+use crate::record::{check_record_len, read_len, record_len};
 
 /// The runs one merge reads at once. A sort with more runs merges them in groups of this many, level by level.
 pub const FAN_IN: usize = 64;
@@ -73,7 +73,7 @@ impl ExtSort {
 
     /// Adds a record. When the buffer is full, its records are sorted and written as a run first.
     pub fn push(&mut self, record: &[u8]) -> Result<()> {
-        record_len(record)?;
+        check_record_len(record)?;
         let used = self.data.len() + self.spans.len() * SPAN_COST;
         if !self.spans.is_empty() && used + record.len() + SPAN_COST > self.buffer_bytes {
             self.flush_run()?;
@@ -364,7 +364,7 @@ mod tests {
     // The sort equals a stable sort by key, with runs and merge levels: a small buffer makes more than FAN_IN runs.
     #[test]
     fn the_sort_equals_a_stable_sort() {
-        let base = pg_testkit::run_folder("spill", "extsort-stable").unwrap();
+        let base = pg_platform::testing::run_folder("spill", "extsort-stable").unwrap();
         let dir = SpillDir::create(&base.join("sort")).unwrap();
         let input = records(40_000, 300);
         let mut sort = ExtSort::new(dir, 4096, by_key);
@@ -382,7 +382,7 @@ mod tests {
     /// group, here many small runs against one.
     #[test]
     fn merge_reduce_gives_the_same_sums_however_the_runs_group() {
-        let base = pg_testkit::run_folder("spill", "extsort-groups").unwrap();
+        let base = pg_platform::testing::run_folder("spill", "extsort-groups").unwrap();
         let sums = |buffer: usize, dir: &str| -> Vec<(u16, u32)> {
             let dir = SpillDir::create(&base.join(dir)).unwrap();
             let mut sort = ExtSort::new(dir, buffer, by_key);
@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn merge_reduce_joins_equal_keys_across_runs() {
-        let base = pg_testkit::run_folder("spill", "extsort-reduce").unwrap();
+        let base = pg_platform::testing::run_folder("spill", "extsort-reduce").unwrap();
         let dir = SpillDir::create(&base.join("sort")).unwrap();
         let mut sort = ExtSort::new(dir, 4096, by_key);
         let mut expected = [0u32; 50];
@@ -454,7 +454,7 @@ mod tests {
     // An empty sort is an empty stream.
     #[test]
     fn an_empty_sort_has_no_records() {
-        let base = pg_testkit::run_folder("spill", "extsort-empty").unwrap();
+        let base = pg_platform::testing::run_folder("spill", "extsort-empty").unwrap();
         let dir = SpillDir::create(&base.join("sort")).unwrap();
         let mut stream = ExtSort::new(dir, DEFAULT_SORT_BUFFER, by_key).merge_reduce(|_, _| None).unwrap();
         assert!(stream.next().is_none());

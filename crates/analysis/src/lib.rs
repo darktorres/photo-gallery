@@ -83,32 +83,37 @@ pub(crate) fn count_failure(class: &'static str, error: &dyn std::fmt::Display) 
 /// own count (`pg_platform::diag`) is of every pass since the start; this is of one pass. Fixed counters: no growth.
 #[derive(Debug, Default)]
 pub struct Failures {
-    codec: std::sync::atomic::AtomicU64,
-    read: std::sync::atomic::AtomicU64,
-    video: std::sync::atomic::AtomicU64,
-    invalid: std::sync::atomic::AtomicU64,
-    size: std::sync::atomic::AtomicU64,
+    counts: std::sync::Mutex<Counts>,
+}
+
+/// A pass's failures by class: one `u64` each, the fixed set of `Error::class`.
+#[derive(Debug, Default, Clone, Copy)]
+struct Counts {
+    codec: u64,
+    read: u64,
+    video: u64,
+    invalid: u64,
+    size: u64,
 }
 
 impl Failures {
     /// Counts one failure of `error`'s class.
     pub(crate) fn add(&self, error: &Error) {
+        let mut counts = self.counts();
         let counter = match error.class() {
-            "analysis_codec" => &self.codec,
-            "analysis_read" => &self.read,
-            "analysis_video" => &self.video,
-            "analysis_invalid" => &self.invalid,
-            _ => &self.size,
+            "analysis_codec" => &mut counts.codec,
+            "analysis_read" => &mut counts.read,
+            "analysis_video" => &mut counts.video,
+            "analysis_invalid" => &mut counts.invalid,
+            _ => &mut counts.size,
         };
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *counter += 1;
     }
 
     /// The failures counted so far, in all.
     pub fn total(&self) -> u64 {
-        [&self.codec, &self.read, &self.video, &self.invalid, &self.size]
-            .iter()
-            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-            .fold(0, u64::saturating_add)
+        let c = *self.counts();
+        [c.codec, c.read, c.video, c.invalid, c.size].into_iter().fold(0, u64::saturating_add)
     }
 
     /// Logs the totals by class as one `info` event, `analysis.failures`, with the pass's name (`import`, `hashes`,
@@ -117,15 +122,20 @@ impl Failures {
         if self.total() == 0 {
             return;
         }
-        let get = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        let c = *self.counts();
         tracing::info!(
             pass,
-            analysis_codec = get(&self.codec),
-            analysis_read = get(&self.read),
-            analysis_video = get(&self.video),
-            analysis_invalid = get(&self.invalid),
-            analysis_size = get(&self.size),
+            analysis_codec = c.codec,
+            analysis_read = c.read,
+            analysis_video = c.video,
+            analysis_invalid = c.invalid,
+            analysis_size = c.size,
             "analysis.failures"
         );
+    }
+
+    /// The counts, locked. A poisoned lock is read anyway: the counts are plain numbers, whatever a panic left.
+    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

@@ -106,11 +106,10 @@ pub(super) fn keys_page(tx: &Transaction<'_>, rules: PathRules, after: i64, batc
         let Some(location) = rules.parse_location(serial.cast_unsigned(), &path) else { continue };
         let values = tree::values(rules, &location);
         let mid = tree::merged_folder(tx, &values.merged)?;
-        tx.prepare_cached("UPDATE folders SET path_key = ?1, mid = ?2 WHERE id = ?3")?.execute(params![
-            values.path_key,
-            mid,
-            id
-        ])?;
+        let updated = tx
+            .prepare_cached("UPDATE folders SET path_key = ?1, mid = ?2 WHERE id = ?3")?
+            .execute(params![values.path_key, mid, id])?;
+        crate::error::one_row(updated, "the folder's key row")?;
     }
     Ok(last)
 }
@@ -119,13 +118,12 @@ pub(super) fn keys_page(tx: &Transaction<'_>, rules: PathRules, after: i64, batc
 /// recorded in `rebuild_folder_map` and deleted (nothing names a folder yet: the tables that do are copied after, through
 /// the map). Returns the rows merged.
 pub(super) fn merge_same_keys(tx: &Transaction<'_>) -> Result<u64> {
-    tx.execute(
+    tx.execute_batch(
         "INSERT INTO rebuild_folder_map(dropped, kept)
          SELECT f.id, d.kept FROM folders f
            JOIN (SELECT path_key, min(id) AS kept FROM folders GROUP BY path_key HAVING count(*) > 1) d
              ON d.path_key = f.path_key
           WHERE f.id <> d.kept",
-        [],
     )?;
     {
         let mut merged = tx.prepare("SELECT dropped, kept FROM rebuild_folder_map ORDER BY dropped")?;
@@ -142,6 +140,6 @@ pub(super) fn merge_same_keys(tx: &Transaction<'_>) -> Result<u64> {
 /// The merged folders no folder is in once the tree is made: the copy's placeholder, and the merged folder of a row that
 /// was merged or dropped. One read of the folders' merged folders.
 pub(super) fn drop_unused_merged(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute("DELETE FROM mfolders WHERE id NOT IN (SELECT mid FROM folders)", [])?;
+    tx.execute_batch("DELETE FROM mfolders WHERE id NOT IN (SELECT mid FROM folders)")?;
     Ok(())
 }

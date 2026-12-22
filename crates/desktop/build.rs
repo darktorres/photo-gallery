@@ -29,5 +29,5 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_QT_THREAD_TEST").is_some() {
         builder = builder.cpp_file("cpp/qt_thread_test.cpp");
     }
-    builder.build();
+    builder.build().export();
 }

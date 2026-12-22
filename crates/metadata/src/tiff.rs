@@ -143,7 +143,10 @@ impl<'a> Tiff<'a> {
         let at = self.value_at(e);
         let start = if len <= inline { at } else { self.offset_at(at)? };
         let range = start..start.checked_add(len)?;
-        self.data.get(range.clone())?;
+        // The range starts at or before its end, so it is inside the data exactly when its end is.
+        if range.end > self.data.len() {
+            return None;
+        }
         Some(range)
     }
 

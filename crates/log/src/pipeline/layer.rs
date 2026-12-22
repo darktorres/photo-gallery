@@ -54,7 +54,9 @@ static SUBMIT: OnceLock<fn(Record)> = OnceLock::new();
 
 /// Sets where the layer's records are routed. Called once, by the install or by a test capture.
 pub(crate) fn set_submit(route: fn(Record)) {
-    let _ = SUBMIT.set(route);
+    if SUBMIT.set(route).is_err() {
+        tracing::debug!("set_submit: a route is already set; this one is ignored");
+    }
 }
 
 /// Routes a record through the install's routing (see [`set_submit`]).
@@ -289,17 +291,20 @@ struct Reentry;
 impl Reentry {
     /// Marks the start of a callback.
     fn enter() -> Reentry {
-        let _ = IN_CALLBACK.try_with(|flag| {
-            debug_assert!(!flag.get(), "a layer callback re-entered another one");
-            flag.set(true);
-        });
+        // A thread at teardown has no flag to set: its callbacks then run unguarded.
+        IN_CALLBACK
+            .try_with(|flag| {
+                debug_assert!(!flag.get(), "a layer callback re-entered another one");
+                flag.set(true);
+            })
+            .unwrap_or_default();
         Reentry
     }
 }
 
 impl Drop for Reentry {
     fn drop(&mut self) {
-        let _ = IN_CALLBACK.try_with(|flag| flag.set(false));
+        IN_CALLBACK.try_with(|flag| flag.set(false)).unwrap_or_default();
     }
 }
 
@@ -325,13 +330,13 @@ impl Fields {
         if field.name() == "message" {
             self.message = Some(text);
         } else {
-            let _ = self.map.insert(field.name().to_string(), Value::String(text));
+            self.map.extend([(field.name().to_string(), Value::String(text))]);
         }
     }
 
     /// Stores a typed field.
     fn typed(&mut self, field: &Field, value: Value) {
-        let _ = self.map.insert(field.name().to_string(), value);
+        self.map.extend([(field.name().to_string(), value)]);
     }
 }
 
@@ -427,6 +432,33 @@ impl Visit for Counters {
     }
 }
 
+/// Sets the counters and markers `counters` carries on span `sid`'s entry: each one it has replaces the entry's (the last set
+/// wins). A span not in the table (it has closed) is left alone.
+fn apply_counters(spans: &mut BTreeMap<u64, Live>, sid: u64, counters: Counters) {
+    let Some(live) = spans.get_mut(&sid) else { return };
+    if let Some(items) = counters.items {
+        live.items = items;
+    }
+    if let Some(bytes) = counters.bytes {
+        live.bytes = bytes;
+    }
+    if let Some(failed) = counters.failed {
+        live.failed = failed;
+    }
+    if let Some(paused) = counters.paused_ms {
+        live.paused_ms = paused;
+    }
+    if let Some(total) = counters.total {
+        live.total = Some(total);
+    }
+    if let Some(lane) = counters.lane {
+        live.lane = Some(lane);
+    }
+    if let Some(pass) = counters.pass {
+        live.pass = Some(pass);
+    }
+}
+
 /// A tally's totals as the layer adds them up (the fields of `pg_span::Totals`, which the layer only reads).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Agg {
@@ -476,20 +508,23 @@ pub(crate) fn kind_name(kind: StepKind) -> &'static str {
 /// A tally of a class with its totals, as an `end` record's `own` or `rolled` entry: the totals, the kind, `timed: false`
 /// for a count-only tally and `rollup: true` for a tally its ancestors also total. The defaults are left out.
 fn tally_json(class: &Class, agg: Agg) -> Value {
+    // Each key is set once on a map made here, so the entries are added as a batch and no old value is returned.
     let mut entry = Map::new();
-    let _ = entry.insert("count".to_string(), json!(agg.count));
-    let _ = entry.insert("total_ms".to_string(), num(agg.total_ms));
-    let _ = entry.insert("max_ms".to_string(), num(agg.max_ms));
-    let _ = entry.insert("items".to_string(), json!(agg.items));
-    let _ = entry.insert("kind".to_string(), json!(kind_name(class.kind)));
+    entry.extend([
+        ("count".to_string(), json!(agg.count)),
+        ("total_ms".to_string(), num(agg.total_ms)),
+        ("max_ms".to_string(), num(agg.max_ms)),
+        ("items".to_string(), json!(agg.items)),
+        ("kind".to_string(), json!(kind_name(class.kind))),
+    ]);
     if agg.cpu_ms > 0.0 {
-        let _ = entry.insert("cpu_ms".to_string(), num(agg.cpu_ms));
+        entry.extend([("cpu_ms".to_string(), num(agg.cpu_ms))]);
     }
     if !class.timed {
-        let _ = entry.insert("timed".to_string(), Value::Bool(false));
+        entry.extend([("timed".to_string(), Value::Bool(false))]);
     }
     if class.rollup {
-        let _ = entry.insert("rollup".to_string(), Value::Bool(true));
+        entry.extend([("rollup".to_string(), Value::Bool(true))]);
     }
     Value::Object(entry)
 }
@@ -516,12 +551,13 @@ fn sections(own: &[(Class, Agg)], rolled: &[(Class, Agg)]) -> Sections {
                 out.flow_totals.entry(class.name).or_default().add(*agg);
             } else {
                 let map = if into_rolled { &mut out.rolled } else { &mut out.own };
-                let _ = map.insert(class.name.to_string(), tally_json(class, *agg));
+                // A name is one tally in its scope, so it is new in its section.
+                map.extend([(class.name.to_string(), tally_json(class, *agg))]);
             }
         }
     }
     for (name, agg) in &out.flow_totals {
-        let _ = out.flows.insert((*name).to_string(), json!({ "count": agg.count, "items": agg.items }));
+        out.flows.extend([((*name).to_string(), json!({ "count": agg.count, "items": agg.items }))]);
     }
     out
 }
@@ -542,16 +578,18 @@ fn imbalances(balances: &[Balance], flows: &BTreeMap<&'static str, Agg>) -> Vec<
         for part in *parts {
             let n = flow_amount(flows.get(part));
             sum = sum.saturating_add(n);
-            let _ = part_map.insert((*part).to_string(), json!(n));
+            part_map.extend([((*part).to_string(), json!(n))]);
         }
         if sum != whole_n {
-            let mut fields = Map::new();
-            let _ = fields.insert("whole".to_string(), json!(whole));
-            let _ = fields.insert("whole_n".to_string(), json!(whole_n));
-            let _ = fields.insert("parts".to_string(), Value::Object(part_map));
-            let _ = fields.insert("parts_n".to_string(), json!(sum));
             let diff = i128::from(whole_n) - i128::from(sum);
-            let _ = fields.insert("difference".to_string(), json!(i64::try_from(diff).unwrap_or(i64::MAX)));
+            let mut fields = Map::new();
+            fields.extend([
+                ("whole".to_string(), json!(whole)),
+                ("whole_n".to_string(), json!(whole_n)),
+                ("parts".to_string(), Value::Object(part_map)),
+                ("parts_n".to_string(), json!(sum)),
+                ("difference".to_string(), json!(i64::try_from(diff).unwrap_or(i64::MAX))),
+            ]);
             out.push(fields);
         }
     }
@@ -752,11 +790,13 @@ where
             let mut ext = span.extensions_mut();
             ext.insert(SpanTag { sid });
             if let Some(scope) = &scope {
-                // A second layer on the same registry (a test capture's) may have given the span its scope already.
-                let _previous = ext.replace(Arc::clone(scope));
+                // A second layer on the same registry (a test capture's) may have given the span its scope already: its
+                // scope is replaced by this one, and the replaced one is dropped.
+                drop(ext.replace(Arc::clone(scope)));
             }
-            // The live counters `pg_span::live` finds, shared with the table for the watchdog.
-            let _previous = ext.replace(Arc::clone(&live_counts));
+            // The live counters `pg_span::live` finds, shared with the table for the watchdog. A second layer's are
+            // replaced the same way.
+            drop(ext.replace(Arc::clone(&live_counts)));
         }
         let now = pg_span::mono_ms();
         let level = Level::from_tracing(meta.level());
@@ -791,7 +831,9 @@ where
                 rolled: BTreeMap::new(),
                 unattributed: false,
             };
-            table.spans.insert(sid, live);
+            // The sid comes from the process-wide counter, so the key is new. `extend` stores it as `insert` would,
+            // and returns `()`.
+            table.spans.extend([(sid, live)]);
             lane
         };
         let mut record = Record::new(Kind::Begin, level, meta.target(), meta.name());
@@ -809,30 +851,7 @@ where
         let Some(sid) = sid_of(&ctx, id) else { return };
         let mut counters = Counters::default();
         values.record(&mut counters);
-        let mut table = lock(&TABLE);
-        if let Some(live) = table.spans.get_mut(&sid) {
-            if let Some(items) = counters.items {
-                live.items = items;
-            }
-            if let Some(bytes) = counters.bytes {
-                live.bytes = bytes;
-            }
-            if let Some(failed) = counters.failed {
-                live.failed = failed;
-            }
-            if let Some(paused) = counters.paused_ms {
-                live.paused_ms = paused;
-            }
-            if let Some(total) = counters.total {
-                live.total = Some(total);
-            }
-            if let Some(lane) = counters.lane {
-                live.lane = Some(lane);
-            }
-            if let Some(pass) = counters.pass {
-                live.pass = Some(pass);
-            }
-        }
+        apply_counters(&mut lock(&TABLE).spans, sid, counters);
     }
 
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
@@ -874,7 +893,8 @@ where
         let serial = current.serial();
         let top_after = current.with_frames(|frames| {
             if let Some(pos) = frames.iter().rposition(|frame| *frame == sid) {
-                frames.remove(pos);
+                // Removing the frame is the effect wanted here: `drop` of the `Drain` is that removal.
+                drop(frames.drain(pos..=pos));
             }
             frames.last().copied()
         });
@@ -973,11 +993,12 @@ where
             rolled: parts.rolled,
             flows: parts.flows,
         });
+        // The record's fields are only these, each set once: they are added as a batch.
         if live.unattributed {
-            let _ = record.fields.insert("unattributed".to_string(), Value::Bool(true));
+            record.fields.extend([("unattributed".to_string(), Value::Bool(true))]);
         }
         if let Some(total) = counts.total {
-            let _ = record.fields.insert("total".to_string(), json!(total));
+            record.fields.extend([("total".to_string(), json!(total))]);
         }
         submit(record);
         for fields in imbalances(&balances, &parts.flow_totals) {
@@ -986,13 +1007,26 @@ where
             warn.lane = live.lane.clone();
             warn.span = path.clone();
             warn.fields = fields;
-            let _ = warn.fields.insert("span_name".to_string(), json!(live.name));
+            warn.fields.extend([("span_name".to_string(), json!(live.name))]);
             submit(warn);
         }
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let _guard = Reentry::enter();
+        if event.metadata().target() == pg_span::COUNT_TARGET {
+            // A counter `pg_span::Counts` set on its span: the span's counter is set, and no record is written.
+            let sid = ctx.event_span(event).and_then(|span| {
+                let ext = span.extensions();
+                ext.get::<SpanTag>().map(|tag| tag.sid)
+            });
+            if let Some(sid) = sid {
+                let mut counters = Counters::default();
+                event.record(&mut counters);
+                apply_counters(&mut lock(&TABLE).spans, sid, counters);
+            }
+            return;
+        }
         // A bridged `log` record is written under its own target and level, not the bridge's.
         let (target, level): (String, Level) = match event.normalized_metadata() {
             Some(meta) => (meta.target().to_string(), Level::from_tracing(meta.level())),
@@ -1037,7 +1071,7 @@ mod tests {
     fn a_chain_credit_reaches_every_ancestor_and_stops_at_a_gap() {
         let mut spans = BTreeMap::new();
         for (sid, parent) in [(1u64, None), (2, Some(1)), (3, Some(2)), (4, Some(99))] {
-            spans.insert(sid, bare(parent));
+            assert!(spans.insert(sid, bare(parent)).is_none());
         }
         credit_chain(&mut spans, 3, 500);
         assert_eq!(spans.get(&3).map(|l| l.last_moved_ms), Some(500));
@@ -1055,7 +1089,7 @@ mod tests {
     #[test]
     fn a_time_before_the_last_movement_does_not_move_it_back() {
         let mut spans = BTreeMap::new();
-        spans.insert(1, bare(None));
+        assert!(spans.insert(1, bare(None)).is_none());
         credit_chain(&mut spans, 1, 800);
         credit_chain(&mut spans, 1, 300);
         assert_eq!(spans.get(&1).map(|l| l.last_moved_ms), Some(800));
@@ -1075,7 +1109,7 @@ mod tests {
     fn an_entry_charges_its_wall_less_its_waits_and_its_cpu() {
         let enter = Enter {
             serial: 1,
-            at: Instant::now() - Duration::from_millis(100),
+            at: Instant::now().checked_sub(Duration::from_millis(100)).expect("an instant 100 ms back"),
             waited_ms: 5.0,
             cpu_ns: Some(1_000_000),
         };
@@ -1150,7 +1184,9 @@ mod tests {
     fn global_file_layer() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(FileLayer));
+            if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(FileLayer)).is_err() {
+                tracing::debug!("a global subscriber was already set by another test; this one is not");
+            }
         });
     }
 
@@ -1172,7 +1208,7 @@ mod tests {
             let child = tracing::info_span!(parent: &parent, "test.exit.child");
             pg_span::adopt(&child);
             let entered_at = pg_span::mono_ms();
-            past(entered_at);
+            assert!(past(entered_at) > entered_at, "the clock moved past the enter");
             pg_span::tick();
             (entered_at, parent)
         })
@@ -1198,7 +1234,7 @@ mod tests {
             let disabled = tracing::info_span!("test.filter.disabled");
             let _inside = disabled.enter();
             let entered_at = pg_span::mono_ms();
-            past(entered_at);
+            assert!(past(entered_at) > entered_at, "the clock moved past the enter");
             pg_span::tick();
             credit_all(pg_span::mono_ms());
             let rows = view(pg_span::mono_ms(), 0);

@@ -74,13 +74,11 @@ pub(crate) fn create_for_delete(path: &Path) -> io::Result<HeldLock> {
 fn open_for_delete(path: &Path, create: bool) -> io::Result<HeldLock> {
     use std::os::windows::fs::OpenOptionsExt;
     let mut options = fs::OpenOptions::new();
-    options
+    let options = options
         .access_mode(windows::GENERIC_READ | windows::GENERIC_WRITE | windows::DELETE)
         .share_mode(0)
-        .custom_flags(windows::FILE_FLAG_DELETE_ON_CLOSE);
-    if create {
-        options.create_new(true);
-    }
+        .custom_flags(windows::FILE_FLAG_DELETE_ON_CLOSE)
+        .create_new(create);
     Ok(HeldLock { file: options.open(path)?, delete_on_close: true })
 }
 
@@ -133,8 +131,12 @@ pub(crate) fn create_held(path: &Path) -> io::Result<HeldLock> {
             Ok(()) => fs::hard_link(&hidden, path),
             Err(err) => Err(err),
         };
-        // The hidden name goes either way: a cleanup may have taken it already.
-        let _ = fs::remove_file(&hidden);
+        // The hidden name goes either way: a cleanup may have taken it already (NotFound), which is expected.
+        match fs::remove_file(&hidden) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => crate::diag::failure("claim_hidden_name_kept", &format!("{}: {err}", hidden.display())),
+        }
         match linked {
             Ok(()) => return Ok(HeldLock { file, path: path.to_path_buf() }),
             // A cleanup took the hidden name before the lock: this claim starts over with the next number.

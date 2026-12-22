@@ -9,6 +9,8 @@
 //! The pulse also holds the thread's open steps (the step stack its timers push and pop, read by the watchdog with no
 //! lock) and the thread's name, captured when the pulse registers or set with [`set_thread_label`].
 
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -218,9 +220,12 @@ impl Drop for Pulse {
     }
 }
 
-/// Installs the subscriber's exit hook: called once for each thread's pulse as the thread ends. Later calls are ignored.
+/// Installs the subscriber's exit hook: called once for each thread's pulse as the thread ends. Later calls are ignored
+/// (a `debug` record says so).
 pub fn set_exit_hook(hook: fn(&Pulse)) {
-    let _ = EXIT_HOOK.set(hook);
+    if EXIT_HOOK.set(hook).is_err() {
+        tracing::debug!("set_exit_hook: a hook is already installed; this one is ignored");
+    }
 }
 
 fn register_current() -> Arc<Pulse> {
@@ -255,28 +260,32 @@ pub fn sql_tick() {
     bump(|p| &p.sql_ticks);
 }
 
+/// Adds one to the calling thread's counter. A thread at teardown has no pulse, so its movement is not counted.
 fn bump(counter: impl FnOnce(&Pulse) -> &AtomicU64) {
-    let _ = SLOT.try_with(|p| {
+    SLOT.try_with(|p| {
         // Single writer: only this thread writes its own counter, so a load and a store add up.
         let c = counter(p);
         c.store(c.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
-    });
+    })
+    .unwrap_or_default();
 }
 
 /// Sets the note of the calling thread: what it is doing now (a folder, a file, a statement's name). Cheap, and
 /// shown by the watchdog for a stalled thread.
 pub fn note(text: &str) {
-    let _ = SLOT.try_with(|p| {
+    SLOT.try_with(|p| {
         *lock(&p.note) = Some(text.to_string());
-    });
+    })
+    .unwrap_or_default();
 }
 
 /// Names the calling thread for the records: for a thread with no Rust name (Qt's pool threads), whose records would
 /// otherwise show only `tid N`. Replaces the name captured at registration.
 pub fn set_thread_label(label: &str) {
-    let _ = SLOT.try_with(|p| {
+    SLOT.try_with(|p| {
         *lock(&p.name) = Some(label.to_string());
-    });
+    })
+    .unwrap_or_default();
 }
 
 /// Pushes a step on the calling thread's stack (`None` at thread teardown).
@@ -287,12 +296,12 @@ pub(crate) fn push_step(code: u32, kind: StepKind, since_us: u64, unit: Option<U
 /// Pops the step of `token` from the calling thread's stack. The timer that popped it hands its time to the unit open
 /// around it (`breakdown::child_closed`).
 pub(crate) fn pop_step(token: StepToken) {
-    let _ = SLOT.try_with(|p| p.steps.pop(token));
+    SLOT.try_with(|p| p.steps.pop(token)).unwrap_or_default();
 }
 
 /// Sets the live items of the step of `token` on the calling thread's stack.
 pub(crate) fn set_step_items(token: StepToken, items: u64) {
-    let _ = SLOT.try_with(|p| p.steps.set_items(token, items));
+    SLOT.try_with(|p| p.steps.set_items(token, items)).unwrap_or_default();
 }
 
 /// The calling thread's step depth now.
@@ -309,27 +318,31 @@ enum Kind {
 }
 
 /// A wait marked on the calling thread. Dropping the guard ends the mark (and restores the reason of the wait around
-/// it); nested marks count.
+/// it); nested marks count. The guard is not `Send`: its marks are the thread's own counters, written only by that thread,
+/// so it must end on the thread it began on.
 pub struct Depth {
     pulse: Option<Arc<Pulse>>,
     kind: Kind,
     /// The reason code before this wait, restored when it ends.
     previous_reason: u32,
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 fn mark(kind: Kind, reason: &'static str) -> Depth {
     let pulse = current();
     let mut previous_reason = 0;
     if let Some(p) = &pulse {
-        counter_of(p, kind).fetch_add(1, Ordering::Relaxed);
-        // Single writer: only this thread opens and closes its own waits, and sets its own reason.
+        // Single writer: only this thread opens and closes its own waits (the guard is not `Send`), and sets its own
+        // reason.
+        let counter = counter_of(p, kind);
+        counter.store(counter.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
         if p.wait_depth.fetch_add(1, Ordering::Relaxed) == 0 {
             p.wait_since_us.store(crate::clock::mono_us().max(1), Ordering::Relaxed);
         }
         previous_reason = p.wait_reason.load(Ordering::Relaxed);
         p.wait_reason.store(names::code(reason), Ordering::Relaxed);
     }
-    Depth { pulse, kind, previous_reason }
+    Depth { pulse, kind, previous_reason, _thread_bound: PhantomData }
 }
 
 fn counter_of(p: &Pulse, kind: Kind) -> &AtomicU32 {
@@ -343,14 +356,16 @@ fn counter_of(p: &Pulse, kind: Kind) -> &AtomicU32 {
 impl Drop for Depth {
     fn drop(&mut self) {
         if let Some(p) = &self.pulse {
-            counter_of(p, self.kind).fetch_sub(1, Ordering::Relaxed);
+            // Single writer, as in `mark`: this thread ends its own wait.
+            let counter = counter_of(p, self.kind);
+            counter.store(counter.load(Ordering::Relaxed).wrapping_sub(1), Ordering::Relaxed);
             // The outermost wait ends: its time joins the ended waits before the start is cleared, so a reader on another
             // thread sees it at most twice for a moment, never not at all.
             if p.wait_depth.fetch_sub(1, Ordering::Relaxed) == 1 {
                 let since = p.wait_since_us.load(Ordering::Relaxed);
                 if since > 0 {
                     let spent = crate::clock::mono_us().saturating_sub(since);
-                    p.waited_us.fetch_add(spent, Ordering::Relaxed);
+                    p.waited_us.store(p.waited_us.load(Ordering::Relaxed).saturating_add(spent), Ordering::Relaxed);
                 }
                 p.wait_since_us.store(0, Ordering::Relaxed);
             }
@@ -388,10 +403,12 @@ pub fn parked_for(reason: &'static str) -> Depth {
 }
 
 /// A SQLite statement the calling thread is inside: its name is the thread's note, and the statement's age is shown
-/// from its start. Dropping the guard ends it. The statement's handler ticks ([`sql_tick`]) count as its movement.
+/// from its start. Dropping the guard ends it. The statement's handler ticks ([`sql_tick`]) count as its movement. Not
+/// `Send`, as [`Depth`] is: it ends on the thread it began on.
 pub struct Statement {
     pulse: Option<Arc<Pulse>>,
     previous: Option<String>,
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 /// Enters the statement `name` on the calling thread (see [`Statement`]).
@@ -405,7 +422,7 @@ pub fn in_statement(name: &str) -> Statement {
             p.in_sql_since.store(crate::clock::mono_ms().max(1), Ordering::Relaxed);
         }
     }
-    Statement { pulse, previous }
+    Statement { pulse, previous, _thread_bound: PhantomData }
 }
 
 impl Drop for Statement {

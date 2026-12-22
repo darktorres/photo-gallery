@@ -107,13 +107,13 @@ pub fn claim_dead(path: &Path) -> io::Result<Option<DeadClaim>> {
 /// `create` is set. On Windows it is shared for reading and writing but not deleting.
 fn open_sidecar(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.read(true).append(true).create(create);
+    let options = options.read(true).append(true).create(create);
     #[cfg(windows)]
-    {
+    let options = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-    }
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+    };
     options.open(path)
 }
 

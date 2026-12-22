@@ -62,7 +62,7 @@ mod tests {
         let mut bad = sd.clone();
         bad[4] = 200;
         assert!(!descriptor_in_bounds(&bad), "the owner past the end");
-        let mut absolute = sd.clone();
+        let mut absolute = sd;
         absolute[3] = 0;
         assert!(!descriptor_in_bounds(&absolute), "not self-relative");
         assert!(!descriptor_in_bounds(&[]));

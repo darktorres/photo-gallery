@@ -107,7 +107,7 @@ impl Client {
         if let Some(last) = self.last_request {
             let elapsed = last.elapsed();
             if elapsed < MIN_INTERVAL {
-                std::thread::sleep(MIN_INTERVAL - elapsed);
+                std::thread::sleep(MIN_INTERVAL.saturating_sub(elapsed));
             }
         }
         self.last_request = Some(Instant::now());

@@ -12,7 +12,6 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::{Error, Result};
@@ -196,10 +195,10 @@ impl Runner {
         let shared = Arc::new(shared);
         let root = Arc::new(Control::new());
         let announce = shared.changes.clone();
-        root.on_change(move || announce.publish(Change::Progress));
+        root.on_change(move || announce.publish(Change::Progress))?;
         // The inbox reads the ledger again when a pass changed it, within the pass, not only at the round's end.
         let ledger = shared.notices.clone();
-        root.on_ledger_change(move || ledger.poke());
+        root.on_ledger_change(move || ledger.poke())?;
         let lanes = Lanes::start(shared, root, drives)?;
         // A new height or a change of features wakes every lane; the passes they concern end after their batch, and the next
         // round reads the new values.
@@ -389,7 +388,7 @@ impl Runner {
 
     /// Rounds finished so far, for the app to count them as stages: every lane's.
     pub fn rounds(&self) -> u64 {
-        self.lanes.shared.rounds.load(Ordering::Relaxed)
+        self.lanes.shared.rounds_ended()
     }
 
     /// The hide job's passes finished so far (a test waits for its first pass, which runs at the job's start).
@@ -465,7 +464,8 @@ fn register_gauges(catalog_path: &std::path::Path, thumbs: Option<&std::path::Pa
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
 
     use pg_catalog::Catalog;
     use pg_jobs::pipeline::Options;
@@ -498,17 +498,17 @@ mod tests {
     fn a_height_is_held_and_each_change_wakes_the_job_once() {
         let heights = HeightCell::default();
         assert_eq!(heights.get(), None, "no height until the grid asks");
-        let woke = Arc::new(AtomicU64::new(0));
+        let woke = Arc::new(Mutex::new(Vec::<()>::new()));
         let counter = woke.clone();
         heights.listen(move || {
-            counter.fetch_add(1, Ordering::Relaxed);
+            counter.lock().unwrap().push(());
         });
         let at = |px| ThumbHeight::new(px).expect("a height in range");
         heights.set(at(220));
         heights.set(at(220));
         heights.set(at(440));
         assert_eq!(heights.get(), Some(at(440)));
-        assert_eq!(woke.load(Ordering::Relaxed), 2);
+        assert_eq!(woke.lock().unwrap().len(), 2, "one wake for each change of the height");
     }
 
     /// The features are held as they were set, and each change to other features wakes the job once; the same features
@@ -516,17 +516,17 @@ mod tests {
     #[test]
     fn features_are_held_and_each_change_wakes_the_job_once() {
         let features = FeatureCell::new(Features::ALL);
-        let woke = Arc::new(AtomicU64::new(0));
+        let woke = Arc::new(Mutex::new(Vec::<()>::new()));
         let counter = woke.clone();
         features.listen(move || {
-            counter.fetch_add(1, Ordering::Relaxed);
+            counter.lock().unwrap().push(());
         });
         let no_duplicates = Features { borders: true, duplicates: false };
         features.set(Features::ALL);
         features.set(no_duplicates);
         features.set(no_duplicates);
         assert_eq!(features.get(), no_duplicates);
-        assert_eq!(woke.load(Ordering::Relaxed), 1);
+        assert_eq!(woke.lock().unwrap().len(), 1, "one wake for the change to other features");
     }
 
     /// A library folder `images` in a run folder, holding `names` (small PNGs), scanned and imported into the catalog
@@ -559,10 +559,11 @@ mod tests {
         let mut c = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES).unwrap();
         let root = location(&dir.join("images"));
         assert!(c.add_root(&root).unwrap());
-        pg_scan::scan(&mut c, &root, &mounts(), &Control::new()).unwrap();
+        assert!(pg_scan::scan(&mut c, &root, &mounts(), &Control::new()).unwrap().complete, "the scan completes");
         let roots: Vec<_> = c.roots().unwrap().iter().map(|r| r.id).collect();
-        pg_import::import_while(&mut c, &mounts(), &Options::new(Priority::Normal), &roots, &|| true, &Control::new())
-            .unwrap();
+        let options = Options::new(Priority::Normal);
+        let imported = pg_import::import_while(&mut c, &mounts(), &options, &roots, &|| true, &Control::new()).unwrap();
+        assert!(imported.complete, "the import completes");
         (dir, catalog_path, root)
     }
 
@@ -573,7 +574,7 @@ mod tests {
         let (dir, catalog_path, _root) = library("runner-off", &["a.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink);
         inner.shared.features.set(Features { borders: false, duplicates: false });
         let due = pg_catalog::fixture::state::borders_due(
             &Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap(),
@@ -600,10 +601,10 @@ mod tests {
         let (dir, catalog_path, _root) = library_sized("runner-order", &["a.png"], 300);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink);
         let run = inner.ctl.run_id().to_string();
         let (round, records) = pg_testkit::capture(|| inner.round(&mut None, Streak::default()));
-        round.unwrap();
+        assert!(round.is_ok(), "the round runs: {:?}", round.as_ref().err());
         assert_eq!(phase_order(&records, &run), ["thumbs", "placeholders", "hashes", "pairs", "borders"]);
     }
 
@@ -632,9 +633,10 @@ mod tests {
         let (dir, catalog_path, _root) = library_sized("runner-checkpoint", &["a.png"], 300);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink);
         let mut conn = None;
-        inner.round(&mut conn, Streak::default()).unwrap();
+        let round = inner.round(&mut conn, Streak::default());
+        assert!(round.is_ok(), "the round runs: {:?}", round.as_ref().err());
         assert!(conn.as_ref().expect("the round keeps its catalog").passive_checkpoints() >= 1);
     }
 
@@ -647,7 +649,7 @@ mod tests {
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         pg_thumbcache::fault::refuse_stores(&dir.join("thumbs.sqlite")).unwrap();
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         let run = inner.ctl.run_id().to_string();
         let (ran, records) = pg_testkit::capture(|| inner.round(&mut None, Streak::default()));
         assert!(ran.unwrap().said, "the cache's failure makes the round a failed one");
@@ -718,10 +720,21 @@ mod tests {
 
     impl Drop for Attached {
         fn drop(&mut self) {
+            // A drop can't return an error: a VHD that stays attached is said, so the next run can be explained by it.
             let commands = format!("select vdisk file=\"{}\"\ndetach vdisk\n", self.vhd.display());
             let script = self.dir.join("detach-drop.txt");
-            if std::fs::write(&script, commands).is_ok() {
-                let _ = std::process::Command::new("diskpart").arg("/s").arg(&script).output();
+            if let Err(e) = std::fs::write(&script, commands) {
+                eprintln!("the detach script for {} is not written: {e}", self.vhd.display());
+                return;
+            }
+            match std::process::Command::new("diskpart").arg("/s").arg(&script).output() {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => eprintln!(
+                    "diskpart does not detach {}: {}",
+                    self.vhd.display(),
+                    String::from_utf8_lossy(&out.stdout)
+                ),
+                Err(e) => eprintln!("diskpart can't run to detach {}: {e}", self.vhd.display()),
             }
         }
     }
@@ -762,7 +775,7 @@ mod tests {
         let root = pg_platform::testing::located(&first.join("images")).unwrap().1;
         let mut c = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES).unwrap();
         assert!(c.add_root(&root).unwrap());
-        pg_scan::scan(&mut c, &root, &system.table(), &Control::new()).unwrap();
+        assert!(pg_scan::scan(&mut c, &root, &system.table(), &Control::new()).unwrap().complete, "the scan completes");
         let scanned = c.status().unwrap();
         assert_eq!((scanned.files, scanned.missing), (2, 0), "the library is scanned");
         drop(c);
@@ -793,12 +806,12 @@ mod tests {
         writer.refresh();
         let root = pg_platform::testing::located(&second.join("images")).unwrap().1;
         let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
-        pg_scan::scan(&mut c, &root, &system.table(), &Control::new()).unwrap();
+        assert!(pg_scan::scan(&mut c, &root, &system.table(), &Control::new()).unwrap().complete, "the scan completes");
         let back = c.status().unwrap();
         assert_eq!((back.files, back.missing), (2, 0), "the same two files are present again, with no new rows");
         drop(c);
         drop(attached);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).expect("the test's folder is removed");
     }
 
     /// A file that can't be read (here, gone since the import) is said, not recorded in the ledger; once nothing is
@@ -808,18 +821,22 @@ mod tests {
         let (dir, catalog_path, root) = library("runner-offline", &["a.png", "b.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         std::fs::remove_file(dir.join("images").join("b.png")).unwrap();
-        run(&mut Thumbs, &inner);
+        assert_eq!(run(&mut Thumbs, &inner), Step::Done);
         assert_eq!(sink.posted(), [Notice::UnreadableFiles { pass: FilePass::Thumbs, count: 1, drives: Vec::new() }]);
         let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         assert!(c.failed_files(FilePass::Thumbs, 10).unwrap().is_empty(), "an unreadable file is in no ledger");
         // The rescan finds it missing: the next pass has nothing to make, and is complete.
         let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
-        catalog.add_root(&root).unwrap();
-        pg_scan::scan(&mut catalog, &root, &mounts(), &Control::new()).unwrap();
-        sink.take();
-        run(&mut Thumbs, &inner);
+        assert!(!catalog.add_root(&root).unwrap(), "the folder is already a root");
+        assert!(
+            pg_scan::scan(&mut catalog, &root, &mounts(), &Control::new()).unwrap().complete,
+            "the rescan completes"
+        );
+        // The take is the effect (the calls leave the sink); the calls it returns are not checked.
+        drop(sink.take());
+        assert_eq!(run(&mut Thumbs, &inner), Step::Done);
         assert!(sink.posted().is_empty(), "{:?}", sink.calls());
         assert!(sink.calls().contains(&Call::Resolve(Trigger::Pass(FilePass::Thumbs))), "{:?}", sink.calls());
     }
@@ -830,18 +847,22 @@ mod tests {
         let (dir, catalog_path, root) = library("runner-full", &["a.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, Some(1));
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
-        run(&mut Thumbs, &inner);
+        let inner = job(&catalog_path, cache, sink.clone());
+        assert_eq!(run(&mut Thumbs, &inner), Step::Done);
         assert_eq!(
             sink.posted(),
             [Notice::CacheFull { height: ThumbHeight::new(64).expect("a height in range"), made: 0 }]
         );
         std::fs::remove_file(dir.join("images").join("a.png")).unwrap();
         let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
-        catalog.add_root(&root).unwrap();
-        pg_scan::scan(&mut catalog, &root, &mounts(), &Control::new()).unwrap();
-        sink.take();
-        run(&mut Thumbs, &inner);
+        assert!(!catalog.add_root(&root).unwrap(), "the folder is already a root");
+        assert!(
+            pg_scan::scan(&mut catalog, &root, &mounts(), &Control::new()).unwrap().complete,
+            "the rescan completes"
+        );
+        // The take is the effect (the calls leave the sink); the calls it returns are not checked.
+        drop(sink.take());
+        assert_eq!(run(&mut Thumbs, &inner), Step::Done);
         assert!(sink.calls().contains(&Call::Resolve(Trigger::Pass(FilePass::Thumbs))), "{:?}", sink.calls());
     }
 
@@ -894,7 +915,7 @@ mod tests {
         }
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         let sub = location(&images.join("sub"));
         inner.scans().extend([root.clone(), sub]);
         assert_eq!(run(&mut Scans, &inner), Step::Done);
@@ -939,7 +960,7 @@ mod tests {
         let added = location(&more);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink);
         let (path, adding) = (catalog_path.clone(), added.clone());
         inner.shared.hooks.on_pop(move |popped| {
             if *popped == adding {
@@ -958,7 +979,7 @@ mod tests {
         let (dir, catalog_path, root) = library("runner-busy", &["a.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         let mut holder = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let lease = holder.begin_scan(&root).unwrap();
         inner.scans().push_back(root.clone());
@@ -1024,7 +1045,7 @@ mod tests {
             let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
             let sink = RecordingSink::new();
             let inner = job(&catalog_path, cache.clone(), sink.clone());
-            run(&mut Thumbs, &inner);
+            assert_eq!(run(&mut Thumbs, &inner), Step::Done);
             let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
             let (id, place) = state::file_and_location(&c, "a.png").unwrap();
             let height = ThumbHeight::of::<64>();
@@ -1032,13 +1053,14 @@ mod tests {
             // A rating's finished copy waits beside a.png, as a writer stopped before its last step leaves it.
             let temp = pg_writeback::temp_of(&place, pg_model::write::WriteKind::Rating);
             let temp_file = pg_platform::names::disk_path(PATH_RULES, &mounts().full(&temp).unwrap());
-            std::fs::copy(dir.join("images").join("a.png"), &temp_file).unwrap();
+            assert!(std::fs::copy(dir.join("images").join("a.png"), &temp_file).unwrap() > 0, "the copy has bytes");
             state::queue_finished_copy(&c, id, "rating", 3, &temp, &mounts()).unwrap();
             // a.png is another file now, and b.png is gone (a missing mark to write).
             let png = pg_codec::fixtures::png_rgb(16, 16, &[9; 16 * 16 * 3]).unwrap();
             replace_file(&dir.join("images").join("a.png"), &dir.join("new.png"), &png);
             std::fs::remove_file(dir.join("images").join("b.png")).unwrap();
-            sink.take();
+            // The take is the effect (the calls leave the sink); the calls it returns are not checked.
+            drop(sink.take());
 
             state::fail_walk_after_replacement(&c, fault).unwrap();
             inner.scans().push_back(root.clone());
@@ -1063,7 +1085,8 @@ mod tests {
             // The walk after it (the busy retry's, or the one asked for) ends, and finds b.png gone.
             state::let_walks_end(&c).unwrap();
             inner.requeue_busy();
-            sink.take();
+            // The take is the effect (the calls leave the sink); the calls it returns are not checked.
+            drop(sink.take());
             let (ran, _) = run_on(&mut Scans, &inner, &mut c);
             assert_eq!(ran.unwrap(), Step::Done, "{fault:?}");
             assert!(inner.busy().is_empty() && inner.scans().is_empty(), "{fault:?}");
@@ -1092,7 +1115,8 @@ mod tests {
         assert!(passes.ends_with(&["placeholders", "hashes", "pairs", "borders"]), "{passes:?}");
 
         pg_thumbcache::fault::mend_marks(&dir.join("thumbs.sqlite")).unwrap();
-        sink.take();
+        // The take is the effect (the calls leave the sink); the calls it returns are not checked.
+        drop(sink.take());
         assert!(!inner.round(&mut None, Streak::default()).unwrap().said);
         assert!(sink.calls().contains(&Call::Resolve(Trigger::Op(Op::CacheRead))), "{:?}", sink.calls());
         assert_eq!(cache.totals().unwrap().1, 1, "the thumbnail is made");
@@ -1105,7 +1129,7 @@ mod tests {
         let (dir, catalog_path, _root) = library("runner-placeholders", &["a.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         pg_catalog::fixture::state::rename_table(&c, "placeholders", "placeholders_away").unwrap();
         let (ran, said) = run_on(&mut Placeholders, &inner, &mut c);
@@ -1151,7 +1175,7 @@ mod tests {
         let (dir, catalog_path, _root) = library("runner-maker", &[]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let mut said = false;
         let mut cx = Cx { inner: &inner, catalog: &mut catalog, said: &mut said, import_reads: None, demoted: false };
@@ -1173,7 +1197,7 @@ mod tests {
         std::fs::write(&b, vec![0_u8; usize::try_from(meta.len()).unwrap()]).unwrap();
         std::fs::File::options().write(true).open(&b).unwrap().set_modified(meta.modified().unwrap()).unwrap();
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         pg_thumbcache::fault::refuse_stores(&dir.join("thumbs.sqlite")).unwrap();
         let failing = pg_catalog::fixture::LedgerWritesFail::on(&c).unwrap();
@@ -1186,7 +1210,8 @@ mod tests {
 
         drop(failing);
         pg_thumbcache::fault::allow_stores(&dir.join("thumbs.sqlite")).unwrap();
-        sink.take();
+        // The take is the effect (the calls leave the sink); the calls it returns are not checked.
+        drop(sink.take());
         let (ran, said) = run_on(&mut Thumbs, &inner, &mut c);
         assert!(ran.is_ok() && !said);
         assert_eq!(c.failed_files(FilePass::Thumbs, 10).unwrap().len(), 1, "b.png is tried again, and recorded");
@@ -1252,7 +1277,7 @@ mod tests {
         let (dir, catalog_path, root) = library("runner-refused", &["a.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         std::fs::remove_dir_all(dir.join("images")).unwrap();
         inner.scans().push_back(root.clone());
         assert_eq!(run(&mut Scans, &inner), Step::Done);
@@ -1272,7 +1297,7 @@ mod tests {
         let (dir, catalog_path, _root) = library("runner-ledger", &[]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
-        let inner = job(&catalog_path, cache.clone(), sink.clone());
+        let inner = job(&catalog_path, cache, sink.clone());
         inner.ledger_written(LedgerOutcome::Untouched);
         assert!(sink.take().is_empty());
         inner.ledger_written(LedgerOutcome::Failed("disk full".into()));
@@ -1288,7 +1313,7 @@ mod tests {
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
         let runner = Runner::start(
-            catalog_path.clone(),
+            catalog_path,
             cache,
             height_64(),
             FeatureCell::new(Features::ALL),
@@ -1345,7 +1370,7 @@ mod tests {
     fn after_pairings_forget_loop_bumps_the_pulse_once_per_file() {
         let (dir, catalog_path, root) = library("runner-pulse-after", &["a.png", "b.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
-        let inner = job(&catalog_path, cache.clone(), RecordingSink::new());
+        let inner = job(&catalog_path, cache, RecordingSink::new());
         let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let present = pg_catalog::fixture::state::present_files(&c).unwrap();
         let replaced_ids: Vec<FileId> = present.iter().map(|f| f.0).collect();
@@ -1364,10 +1389,10 @@ mod tests {
     fn a_demoted_round_creates_the_thumbs_pass_span_at_debug() {
         let (dir, catalog_path, _root) = library_sized("runner-demoted-round", &["a.png"], 300);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
-        let inner = job(&catalog_path, cache.clone(), RecordingSink::new());
+        let inner = job(&catalog_path, cache, RecordingSink::new());
         let demoted = Streak { failures: DEMOTE_AFTER, demoted: true };
         let (round, records) = pg_testkit::capture(|| inner.round(&mut None, demoted));
-        round.unwrap();
+        assert!(round.is_ok(), "the round runs: {:?}", round.as_ref().err());
         let closed = |name: &str| -> Vec<tracing::Level> {
             records.iter().filter(|r| r.kind == Kind::Close && r.name == name).map(|r| r.level).collect()
         };
@@ -1390,7 +1415,7 @@ mod tests {
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let hooks = Arc::new(TestHooks::default());
         let starts = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let counter = starts.clone();
+        let counter = starts;
         hooks.on_round(move |_| {
             assert!(counter.fetch_add(1, Ordering::SeqCst) >= DEMOTE_AFTER, "the test's failing round");
         });

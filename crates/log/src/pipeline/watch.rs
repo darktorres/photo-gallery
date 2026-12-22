@@ -636,7 +636,7 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Value) {
         Value::Object(o) => o.is_empty(),
     };
     if !default {
-        let _ = map.insert(key.to_string(), value);
+        map.extend([(key.to_string(), value)]);
     }
 }
 
@@ -781,22 +781,21 @@ fn thread_ticks(state: &mut State, threads: &[ThreadInput], now: u64, warm: bool
         };
         // A parked spell is timed from its first parked tick, and ends the tick the thread is not parked.
         let parked_since = if t.parked { Some(memo.and_then(|m| m.parked_since).unwrap_or(now)) } else { None };
-        next.insert(
-            t.serial,
-            ThreadMemo {
-                cpu_ms: t.cpu_ms,
-                progress: t.loop_progress,
-                sql: t.sql_ticks,
-                moved_at,
-                active_since,
-                parked_since,
-                cpu_at_snapshot: memo.and_then(|m| m.cpu_at_snapshot).or(t.cpu_ms),
-                cs_at_snapshot: memo.and_then(|m| m.cs_at_snapshot).or(t.context_switches),
-                unaccounted_ms: memo.map_or(0, |m| m.unaccounted_ms),
-                ever_moved: memo.is_some_and(|m| m.ever_moved) || progress_moved,
-            },
-        );
-        ticks.insert(t.serial, ThreadTick { cpu_delta, sql_moved, moved_at, active_since, parked_since });
+        let kept = ThreadMemo {
+            cpu_ms: t.cpu_ms,
+            progress: t.loop_progress,
+            sql: t.sql_ticks,
+            moved_at,
+            active_since,
+            parked_since,
+            cpu_at_snapshot: memo.and_then(|m| m.cpu_at_snapshot).or(t.cpu_ms),
+            cs_at_snapshot: memo.and_then(|m| m.cs_at_snapshot).or(t.context_switches),
+            unaccounted_ms: memo.map_or(0, |m| m.unaccounted_ms),
+            ever_moved: memo.is_some_and(|m| m.ever_moved) || progress_moved,
+        };
+        // `extend` stores each entry as `insert` would, and returns `()`.
+        next.extend([(t.serial, kept)]);
+        ticks.extend([(t.serial, ThreadTick { cpu_delta, sql_moved, moved_at, active_since, parked_since })]);
     }
     state.threads = next;
     ticks
@@ -1001,7 +1000,8 @@ fn request_sample(state: &mut State, t: &ThreadInput, now: u64, reason: String) 
     if t.tid == 0 || state.samples.len() >= SAMPLES_PER_TICK || state.sampled.contains_key(&t.serial) {
         return;
     }
-    state.sampled.insert(t.serial, now);
+    // Absent, by the check above: the entry is set as `insert` would set it, through an assignment (which is `()`).
+    *state.sampled.entry(t.serial).or_default() = now;
     state.samples.push(SampleRequest { serial: t.serial, tid: t.tid, name: t.name.clone(), reason });
 }
 
@@ -1011,8 +1011,7 @@ fn due(repeats: &mut BTreeMap<(u64, Rule, bool), u64>, key: (u64, Rule, bool), n
     if repeats.contains_key(&key) {
         return false;
     }
-    repeats.insert(key, now);
-    true
+    repeats.insert(key, now).is_none()
 }
 
 /// The verdict a snapshot carries: the worst stall judged this tick, else the state of the process.
@@ -1063,7 +1062,7 @@ fn snapshot(
 ) -> Emit {
     let now = view.now;
     let process = readings.process;
-    let base = state.at_snapshot.unwrap_or(Reading::of(now.mono_ms, &process));
+    let base = state.at_snapshot.unwrap_or_else(|| Reading::of(now.mono_ms, &process));
     let dt_ms = now.mono_ms.saturating_sub(base.mono_ms);
     let d_cpu = (process.cpu_ms - base.cpu_ms).max(0.0);
     let mut fields = Map::new();
@@ -1155,7 +1154,7 @@ fn snapshot(
             put(&mut outside, &name, json!(round(cpu)));
         } else {
             let other = outside.get("other").and_then(Value::as_f64).unwrap_or(0.0);
-            let _ = outside.insert("other".to_string(), json!(round(other + cpu)));
+            outside.extend([("other".to_string(), json!(round(other + cpu)))]);
         }
     }
     put(&mut fields, "unspanned_cpu_ms", Value::Object(outside));
@@ -1201,7 +1200,7 @@ fn snapshot(
                 put(&mut delta, "kind", json!(tally.kind));
                 put(&mut tallies, &tally.name, Value::Object(delta));
             }
-            next_tallies.insert(tally.name.clone(), (tally.count, tally.items, tally.total_ms));
+            next_tallies.extend([(tally.name.clone(), (tally.count, tally.items, tally.total_ms))]);
         }
         put(&mut row, "tallies", Value::Object(tallies));
         put(&mut row, "active_ms", json!(memo.active_ms));
@@ -1580,7 +1579,8 @@ mod tests {
     #[test]
     fn a_suspend_writes_an_overshoot_and_restarts_the_quiet_time() {
         let mut d = Driver::new();
-        let _ = run_for(&mut d, 5, 0.0, 0, 0, |_| (vec![busy_thread(1, &[1], 0)], vec![span(1, &[1], 0)]));
+        let warm = run_for(&mut d, 5, 0.0, 0, 0, |_| (vec![busy_thread(1, &[1], 0)], vec![span(1, &[1], 0)]));
+        assert!(of(&warm, "stalled", EmitLevel::Warn).is_empty(), "five seconds is under the stall threshold");
         let jump = d.advance(30_000, 0.0, 0, 0, &[busy_thread(1, &[1], 0)], &[span(1, &[1], 0)]);
         let overshoot = first(&jump, "watchdog.overshoot", EmitLevel::Info).expect("a 30 s tick overshoots");
         assert_eq!(overshoot.fields["dt_ms"], json!(30_000));
@@ -1597,7 +1597,8 @@ mod tests {
     fn a_short_starve_is_reported_and_resets_nothing() {
         let mut d = Driver::new();
         let lane = |at: u64| SpanInput { lane: Some("lane-1".into()), ..span(1, &[1], at) };
-        let _ = run_for(&mut d, 10, 1.0, 0, 0, |at| (vec![busy_thread(1, &[1], 3)], vec![lane(at)]));
+        let warm = run_for(&mut d, 10, 1.0, 0, 0, |at| (vec![busy_thread(1, &[1], 3)], vec![lane(at)]));
+        assert!(of(&warm, "stalled", EmitLevel::Warn).is_empty(), "a moving lane is not stalled");
         d.tick_cost_ms = 1_800;
         let late = d.advance(2_500, 1.0, 0, 0, &[busy_thread(1, &[1], 3)], &[lane(12_500)]);
         let overshoot = first(&late, "watchdog.overshoot", EmitLevel::Info).expect("a 2.5 s tick overshoots");
@@ -1900,14 +1901,16 @@ mod tests {
     fn a_long_open_step_and_a_busy_quiet_span_ask_for_samples_at_most_every_ten_minutes() {
         let mut d = Driver::new();
         let mut asked: Vec<(u64, SampleRequest)> = Vec::new();
+        let mut emitted = Vec::new();
         for _ in 0..700 {
             let at = d.next();
             let mut t = busy_thread(1, &[1], at / TICK);
             t.steps = vec![open_step("scan.relist", 1_000)];
             let lane = SpanInput { lane: Some("lane-1".into()), ..span(1, &[1], at) };
-            let _ = d.tick(0.0, 0, 0, &[t], &[lane]);
+            emitted.extend(d.tick(0.0, 0, 0, &[t], &[lane]));
             asked.extend(d.state.take_samples().into_iter().map(|s| (at, s)));
         }
+        assert!(of(&emitted, "stalled", EmitLevel::Warn).is_empty(), "a moving lane is not stalled");
         let times: Vec<u64> = asked.iter().map(|(t, _)| *t).collect();
         assert_eq!(times, vec![61_000, 661_000], "at a minute open, then once per ten minutes");
         assert!(asked[0].1.reason.contains("scan.relist"), "{:?}", asked[0].1);
@@ -1919,8 +1922,14 @@ mod tests {
         let again = q.state.take_samples();
         assert!(again.is_empty(), "the thread sampled at the verdict a tick ago is not asked for again");
         let mut q2 = Driver::new();
-        let _ = run_for(&mut q2, 119, 1.0, 0, 0, |_| (vec![busy_thread(1, &[1], 0)], vec![span(1, &[1], 0)]));
-        let _ = q2.tick(1.0, 0, 0, &[busy_thread(1, &[1], 0)], &[span(1, &[1], 0)]);
+        let warm = run_for(&mut q2, 119, 1.0, 0, 0, |_| (vec![busy_thread(1, &[1], 0)], vec![span(1, &[1], 0)]));
+        assert!(of(&warm, "stalled", EmitLevel::Warn).is_empty(), "119 seconds is under the stall threshold");
+        let verdict = q2.tick(1.0, 0, 0, &[busy_thread(1, &[1], 0)], &[span(1, &[1], 0)]);
+        assert_eq!(
+            of(&verdict, "busy-quiet", EmitLevel::Info),
+            vec![120_000],
+            "the verdict at 120 s, as in the run above"
+        );
         let samples = q2.state.take_samples();
         assert_eq!(samples.len(), 1, "the busy-quiet verdict samples its active thread");
         assert!(samples[0].reason.starts_with("busy-quiet"), "{samples:?}");

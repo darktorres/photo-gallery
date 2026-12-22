@@ -777,7 +777,7 @@ impl<'a> Owed<'a> {
             .enumerate()
             .filter_map(|(index, &volume)| {
                 let earliest = self.ready.iter().find(|item| item.volume == volume).and_then(|item| item.page);
-                earliest.or(walk.resume.get(index).copied().flatten()).map(|at| (volume, at))
+                earliest.or_else(|| walk.resume.get(index).copied().flatten()).map(|at| (volume, at))
             })
             .collect()
     }
@@ -930,7 +930,7 @@ mod tests {
         state::add_scan(&c, 1, "D:\\p").unwrap();
         state::add_folder(&c, 1, "D:\\p").unwrap();
         // The library folder the files are in (the folder row above is its own): the roots the work lists read (D18).
-        c.add_root(&pg_catalog::fixture::location(pg_platform::native::PATH_RULES, "D:\\p").unwrap()).unwrap();
+        assert!(c.add_root(&pg_catalog::fixture::location(pg_platform::native::PATH_RULES, "D:\\p").unwrap()).unwrap());
         insert(
             &c,
             &[
@@ -1035,7 +1035,7 @@ mod tests {
         let c = catalog_of_four(&dir);
         let (cache, _quiet) = cache_of(&dir, &c, i64::GIB);
         // File 1 is current at 100 px; file 3 was turned since its thumbnail; file 4 is missing.
-        cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(3, 100, 5, 10)], None).unwrap();
+        assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(3, 100, 5, 10)], None).unwrap());
         let (items, snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
         // In on-disk order (file_ref), as a walk reads a volume.
         assert_eq!(ids(&items), vec![2, 3]);
@@ -1199,7 +1199,7 @@ mod tests {
     fn merge_oracle(cache: &ThumbCache, c: &Catalog, height: ThumbHeight, since: Option<i64>) -> Vec<i64> {
         let roots = every_root(c);
         let mut owed: Vec<(i64, i64, i64)> = Vec::new();
-        cache
+        let read = cache
             .with_entries(height, |next| {
                 let mut entry = next().unwrap();
                 c.thumb_candidates(&roots, since, &mut |candidate| {
@@ -1221,9 +1221,11 @@ mod tests {
                     }
                     ControlFlow::Continue(())
                 })
-                .unwrap();
+                .unwrap()
             })
             .unwrap();
+        // The read is since the checkpoint exactly when one is given (its change number is the catalog's own).
+        assert_eq!(read.since_checked, since.is_some(), "the read is since the checkpoint, when there is one");
         owed.sort();
         owed.into_iter().map(|(_, _, id)| id).collect()
     }
@@ -1244,7 +1246,7 @@ mod tests {
             assert_eq!(ids(&listed_at(&cache, &c, height, rows).0), ids(&whole), "a walk of {rows} rows per page");
         }
         // A thumbnail made for file 3 (current): the walk leaves it out, at any page size.
-        cache.put_batch(&mut made(&whole, 100, |w| w.work.id == FileId::new(3), 10), Some(height)).unwrap();
+        assert!(cache.put_batch(&mut made(&whole, 100, |w| w.work.id == FileId::new(3), 10), Some(height)).unwrap());
         for rows in [1, 2, PAGE] {
             assert_eq!(ids(&listed_at(&cache, &c, height, rows).0), vec![2, 1], "the walk at {rows} rows per page");
         }
@@ -1303,7 +1305,8 @@ mod tests {
         let ctl = Control::new();
         let mut once = work(&cache, &c, height, &every_root(&c), &shared, &ctl, PAGE).unwrap();
         assert!(!once.snapshot.since_checked, "the height is looked at whole");
-        drain(&mut once.feed);
+        let walked = drain(&mut once.feed);
+        assert_eq!(ids(&walked), merge_oracle(&cache, &c, height, None), "the walk after the eviction is the merge");
         assert_eq!(once.feed.rows_examined(), 3, "each present file is read once, from the start");
     }
 

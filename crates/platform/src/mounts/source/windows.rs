@@ -132,6 +132,14 @@ fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
+/// What a callback's catch found. A callback that panicked is counted: the panic must not unwind into the system, and the
+/// failure is the one thing it leaves to report. (This runs only on a panic, which is not the callbacks' normal path.)
+fn callback_outcome(outcome: std::thread::Result<()>) {
+    if outcome.is_err() {
+        crate::diag::failure("mount_callback_panicked", "a device notification callback panicked");
+    }
+}
+
 /// The device-handle callback of one link. Never unwinds, never allocates, returns success.
 ///
 /// # Safety
@@ -144,7 +152,7 @@ unsafe extern "system" fn on_link(
     data: *const CM_NOTIFY_EVENT_DATA,
     size: u32,
 ) -> u32 {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    callback_outcome(catch_unwind(AssertUnwindSafe(|| {
         if context.is_null() || data.is_null() || action != CM_NOTIFY_ACTION_DEVICECUSTOMEVENT {
             return;
         }
@@ -157,7 +165,7 @@ unsafe extern "system" fn on_link(
         {
             (ctx.hit)(&ctx.key, bit);
         }
-    }));
+    })));
     SUCCESS
 }
 
@@ -172,7 +180,7 @@ unsafe extern "system" fn on_interface(
     _data: *const CM_NOTIFY_EVENT_DATA,
     _size: u32,
 ) -> u32 {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    callback_outcome(catch_unwind(AssertUnwindSafe(|| {
         if context.is_null()
             || !matches!(action, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL | CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL)
         {
@@ -181,7 +189,7 @@ unsafe extern "system" fn on_interface(
         // SAFETY: see the function's safety: the context is the live wake.
         let ctx = unsafe { &*context.cast::<WakeCtx>() };
         (ctx.wake)();
-    }));
+    })));
     SUCCESS
 }
 
@@ -191,14 +199,14 @@ unsafe extern "system" fn on_interface(
 /// # Safety
 /// `context` is the live `WakeCtx` of the arrivals.
 unsafe extern "system" fn on_power(context: *const c_void, kind: u32, _setting: *const c_void) -> u32 {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    callback_outcome(catch_unwind(AssertUnwindSafe(|| {
         if context.is_null() || kind != PBT_APMRESUMEAUTOMATIC {
             return;
         }
         // SAFETY: see the function's safety: the context is the live wake.
         let ctx = unsafe { &*context.cast::<WakeCtx>() };
         (ctx.wake)();
-    }));
+    })));
     SUCCESS
 }
 
@@ -254,7 +262,9 @@ fn dos_names() -> io::Result<Vec<(String, String)>> {
         }
     };
     // SAFETY: `find` came from FindFirstVolumeW and is closed only here.
-    unsafe { FindVolumeClose(find) };
+    if unsafe { FindVolumeClose(find) } == 0 {
+        crate::diag::failure("find_volume_close", &io::Error::last_os_error().to_string());
+    }
     result
 }
 
@@ -393,7 +403,9 @@ impl Registrar for Cm {
         // SAFETY: the filter names the open handle; `ctx` lives until `unregister` frees it; `notify` is writable.
         let cr = unsafe { CM_Register_Notification(&filter, ctx.cast(), Some(on_link), &mut notify) };
         // SAFETY: the notification (if made) no longer needs the handle, and the handle is ours to close.
-        unsafe { CloseHandle(handle) };
+        if unsafe { CloseHandle(handle) } == 0 {
+            crate::diag::failure("close_link_handle", &io::Error::last_os_error().to_string());
+        }
         if cr != CR_SUCCESS {
             // SAFETY: nothing was registered with `ctx`, so no callback can hold it.
             drop(unsafe { Box::from_raw(ctx) });
@@ -450,7 +462,6 @@ impl MountSource for Source {
 mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -458,7 +469,7 @@ mod tests {
 
     use super::super::types::{Event, EventKind};
     use super::*;
-    use crate::testing::{self, windows};
+    use crate::testing::{self, Calls, windows};
 
     #[test]
     fn the_volume_events_map_to_their_bits() {
@@ -490,8 +501,8 @@ mod tests {
             (std::sync::Arc::new(move |event| sink_out.lock().unwrap().push(event)), out)
         };
         let mut watch = Source.watch(sink).expect("the arrivals start unelevated");
-        assert!(watch.stop());
-        assert!(!watch.stop());
+        watch.stop().expect("the watch stops");
+        watch.stop().expect("a second stop does nothing and is not an error");
     }
 
     /// How long a system-driven step may take: a volume's key is read after a few retries with the backoff.
@@ -570,8 +581,8 @@ mod tests {
         let (sink, out) = recorder();
         let mut watch = windows_watch::start(Arc::clone(&counting), sink, quick()).expect("the fake arrivals start");
         wait_for("the start's listing and arrival", || (count(&out) == 1).then_some(()));
-        let listings = counting.listings.load(Ordering::SeqCst);
-        let identities = counting.identities.load(Ordering::SeqCst);
+        let listings = counting.listings.get();
+        let identities = counting.identities.get();
         let wake =
             counting.wake.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("the arrivals were started");
         let ctx = WakeCtx { wake };
@@ -579,9 +590,9 @@ mod tests {
         let answer =
             unsafe { on_power(std::ptr::from_ref(&ctx).cast::<c_void>(), PBT_APMRESUMEAUTOMATIC, std::ptr::null()) };
         assert_eq!(answer, SUCCESS);
-        wait_for("the resume's relist", || (counting.listings.load(Ordering::SeqCst) > listings).then_some(()));
-        assert_eq!(counting.identities.load(Ordering::SeqCst), identities, "the resume reads no identity");
-        assert!(watch.stop());
+        wait_for("the resume's relist", || (counting.listings.get() > listings).then_some(()));
+        assert_eq!(counting.identities.get(), identities, "the resume reads no identity");
+        watch.stop().expect("the watch stops");
     }
 
     /// The suspend and the user's resume are not acted on: they do not wake the helper, so nothing is relisted.
@@ -594,19 +605,15 @@ mod tests {
         let wake =
             counting.wake.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("the arrivals were started");
         let ctx = WakeCtx { wake };
-        let listings = counting.listings.load(Ordering::SeqCst);
+        let listings = counting.listings.get();
         for kind in [PBT_APMSUSPEND, PBT_APMRESUMESUSPEND] {
             // SAFETY: as in the test above: `ctx` lives for the call and is read as a `WakeCtx`.
             let answer = unsafe { on_power(std::ptr::from_ref(&ctx).cast::<c_void>(), kind, std::ptr::null()) };
             assert_eq!(answer, SUCCESS);
         }
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(
-            counting.listings.load(Ordering::SeqCst),
-            listings,
-            "neither the suspend nor the user's resume relists"
-        );
-        assert!(watch.stop());
+        assert_eq!(counting.listings.get(), listings, "neither the suspend nor the user's resume relists");
+        watch.stop().expect("the watch stops");
     }
 
     /// Takes the elevated lock. A poisoned lock (an earlier elevated test failed) is still a lock.
@@ -642,8 +649,8 @@ mod tests {
         let from = count(&out);
         drop(attached);
         event_after(&out, from, "the detached volume's removal", |event| event.kind == EventKind::Removal);
-        assert!(watch.stop());
-        let _ = std::fs::remove_dir_all(&dir);
+        watch.stop().expect("the watch stops");
+        crate::testing::remove_tree(&dir);
     }
 
     /// A drive letter assigned to an attached volume, and removed again, is each reported as a name change under the
@@ -694,8 +701,8 @@ mod tests {
         );
 
         drop(attached);
-        assert!(watch.stop());
-        let _ = std::fs::remove_dir_all(&dir);
+        watch.stop().expect("the watch stops");
+        crate::testing::remove_tree(&dir);
     }
 
     /// A folder mount assigned to an attached volume, and removed again, is each reported as a name change under the
@@ -740,16 +747,16 @@ mod tests {
         });
 
         drop(attached);
-        assert!(watch.stop());
-        let _ = std::fs::remove_dir_all(&dir);
+        watch.stop().expect("the watch stops");
+        crate::testing::remove_tree(&dir);
     }
 
     /// A fake registrar that counts what the engine asks of the system, and keeps the wake its arrivals were given.
     #[derive(Default)]
     struct Counting {
         wake: Mutex<Option<Wake>>,
-        listings: AtomicUsize,
-        identities: AtomicUsize,
+        listings: Calls,
+        identities: Calls,
     }
 
     impl Registrar for Arc<Counting> {
@@ -764,7 +771,7 @@ mod tests {
         fn end_arrivals(&self, _: ()) {}
 
         fn present(&self) -> io::Result<Vec<String>> {
-            self.listings.fetch_add(1, Ordering::SeqCst);
+            self.listings.bump();
             Ok(vec![r"\\?\STORAGE#Volume#1".to_string()])
         }
 
@@ -775,7 +782,7 @@ mod tests {
         fn unregister(&self, _: ()) {}
 
         fn key_of(&self, _: &str) -> Option<ReadKey> {
-            self.identities.fetch_add(1, Ordering::SeqCst);
+            self.identities.bump();
             Some(ReadKey::volume_guid(r"\\?\Volume{1}\"))
         }
     }

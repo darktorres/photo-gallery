@@ -145,10 +145,13 @@ impl ExifTool {
 
     /// The ExifTool at `program` (a path, or a name on PATH), started for the commands to come.
     pub fn start(program: &OsStr) -> Result<ExifTool> {
-        let mut cmd = Command::new(program);
-        cmd.args(["-stay_open", "True", "-@", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        pg_platform::process::hide_console_window(&mut cmd);
-        let mut child = pg_platform::process::spawn_background(cmd).map_err(|source| Error::Start {
+        let mut child = pg_platform::process::spawn_background(program, |cmd| {
+            cmd.args(["-stay_open", "True", "-@", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+        })
+        .map_err(|source| Error::Start {
             program: program.to_string_lossy().into_owned(),
             what: "ExifTool, needed to write ratings into files",
             source,
@@ -331,13 +334,13 @@ fn needs_argv(args: &[&OsStr]) -> bool {
 /// by then is killed.
 fn oneshot(program: &OsStr, args: &[&OsStr]) -> Result<(String, String)> {
     let mut cmd = Command::new(program);
-    cmd.args(["-charset", "filename=utf8"])
+    let cmd = cmd
+        .args(["-charset", "filename=utf8"])
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    pg_platform::process::hide_console_window(&mut cmd);
-    let mut child = cmd.spawn().map_err(|source| Error::Start {
+    let mut child = pg_platform::process::spawn_hidden(cmd).map_err(|source| Error::Start {
         program: program.to_string_lossy().into_owned(),
         what: "ExifTool",
         source,
@@ -415,7 +418,7 @@ fn timed_out() -> Error {
 /// A thread that can't be started is an error (`thread::spawn` would panic).
 fn pump(pipe: impl Read + Send + 'static) -> Result<Receiver<String>> {
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
+    let reader = std::thread::Builder::new()
         .name("exiftool-pipe".into())
         .spawn(move || {
             let mut reader = BufReader::new(pipe);
@@ -431,10 +434,10 @@ fn pump(pipe: impl Read + Send + 'static) -> Result<Receiver<String>> {
                     Ok(_) => {}
                 }
                 if line.last() == Some(&b'\n') {
-                    line.pop();
+                    line.truncate(line.len() - 1);
                 }
                 if line.last() == Some(&b'\r') {
-                    line.pop();
+                    line.truncate(line.len() - 1);
                 }
                 if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
                     break;
@@ -442,6 +445,8 @@ fn pump(pipe: impl Read + Send + 'static) -> Result<Receiver<String>> {
             }
         })
         .map_err(Error::Thread)?;
+    // The thread runs to the pipe's end and nothing joins it: dropping its handle detaches it.
+    drop(reader);
     Ok(rx)
 }
 
@@ -618,15 +623,13 @@ mod tests {
         let program = pg_env::exiftool_program();
         let Some(tool) = start_or_skip(&program) else { return };
         let mut slot = Some(tool);
-        ExifTool::running(&mut slot, &program).unwrap();
-        let tool = slot.as_mut().unwrap();
+        let tool = ExifTool::running(&mut slot, &program).unwrap();
         tool.child.kill().unwrap();
-        tool.child.wait().unwrap();
+        assert!(!tool.child.wait().unwrap().success(), "a killed process does not succeed");
         assert!(tool.run(&[b"-ver".as_slice()]).is_err());
         assert!(slot.as_ref().unwrap().broken);
 
-        ExifTool::running(&mut slot, &program).unwrap();
-        let tool = slot.as_mut().unwrap();
+        let tool = ExifTool::running(&mut slot, &program).unwrap();
         assert!(!tool.broken);
         assert!(tool.run(&[b"-ver".as_slice()]).is_ok());
     }
@@ -638,10 +641,9 @@ mod tests {
         let program = pg_env::exiftool_program();
         let Some(tool) = start_or_skip(&program) else { return };
         let mut slot = Some(tool);
-        ExifTool::running(&mut slot, &program).unwrap();
-        let tool = slot.as_mut().unwrap();
+        let tool = ExifTool::running(&mut slot, &program).unwrap();
         tool.child.kill().unwrap();
-        tool.child.wait().unwrap();
+        assert!(!tool.child.wait().unwrap().success(), "a killed process does not succeed");
         assert!(!tool.broken);
 
         let tool = ExifTool::running(&mut slot, &program).unwrap();
@@ -868,7 +870,8 @@ mod tests {
         ];
         let mut args: Vec<&OsStr> = tags.iter().map(|t| OsStr::new(*t)).collect();
         args.push(path.as_os_str());
-        tool.exec(&args).unwrap();
+        let (out, err) = tool.exec(&args).unwrap();
+        assert!(out.contains("1 image files updated"), "the write reports its file: {out:?} {err:?}");
 
         // The tags other than the rating's and the file's own (name, dates, size, path) that a write could change.
         let kept = |tool: &mut ExifTool, file: &Path| -> Vec<String> {

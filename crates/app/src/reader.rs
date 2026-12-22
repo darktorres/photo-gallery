@@ -273,8 +273,11 @@ impl Reader {
     /// Stop the thread (`ask_stop`), and wait for it to end.
     fn stop(&self) {
         self.ask_stop();
-        if let Some(thread) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let _ = thread.join();
+        let thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(thread) = thread
+            && thread.join().is_err()
+        {
+            tracing::error!("a reader thread ended in a panic");
         }
     }
 
@@ -316,11 +319,15 @@ impl Reader {
             // with 120 MB, which the connection would otherwise hold for as long as the app runs, a second copy of what the
             // file cache holds. Listing it again then takes ~100 ms more (360-430 ms against 210-310 ms, measured on the
             // pinterest catalog). A failure to release them leaves them held, which costs memory and nothing else.
-            if let Ok(c) = &opened {
-                let _ = c.release_memory();
+            if let Ok(c) = &opened
+                && let Err(e) = c.release_memory()
+            {
+                tracing::debug!(error = %e, "the catalog's pages were kept (they are not released)");
             }
-            if let Some(pool) = &pool {
-                let _ = pool.release_memory();
+            if let Some(pool) = &pool
+                && let Err(e) = pool.release_memory()
+            {
+                tracing::debug!(error = %e, "the pool's pages were kept (they are not released)");
             }
             catalog = opened.ok();
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
@@ -335,8 +342,10 @@ impl Reader {
     fn pool(&self) -> ListPool {
         let kind = SystemDrives.of(&self.catalog_path).map_or(DriveKind::Unknown, |drive| drive.kind);
         let mut pool = ListPool::new(&self.catalog_path, pg_platform::native::PATH_RULES, kind);
-        // Nothing is open yet, so the cancel is only kept: it cannot fail.
-        let _ = pool.cancel_when(self.cancel.clone());
+        // Nothing is open yet, so the cancel is only kept: it cannot fail, and a failure is logged all the same.
+        if let Err(e) = pool.cancel_when(self.cancel.clone()) {
+            tracing::error!(error = %e, "the list's pool can't be cancelled by its thread");
+        }
         pool
     }
 }
@@ -432,7 +441,9 @@ impl Session {
         let mut slots = reader.slots.lock().unwrap_or_else(PoisonError::into_inner);
         let place = slots.next;
         slots.next += 1;
-        slots.jobs.insert(key, (place, job));
+        // The waiting request this one replaces is dropped with its job, unrun: its delivery is never called. That drop
+        // is the replacement itself.
+        drop(slots.jobs.insert(key, (place, job)));
         if slots.running == Some(key) {
             reader.cancel.store(true, Ordering::SeqCst);
         }
@@ -650,7 +661,7 @@ mod tests {
             error: "x".into(),
             retry: false,
         };
-        c.record_failures(FilePass::Thumbs, &[failure(1), failure(2)], 1).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(1), failure(2)], 1).unwrap());
         (layout.catalog_path(), dir, c)
     }
 
@@ -660,7 +671,9 @@ mod tests {
         session.submit(
             Kind::Grid,
             move |_| {
-                let _ = held.recv();
+                match held.recv() {
+                    Ok(()) | Err(_) => {}
+                }
                 Ok(())
             },
             |_: Result<(), ReadError>| {},
@@ -696,7 +709,7 @@ mod tests {
         settle(&session);
         assert!(deliveries.try_recv().is_err(), "the older one is not delivered");
         reader.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A list that is being read holds back no other read but its own kind's, and a slow tree no quick one.
@@ -710,7 +723,9 @@ mod tests {
         session.submit(
             Kind::Tree,
             move |_| {
-                let _ = held.recv();
+                match held.recv() {
+                    Ok(()) | Err(_) => {}
+                }
                 Ok(())
             },
             move |_: Result<(), ReadError>| tree.send(()).unwrap(),
@@ -722,7 +737,7 @@ mod tests {
         got(&tree_got);
         drop(release_list);
         session.readers.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // The grid in parts: the parts, in order, are the list the one-shot read gives, the totals come once and not with the
@@ -763,7 +778,7 @@ mod tests {
             reader.stop();
         }
         drop(keeper);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A delivery that panics is caught where it runs: the reader serves the requests after it.
@@ -777,7 +792,7 @@ mod tests {
         session.failed_files(THUMBS, 10, None, move |r| deliver.send(r.map(|f| f.items.len())).unwrap());
         assert_eq!(got(&deliveries).unwrap(), 2, "the read after the panic is delivered");
         reader.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // The inbox's three kinds don't cancel each other: each is delivered, with what it read. The list's counts are over
@@ -810,7 +825,7 @@ mod tests {
         assert!(matches!(list.items, FailedItems::Folders(ref f) if f.is_empty()));
         assert_eq!(list.counts.total, 0);
         reader.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A newer Reveal supersedes the waiting one, whose delivery is dropped; a file the catalog doesn't have is `None`.
@@ -830,7 +845,7 @@ mod tests {
         settle(&session);
         assert!(deliveries.try_recv().is_err());
         reader.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A read that can't be made is delivered as an error, for every kind.
@@ -850,6 +865,6 @@ mod tests {
             assert!(e.to_string().contains("can't be opened"), "{e}");
         }
         reader.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

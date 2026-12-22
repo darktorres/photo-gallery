@@ -114,10 +114,10 @@ mod tests {
                 continue;
             }
             let source = fs::read_to_string(&path).expect("a readable source file");
-            for (at, _) in source.match_indices(call) {
+            ids.extend(source.match_indices(call).map(|(at, _)| {
                 let rest = source.get(at + call.len()..).unwrap_or_default();
-                ids.insert(rest.split('"').next().unwrap_or_default().to_string());
-            }
+                rest.split('"').next().unwrap_or_default().to_string()
+            }));
         }
     }
 
@@ -134,12 +134,13 @@ mod tests {
     /// entry that references them, so they are not asked for by name.
     fn references() -> BTreeSet<String> {
         let source = include_str!("../../wording/locales/en/ui.ftl");
-        let mut ids = BTreeSet::new();
-        for (at, _) in source.match_indices("{ ui-") {
-            let rest = source.get(at + "{ ".len()..).unwrap_or_default();
-            ids.insert(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>());
-        }
-        ids
+        source
+            .match_indices("{ ui-")
+            .map(|(at, _)| {
+                let rest = source.get(at + "{ ".len()..).unwrap_or_default();
+                rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()
+            })
+            .collect()
     }
 
     /// The QML stub cannot read `pg_wording::RATING_SYMBOLS`, so its literal list is read here and must equal the Rust list:
@@ -193,7 +194,7 @@ mod tests {
         let mut used = ids_in_qml();
         used.extend(ids_in_native());
         for hint in pg_client::keys::Hint::ALL {
-            used.insert(hint.key_id().to_string());
+            used.extend([hint.key_id().to_string()]);
             used.extend(hint.label_id().map(str::to_string));
         }
         used.extend(
@@ -216,7 +217,7 @@ mod tests {
         // The rating chips' and filter line's "Unrated" is worded by `pg_wording::choice_label`, which is not in the desktop's
         // sources, so it is named here. So are the verdict chips' words and the fix box's choices, which `choice_label`
         // and `describe` word.
-        used.insert("ui-unrated".to_string());
+        used.extend(["ui-unrated"].map(str::to_string));
         // A range field's two ends are chosen by a ternary in `FilterPanel.qml` (`words.text(field.end === 0 ? … : …)`), which the
         // scan above does not read, so they are named here.
         used.extend(["ui-range-from", "ui-range-to"].map(str::to_string));

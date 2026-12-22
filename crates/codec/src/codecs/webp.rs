@@ -6,7 +6,7 @@ use image::error::DecodingError;
 use image::{ColorType, ImageError, ImageFormat, ImageResult};
 
 use super::convert::{finish, target};
-use super::limits::reserve;
+use super::limits::check_reserve;
 use crate::pixels::Rgb;
 
 /// `image`'s `WebPDecoder`, in the buffers of the WebP before (vendored image-webp's `Scratch`), which go back to
@@ -33,7 +33,7 @@ pub(super) fn decode(
 fn read(decoder: &mut image_webp::WebPDecoder<Cursor<&[u8]>>, raw: &mut Vec<u8>, out: &mut Rgb) -> ImageResult<()> {
     let (w, h) = decoder.dimensions();
     let color = if decoder.has_alpha() { ColorType::Rgba8 } else { ColorType::Rgb8 };
-    reserve(color, w, h)?;
+    check_reserve(color, w, h)?;
     decoder.read_image(target(color, w, h, out, raw)).map_err(webp_error)?;
     finish(color, w, h, out, raw)
 }

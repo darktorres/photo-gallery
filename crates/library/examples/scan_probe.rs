@@ -33,7 +33,15 @@ fn run(folder: &Path, catalog_path: &Path, again: bool) -> Result<()> {
     let root = add_folder(&catalog, &mounts, folder)?.location;
     let ctl = Control::new();
     if again {
-        pg_scan::scan(&mut catalog, &root, &mounts, &ctl)?;
+        let warm = pg_scan::scan(&mut catalog, &root, &mounts, &ctl)?;
+        writeln!(
+            std::io::stderr(),
+            "untimed walk: {} files in {} folders ({} folder errors, complete {})",
+            warm.files,
+            warm.folders,
+            warm.errors,
+            warm.complete,
+        )?;
         // A command run between the two walks (`PG_PROBE_BETWEEN`, split on spaces): emptying the file cache there
         // makes the timed rescan a cold one.
         if let Some(command) = std::env::var_os(pg_testkit::inputs::PROBE_BETWEEN) {

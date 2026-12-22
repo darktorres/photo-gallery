@@ -130,7 +130,7 @@ fn remember_dismissed(ids: &[InboxEntryId], seq: u64) {
     }
     DISMISSED.with_borrow_mut(|dismissed| {
         for id in ids {
-            dismissed.insert(id.entry(), seq);
+            *dismissed.entry(id.entry()).or_default() = seq;
         }
     });
 }
@@ -169,9 +169,12 @@ fn keep_seen(rows: &[InboxEntry], fresh: bool) {
         if fresh {
             kept.clear();
         }
-        for (kind, seen_to) in rows.iter().filter_map(|e| Some((ledger_kind(e.id)?, e.seen_to?))) {
-            kept.entry(kind).or_insert(seen_to);
-        }
+        // A ledger keeps its first mark: the rows' marks are built in reverse, so the first row of a ledger is the one
+        // `collect` keeps, and the marks kept before take precedence over them (`append` overwrites with its argument).
+        let mut marks: BTreeMap<LedgerKind, i64> =
+            rows.iter().rev().filter_map(|e| Some((ledger_kind(e.id)?, e.seen_to?))).collect();
+        marks.append(kept);
+        *kept = marks;
     });
 }
 
@@ -296,7 +299,7 @@ impl qobject::Notices {
         match role {
             ROLE_TITLE => QVariant::from(&QString::from(&pg_wording::render(&Message::NoticeTitle {
                 notice: notice.clone(),
-                places: places.clone(),
+                places,
                 plain: false,
             }))),
             ROLE_BODY => QVariant::from(&QString::from(&pg_wording::render(&Message::NoticeBody {
@@ -777,7 +780,8 @@ impl qobject::Notices {
         let count = self.selected_count;
         let (requested_key, requested_serial, requested_count) = self.requested.clone();
         if key == requested_key.to_string()
-            && (key.is_empty() || (serial == requested_serial && count == requested_count))
+            && (key.is_empty()
+                || (serial.to_bits() == requested_serial.to_bits() && count.to_bits() == requested_count.to_bits()))
         {
             return;
         }

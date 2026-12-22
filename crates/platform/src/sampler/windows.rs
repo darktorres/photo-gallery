@@ -118,7 +118,9 @@ impl Owned {
 impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: the handle is this value's own, closed once.
-        unsafe { CloseHandle(self.0) };
+        if unsafe { CloseHandle(self.0) } == 0 {
+            crate::diag::failure("close_handle", &io::Error::last_os_error().to_string());
+        }
     }
 }
 
@@ -141,7 +143,9 @@ impl<'a> Suspended<'a> {
 impl Drop for Suspended<'_> {
     fn drop(&mut self) {
         // SAFETY: the thread was suspended once by this value; this resumes it once.
-        unsafe { ResumeThread(self.0.0) };
+        if unsafe { ResumeThread(self.0.0) } == u32::MAX {
+            crate::diag::failure("resume_thread", &io::Error::last_os_error().to_string());
+        }
     }
 }
 
@@ -342,7 +346,8 @@ impl Local {
                 // SAFETY: the entry is the lookup's for `pc` in the image at `image_base`; the context's stack registers
                 // point into the copy (the frame register was checked to), so the unwinder reads only the copy, the
                 // image's unwind data and its code; the nonvolatile-register pointers may be null.
-                unsafe {
+                // UNW_FLAG_NHANDLER: no handler routine is run here, so the pointer the call returns has no use.
+                let handler = unsafe {
                     RtlVirtualUnwind(
                         UNW_FLAG_NHANDLER,
                         image_base,
@@ -354,6 +359,11 @@ impl Local {
                         std::ptr::null_mut(),
                     )
                 };
+                // With UNW_FLAG_NHANDLER no handler is searched for, so none is returned. A handler here means the
+                // unwind did not follow the flag, and the walk stops at it as it does at any frame it cannot read.
+                if handler.is_some() {
+                    break;
+                }
             }
             floor = sp + 8;
         }
@@ -504,14 +514,19 @@ impl Remote {
         let process = Owned::new(unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) })?;
         {
             let _dbghelp = dbghelp();
+            let wanted =
+                SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_NO_PROMPTS;
             // SAFETY: sets dbghelp's options (process-wide): no symbol file is loaded until asked for, since the walk
             // needs only the images' unwind tables, which dbghelp reads from the process; no symbol server named by
             // _NT_SYMBOL_PATH is consulted and no dialog is shown.
-            unsafe {
-                SymSetOptions(
-                    SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_NO_PROMPTS,
-                )
-            };
+            let options = unsafe { SymSetOptions(wanted) };
+            // The call returns the options dbghelp holds now. Without the ones the walk relies on (above), a symbol load
+            // could prompt or reach a server, so the attach fails instead.
+            if options & wanted != wanted {
+                return Err(io::Error::other(format!(
+                    "dbghelp holds options {options:#x}, not the {wanted:#x} the walk needs"
+                )));
+            }
             // SAFETY: begins dbghelp's session on the open handle, listing the process's modules; Drop ends it before the
             // handle closes. A null search path is dbghelp's default.
             if unsafe { SymInitializeW(process.0, std::ptr::null(), 1) } == 0 {
@@ -586,7 +601,9 @@ impl Drop for Remote {
     fn drop(&mut self) {
         let _dbghelp = dbghelp();
         // SAFETY: ends the dbghelp session `attach` began on this handle, which is still open: the fields drop after this.
-        unsafe { SymCleanup(self.process.0) };
+        if unsafe { SymCleanup(self.process.0) } == 0 {
+            crate::diag::failure("sym_cleanup", &io::Error::last_os_error().to_string());
+        }
     }
 }
 

@@ -63,26 +63,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut decoder = Decoder::new()?;
     let mut image = Rgb::default();
     let mut spare = Vec::new();
-    let mut decode_all = |decoder: &mut Decoder| -> Result<(), Box<dyn Error>> {
+    // One round's count of the decodes that took the full-size path (`Info::jpeg_fallback`).
+    let mut decode_all = |decoder: &mut Decoder| -> Result<usize, Box<dyn Error>> {
+        let mut fallbacks = 0;
         for file in &files {
             let format = Format::sniff(file).ok_or("a file is not a known image")?;
             let min = MinSize::Sides(DECODE_MIN_LONG, DECODE_MIN_SHORT);
             let request = Request { format, exif: Orientation::UPRIGHT, min, turns: Turns::NONE };
-            decoder.decode_into(file, request, &mut image, &mut spare)?;
+            let info = decoder.decode_into(file, request, &mut image, &mut spare)?;
+            fallbacks += usize::from(info.jpeg_fallback);
         }
-        Ok(())
+        Ok(fallbacks)
     };
 
-    decode_all(&mut decoder)?; // warm-up: the first round allocates the decoder's buffers
+    let warm_up_fallbacks = decode_all(&mut decoder)?; // warm-up: the first round allocates the decoder's buffers
     let started = Instant::now();
+    let mut fallbacks = 0;
     for _ in 0..rounds {
-        decode_all(&mut decoder)?;
+        fallbacks += decode_all(&mut decoder)?;
     }
     let calls = files.len() * rounds;
     let per_call_ms = started.elapsed().as_secs_f64() * 1000.0 / pg_model::num::count(calls);
 
     let mut out = io::stdout().lock();
     writeln!(out, "files {}  bytes {}  rounds {}  calls {}", files.len(), bytes, rounds, calls)?;
+    writeln!(out, "jpeg fallbacks: warm-up {warm_up_fallbacks}, timed {fallbacks} of {calls}")?;
     writeln!(out, "mean ms per decode {per_call_ms:.3}")?;
     Ok(())
 }

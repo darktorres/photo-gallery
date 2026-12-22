@@ -14,11 +14,23 @@ pub(crate) fn with_borders(dir: &Path, roots: &[PathBuf]) -> Result<Catalog> {
     let mounts = mounts();
     for folder in roots {
         let root = location(folder)?;
-        c.add_root(&root)?;
-        pg_scan::scan(&mut c, &root, &mounts, &ctl)?;
+        if !c.add_root(&root)? {
+            return Err(format!("{} is already a root", folder.display()).into());
+        }
+        if !pg_scan::scan(&mut c, &root, &mounts, &ctl)?.complete {
+            return Err("the scan was stopped".into());
+        }
     }
     let root_ids: Vec<pg_model::ids::RootId> = c.roots()?.iter().map(|root| root.id).collect();
-    pg_import::import(&mut c, &mounts, &opts, &root_ids, &ctl)?;
-    pg_borders::find(&mut c, &mounts, &opts, &root_ids, &ctl)?;
+    // The counts are not checked here: a failed file is recorded in the import ledger, and the tests that use this catalog
+    // check what they need of it. What is checked is that each pass runs to its end.
+    let imported = pg_import::import(&mut c, &mounts, &opts, &root_ids, &ctl)?;
+    if !imported.complete {
+        return Err("the import was stopped".into());
+    }
+    let found = pg_borders::find(&mut c, &mounts, &opts, &root_ids, &ctl)?;
+    if !found.complete {
+        return Err("the borders pass was stopped".into());
+    }
     Ok(c)
 }

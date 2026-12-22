@@ -283,7 +283,7 @@ mod tests {
                 (0usize..8).prop_map(Op::Truncate),
             ], 0..200)
         ) {
-            let base = pg_testkit::run_folder("spill", "stack-proptest").unwrap();
+            let base = pg_platform::testing::run_folder("spill", "stack-proptest").unwrap();
             let mut stack = SpillStack::new(case_dir(&base)).unwrap();
             let mut model: Vec<Vec<u8>> = Vec::new();
             // Each mark with the model's length when it was taken.
@@ -319,7 +319,7 @@ mod tests {
     // A queue returns its items in order across many segments, and the segments it has read through are deleted.
     #[test]
     fn a_queue_is_first_in_first_out_across_segments() {
-        let base = pg_testkit::run_folder("spill", "queue-fifo").unwrap();
+        let base = pg_platform::testing::run_folder("spill", "queue-fifo").unwrap();
         let dir = case_dir(&base);
         let folder = dir.path().to_path_buf();
         let mut queue = SpillQueue::with_segment_bytes(dir, 100).unwrap();
@@ -348,7 +348,7 @@ mod tests {
     // Marks return the stack to an earlier top in O(1), and a mark past the top is refused.
     #[test]
     fn a_mark_truncates_back_and_a_stale_mark_is_refused() {
-        let base = pg_testkit::run_folder("spill", "stack-mark").unwrap();
+        let base = pg_platform::testing::run_folder("spill", "stack-mark").unwrap();
         let mut stack = SpillStack::new(case_dir(&base)).unwrap();
         stack.push(b"a").unwrap();
         let mark = stack.mark();

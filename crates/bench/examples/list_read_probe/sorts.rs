@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+use rusqlite::OptionalExtension;
+
 use super::chunks::{Plan, drop_cache};
 use super::*;
 
@@ -63,15 +65,17 @@ pub(super) fn build(probe: &Probe, scratch: &str, workers: usize) -> Result<()> 
             let mut entry = tx.prepare("INSERT INTO s VALUES (?1, ?2, ?3, ?4)")?;
             let mut count = tx.prepare("INSERT INTO c VALUES (?1, ?2, ?3)")?;
             for (n, found) in receive {
-                waiting.insert(n, found);
+                if waiting.insert(n, found).is_some() {
+                    return Err(format!("range {n} came twice").into());
+                }
                 while let Some(found) = waiting.remove(&due) {
                     let mut day = (i64::MIN, 0_i64);
                     for (time, link, mid) in &found {
-                        entry.execute((i64::try_from(due)?, time, link, mid))?;
+                        one(entry.execute((i64::try_from(due)?, time, link, mid))?)?;
                         let of = time.div_euclid(DAY);
                         if of != day.0 {
                             if day.1 > 0 {
-                                count.execute((i64::try_from(due)?, day.0, day.1))?;
+                                one(count.execute((i64::try_from(due)?, day.0, day.1))?)?;
                                 days += 1;
                             }
                             day = (of, 0);
@@ -79,7 +83,7 @@ pub(super) fn build(probe: &Probe, scratch: &str, workers: usize) -> Result<()> 
                         day.1 += 1;
                     }
                     if day.1 > 0 {
-                        count.execute((i64::try_from(due)?, day.0, day.1))?;
+                        one(count.execute((i64::try_from(due)?, day.0, day.1))?)?;
                         days += 1;
                     }
                     rows += found.len();
@@ -248,7 +252,9 @@ impl Merge {
             let Some((photo, n)) = self.heap.pop() else { break };
             page.push(photo);
             let cursor = &mut self.cursors[n];
-            cursor.ahead.pop_front();
+            if cursor.ahead.pop_front() != Some(photo) {
+                return Err("a cursor's first photo is not the one at the top of the heap".into());
+            }
             if cursor.ahead.is_empty() && !cursor.ended {
                 cursor.ahead = next_of(conn, cursor.range, photo, 64)?;
                 cursor.ended = cursor.ahead.len() < 64;
@@ -261,33 +267,45 @@ impl Merge {
     }
 }
 
-/// The photos' own rows from the catalog, shared among `conns`.
-fn details(conns: &mut [Connection], page: &[(i64, i64)]) -> Result<f64> {
+/// The count of a statement that writes one row of the probe's own tables: any other count means the probe did not file
+/// the photo it read.
+fn one(changed: usize) -> Result<()> {
+    if changed == 1 { Ok(()) } else { Err(format!("{changed} rows changed where one was written").into()) }
+}
+
+/// The photos' own rows from the catalog, shared among `conns`: the time taken in milliseconds, and the XOR over the rows
+/// of each row's columns that are integers (a checksum that shows the rows were read).
+fn details(conns: &mut [Connection], page: &[(i64, i64)]) -> Result<(f64, i64)> {
     let mut links: Vec<i64> = page.iter().map(|p| p.1).collect();
     links.sort_unstable();
     let (columns, joins) = built(STAGES.len());
     let sql = format!("SELECT {columns} FROM links l{joins} WHERE l.id = ?1");
     let next = AtomicUsize::new(0);
     let start = Instant::now();
-    std::thread::scope(|s| {
+    let checksum = std::thread::scope(|s| {
         let all: Vec<_> = conns
             .iter_mut()
             .map(|conn| {
                 let (next, links, sql) = (&next, &links, &sql);
-                s.spawn(move || -> Result<()> {
+                s.spawn(move || -> Result<i64> {
                     let mut stmt = conn.prepare_cached(sql)?;
+                    let mut checksum = 0_i64;
                     while let Some(link) = links.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        std::hint::black_box(stmt.query_row([link], |r| {
+                        let part: i64 = stmt.query_row([link], |r| {
                             (0..24).try_fold(0, |v, i| Ok(v ^ i64::from(matches!(r.get_ref(i)?, ValueRef::Integer(1)))))
-                        })?);
+                        })?;
+                        checksum ^= part;
                     }
-                    Ok(())
+                    Ok(checksum)
                 })
             })
             .collect();
-        all.into_iter().try_for_each(|t| t.join().map_err(|_| "a reader panicked")?)
+        all.into_iter().try_fold(0_i64, |sum, t| -> Result<i64> {
+            let part = t.join().map_err(|_| "a reader panicked")??;
+            Ok(sum ^ part)
+        })
     })?;
-    Ok(start.elapsed().as_secs_f64() * 1e3)
+    Ok((start.elapsed().as_secs_f64() * 1e3, checksum))
 }
 
 pub(super) fn spread(what: &str, mut v: Vec<f64>) -> Result<()> {
@@ -373,17 +391,24 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
             let mut conns = cold(n)?;
             let start = Instant::now();
             let mut merge = Merge::open(&mut conns, &plan, all, END)?;
-            merge.page(&conns[0])?;
+            if merge.page(&conns[0])?.is_empty() {
+                return Err("the whole library's newest page is empty".into());
+            }
             took.push(start.elapsed().as_secs_f64() * 1e3);
         }
         spread(&format!("whole library, the newest 200 found, {n} connections"), took)?;
     }
     let mut conns8 = conns(8)?;
-    Merge::open(&mut conns8, &plan, all, END)?;
+    // The warm-up is the timed loop's own step, so it checks the same page.
+    if Merge::open(&mut conns8, &plan, all, END)?.page(&conns8[0])?.is_empty() {
+        return Err("the whole library's newest page is empty".into());
+    }
     let mut took = Vec::new();
     for _ in 0..20 {
         let start = Instant::now();
-        Merge::open(&mut conns8, &plan, all, END)?.page(&conns8[0])?;
+        if Merge::open(&mut conns8, &plan, all, END)?.page(&conns8[0])?.is_empty() {
+            return Err("the whole library's newest page is empty".into());
+        }
         took.push(start.elapsed().as_secs_f64() * 1e3);
     }
     spread("whole library again, in memory", took)?;
@@ -391,6 +416,7 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
     // Folders of every size: find the newest 200, then read their rows.
     let mut by_size: BTreeMap<usize, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
     let (mut one, mut most_sifted, mut worst) = (Vec::new(), 0, (0.0, 0, 0, 0));
+    let mut checksum = 0_i64;
     for n in 0..tries {
         let scope = folders.some(&plan, &starts, 2, rng);
         let mut conns = cold(8)?;
@@ -410,10 +436,14 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
             _ => usize::MAX,
         };
         let read = if n % 4 == 0 {
-            one.push(details(&mut catalog[..1], &page)?);
+            let (ms, sum) = details(&mut catalog[..1], &page)?;
+            checksum ^= sum;
+            one.push(ms);
             None
         } else {
-            Some(details(&mut catalog, &page)?)
+            let (ms, sum) = details(&mut catalog, &page)?;
+            checksum ^= sum;
+            Some(ms)
         };
         let (finds, reads) = by_size.entry(class).or_default();
         finds.push(found);
@@ -451,18 +481,23 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
         let mut merge = Merge::open(&mut conns, &plan, scope, (date, i64::MAX))?;
         let page = merge.page(&conns[0])?;
         jumps.push(start.elapsed().as_secs_f64() * 1e3);
-        jump_rows.push(details(&mut catalog, &page)?);
+        let (ms, sum) = details(&mut catalog, &page)?;
+        checksum ^= sum;
+        jump_rows.push(ms);
         for _ in 0..40 {
             let start = Instant::now();
             let page = merge.page(&conns[0])?;
             next.push(start.elapsed().as_secs_f64() * 1e3);
-            rows.push(details(&mut catalog, &page)?);
+            let (ms, sum) = details(&mut catalog, &page)?;
+            checksum ^= sum;
+            rows.push(ms);
         }
     }
     spread("jump to a random date in a folder of a million or more", jumps)?;
     spread("    and the rows there, 8 connections", jump_rows)?;
     spread("the next 200 found, scrolling on", next)?;
     spread("    and their rows, 8 connections", rows)?;
+    say!("checksum of the photos' rows read (the XOR of their columns): {checksum:x}");
 
     // The scrollbar: how many photos each day has in a folder, from the counts.
     let (mut took, mut days) = (Vec::new(), 0);
@@ -484,7 +519,9 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
             took.push(ms);
         }
     }
-    std::hint::black_box(days);
+    if std::hint::black_box(days) == 0 {
+        return Err("the scrollbar's counts found no days".into());
+    }
     spread("the scrollbar's counts, folders of 100,000 or more", took)
 }
 
@@ -508,14 +545,16 @@ pub(super) fn upkeep(scratch: &str, rng: &mut Rng) -> Result<()> {
             let each: u32 = 200_000 / folders;
             for batch in 0..each.div_ceil(10_000) {
                 conn.execute_batch("BEGIN IMMEDIATE")?;
-                let mut add = conn.prepare_cached("INSERT INTO s VALUES (?1, ?2, ?3, 0)")?;
-                for _ in 0..(each - batch * 10_000).min(10_000) {
-                    link += 1;
-                    let time = low + i64::try_from(rng.below(usize::try_from(high - low + 1)?))?;
-                    add.execute((range, time, link))?;
-                    n += 1;
+                {
+                    // Scoped so that the statement is finished before the commit.
+                    let mut add = conn.prepare_cached("INSERT INTO s VALUES (?1, ?2, ?3, 0)")?;
+                    for _ in 0..(each - batch * 10_000).min(10_000) {
+                        link += 1;
+                        let time = low + i64::try_from(rng.below(usize::try_from(high - low + 1)?))?;
+                        one(add.execute((range, time, link))?)?;
+                        n += 1;
+                    }
                 }
-                drop(add);
                 conn.execute_batch("COMMIT")?;
             }
         }
@@ -528,14 +567,14 @@ pub(super) fn upkeep(scratch: &str, rng: &mut Rng) -> Result<()> {
     }
     let mut picked = Vec::new();
     for range in &some {
-        picked.push(
-            conn.prepare_cached("SELECT time, link, mid FROM s WHERE range = ?1 AND time >= ?2 ORDER BY time LIMIT 1")?
-                .query_row((range, 132_000_000_000_000_000 + i64::try_from(rng.below(2_000_000_000_000_000))?), |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-                })
-                .ok()
-                .map(|p| (*range, p)),
-        );
+        // No photo at or after the date is a normal outcome (no row); any other error stops the run.
+        let found = conn
+            .prepare_cached("SELECT time, link, mid FROM s WHERE range = ?1 AND time >= ?2 ORDER BY time LIMIT 1")?
+            .query_row((range, 132_000_000_000_000_000 + i64::try_from(rng.below(2_000_000_000_000_000))?), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()?;
+        picked.push(found.map(|p| (*range, p)));
     }
     let picked: Vec<_> = picked.into_iter().flatten().collect();
     let conn = {
@@ -550,11 +589,15 @@ pub(super) fn upkeep(scratch: &str, rng: &mut Rng) -> Result<()> {
     for batch in picked.chunks(10_000) {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         for (range, (time, link, mid)) in batch {
-            conn.prepare_cached("DELETE FROM s WHERE range = ?1 AND time = ?2 AND link = ?3")?
+            let removed = conn
+                .prepare_cached("DELETE FROM s WHERE range = ?1 AND time = ?2 AND link = ?3")?
                 .execute((range, time, link))?;
+            one(removed)?;
             let time = 132_000_000_000_000_000 + i64::try_from(rng.below(2_000_000_000_000_000))?;
-            conn.prepare_cached("INSERT OR IGNORE INTO s VALUES (?1, ?2, ?3, ?4)")?
+            let added = conn
+                .prepare_cached("INSERT OR IGNORE INTO s VALUES (?1, ?2, ?3, ?4)")?
                 .execute((range, time, link, mid))?;
+            one(added)?;
         }
         conn.execute_batch("COMMIT")?;
     }

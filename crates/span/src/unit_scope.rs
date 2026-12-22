@@ -83,12 +83,13 @@ impl<'a> UnitScope<'a> {
 impl Drop for UnitScope<'_> {
     fn drop(&mut self) {
         let breakdown = breakdown::close_frame(self.previous_level);
-        unit::replace_current(self.previous);
+        unit::set_current(self.previous);
         let class = self.timer.class();
         // The pauses inside the unit are not its time (`unit_paused`).
         let paused = Duration::from_nanos(breakdown.as_ref().map_or(0, Frame::paused_ns));
         self.timer.exclude(paused);
-        let finished = self.timer.finish();
+        self.timer.finish();
+        let finished = self.timer.measured();
         let Some(dur) = finished.dur else { return };
         if trace::enabled() {
             trace::emit(TraceOp::UnitEnd, names::code(class.name), Some(self.unit), clock::ns_of(dur) / 1000);

@@ -103,7 +103,8 @@ impl<T> Results<T> {
     pub fn remove_range(&mut self, range: Range<usize>) {
         let end = range.end.min(self.items.len());
         let start = range.start.min(end);
-        self.items.drain(start..end);
+        // The drain takes the results out when it is dropped here: that is the effect wanted.
+        drop(self.items.drain(start..end));
         // The removed results that were in the first group.
         self.first -= end.min(self.first) - start.min(self.first);
         self.picks.remove(start..end);

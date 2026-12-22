@@ -8,7 +8,8 @@ pub(super) fn median2(v: &View, line: usize) -> [i32; 3] {
     let mut hists = [[0u32; 256]; 3];
     for px in v.line(line) {
         for (hist, value) in hists.iter_mut().zip(px) {
-            tally(hist, value);
+            let counted = tally(hist, value);
+            debug_assert!(counted, "a channel value is a bin of its histogram");
         }
     }
     hists.map(|hist| hist_median2(&hist, v.positions))

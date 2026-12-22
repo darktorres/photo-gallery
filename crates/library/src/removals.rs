@@ -65,9 +65,11 @@ impl std::ops::Deref for Finished {
 /// what it can.
 pub fn finish(catalog: &Catalog, thumbs: &ThumbCache, progress: &mut dyn FnMut(usize) -> bool) -> Result<Finished> {
     let markers = catalog.removal_markers()?;
+    let mut hidden = 0;
     for marker in &markers {
-        catalog.hide_pages(&marker.location)?;
+        hidden += catalog.hide_pages(&marker.location)?;
     }
+    tracing::info!(folders = count_u64(markers.len()), hidden, "removal.hidden");
     let folders: Vec<Location> = markers.into_iter().map(|marker| marker.location).collect();
     drive(catalog, thumbs, &folders, progress)
 }
@@ -96,9 +98,9 @@ pub fn drive(
         {
             let mut step = pg_span::tally_timer(FORGET);
             step.items(count_u64(ids.len()));
-            if let Err(e) = thumbs.forget_many(&ids) {
-                forget_failed.get_or_insert(e);
-            }
+            // The first failure is kept; every batch's forget still runs.
+            let failed = thumbs.forget_many(&ids).err();
+            forget_failed = forget_failed.take().or(failed);
         }
         pg_span::live(&span).items(count_u64(ids.len()));
         progress(ids.len())
@@ -106,8 +108,9 @@ pub fn drive(
     // The deletes are in the WAL: this job moves them into the file at the end of its work (PASSIVE).
     {
         let _step = pg_span::tally_timer(CHECKPOINT);
-        // `catalog.checkpoint` records what it did (its frames and the log's size before and after).
-        let _done = catalog.checkpoint_passive_by("removal")?;
+        // `catalog.checkpoint` records what it did (its frames and the log's size before and after), so the pass has no
+        // use for the row it returns.
+        catalog.checkpoint_passive_by("removal").map(|_| ())?;
     }
     {
         let _step = pg_span::tally_timer(SHRINK);
@@ -125,7 +128,7 @@ pub fn drive(
     let shrink_ok = shrunk.is_ok();
     // A thumbnail the cache could not forget or give its pages back is the cache's failure, not the removal's: the folder
     // is hidden and its files deleted already, so it is told as the sweep's (`CacheNotSwept`), not as a failed removal.
-    let swept = match forget_failed.or(shrunk.err()) {
+    let swept = match forget_failed.or_else(|| shrunk.err()) {
         Some(e) => Err(Error::Cache(e)),
         None => swept,
     };

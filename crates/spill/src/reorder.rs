@@ -198,7 +198,7 @@ mod tests {
     // one being written is kept.
     #[test]
     fn a_reorder_spill_deletes_its_empty_segments() {
-        let base = pg_testkit::run_folder("spill", "reorder").unwrap();
+        let base = pg_platform::testing::run_folder("spill", "reorder").unwrap();
         let folder = base.join("reorder");
         let dir = SpillDir::create(&folder).unwrap();
         let mut spill = ReorderSpill::with_segment_bytes(dir, 64).unwrap();

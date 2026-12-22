@@ -23,6 +23,7 @@ use pg_model::features::Features;
 use pg_model::ids::RootId;
 use pg_model::location::{Location, ShowLocation};
 use pg_model::progress::{PrepareWatch, Unwatched};
+use pg_model::removal::Begun;
 use pg_model::size::ThumbHeight;
 use pg_model::write::WriteError;
 use pg_platform::native::PATH_RULES;
@@ -215,7 +216,7 @@ impl Home {
         let app = App::open_with(config, watch)?;
         // The app is handed out before its drives are read and its thumbnail cache is open. A run works on both from its first
         // call, so it waits for them here.
-        app.mount_watch().known(Some(Instant::now() + DRIVES_WAIT), &|| watch.stopped());
+        app.mount_watch().wait_known(Some(Instant::now() + DRIVES_WAIT), &|| watch.stopped());
         app.thumbs().wait_opened();
         app.library().set_features(setup.features);
         Ok(Headless { app, layout, writer: setup.writer, default_passes: setup.passes })
@@ -243,7 +244,7 @@ impl Headless {
 
     /// Starts the job (and the writer, when the run has one). Starting twice is harmless.
     pub fn start(&self) -> Result<()> {
-        self.app.library().start()?;
+        self.app.library().start().map(|_| ())?;
         Ok(())
     }
 
@@ -286,9 +287,15 @@ impl Headless {
     pub fn remove_folder(&self, path: &str, timeout: Duration) -> Result<bool> {
         let Some(id) = self.folder_id(path)? else { return Ok(false) };
         let expected = self.folder_path(id)?;
-        self.app.library().remove_folder(id, &expected)?;
-        self.wait_quiet(timeout)?;
-        Ok(true)
+        match self.app.library().remove_folder(id, &expected)? {
+            // The folder has left the library (or its removal was already under way): the removal is finished here.
+            Begun::Started { .. } | Begun::Pending(_) => {
+                self.settle(timeout)?;
+                Ok(true)
+            }
+            // Nothing was removed: the id names no folder now, or another one than the caller showed.
+            Begun::NotFound | Begun::Changed => Ok(false),
+        }
     }
 
     /// Gives up a removal kept for its unfinished writes, as the app's dialog does. `Ok(false)` when none is pending.
@@ -298,11 +305,27 @@ impl Headless {
     }
 
     /// Runs the job's passes over every library folder until it is quiet, with only `passes` in each round, then restores the
-    /// setup's passes. Each folder is scanned first. A pass left out owes its work, which a later run does.
-    pub fn run(&self, passes: PassMask, timeout: Duration) -> Result<Duration> {
+    /// setup's passes, whether or not the run finished. Each folder is scanned first. A pass left out owes its work, which a
+    /// later run does.
+    pub fn run(&self, passes: PassMask, timeout: Duration) -> Result<()> {
         // The passes are set before the job starts, so its first round already runs only `passes` (the app's `set_passes`
         // takes effect at once when the job is running, and is the job's first setting when it is not).
         self.app.library().set_passes(passes);
+        let result = self.run_until_quiet(timeout);
+        self.app.library().set_passes(self.default_passes);
+        result
+    }
+
+    /// [`Headless::run`], returning how long the whole run took, from its start to the job's quiet (the CLI's `seconds`).
+    pub fn run_timed(&self, passes: PassMask, timeout: Duration) -> Result<Duration> {
+        let started = Instant::now();
+        self.run(passes, timeout)?;
+        Ok(started.elapsed())
+    }
+
+    /// The steps of [`Headless::run`] before its restore: the job starts, its keys and upgrades are run, the folders are
+    /// rescanned, and the job is waited for until it is quiet.
+    fn run_until_quiet(&self, timeout: Duration) -> Result<()> {
         self.start()?;
         // The version recomputes first (D32): a pass whose list waits for one is refused until it lands, so the run takes
         // the steps itself up to its timeout (a step another instance's lease holds is waited for, as the app's own job
@@ -327,9 +350,7 @@ impl Headless {
         }
         drop(catalog);
         self.app.library().rescan()?;
-        let result = self.wait_quiet(timeout);
-        self.app.library().set_passes(self.default_passes);
-        result
+        self.settle(timeout)
     }
 
     /// Writes the queued changes into the files, until none is left, and returns how many were queued at the start. The run must
@@ -404,6 +425,19 @@ impl Headless {
     pub fn wait_quiet(&self, timeout: Duration) -> Result<Duration> {
         self.start()?;
         let started = Instant::now();
+        self.wait_until_quiet(started, timeout)?;
+        Ok(started.elapsed())
+    }
+
+    /// [`Headless::wait_quiet`] for a caller that does not use how long the wait took.
+    pub fn settle(&self, timeout: Duration) -> Result<()> {
+        self.start()?;
+        self.wait_until_quiet(Instant::now(), timeout)
+    }
+
+    /// The loop of [`Headless::wait_quiet`]: returns once the job has been quiet for `QUIET_HOLD`, and fails when
+    /// that does not happen within `timeout` of `started`.
+    fn wait_until_quiet(&self, started: Instant, timeout: Duration) -> Result<()> {
         let deadline = started + timeout;
         let mut quiet_since: Option<Instant> = None;
         loop {
@@ -411,7 +445,7 @@ impl Headless {
             if self.app.library().quiescent() {
                 let since = *quiet_since.get_or_insert(now);
                 if now.duration_since(since) >= QUIET_HOLD {
-                    return Ok(started.elapsed());
+                    return Ok(());
                 }
             } else {
                 quiet_since = None;

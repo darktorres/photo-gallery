@@ -2183,7 +2183,6 @@ version = "0.1.0-dev"
 dependencies = [
  "pg-model",
  "pg-platform",
- "pg-testkit",
  "proptest",
  "thiserror 2.0.21",
 ]
@@ -2195,6 +2194,7 @@ dependencies = [
  "pg-model",
  "pg-testkit",
  "rusqlite",
+ "tracing",
 ]
 
 [[package]]
@@ -2205,6 +2205,7 @@ dependencies = [
  "pg-log",
  "pg-platform",
  "pg-span",
+ "pg-spill",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

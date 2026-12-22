@@ -158,12 +158,7 @@ pub(crate) fn walk_paced<L: Listing>(
         tracing::Level::INFO,
         "scan.root",
         tally_scope = true,
-        folder = %rules.display(full),
-        scan_id = tracing::field::Empty,
-        changed = tracing::field::Empty,
-        missing = tracing::field::Empty,
-        folders = tracing::field::Empty,
-        errors = tracing::field::Empty
+        folder = %rules.display(full)
     );
     let _pass = pass.enter();
     // The setup: the root opened and its volume read, the lease taken (its temporary sets cleared, each a named statement),
@@ -195,7 +190,8 @@ pub(crate) fn walk_paced<L: Listing>(
         e => ScanError::from(e),
     })?;
     let scan_id = lease.id();
-    pass.record("scan_id", scan_id.get());
+    // The scan's id is known only once its lease is taken, so it is said inside the span.
+    tracing::debug!(scan_id = scan_id.get(), "scan.root: its scan begins");
     // A first import (a catalog with no files, or a library folder's first walk continued after a stop or a crash) sets
     // the indexes its batches would keep in order aside for the walk, and makes them again when it ends (`pg_catalog`'s
     // `deferred`); a continued one first takes over those its cut-short walk left owed, so they stay set aside. Then the
@@ -203,7 +199,10 @@ pub(crate) fn walk_paced<L: Listing>(
     // are made: the walk's own stop ends that build too. A walk that can't do either writes nothing.
     let stop = || ctl.stop_requested();
     let set_aside = lease.set_aside_indexes().map_err(ScanError::from)?;
-    lease.build_orphaned(&stop).map_err(ScanError::from)?;
+    let orphaned = lease.build_orphaned(&stop).map_err(ScanError::from)?;
+    if !orphaned.is_empty() {
+        tracing::info!(indexes = ?orphaned, "scan: made the indexes that an ended walk left owed");
+    }
     drop(setup);
     // The lease is given back when it is dropped, however the walk ends (a complete walk gave it back already, in its
     // last transaction).
@@ -257,10 +256,14 @@ pub(crate) fn walk_paced<L: Listing>(
     drop(teardown);
     if let Ok(stats) = &walked {
         pass.items(stats.files);
-        pass.record("changed", stats.changed);
-        pass.record("missing", stats.missing);
-        pass.record("folders", stats.folders);
-        pass.record("errors", stats.errors);
+        // The root's counts are known only once its walk ended: they are said inside its span.
+        tracing::info!(
+            changed = stats.changed,
+            missing = stats.missing,
+            folders = stats.folders,
+            errors = stats.errors,
+            "scan.root: its counts"
+        );
     }
     walked
 }

@@ -349,7 +349,8 @@ fn copy_dlls_beside_app(bin: &Path) -> Result<(), String> {
         .filter_map(|e| e.ok().map(|e| (e.path(), e.file_name())))
         .filter(|(_, name)| {
             let name = name.to_str().unwrap_or_default();
-            name.ends_with(".dll") && wanted.iter().any(|d| name.starts_with(&format!("{d}-")))
+            name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("dll"))
+                && wanted.iter().any(|d| name.starts_with(&format!("{d}-")))
         })
         .collect();
     if dlls.len() != wanted.len() {
@@ -366,8 +367,13 @@ fn copy_dlls_beside_app(bin: &Path) -> Result<(), String> {
             matches!((a, b), (Ok(a), Ok(b)) if a.len() == b.len() && a.modified().ok() == b.modified().ok())
         };
         if !same(dll, &dest) {
-            std::fs::copy(dll, &dest)
+            let copied = std::fs::copy(dll, &dest)
                 .map_err(|e| format!("copying {} to {}: {e}", dll.display(), profile.display()))?;
+            // The copy is the whole DLL: a file that changed while it was copied is an error, not a partial DLL.
+            let len = std::fs::metadata(dll).map_err(|e| format!("{}: {e}", dll.display()))?.len();
+            if copied != len {
+                return Err(format!("copying {} to {}: {copied} of {len} bytes", dll.display(), profile.display()));
+            }
         }
     }
     Ok(())

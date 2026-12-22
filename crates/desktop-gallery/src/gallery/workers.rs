@@ -37,7 +37,9 @@ fn start(name: &str) -> Sender<Work> {
             let Ok(work) = next else { break };
             let _job = pg_span::pg_span!(tracing::Level::DEBUG, "grid.work").entered();
             // A panic is the panic hook's to report; the works behind it are still done.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+                tracing::warn!("a grid work panicked; the panic hook reported it, and the works after it go on");
+            }
         }
     });
     if let Err(e) = thread {
@@ -121,7 +123,8 @@ mod tests {
             // Every file is listed three times, a list apart.
             let part = (1..=files).map(|id| entry(file * files + id, id)).collect();
             let plan = if file == 0 { grid.plan_first(part) } else { grid.plan_part(part) };
-            grid.commit(plan);
+            let committed = grid.commit(plan);
+            assert!(committed.renumbered.is_empty(), "a part laid at the end renumbers no row");
         }
         for file in [1, 37_500, files] {
             let search = grid.look_for(FileId::new(file));

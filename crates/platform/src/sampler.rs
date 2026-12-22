@@ -194,16 +194,18 @@ mod tests {
     }
 
     /// Calls itself `depth` times, then spins until `stop` is set: `depth + 1` frames of this executable above
-    /// [`spin_until`]'s. The `black_box` after the call keeps the call from being a tail call, which has no frame of its own.
+    /// [`spin_until`]'s. Returns `depth`. The check on what the call below returned comes after the call, which keeps
+    /// the call from being a tail call, and a tail call has no frame of its own.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[inline(never)]
-    fn nest_then_spin(depth: usize, stop: &std::sync::atomic::AtomicBool) {
+    fn nest_then_spin(depth: usize, stop: &std::sync::atomic::AtomicBool) -> usize {
         if depth == 0 {
             spin_until(stop);
         } else {
-            nest_then_spin(std::hint::black_box(depth - 1), stop);
+            let below = nest_then_spin(std::hint::black_box(depth - 1), stop);
+            assert_eq!(below, depth - 1, "the call below returns the depth it was given");
         }
-        std::hint::black_box(depth);
+        depth
     }
 
     /// Runs `work` on a thread of its own, named `pg-sampled`, and samples that thread 20 times while it runs. The
@@ -248,7 +250,7 @@ mod tests {
     #[test]
     fn a_linux_sample_climbs_a_whole_chain_of_calls() {
         const DEPTH: usize = 12;
-        let (sampler, stacks) = sample_while(|stop| nest_then_spin(DEPTH, stop));
+        let (sampler, stacks) = sample_while(|stop| assert_eq!(nest_then_spin(DEPTH, stop), DEPTH));
         let module_of = |frame: &Frame| sampler.modules().get(pg_model::num::index(frame.module));
         let leading = |stack: &Stack| {
             stack.frames.iter().take_while(|frame| module_of(frame).is_some_and(is_this_executable)).count()
@@ -351,8 +353,9 @@ mod tests {
                 }
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill().expect("the test kills the child it started");
+        let status = child.wait().expect("the test reaps the child it killed");
+        assert!(!status.success(), "a killed child does not exit successfully: {status}");
         let stack = found.expect("a thread of the other process was sampled down to ntdll");
         assert!(stack.frames.len() <= MAX_FRAMES);
     }

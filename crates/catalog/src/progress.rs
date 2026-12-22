@@ -212,7 +212,7 @@ pub(crate) mod tests {
         let last_copied = recorder.counts.lock().unwrap().last().copied();
         let expected = (PreparePhase::Backup, len, len, PrepareUnit::Bytes);
         assert_eq!(last_copied, Some(expected), "the copy reports all of its bytes");
-        recorder.check_counts();
+        assert!(recorder.check_counts().contains(&(PreparePhase::Backup, PrepareUnit::Bytes)), "the copy counts bytes");
     }
 
     fn version_and_build(path: &Path) -> (i64, String) {
@@ -225,10 +225,11 @@ pub(crate) mod tests {
 
     /// Writes another build's name in the catalog at `path`, as one it last changed has.
     fn written_by_an_older_build(path: &Path) {
-        rusqlite::Connection::open(path)
+        let changed = rusqlite::Connection::open(path)
             .unwrap()
             .execute("UPDATE meta SET value = 'an-older-build' WHERE key = 'written_by'", [])
             .unwrap();
+        assert_eq!(changed, 1);
     }
 
     /// A migration that only adds objects copies nothing aside, and needs the room of those objects and no more.
@@ -253,7 +254,7 @@ pub(crate) mod tests {
         assert_eq!(phases(&recorder), [PreparePhase::Check, migrate(0), migrate(1)]);
         assert!(!crate::rebuild::backup_path(&path, from).exists(), "nothing was copied aside");
         assert_eq!(version_and_build(&path), (from + 1, env!("CARGO_PKG_VERSION").to_string()));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A migration that fails leaves the catalog at the version it found, with the name of the build that last changed it,
@@ -273,7 +274,11 @@ pub(crate) mod tests {
             let path = dir.join("catalog.sqlite");
             drop(Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
             written_by_an_older_build(&path);
-            rusqlite::Connection::open(&path).unwrap().execute("INSERT INTO volumes(serial) VALUES (7)", []).unwrap();
+            let added = rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute("INSERT INTO volumes(serial) VALUES (7)", [])
+                .unwrap();
+            assert_eq!(added, 1);
             let set = schema_and(more);
             let failed = Catalog::preparing(&path, versions(), PATH_RULES).schemas(&set).run();
             let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
@@ -282,7 +287,7 @@ pub(crate) mod tests {
             let from = current_version().unwrap();
             assert_eq!(crate::rebuild::backup_path(&path, from).exists(), copied);
             assert_eq!(version_and_build(&path), (from, "an-older-build".to_string()));
-            let _ = std::fs::remove_dir_all(&dir);
+            pg_testkit::remove_app_folder(&dir).unwrap();
         }
     }
 
@@ -355,7 +360,7 @@ pub(crate) mod tests {
         drop(catalog);
         let expected = [PreparePhase::Check, PreparePhase::Checkpoint, PreparePhase::Vacuum, PreparePhase::Checkpoint];
         assert_eq!(phases(&recorder), expected);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// Stops the preparation once it has entered its `at`th phase, and keeps the phases it entered.
@@ -428,7 +433,7 @@ pub(crate) mod tests {
                     prepare(&path, &Unwatched).unwrap_or_else(|e| panic!("{what}, after phase {at}: {e}"));
                 }
                 assert_eq!(rows_and_version(&path), (version, vec![7, 9]), "{what}, phase {at}");
-                let _ = std::fs::remove_dir_all(&dir);
+                pg_testkit::remove_app_folder(&dir).unwrap();
                 if entered.len() < at {
                     break;
                 }
@@ -457,7 +462,7 @@ pub(crate) mod tests {
         assert!(matches!(ended, Err(Error::Cancelled)));
         assert!(std::fs::read(&path).unwrap() == before, "the file is as it was");
         assert_eq!(phases(&recorder), [PreparePhase::Check]);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// While another process prepares the catalog the wait is told, once, and a stop ends it. When the other is done the
@@ -484,7 +489,7 @@ pub(crate) mod tests {
             prepared.join().unwrap().unwrap();
         });
         assert_eq!(phases(&recorder), [PreparePhase::Check, PreparePhase::Wait, PreparePhase::Check]);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A log a process left as it ended is told with its size, and its rows are in the catalog.
@@ -497,7 +502,7 @@ pub(crate) mod tests {
         let path = dir.join("catalog.sqlite");
         let conn = rusqlite::Connection::open(&whole).unwrap();
         conn.execute_batch("PRAGMA journal_mode = WAL; INSERT INTO volumes(serial) VALUES (7)").unwrap();
-        std::fs::copy(&whole, &path).unwrap();
+        assert!(std::fs::copy(&whole, &path).unwrap() > 0, "the database is copied");
         let bytes = std::fs::copy(dir.join("whole.sqlite-wal"), dir.join("catalog.sqlite-wal")).unwrap();
         drop(conn);
         assert!(bytes > 0);
@@ -505,7 +510,7 @@ pub(crate) mod tests {
         drop(Catalog::preparing(&path, versions(), PATH_RULES).watch(&recorder).run().unwrap());
         assert_eq!(phases(&recorder), [PreparePhase::Check, PreparePhase::Recover { bytes }, PreparePhase::Check]);
         assert_eq!(rows_and_version(&path).1, [7]);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A migration is refused before anything is copied when its volume has no room: the catalog is left as it was.

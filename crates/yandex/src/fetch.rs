@@ -62,10 +62,16 @@ impl Fetcher {
     /// Fetches a result image. `first` is the slot of the file's own server, which the caller took (see [`Gate`]); a
     /// redirect to another server takes that server's slot before its request. A response whose type says it is not an
     /// image (an error page, a video) is an error before its body is read ([`plausibly_image`]); the bytes of one that may
-    /// be decide what it is (`Format::sniff`). The slot of the file's server is given back once its body is read, so a
-    /// decode does not hold it. `cancel` is checked before each request and each read, so a download is cut short once it
-    /// is set (the app sets it at close); a request already waiting for a server's slot ends with it too.
-    pub fn download(&self, url: &ResultUrl, first: Permit, cancel: &AtomicBool) -> Result<Download, YandexError> {
+    /// be decide what it is (`Format::sniff`). The slot of the server that sent the file is handed back with it, for the
+    /// caller to release once it has counted the body (a decode should not hold it); a download that fails releases it.
+    /// `cancel` is checked before each request and each read, so a download is cut short once it is set (the app sets it
+    /// at close); a request already waiting for a server's slot ends with it too.
+    pub fn download(
+        &self,
+        url: &ResultUrl,
+        first: Permit,
+        cancel: &AtomicBool,
+    ) -> Result<(Download, Permit), YandexError> {
         let result = self.fetch(url, first, cancel);
         // A download the close cut short is the app's own doing, not a failure to count.
         if cancel.load(Ordering::Relaxed) {
@@ -75,7 +81,7 @@ impl Fetcher {
     }
 
     /// [`Fetcher::download`]'s work, without the count of its failure.
-    fn fetch(&self, url: &ResultUrl, first: Permit, cancel: &AtomicBool) -> Result<Download, YandexError> {
+    fn fetch(&self, url: &ResultUrl, first: Permit, cancel: &AtomicBool) -> Result<(Download, Permit), YandexError> {
         if !Arc::ptr_eq(first.gate(), &self.gate) || first.server() != url.server() {
             return Err(YandexError::Transport("the slot is not of this file's server".to_string()));
         }
@@ -137,13 +143,12 @@ impl Fetcher {
                 chunk.get(..n).ok_or_else(|| YandexError::Transport("a read longer than its buffer".to_string()))?;
             bytes.extend_from_slice(read);
         }
-        drop(permit);
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_DOWNLOAD_BYTES {
             return Err(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::TooLarge));
         }
         let format = Format::sniff(&bytes);
         tracing::trace!(bytes = bytes.len(), format = ?format, "result file fetched");
-        Ok(Download { bytes, format })
+        Ok((Download { bytes, format }, permit))
     }
 
     /// One request to `url`, answered with the response as it is (a redirect is not followed by the agent): the
@@ -231,7 +236,6 @@ pub fn plausibly_image(content_type: &str) -> bool {
 mod tests {
     use std::io::Write as _;
     use std::net::TcpListener;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -241,7 +245,7 @@ mod tests {
     fn serve(answer: impl Fn(&str, u16) -> String + Send + 'static) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
+        let server = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let mut request = Vec::new();
@@ -254,9 +258,13 @@ mod tests {
                 }
                 let text = String::from_utf8_lossy(&request).to_string();
                 let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let _ = stream.write_all(answer(&path, port).as_bytes());
+                stream
+                    .write_all(answer(&path, port).as_bytes())
+                    .unwrap_or_else(|e| eprintln!("the test server's answer was not sent: {e}"));
             }
         });
+        // The server answers until the test ends, and nothing joins it: dropping its handle detaches it.
+        drop(server);
         port
     }
 
@@ -287,11 +295,14 @@ mod tests {
         });
         let gate = Gate::new(PER_SERVER);
         let url = ResultUrl::parse(&format!("http://127.0.0.1:{near}/a.jpg")).unwrap();
-        let download = fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false)).unwrap();
+        let (download, held) =
+            fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false)).unwrap();
         assert_eq!(download.bytes, b"the picture");
         assert_eq!(gate.in_flight(url.server()), 0, "the first server's slot is given back");
         let far_url = ResultUrl::parse(&format!("http://127.0.0.1:{far}/x")).unwrap();
-        assert_eq!(gate.in_flight(far_url.server()), 0, "the last server's slot is given back after the body");
+        assert_eq!(gate.in_flight(far_url.server()), 1, "the last server's slot comes back with the file");
+        drop(held);
+        assert_eq!(gate.in_flight(far_url.server()), 0);
     }
 
     #[test]
@@ -327,7 +338,7 @@ mod tests {
         let gate = Gate::new(PER_SERVER);
         let within = ResultUrl::parse(&format!("http://127.0.0.1:{}/hop/0", hops(MAX_REDIRECTS))).unwrap();
         let download = fetcher(gate.clone()).download(&within, slot(&gate, &within), &AtomicBool::new(false));
-        assert_eq!(download.unwrap().bytes, b"the picture");
+        assert_eq!(download.unwrap().0.bytes, b"the picture");
         let beyond = ResultUrl::parse(&format!("http://127.0.0.1:{}/hop/0", hops(MAX_REDIRECTS + 1))).unwrap();
         let result = fetcher(gate.clone()).download(&beyond, slot(&gate, &beyond), &AtomicBool::new(false));
         assert!(matches!(result, Err(YandexError::Transport(ref e)) if e == "too many redirects"), "{result:?}");
@@ -343,10 +354,10 @@ mod tests {
         assert_eq!(gate.in_flight(url.server()), 0, "the slot is given back");
     }
 
-    /// What a test server saw: how many requests it served, and the slots the gate counted for its server as each arrived.
+    /// What a test server saw: the slots the gate counted for its server as each request arrived (one a request, so its
+    /// length is how many requests it served).
     #[derive(Default)]
     struct Seen {
-        requests: AtomicUsize,
         in_flight: Mutex<Vec<usize>>,
     }
 
@@ -357,7 +368,6 @@ mod tests {
         serve(move |path, port| {
             let hop: u32 = path.rsplit('/').next().and_then(|n| n.parse().ok()).unwrap_or(0);
             let server = ResultUrl::parse(&format!("http://127.0.0.1:{port}/")).unwrap().server().clone();
-            seen.requests.fetch_add(1, Ordering::SeqCst);
             seen.in_flight.lock().unwrap_or_else(|e| e.into_inner()).push(gate.in_flight(&server));
             if let Some((at, flag)) = &cancel_at
                 && hop == *at
@@ -383,11 +393,13 @@ mod tests {
         let seen = Arc::new(Seen::default());
         let port = redirecting(3, gate.clone(), seen.clone(), None);
         let url = ResultUrl::parse(&format!("http://127.0.0.1:{port}/hop/0")).unwrap();
-        let download = fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false)).unwrap();
+        let (download, held) =
+            fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false)).unwrap();
         assert_eq!(download.bytes, b"the picture");
         assert_eq!(*seen.in_flight.lock().unwrap_or_else(|e| e.into_inner()), vec![1, 1, 1, 1]);
-        assert_eq!(seen.requests.load(Ordering::SeqCst), 4);
-        assert_eq!(gate.in_flight(url.server()), 0, "the slot is given back once the body is read");
+        assert_eq!(gate.in_flight(url.server()), 1, "the slot comes back with the file");
+        drop(held);
+        assert_eq!(gate.in_flight(url.server()), 0);
     }
 
     /// A close that arrives during a redirect chain stops it at the next hop: no request is made after the close.
@@ -400,7 +412,8 @@ mod tests {
         let url = ResultUrl::parse(&format!("http://127.0.0.1:{port}/hop/0")).unwrap();
         let result = fetcher(gate.clone()).download(&url, slot(&gate, &url), &cancel);
         assert!(matches!(result, Err(YandexError::Transport(ref e)) if e.contains("cut short")), "{result:?}");
-        assert_eq!(seen.requests.load(Ordering::SeqCst), 2, "the chain stops at the hop the close was seen on");
+        let served = seen.in_flight.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert_eq!(served, 2, "the chain stops at the hop the close was seen on");
         assert_eq!(gate.in_flight(url.server()), 0);
     }
 
@@ -485,7 +498,7 @@ mod tests {
         assert!(matches!(result, Err(YandexError::Transport(_))), "{result:?}");
         let elsewhere = Gate::new(PER_SERVER);
         let result =
-            fetcher(gate.clone()).download(&url, elsewhere.try_acquire(url.server()).unwrap(), &AtomicBool::new(false));
+            fetcher(gate).download(&url, elsewhere.try_acquire(url.server()).unwrap(), &AtomicBool::new(false));
         assert!(matches!(result, Err(YandexError::Transport(_))), "a slot of another gate: {result:?}");
     }
 

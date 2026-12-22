@@ -178,7 +178,7 @@ mod tests {
         journal.applied(second).unwrap();
         journal.applied(third).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"", "empty when none is left");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A torn last line (a crash during an append) is skipped, and the next write rewrites the file without it.
@@ -195,8 +195,8 @@ mod tests {
         drop(journal);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 2, "{text}");
-        let journal = Journal::open(path.clone()).unwrap();
+        let journal = Journal::open(path).unwrap();
         assert_eq!(journal.pending().len(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

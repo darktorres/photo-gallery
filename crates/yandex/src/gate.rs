@@ -7,6 +7,7 @@
 //! caller's lock, because dropping one takes only the gate's and the kicks'.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -48,7 +49,8 @@ fn release_slot(counts: &mut BTreeMap<Server, usize>, server: &Server) {
     if let Some(n) = counts.get_mut(server) {
         *n = n.saturating_sub(1);
         if *n == 0 {
-            counts.remove(server);
+            let removed = counts.remove(server);
+            debug_assert_eq!(removed, Some(0), "the count that was 0 is the one removed");
         }
     }
 }
@@ -157,7 +159,8 @@ impl Drop for Waiting<'_> {
             if let Some(n) = s.waiters.get_mut(self.server) {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
-                    s.waiters.remove(self.server);
+                    let removed = s.waiters.remove(self.server);
+                    debug_assert_eq!(removed, Some(0), "the count that was 0 is the one removed");
                 }
             }
             !s.waiters.contains_key(self.server) && self.gate.has_room(&s, self.server)
@@ -172,6 +175,12 @@ impl Drop for Waiting<'_> {
 pub struct Permit {
     gate: Arc<Gate>,
     server: Server,
+}
+
+impl fmt::Debug for Permit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Permit").field("server", &self.server).finish_non_exhaustive()
+    }
 }
 
 impl Permit {
@@ -272,11 +281,15 @@ mod tests {
         let a = server(1);
         let permit = gate.try_acquire(&a).unwrap();
         let poisoner = gate.clone();
-        let _ = std::thread::spawn(move || {
-            let _held = poisoner.state.lock();
-            panic!("poisoning the gate's lock");
-        })
-        .join();
+        assert!(
+            std::thread::spawn(move || {
+                let _held = poisoner.state.lock();
+                panic!("poisoning the gate's lock");
+            })
+            .join()
+            .is_err(),
+            "the poisoning thread panicked"
+        );
         drop(permit);
         assert!(gate.try_acquire(&a).is_some(), "the slot came back through the poisoned lock");
     }
@@ -319,15 +332,16 @@ mod tests {
         let a = server(1);
         let held = gate.try_acquire(&a).unwrap();
         let (tx, rx) = mpsc::channel();
-        let waiter_gate = gate.clone();
+        let waiter_gate = gate;
         let cancel = AtomicBool::new(false);
-        std::thread::spawn(move || {
+        let waiter = std::thread::spawn(move || {
             let got = waiter_gate.acquire(&server(1), &cancel).is_ok();
-            let _ = tx.send(got);
+            tx.send(got).expect("the test waits for the waiter's result");
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "still waiting while the slot is held");
         drop(held);
         assert_eq!(rx.recv_timeout(WAIT), Ok(true));
+        waiter.join().unwrap();
     }
 
     #[test]
@@ -338,13 +352,15 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (waiter_gate, waiter_cancel) = (gate.clone(), cancel.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(waiter_gate.acquire(&server(1), &waiter_cancel).err());
+        let waiter = std::thread::spawn(move || {
+            tx.send(waiter_gate.acquire(&server(1), &waiter_cancel).err())
+                .expect("the test waits for the waiter's result");
         });
         std::thread::sleep(Duration::from_millis(50));
         cancel.store(true, Ordering::Relaxed);
         gate.wake();
         assert_eq!(rx.recv_timeout(WAIT), Ok(Some(Cancelled)));
+        waiter.join().unwrap();
     }
 
     #[test]
@@ -358,13 +374,14 @@ mod tests {
         }
         let permit = gate.try_acquire(&server(1)).unwrap();
         let (tx, rx) = mpsc::channel();
-        let waiting = kick.clone();
-        std::thread::spawn(move || {
+        let waiting = kick;
+        let waiter = std::thread::spawn(move || {
             waiting.wait();
-            let _ = tx.send(());
+            tx.send(()).expect("the test waits for the wake");
         });
         drop(permit);
         assert_eq!(rx.recv_timeout(WAIT), Ok(()));
+        waiter.join().unwrap();
     }
 
     #[test]
@@ -374,13 +391,14 @@ mod tests {
         kick.wait();
         let (tx, rx) = mpsc::channel();
         let closing = kick.clone();
-        std::thread::spawn(move || {
+        let waiter = std::thread::spawn(move || {
             closing.wait();
-            let _ = tx.send(());
+            tx.send(()).expect("the test waits for the wake");
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "the kick was consumed by the first wait");
         kick.close();
         assert_eq!(rx.recv_timeout(WAIT), Ok(()));
+        waiter.join().unwrap();
     }
 
     /// A request that is waiting keeps its place: a new request for its server is refused while it waits, even with a slot
@@ -402,13 +420,14 @@ mod tests {
         let kick = Kick::new();
         gate.subscribe(Arc::downgrade(&kick));
         let (tx, rx) = mpsc::channel();
-        let waiting = kick.clone();
-        std::thread::spawn(move || {
+        let waiting = kick;
+        let waiter = std::thread::spawn(move || {
             waiting.wait();
-            let _ = tx.send(());
+            tx.send(()).expect("the test waits for the wake");
         });
         drop(Waiting::enter(&gate, &server(1)));
         assert_eq!(rx.recv_timeout(WAIT), Ok(()));
+        waiter.join().unwrap();
     }
 
     #[test]

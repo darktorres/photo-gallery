@@ -87,10 +87,12 @@ pub fn diff<K: Ord + Copy>(old: &[K], new: &[K]) -> Vec<Op> {
 pub fn apply<T: Clone>(rows: &mut Vec<T>, op: Op, new: &[T]) {
     match op {
         Op::Remove { at, count } => {
-            rows.drain(at..at + count);
+            // The rows are removed when the `Drain` is dropped: dropping it is the removal.
+            drop(rows.drain(at..at + count));
         }
         Op::Insert { at, count } => {
-            rows.splice(at..at, new.iter().skip(at).take(count).cloned());
+            // The rows are inserted when the `Splice` is dropped: dropping it is the insert.
+            drop(rows.splice(at..at, new.iter().skip(at).take(count).cloned()));
         }
         Op::Move { from, to } => {
             let row = rows.remove(from);
@@ -108,7 +110,7 @@ mod tests {
         let old: Vec<char> = old.chars().collect();
         let new: Vec<char> = new.chars().collect();
         let ops = diff(&old, &new);
-        let mut rows = old.clone();
+        let mut rows = old;
         for &op in &ops {
             match op {
                 Op::Remove { at, count } => assert!(at + count <= rows.len(), "{op:?} on {rows:?}"),

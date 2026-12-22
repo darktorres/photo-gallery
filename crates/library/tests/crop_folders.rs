@@ -63,48 +63,46 @@ fn folder_name(path: &Path) -> String {
 /// A source whose folder ends in a dot is copied from that folder, beside its sibling's copy, and both originals are
 /// left as they were. Nothing else is left behind.
 #[test]
-fn a_source_in_a_folder_ending_in_a_dot_is_copied_from_that_folder() -> Result<()> {
-    let dir = std::path::absolute(pg_testkit::run_folder("scratch_library", "folders-source")?)?;
-    let (c, dotted, sibling) = library(&dir)?;
+fn a_source_in_a_folder_ending_in_a_dot_is_copied_from_that_folder() {
+    let dir = std::path::absolute(pg_testkit::run_folder("scratch_library", "folders-source").unwrap()).unwrap();
+    let (c, dotted, sibling) = library(&dir).unwrap();
     let (dotted_original, sibling_original) = (
-        std::fs::read(verbatim(&dir.join("images").join("Acme Inc.").join("a.jpg")))?,
-        std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg"))?,
+        std::fs::read(verbatim(&dir.join("images").join("Acme Inc.").join("a.jpg"))).unwrap(),
+        std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg")).unwrap(),
     );
     let out = dir.join("out");
     let opts = opts();
-    let stats = pg_crop::save(&c, &common::mounts(), &[dotted, sibling], &out, &opts, &Control::new())?;
+    let stats = pg_crop::save(&c, &common::mounts(), &[dotted, sibling], &out, &opts, &Control::new()).unwrap();
 
     assert_eq!((stats.saved, stats.failed), (2, 0), "{:?}", stats.failures);
-    assert_eq!(std::fs::read(verbatim(&dir.join("images").join("Acme Inc.").join("a.jpg")))?, dotted_original);
-    assert_eq!(std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg"))?, sibling_original);
+    assert_eq!(std::fs::read(verbatim(&dir.join("images").join("Acme Inc.").join("a.jpg"))).unwrap(), dotted_original);
+    assert_eq!(std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg")).unwrap(), sibling_original);
     let copies = files_under(&out);
     assert_eq!(copies.len(), 2, "a copy of each: {copies:?}");
     let mut folders: Vec<String> = copies.iter().map(|p| folder_name(p)).collect();
     folders.sort();
     assert_eq!(folders, ["Acme Inc", "Acme Inc."], "each copy in its own folder: {copies:?}");
     // Each copy is of its own source: the two sources' pixels differ, so their copies do.
-    let [first, second] = copies.as_slice() else { return Err(format!("two copies: {copies:?}").into()) };
-    assert_ne!(std::fs::read(verbatim(first))?, std::fs::read(verbatim(second))?, "{copies:?}");
+    let [first, second] = copies.as_slice() else { panic!("two copies: {copies:?}") };
+    assert_ne!(std::fs::read(verbatim(first)).unwrap(), std::fs::read(verbatim(second)).unwrap(), "{copies:?}");
     drop(c);
-    let _ = std::fs::remove_dir_all(verbatim(&dir));
-    Ok(())
+    pg_testkit::remove_app_folder(&verbatim(&dir)).unwrap();
 }
 
 /// A copy into a folder whose name ends in a dot is written into that folder, and no folder without the dot is made.
 #[test]
-fn a_copy_into_a_folder_ending_in_a_dot_is_written_there() -> Result<()> {
-    let dir = std::path::absolute(pg_testkit::run_folder("scratch_library", "folders-copy")?)?;
-    let (c, _dotted, sibling) = library(&dir)?;
-    let original = std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg"))?;
+fn a_copy_into_a_folder_ending_in_a_dot_is_written_there() {
+    let dir = std::path::absolute(pg_testkit::run_folder("scratch_library", "folders-copy").unwrap()).unwrap();
+    let (c, _dotted, sibling) = library(&dir).unwrap();
+    let original = std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg")).unwrap();
     let out = dir.join("Out.");
     let opts = opts();
-    let stats = pg_crop::save(&c, &common::mounts(), &[sibling], &out, &opts, &Control::new())?;
+    let stats = pg_crop::save(&c, &common::mounts(), &[sibling], &out, &opts, &Control::new()).unwrap();
 
     assert_eq!((stats.saved, stats.failed), (1, 0), "{:?}", stats.failures);
     assert_eq!(files_under(&verbatim(&out)).len(), 1, "the copy is in Out.");
     assert!(!dir.join("Out").exists(), "a folder without the dot was made");
-    assert_eq!(std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg"))?, original);
+    assert_eq!(std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg")).unwrap(), original);
     drop(c);
-    let _ = std::fs::remove_dir_all(verbatim(&dir));
-    Ok(())
+    pg_testkit::remove_app_folder(&verbatim(&dir)).unwrap();
 }

@@ -99,8 +99,8 @@ mod tests {
             )
             .unwrap();
         for id in 1..=files {
-            file.execute([id]).unwrap();
-            link.execute([id]).unwrap();
+            assert_eq!(file.execute([id]).unwrap(), 1);
+            assert_eq!(link.execute([id]).unwrap(), 1);
         }
     }
 
@@ -124,7 +124,7 @@ mod tests {
         let flip_batch = |conn: &Connection| -> u64 {
             let before = pg_sqlite::cache_writes(conn).unwrap();
             conn.execute_batch("BEGIN").unwrap();
-            conn.execute(FLIP_FOLDER, [64_i64]).unwrap();
+            assert_eq!(conn.execute(FLIP_FOLDER, [64_i64]).unwrap(), 64, "the batch flips its 64 present links");
             pg_sqlite::flush_cache(conn).unwrap();
             let pages = u64::from(pg_sqlite::cache_writes(conn).unwrap().wrapping_sub(before));
             conn.execute_batch("COMMIT").unwrap();
@@ -169,11 +169,14 @@ mod tests {
     #[test]
     fn a_parked_write_adds_its_unpark_and_its_stamp_to_the_flip() {
         let conn = one_folder(1);
-        conn.execute(
-            "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder) VALUES (1, 'rating', 3, 0, 1)",
-            [],
-        )
-        .unwrap();
+        assert_eq!(
+            conn.execute(
+                "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder) VALUES (1, 'rating', 3, 0, 1)",
+                [],
+            )
+            .unwrap(),
+            1
+        );
         let fanout = assert_write_fanout(&conn, FLIP_ONE, [1_i64], ROWS_PER_FLIP + 3).unwrap();
         assert_eq!(fanout, Fanout { primary: 1, total: ROWS_PER_FLIP + 3 });
         let parked: i64 = conn
@@ -317,7 +320,7 @@ mod tests {
             let rel = relative(path, crates);
             match allowed.iter().find(|(file, _)| *file == rel.as_str()) {
                 Some((file, _)) => {
-                    used.insert(*file);
+                    used.extend([*file]);
                 }
                 None => unlisted.push(format!("{rel}, at lines {lines:?}")),
             }

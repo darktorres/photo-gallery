@@ -480,27 +480,28 @@ impl Controller {
             Event::ListPositioned => self.start(start::Event::ListPositioned),
             Event::CurrentChanged(current) => {
                 self.deadlines.arm(Timer::SaveSession, now_ms);
-                if current.is_some() {
-                    self.user_moved();
-                }
-                self.input_update(input::Event::CurrentChanged(current))
+                let mut out = if current.is_some() { self.user_moved() } else { Vec::new() };
+                out.extend(self.input_update(input::Event::CurrentChanged(current)));
+                out
             }
-            Event::ViewMoved => {
-                self.user_moved();
-                Vec::new()
-            }
+            Event::ViewMoved => self.user_moved(),
             Event::ViewerStep { from, by } => {
                 let stays = by > 0 && self.viewer_step(from, by) == from;
                 self.next_waits = (stays && self.growing).then_some(from);
                 Vec::new()
             }
             Event::Key(grid) => {
-                if matches!(grid, GridKey::Step { .. } | GridKey::First | GridKey::Last | GridKey::Open) {
-                    self.user_moved();
-                }
+                let mut out = if matches!(grid, GridKey::Step { .. } | GridKey::First | GridKey::Last | GridKey::Open) {
+                    self.user_moved()
+                } else {
+                    Vec::new()
+                };
                 // The End key waits for the list's end; any other key is something else the user wants.
                 self.end_waits = grid == GridKey::Last && self.growing;
-                if self.end_waits { Vec::new() } else { self.key(now_ms, grid) }
+                if !self.end_waits {
+                    out.extend(self.key(now_ms, grid));
+                }
+                out
             }
             Event::GridResized(width) => {
                 self.grid_width = width;
@@ -520,13 +521,17 @@ impl Controller {
             Event::Panel(event) => {
                 // The viewer closed, or a panel came over it: its step no longer waits.
                 self.next_waits = None;
-                match event {
+                let mut out = match event {
                     panels::Event::SetViewerOpen(true) => self.user_moved(),
                     // The window is made again, and asks for its list again: the old one's never ends.
-                    panels::Event::WindowReloaded => (self.reading, self.growing) = (false, false),
-                    _ => {}
-                }
-                self.panel(event)
+                    panels::Event::WindowReloaded => {
+                        (self.reading, self.growing) = (false, false);
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                };
+                out.extend(self.panel(event));
+                out
             }
             Event::Global(global) => self.global(global),
             Event::Size(event) => self.size(now_ms, event),
@@ -620,13 +625,14 @@ impl Controller {
     }
 
     /// The user went somewhere in the list: nothing that waited for more of it takes them away from there.
-    fn user_moved(&mut self) {
+    fn user_moved(&mut self) -> Vec<Command> {
         self.end_waits = false;
-        self.start.update(start::Event::Acted);
+        let out = self.start(start::Event::Acted);
         // A reveal whose list is not shown yet goes on: the user moved in the list before it.
         if self.growing {
             self.reveal = None;
         }
+        out
     }
 
     /// The reveal's `Command::Reveal` when the list shown is the one it waits for; a newer list drops it, an older one

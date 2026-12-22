@@ -352,11 +352,13 @@ mod tests {
         };
         let mut gallery = GalleryRust::default();
         let plan = gallery.grid.plan_first(list([1, 2, 3]));
-        gallery.grid.commit(plan);
+        let committed = gallery.grid.commit(plan);
+        assert!(committed.updates.is_empty() && committed.renumbered.is_empty(), "a first list is put in whole");
         gallery.queue_mark(FileId::new(2), true);
         assert_eq!(gallery.ask_cut(), 2);
         let plan = gallery.grid.plan_first(list([1, 4, 5]));
-        gallery.grid.commit(plan);
+        let committed = gallery.grid.commit(plan);
+        assert!(committed.updates.is_empty() && committed.renumbered.is_empty(), "a list that came is put in whole");
         assert_eq!(
             gallery.cut_asked,
             [FileId::new(1), FileId::new(3)],

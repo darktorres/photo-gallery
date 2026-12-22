@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::Result;
+use crate::error::{Error, Result, one_row};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::config::HEAL_INTERVAL;
@@ -77,7 +77,7 @@ pub(crate) fn heal_chunk(conn: &mut Connection) -> Result<HealStep> {
         return finish(tx);
     }
     let fixed = check_chunk(&tx, chunk)?;
-    tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('heal_next', ?1)", [chunk + 1])?;
+    one_row(tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('heal_next', ?1)", [chunk + 1])?)?;
     tx.commit()?;
     Ok(HealStep::Chunk { fixed })
 }
@@ -90,15 +90,18 @@ fn finish(tx: Transaction<'_>) -> Result<HealStep> {
         tx.query_row("SELECT coalesce(sum(bytes), 0), coalesce(sum(count), 0) FROM chunk_heights", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
-    tx.execute("UPDATE totals SET bytes = ?1, count = ?2", params![actual.0, actual.1])?;
-    tx.execute("DELETE FROM height_totals", [])?;
-    tx.execute(
+    // The schema seeds one totals row. Without it the update sets nothing, and the totals stay wrong.
+    let totals = tx.execute("UPDATE totals SET bytes = ?1, count = ?2", params![actual.0, actual.1])?;
+    if totals != 1 {
+        return Err(Error::invalid("the cache's totals row is missing"));
+    }
+    tx.execute_batch("DELETE FROM height_totals;")?;
+    tx.execute_batch(
         "INSERT INTO height_totals(height, bytes, count)
-         SELECT height, sum(bytes), sum(count) FROM chunk_heights GROUP BY height HAVING sum(count) > 0",
-        [],
+         SELECT height, sum(bytes), sum(count) FROM chunk_heights GROUP BY height HAVING sum(count) > 0;",
     )?;
-    tx.execute("DELETE FROM meta WHERE key = 'heal_next'", [])?;
-    tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('healed', ?1)", [unix_now()])?;
+    tx.execute_batch("DELETE FROM meta WHERE key = 'heal_next';")?;
+    one_row(tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('healed', ?1)", [unix_now()])?)?;
     tx.commit()?;
     Ok(HealStep::Done((kept != actual).then_some(Drift { kept, actual })))
 }
@@ -112,26 +115,18 @@ fn sums_of_height(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, (i64, i64))> 
 /// is set to the entries'. Returns whether any did. The map is one entry per height (a bounded number), never per entry.
 fn check_chunk(tx: &Transaction<'_>, chunk: i64) -> Result<bool> {
     let (lo, hi) = (chunk << HEAL_CHUNK_SHIFT, (chunk + 1) << HEAL_CHUNK_SHIFT);
-    let mut actual: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
-    {
+    let actual: BTreeMap<i64, (i64, i64)> = {
         let mut stmt = tx.prepare(
             "SELECT height, coalesce(sum(bytes), 0), count(*) FROM entries WHERE id >= ?1 AND id < ?2 GROUP BY height",
         )?;
         let rows = stmt.query_map(params![lo, hi], sums_of_height)?;
-        for row in rows {
-            let (height, sums) = row?;
-            actual.insert(height, sums);
-        }
-    }
-    let mut stored: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
-    {
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let stored: BTreeMap<i64, (i64, i64)> = {
         let mut stmt = tx.prepare("SELECT height, bytes, count FROM chunk_heights WHERE chunk = ?1")?;
         let rows = stmt.query_map([chunk], sums_of_height)?;
-        for row in rows {
-            let (height, sums) = row?;
-            stored.insert(height, sums);
-        }
-    }
+        rows.collect::<rusqlite::Result<_>>()?
+    };
     let heights: BTreeSet<i64> = actual.keys().chain(stored.keys()).copied().collect();
     let mut fixed = false;
     for height in heights {
@@ -141,13 +136,14 @@ fn check_chunk(tx: &Transaction<'_>, chunk: i64) -> Result<bool> {
         }
         fixed = true;
         if sums.1 == 0 {
-            tx.execute("DELETE FROM chunk_heights WHERE chunk = ?1 AND height = ?2", params![chunk, height])?;
+            // The row is in `stored` (read in this transaction) and no entry is left: the delete takes that one row.
+            one_row(tx.execute("DELETE FROM chunk_heights WHERE chunk = ?1 AND height = ?2", params![chunk, height])?)?;
         } else {
-            tx.execute(
+            one_row(tx.execute(
                 "INSERT INTO chunk_heights(chunk, height, bytes, count) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(chunk, height) DO UPDATE SET bytes = excluded.bytes, count = excluded.count",
                 params![chunk, height, sums.0, sums.1],
-            )?;
+            )?)?;
         }
     }
     Ok(fixed)

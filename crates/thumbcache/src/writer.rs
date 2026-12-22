@@ -3,12 +3,11 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, one_row};
 use pg_dbfile::WriteHolder;
 use pg_jobs::events::Bus;
 use pg_jobs::service::{Service, Waker, Woke};
@@ -20,23 +19,26 @@ use pg_span::Class as Step;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 /// The ops queued for every cache's writer in this process, not yet taken: the `thumbcache.queue` gauge. One count for
-/// the process (a process has one cache open, two at most while it changes its home), kept by the queues' pushes and pops.
-static QUEUED: AtomicU64 = AtomicU64::new(0);
+/// the process (a process has one cache open, two at most while it changes its home), kept by the queues' pushes (on the
+/// callers' threads) and pops (on the writer's), so it is behind a lock, not a single-writer atomic.
+static QUEUED: Mutex<QueueCount> = Mutex::new(QueueCount { ops: 0 });
+
+/// The gauge's count, behind [`QUEUED`]'s lock.
+struct QueueCount {
+    ops: u64,
+}
 
 /// The ops queued for the writers now (the `thumbcache.queue` gauge's reader).
 pub(crate) fn queued() -> u64 {
-    QUEUED.load(Ordering::Relaxed)
+    QUEUED.lock().unwrap_or_else(PoisonError::into_inner).ops
 }
 
 /// `n` ops left a queue (taken, shed, or dropped at its close).
 fn dequeued(n: usize) {
     let n = count_u64(n);
     // A count that would go below zero is clamped: the gauge is a reading, not an invariant.
-    // A compare-exchange loop: `fetch_update` is deprecated on newer toolchains and `try_update` is past the MSRV.
-    let mut q = QUEUED.load(Ordering::Relaxed);
-    while let Err(now) = QUEUED.compare_exchange_weak(q, q.saturating_sub(n), Ordering::Relaxed, Ordering::Relaxed) {
-        q = now;
-    }
+    let mut queued = QUEUED.lock().unwrap_or_else(PoisonError::into_inner);
+    queued.ops = queued.ops.saturating_sub(n);
 }
 
 /// The writer's steps, each a tally of its span (`thumbcache.writer`, the resident span its service runs in, the writer
@@ -191,7 +193,7 @@ impl Inbox {
             queue.put_one_bytes += thumb.data.len();
         }
         queue.ops.push_back(op);
-        QUEUED.fetch_add(1, Ordering::Relaxed);
+        QUEUED.lock().unwrap_or_else(PoisonError::into_inner).ops += 1;
         queue.shed_put_ones();
         true
     }
@@ -317,8 +319,15 @@ impl Touches {
     /// Write them in `tx`; they stay queued until `clear` (after the commit).
     fn write(&self, tx: &Transaction) -> Result<()> {
         let mut touch = tx.prepare_cached("UPDATE entries SET last_used = unixepoch() WHERE id = ?1")?;
+        let mut gone = 0usize;
         for id in &self.ids {
-            touch.execute([id])?;
+            // An entry shown since may have been evicted or forgotten since: no row to touch is a normal outcome.
+            if touch.execute([id])? == 0 {
+                gone += 1;
+            }
+        }
+        if gone > 0 {
+            tracing::debug!(gone, "thumbcache.touches_gone");
         }
         Ok(())
     }
@@ -461,8 +470,9 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
             }
         }
     }
-    // The writer's span is the resident one its service runs in (`thumbcache.writer`), the thread's current span.
-    tracing::Span::current().record("items", ops);
+    // The writer's span (`thumbcache.writer`, resident, the thread's current span) takes its items from the ops counted
+    // here: they are known only now, so the run's count is an event inside the span.
+    tracing::info!(ops, "thumbcache.writer.ops");
     failing.touches(touches.flush(&mut conn), events);
     // The writer's last act: the WAL merged into the file, so the file is whole even if the process ends before the
     // readers close (the last connection to close deletes the WAL, and a reader may still be open). A merge that a reader
@@ -571,8 +581,10 @@ fn apply(
     .then(|| WriteHolder::begin(conn));
     match op {
         Op::Touch(id) => {
-            touches.ids.insert(id);
-            touches.since.get_or_insert_with(Instant::now);
+            touches.ids.extend([id]);
+            if touches.since.is_none() {
+                touches.since = Some(Instant::now());
+            }
         }
         Op::Put { thumbs, keep_height, reply } => {
             let stored = put(conn, &thumbs, keep_height, touches, failing, events);
@@ -588,14 +600,15 @@ fn apply(
                     "UPDATE entries SET mtime = ?4, content_gen = ?5 WHERE file_id = ?1 AND mtime = ?2 AND content_gen = ?3",
                     params![file_id.get(), old.mtime, old.content_gen, new.mtime, new.content_gen],
                 )
-                .map(drop)
+                // Zero rows: the entries changed since the retag was asked for, so none matched (normal, and counted).
+                .map(|retagged| tracing::debug!(retagged, "thumbcache.retag"))
                 .map_err(Error::from);
             answered(reply.send(done));
         }
         Op::Forget { file_id, reply } => {
             let done = conn
                 .execute("DELETE FROM entries WHERE file_id = ?1", params![file_id.get()])
-                .map(drop)
+                .map(|removed| tracing::debug!(removed, "thumbcache.forget"))
                 .map_err(Error::from);
             answered(reply.send(done));
         }
@@ -612,19 +625,22 @@ fn apply(
             let done = snapshot
                 .volumes
                 .iter()
-                .try_for_each(|&volume| {
-                    conn.execute(CHECKPOINT, params![snapshot.height.get(), volume, through, snapshot.evictions])
-                        .map(drop)
+                .try_fold(0usize, |stored, &volume| -> rusqlite::Result<usize> {
+                    let values = params![snapshot.height.get(), volume, through, snapshot.evictions];
+                    Ok(stored + conn.execute(CHECKPOINT, values)?)
                 })
+                .map(|stored| tracing::debug!(stored, of = snapshot.volumes.len(), "thumbcache.checkpoints"))
                 .map_err(Error::from);
             answered(reply.send(done));
         }
         Op::Walks { height, seq, evictions, walks, reply } => {
             let done = walks
                 .iter()
-                .try_for_each(|(volume, after)| {
-                    conn.execute(WALK, params![height.get(), volume, seq, after.as_slice(), evictions]).map(drop)
+                .try_fold(0usize, |stored, (volume, after)| -> rusqlite::Result<usize> {
+                    let values = params![height.get(), volume, seq, after.as_slice(), evictions];
+                    Ok(stored + conn.execute(WALK, values)?)
                 })
+                .map(|stored| tracing::debug!(stored, of = walks.len(), "thumbcache.walks"))
                 .map_err(Error::from);
             answered(reply.send(done));
         }
@@ -711,8 +727,13 @@ fn put(
     }
     {
         let mut replaced = tx.prepare_cached("DELETE FROM entries WHERE file_id = ?1 AND height = ?2")?;
+        let mut replaced_rows = 0usize;
         for t in thumbs {
-            replaced.execute(params![t.file_id.get(), t.height.get()])?;
+            // Zero rows is a thumbnail not stored before (the normal case); the rows counted are the ones overwritten.
+            replaced_rows += replaced.execute(params![t.file_id.get(), t.height.get()])?;
+        }
+        if replaced_rows > 0 {
+            tracing::debug!(replaced = replaced_rows, "thumbcache.put.replaced");
         }
     }
     let (total, cap_bytes) = total_and_cap(&tx)?;
@@ -760,7 +781,7 @@ fn put(
                 ],
                 |r| r.get(0),
             )?;
-            data.execute(params![id, jpeg])?;
+            one_row(data.execute(params![id, jpeg])?)?;
             tracing::trace!(file = file_id.get(), height = height.get(), outcome = "stored", "thumbcache.put");
         }
     }
@@ -809,10 +830,10 @@ const WALK: &str = "INSERT INTO checkpoints(height, volume, seq, walk)
 /// state now.
 fn record_full(conn: &Connection, digest: u64) -> Result<()> {
     let state = reader::cache_state(conn)?;
-    conn.execute(
+    one_row(conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('full_memo', ?1)",
         [reader::memo_text(state, digest)],
-    )?;
+    )?)?;
     Ok(())
 }
 
@@ -904,15 +925,27 @@ fn evict(tx: &Transaction, target: i64, must: i64, keep_height: Option<ThumbHeig
         }
         let mut delete = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
         for v in &victims {
-            delete.execute([v.id])?;
-            evicted_heights.insert(v.height);
+            // The victim was read in this transaction, so its delete must take that row: the bytes counted as freed
+            // are only freed then.
+            let deleted = delete.execute([v.id])?;
+            if deleted != 1 {
+                return Err(Error::invalid(format!(
+                    "an entry chosen for eviction is missing ({deleted} rows deleted)"
+                )));
+            }
         }
+        evicted_heights.extend(victims.iter().map(|v| v.height));
     }
     let mut forget = tx.prepare_cached(FORGET_COUNT)?;
     let mut unchecked = tx.prepare_cached(FORGET_CHECKPOINTS)?;
+    let mut checkpoints = 0usize;
     for height in evicted_heights {
-        forget.execute([height])?;
-        unchecked.execute([height])?;
+        one_row(forget.execute([height])?)?;
+        // A height with no checkpoints has none to forget: zero rows is normal; the rows counted are those forgotten.
+        checkpoints += unchecked.execute([height])?;
+    }
+    if checkpoints > 0 {
+        tracing::debug!(checkpoints, "thumbcache.evict.checkpoints");
     }
     Ok(freed)
 }
@@ -946,13 +979,16 @@ fn forget_many_entries(conn: &mut Connection, file_ids: &[FileId]) -> Result<()>
         step.items(count_u64(chunk.len()));
         let tx = conn.transaction()?;
         let _holder = WriteHolder::begin(&tx);
+        let mut removed = 0usize;
         {
             let mut delete = tx.prepare_cached("DELETE FROM entries WHERE file_id = ?1")?;
             for id in chunk {
-                delete.execute(params![id.get()])?;
+                // A file with no thumbnails has no entry to delete: zero rows is normal, and is counted.
+                removed += delete.execute(params![id.get()])?;
             }
         }
         tx.commit()?;
+        tracing::debug!(files = chunk.len(), removed, "thumbcache.forget_chunk");
     }
     Ok(())
 }
@@ -961,10 +997,13 @@ fn forget_many_entries(conn: &mut Connection, file_ids: &[FileId]) -> Result<()>
 /// ([`crate::ThumbCache::forget_height`]). The entry's JPEG goes with it (the trigger on `entries`).
 fn forget_height_entry(conn: &mut Connection, file_id: FileId, height: ThumbHeight) -> Result<()> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM entries WHERE file_id = ?1 AND height = ?2", params![file_id.get(), height.get()])?;
-    tx.execute(FORGET_COUNT, [height.get()])?;
-    tx.execute(FORGET_CHECKPOINTS, [height.get()])?;
+    // Either may find nothing to delete (never stored, or evicted already): zero rows is normal, and is counted.
+    let entries =
+        tx.execute("DELETE FROM entries WHERE file_id = ?1 AND height = ?2", params![file_id.get(), height.get()])?;
+    one_row(tx.execute(FORGET_COUNT, [height.get()])?)?;
+    let checkpoints = tx.execute(FORGET_CHECKPOINTS, [height.get()])?;
     tx.commit()?;
+    tracing::debug!(entries, checkpoints, "thumbcache.forget_height");
     Ok(())
 }
 
@@ -998,12 +1037,15 @@ mod tests {
             let last_used = if height == 16 { age } else { 100 + age };
             let bytes = 100 + i64::try_from(rng.next_u64() % 5).unwrap();
             let id = i * 40_000 + 1;
-            tx.execute(
-                "INSERT INTO entries(id, file_id, height, mtime, rotation, content_gen, format, bytes, last_used)
-                 VALUES (?1, ?1, ?2, 1, 0, 1, 'jpeg', ?3, ?4)",
-                params![id, height, bytes, last_used],
-            )
-            .unwrap();
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO entries(id, file_id, height, mtime, rotation, content_gen, format, bytes, last_used)
+                     VALUES (?1, ?1, ?2, 1, 0, 1, 'jpeg', ?3, ?4)",
+                    params![id, height, bytes, last_used],
+                )
+                .unwrap(),
+                1
+            );
         }
         tx.commit().unwrap();
         conn
@@ -1057,9 +1099,12 @@ mod tests {
         let mut conn = seeded(500);
         let kept = count_at(&conn, 16);
         assert!(kept > 0, "the kept height has entries");
+        let others: i64 =
+            conn.query_row("SELECT coalesce(sum(bytes), 0) FROM entries WHERE height != 16", [], |r| r.get(0)).unwrap();
         let tx = conn.transaction().unwrap();
-        evict(&tx, i64::MAX / 4, 0, Some(ThumbHeight::new(16).unwrap())).unwrap();
+        let freed = evict(&tx, i64::MAX / 4, 0, Some(ThumbHeight::new(16).unwrap())).unwrap();
         tx.commit().unwrap();
+        assert_eq!(freed, others, "the bytes freed are the other heights' bytes");
         assert_eq!(count_at(&conn, 16), kept, "the kept height is untouched");
         assert_eq!(count_at(&conn, 32) + count_at(&conn, 64) + count_at(&conn, 128), 0, "the others are taken");
         assert_exact(&conn);

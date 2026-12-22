@@ -136,6 +136,7 @@ mod tests {
     }
 
     /// The file with an EXIF orientation tag added (JPEG APP1, PNG eXIf).
+    #[expect(clippy::unreachable, reason = "the tests tag only the two formats that carry EXIF here, JPEG and PNG")]
     fn tagged(file: &[u8], format: Format, o: Orientation) -> Vec<u8> {
         match format {
             Format::Jpeg => {

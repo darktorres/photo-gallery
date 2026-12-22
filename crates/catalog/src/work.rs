@@ -561,6 +561,7 @@ struct Slots<'w> {
 }
 
 impl Columns for Slots<'_> {
+    #[expect(clippy::unreachable, reason = "the caller sizes each part to its files with an identity, one slot each")]
     fn put(&mut self, id: i64, hashes: Hashes, quality: u8) {
         let at = self.filled;
         let (Some(i), Some(h), Some(q)) = (self.ids.get_mut(at), self.hashes.get_mut(at), self.quality.get_mut(at))
@@ -711,6 +712,7 @@ fn split_scan(
         let (mut ids, mut hashes, mut quality) =
             (&mut columns.ids[..], &mut columns.hashes[..], &mut columns.quality[..]);
         for (k, pair) in cuts.windows(2).enumerate() {
+            #[expect(clippy::unreachable, reason = "`windows(2)` yields slices of length two, always")]
             let &[from, to] = pair else { unreachable!("windows of two") };
             let lo = if k == 0 { i64::MIN } else { identity.0.get(from).copied().unwrap_or(i64::MAX) };
             let hi = match identity.0.get(to) {

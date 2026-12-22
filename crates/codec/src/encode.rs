@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(jpeg_quality(&file[..20]), None, "cut off before the tables");
         // The table at 75 with every entry doubled is the one at 50 (the IJG scale halves, then doubles back): no
         // quality gives it exactly for the rounding, so the nearest, about 50, is read.
-        let mut custom = file.clone();
+        let mut custom = file;
         let dqt = custom.windows(2).position(|w| w == [0xFF, 0xDB]).unwrap();
         // The first table's entries follow its 4-byte header and 1-byte id.
         for entry in &mut custom[dqt + 5..dqt + 5 + 64] {

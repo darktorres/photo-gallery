@@ -76,8 +76,7 @@ impl Catalog {
     /// Recorded as [`Catalog::checkpoint_passive_by`] records it, with the current span's name as the caller (`unnamed`
     /// outside every span). A caller that can name itself calls that instead.
     pub fn checkpoint_passive(&self) -> Result<()> {
-        self.checkpoint_passive_by(caller_here())?;
-        Ok(())
+        self.checkpoint_passive_by(caller_here()).map(|_| ())
     }
 
     /// [`Catalog::checkpoint_passive`], run as the named statement `wal_checkpoint(passive)` and recorded as the event
@@ -86,7 +85,9 @@ impl Catalog {
     /// after, and its time. Returns what it did.
     pub fn checkpoint_passive_by(&self, caller: &str) -> Result<pg_dbfile::Checkpoint> {
         let done = checkpoint(&self.conn, CheckpointMode::Passive, caller)?;
-        self.passive.fetch_add(1, Ordering::SeqCst);
+        // The one writer is the thread that holds this catalog: `Catalog` is `!Sync` (its connection and its `Cell`), so no
+        // other thread can reach the counter. A load and a store are therefore the count.
+        self.passive.store(self.passive.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
         Ok(done)
     }
 
@@ -114,8 +115,7 @@ impl Catalog {
         if self.wal_bytes()? <= bytes {
             return Ok(false);
         }
-        self.checkpoint_passive_by(caller)?;
-        Ok(true)
+        self.checkpoint_passive_by(caller).map(|_| true)
     }
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn register_wal_gauge(file: Option<&str>) {
     if let Some(file) = file.filter(|f| !f.is_empty()) {
         let mut files = CATALOG_FILES.lock().unwrap_or_else(PoisonError::into_inner);
         if !files.contains(file) {
-            files.insert(file.to_owned());
+            files.extend([file.to_owned()]);
         }
     }
     pg_span::gauge("catalog.wal_ckpt_lag_frames", || {
@@ -273,7 +273,7 @@ impl Reader<'_> {
     /// What opens more read-only connections to the file, for a read split over `n`: each gets an `n`th of this
     /// reader's cache, so the read's connections share its budget. `None` in memory, where there is one connection.
     pub(crate) fn opener(&self, n: usize) -> Option<ReadOnly> {
-        let file = self.own.as_ref().and(self.catalog.file())?;
+        let file = self.own.as_ref().and_then(|_| self.catalog.file())?;
         let share = self.cache / count_u64(n.max(1));
         Some(ReadOnly {
             file: file.to_owned(),
@@ -323,10 +323,14 @@ impl DerefMut for BoundedCache<'_> {
 }
 
 impl Drop for BoundedCache<'_> {
-    /// Nothing to report from a drop: a pragma that fails leaves the cache bounded, which costs only speed.
+    /// A drop cannot return an error: a pragma that fails leaves the cache bounded, which costs only speed, and is logged.
     fn drop(&mut self) {
-        let _ = pg_dbfile::set_cache_size(&self.catalog.conn, self.before);
-        let _ = self.catalog.conn.release_memory();
+        if let Err(e) = pg_dbfile::set_cache_size(&self.catalog.conn, self.before) {
+            tracing::warn!(error = %e, "catalog.bounded_cache.restore_failed");
+        }
+        if let Err(e) = self.catalog.conn.release_memory() {
+            tracing::warn!(error = %e, "catalog.bounded_cache.release_failed");
+        }
     }
 }
 
@@ -336,6 +340,7 @@ mod tests {
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::{self, raw};
     use crate::test_support::*;
+    use crate::types::Recorded;
     use crate::{Error, ScannedFile, queue};
     use pg_dbfile::cache_size;
     use pg_model::bytes::ByteUnits;
@@ -430,7 +435,7 @@ mod tests {
         assert!(c.add_root(&p(rules, r"D:\x")).unwrap());
         let scan = begin(&mut c, &p(rules, r"D:\x"));
         // New: pending.
-        scanned(&mut c, scan, "a.jpg", 10, 100);
+        assert!(scanned(&mut c, scan, "a.jpg", 10, 100));
         let first = next_work(&c);
         let id = first.id;
         assert!(due(&c, id));
@@ -440,12 +445,12 @@ mod tests {
         assert!(c.pending_import(&all_roots(&c)).unwrap().is_empty());
         // A rescan that changes nothing changes nothing, for the import or the thumbnails.
         let seq = raw::file_seq(&c, id);
-        scanned(&mut c, scan, "a.jpg", 10, 100);
+        assert!(!scanned(&mut c, scan, "a.jpg", 10, 100));
         assert_eq!(state(&c, id), (false, seq));
         // Changed while it was being analyzed: what's stored is of the old file.
         let old = crate::work::work_item(&c.conn, id).unwrap().unwrap();
-        scanned(&mut c, scan, "a.jpg", 11, 101);
-        analyzed(&mut c, &old);
+        assert!(scanned(&mut c, scan, "a.jpg", 11, 101));
+        assert!(!stored_failure(&mut c, &old), "an analysis of the file as it was listed is refused");
         assert!(due(&c, id));
         let current = next_work(&c);
         analyzed(&mut c, &current);
@@ -463,15 +468,17 @@ mod tests {
             let write = pg_model::write::Write::Rotation(Turns::NONE);
             let job = queue::Job { file_id: id, write, temp: None, attempts: 0 };
             let rewrite = queue::Rewrite { before: Some(before), after, metadata_only };
-            c.write_done(
-                &job,
-                queue::WriteEffect::TurnedBack {
-                    rewrite,
-                    turns: Turns::NONE,
-                    exif: pg_model::orientation::Orientation::UPRIGHT,
-                },
-            )
-            .unwrap();
+            let generations = c
+                .write_done(
+                    &job,
+                    queue::WriteEffect::TurnedBack {
+                        rewrite,
+                        turns: Turns::NONE,
+                        exif: pg_model::orientation::Orientation::UPRIGHT,
+                    },
+                )
+                .unwrap();
+            assert!(generations.is_some(), "a rewrite of the file's content gives its generations");
         };
         rewritten(&c, (11, 101), (12, 102), Some(pg_model::analysis::FileHash([0; 32])));
         assert!(!due(&c, id));
@@ -480,7 +487,7 @@ mod tests {
         let rewritten = next_work(&c);
         analyzed(&mut c, &rewritten);
         // Renamed to another kind: analyzed again as that.
-        scanned(&mut c, scan, "a.mp4", 13, 103);
+        assert!(scanned(&mut c, scan, "a.mp4", 13, 103));
         let renamed = next_work(&c);
         assert_eq!(renamed.kind, Kind::Video);
         analyzed(&mut c, &renamed);
@@ -489,10 +496,10 @@ mod tests {
         // look at it both times.
         let seq = raw::file_seq(&c, id);
         let next = begin(&mut c, &p(rules, r"D:\x"));
-        lease(&mut c, next, &p(rules, r"D:\x")).mark_missing(&[]).unwrap();
+        assert_eq!(lease(&mut c, next, &p(rules, r"D:\x")).mark_missing(&[]).unwrap(), 1);
         let gone = raw::file_seq(&c, id);
         let back = begin(&mut c, &p(rules, r"D:\x"));
-        scanned(&mut c, back, "a.mp4", 13, 103);
+        assert!(scanned(&mut c, back, "a.mp4", 13, 103));
         assert_eq!(c.pending_import(&all_roots(&c)).unwrap().len(), 0);
         assert!(seq < gone && gone < raw::file_seq(&c, id));
     }
@@ -513,18 +520,19 @@ mod tests {
             let folder = writer.folder(&p(rules, folder)).unwrap();
             let ext = Ext::of_name(name).unwrap();
             let file = ScannedFile { identity, name: &Name::from(name), ext, size: 1, mtime: 1, created: None, prior };
-            writer.record_file(&folder, &file, &mut left).unwrap();
+            let recorded = writer.record_file(&folder, &file, &mut left).unwrap();
             drop(writer);
             tx.commit().unwrap();
+            recorded
         };
         let first = begin(&mut c, &p(rules, r"D:\x"));
-        put(&mut c, first, r"D:\x\ok", "a.jpg", 1);
-        put(&mut c, first, r"D:\x\locked", "b.jpg", 2);
-        put(&mut c, first, r"D:\x\locked\deep", "c.jpg", 3);
+        assert!(put(&mut c, first, r"D:\x\ok", "a.jpg", 1) == Recorded::Changed);
+        assert!(put(&mut c, first, r"D:\x\locked", "b.jpg", 2) == Recorded::Changed);
+        assert!(put(&mut c, first, r"D:\x\locked\deep", "c.jpg", 3) == Recorded::Changed);
 
         // The next scan lists only D:\x\ok: D:\x\locked couldn't be read, so its files weren't seen, and aren't missing.
         let next = begin(&mut c, &p(rules, r"D:\x"));
-        put(&mut c, next, r"D:\x\ok", "a.jpg", 1);
+        assert!(put(&mut c, next, r"D:\x\ok", "a.jpg", 1) == Recorded::Same);
         let locked =
             crate::types::Skip { location: p(rules, r"D:\x\locked"), reason: crate::types::SkipReason::Unreadable };
         assert_eq!(lease(&mut c, next, &p(rules, r"D:\x")).mark_missing(&[locked]).unwrap(), 0);
@@ -532,7 +540,7 @@ mod tests {
 
         // Once it can be listed again, a scan that doesn't see its files marks them.
         let later = begin(&mut c, &p(rules, r"D:\x"));
-        put(&mut c, later, r"D:\x\ok", "a.jpg", 1);
+        assert!(put(&mut c, later, r"D:\x\ok", "a.jpg", 1) == Recorded::Same);
         assert_eq!(lease(&mut c, later, &p(rules, r"D:\x")).mark_missing(&[]).unwrap(), 2);
         assert_eq!(raw::missing_count(&c), 2);
     }
@@ -603,7 +611,10 @@ mod tests {
         let reader = rusqlite::Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN; SELECT count(*) FROM meta").unwrap();
         for i in 0..200 {
-            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap();
+            assert_eq!(
+                c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap(),
+                1
+            );
         }
         c.checkpoint_passive().unwrap();
         let (log, done): (i64, i64) =
@@ -618,7 +629,7 @@ mod tests {
             c.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!(done, log, "with the reader gone, every frame moves");
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A close with a reader holding pages of the file does not merge them all, and says so: the merge is an error, and
@@ -632,13 +643,16 @@ mod tests {
         let reader = rusqlite::Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN; SELECT count(*) FROM meta").unwrap();
         for i in 0..200 {
-            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap();
+            assert_eq!(
+                c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap(),
+                1
+            );
         }
         let err = c.close().unwrap_err();
         assert!(matches!(err, Error::WalNotMerged { .. }), "{err}");
         reader.execute_batch("COMMIT").unwrap();
         drop(reader);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A writer with no round or drain checkpoints its WAL only when it is over a bound (`checkpoint_if_wal_over`): under
@@ -656,7 +670,10 @@ mod tests {
             0
         );
         for i in 0..200 {
-            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap();
+            assert_eq!(
+                c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap(),
+                1
+            );
         }
         assert!(c.wal_bytes().unwrap() > 0, "the writes are in the WAL");
         assert!(!c.checkpoint_if_wal_over(u64::MAX).unwrap(), "under the bound: nothing runs");
@@ -664,7 +681,7 @@ mod tests {
         assert!(c.checkpoint_if_wal_over(0).unwrap(), "over the bound: a checkpoint runs");
         assert_eq!(c.passive_checkpoints(), 1);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The last connection to a catalog file to close leaves no WAL behind, even with no checkpoint point reached: SQLite
@@ -677,14 +694,17 @@ mod tests {
         let wal = dir.join("catalog.sqlite-wal");
         let c = Catalog::prepare(&path, versions(), pg_platform::native::PATH_RULES).unwrap();
         for i in 0..200 {
-            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap();
+            assert_eq!(
+                c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap(),
+                1
+            );
         }
         let before = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
         assert!(before > 0, "the writes are in the WAL");
         drop(c);
         let after = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
         assert_eq!(after, 0, "closing the last connection removed the WAL ({before} bytes before)");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A catalog connection does not checkpoint on a commit (`SETTINGS`): the WAL grows until the thread that wrote it
@@ -696,7 +716,7 @@ mod tests {
         let auto: i64 = c.conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
         assert_eq!(auto, 0);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A named PASSIVE checkpoint returns SQLite's row, and the WAL lag the commits made (the gauge
@@ -707,7 +727,10 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let c = Catalog::prepare(&path, versions(), pg_platform::native::PATH_RULES).unwrap();
         for i in 0..200 {
-            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap();
+            assert_eq!(
+                c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap(),
+                1
+            );
         }
         let file = c.file().unwrap().to_owned();
         assert!(pg_dbfile::wal_lag_frames(&file) > 0, "the commits left frames no checkpoint moved");
@@ -719,7 +742,7 @@ mod tests {
         assert_eq!(pg_dbfile::wal_lag_frames(&file), 0);
         assert!(pg_span::read_gauges().iter().any(|(name, _)| *name == "catalog.wal_ckpt_lag_frames"));
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A PASSIVE checkpoint moves the frames no reader holds, and a reader in the way is not an error.
@@ -729,7 +752,10 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let c = Catalog::prepare(&path, versions(), pg_platform::native::PATH_RULES).unwrap();
         for i in 0..200 {
-            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap();
+            assert_eq!(
+                c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap(),
+                1
+            );
         }
         let reader = rusqlite::Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN; SELECT count(*) FROM meta").unwrap();
@@ -744,7 +770,7 @@ mod tests {
         assert!(log > 0, "the writes are in the WAL");
         assert_eq!(done, log, "the checkpoint moved every frame");
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A file catalog's reader is a connection of its own: read-only, its cache bounded, and it sees what was committed
@@ -756,7 +782,7 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_catalog", "reader").unwrap();
         let path = dir.join("catalog.sqlite");
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
-        c.conn.execute("UPDATE meta SET value = 'just before' WHERE key = 'taken_zone'", []).unwrap();
+        assert_eq!(c.conn.execute("UPDATE meta SET value = 'just before' WHERE key = 'taken_zone'", []).unwrap(), 1);
         let reader = c.reader(u64::MIB).unwrap();
         assert!(reader.own.is_some());
         let zone: String =
@@ -776,7 +802,7 @@ mod tests {
         );
         drop(reader);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
 
         let memory = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
         let reader = memory.reader(u64::MIB).unwrap();
@@ -791,7 +817,7 @@ mod tests {
         let fails = |c: &mut Catalog| -> crate::error::Result<()> {
             let bounded = c.bounded_cache(2 * u64::MIB)?;
             assert_eq!(cache_size(&bounded.conn).unwrap(), 2 * u64::MIB);
-            bounded.conn.execute("SELECT * FROM no_such_table", [])?;
+            bounded.conn.execute_batch("SELECT * FROM no_such_table")?;
             Ok(())
         };
         assert!(fails(&mut c).is_err());

@@ -58,7 +58,7 @@ impl Recording {
                     return Err(format!("downloads.tsv: {name:?} is not a file name in the session folder"));
                 }
                 let bytes = std::fs::read(file(name)).map_err(|e| format!("{}: {e}", file(name).display()))?;
-                downloads.insert(url.to_string(), bytes);
+                *downloads.entry(url.to_string()).or_default() = bytes;
             }
         }
         Ok(Recording { upload, other_sizes, similar, downloads })
@@ -126,15 +126,14 @@ impl Fetch for ReplayFiles {
         &self.gate
     }
 
-    fn fetch(&self, url: &ResultUrl, permit: Permit, _cancel: &AtomicBool) -> Result<Download, SourceError> {
-        drop(permit);
+    fn fetch(&self, url: &ResultUrl, permit: Permit, _cancel: &AtomicBool) -> Result<(Download, Permit), SourceError> {
         // Keyed by the address as the recording has it: `original` is that text, where `as_str` is the normalised one.
         let bytes = self
             .recording
             .downloads
             .get(url.original())
             .ok_or_else(|| SourceError::Recorded(format!("no recorded result file for {}", url.original())))?;
-        Ok(Download { bytes: bytes.clone(), format: Format::sniff(bytes) })
+        Ok((Download { bytes: bytes.clone(), format: Format::sniff(bytes) }, permit))
     }
 }
 
@@ -237,7 +236,7 @@ mod tests {
         let written = std::fs::read(folder.join("IMG_1234 (yandex 120x90).jpg")).unwrap();
         assert_eq!(written, b"\xFF\xD8\xFF other size a");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     #[test]
@@ -266,12 +265,12 @@ mod tests {
     fn a_recorded_file_is_found_by_the_address_as_recorded() {
         let url = ResultUrl::parse("https://a.example").unwrap();
         let mut downloads = BTreeMap::new();
-        downloads.insert("https://a.example".to_string(), b"recorded".to_vec());
+        assert!(downloads.insert("https://a.example".to_string(), b"recorded".to_vec()).is_none());
         let recording =
             Arc::new(Recording { upload: String::new(), other_sizes: String::new(), similar: Vec::new(), downloads });
         let gate = Gate::new(pg_yandex::PER_SERVER);
         let permit = gate.try_acquire(url.server()).unwrap();
-        let files = ReplayFiles::new(recording, gate.clone());
-        assert_eq!(files.fetch(&url, permit, &AtomicBool::new(false)).unwrap().bytes, b"recorded");
+        let files = ReplayFiles::new(recording, gate);
+        assert_eq!(files.fetch(&url, permit, &AtomicBool::new(false)).unwrap().0.bytes, b"recorded");
     }
 }

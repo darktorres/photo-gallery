@@ -115,16 +115,15 @@ pub fn pick(_start: Option<&Path>, _owner: Option<usize>) -> io::Result<Option<P
 
 /// The system call of the dialog that failed, for an error the dialog gave (`None` for any other error). The log names
 /// it; the message the user sees is the system's text alone.
+#[cfg(windows)]
 pub fn failed_call(error: &io::Error) -> Option<&'static str> {
-    #[cfg(windows)]
-    {
-        error.get_ref()?.downcast_ref::<self::windows::CallError>().map(|e| e.call)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = error;
-        None
-    }
+    error.get_ref()?.downcast_ref::<self::windows::CallError>().map(|e| e.call)
+}
+
+/// Elsewhere there is no dialog, so no error of one names a call.
+#[cfg(not(windows))]
+pub fn failed_call(_error: &io::Error) -> Option<&'static str> {
+    None
 }
 
 /// The Windows dialog, named `windows` as the other Windows-only modules of pg-platform are. Its uses of the `windows`
@@ -264,7 +263,10 @@ mod windows {
         unsafe {
             while PeekMessageW(&mut msg, None, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE).as_bool() {}
             if msg.message == WM_MOUSEMOVE {
-                let _ = PostMessageW(Some(msg.hwnd), msg.message, Default::default(), msg.lParam);
+                // A failed repost loses only the move the dialog would have read, which is what the repost is for.
+                if let Err(error) = PostMessageW(Some(msg.hwnd), msg.message, Default::default(), msg.lParam) {
+                    crate::diag::failure("repost_mouse_move", &error.to_string());
+                }
             }
         }
     }
@@ -381,7 +383,7 @@ mod start_tests {
         let got = super::start_folder(Some(tree.join("inner").join("..")), |_| None).expect("the start folder");
         assert_eq!(got, std::fs::canonicalize(&tree).unwrap());
         assert!(!got.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)));
-        let _ = std::fs::remove_dir_all(&tree);
+        crate::testing::remove_tree(&tree);
     }
 
     // Without a folder, the dialog opens in the user's own.

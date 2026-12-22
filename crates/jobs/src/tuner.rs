@@ -513,7 +513,8 @@ impl Tuner {
         }
         self.recent.push_back(tput);
         while self.recent.len() > self.cfg.noise_windows {
-            self.recent.pop_front();
+            // The drain removes the oldest sample when it drops: that removal is what this loop is for.
+            drop(self.recent.drain(..1));
         }
         if self.recent.len() >= self.cfg.noise_windows && variation(&self.recent) > self.cfg.noise_cv {
             self.judged.clear();
@@ -806,14 +807,14 @@ mod tests {
     #[test]
     fn a_spinning_disk_that_reads_best_alone_converges_to_one_reader() {
         let mut t = tuner(2);
-        drive(&mut t, 60, exos);
+        assert_eq!(drive(&mut t, 60, exos).last().map(|d| d.target), Some(t.target()));
         assert!(t.target().get() <= 2, "within a step of one reader: {}", t.target());
     }
 
     #[test]
     fn a_flash_disk_climbs_to_near_its_saturation() {
         let mut t = tuner(4);
-        drive(&mut t, 80, ssd);
+        assert_eq!(drive(&mut t, 80, ssd).last().map(|d| d.target), Some(t.target()));
         let at = t.target().get();
         assert!((4..=9).contains(&at), "{at}");
         assert!(ssd(at).0 >= 0.85 * 400.0, "{at} readers read {} MB/s", ssd(at).0);
@@ -832,7 +833,12 @@ mod tests {
     fn no_growth_within_the_noise() {
         let mut t = tuner(2);
         // Flat within 5%: neither more nor fewer readers win; fewer win the tie.
-        drive(&mut t, 40, |r| (100.0 + f64::from(u32::try_from(r % 2).unwrap()) * 4.0, 5.0));
+        assert_eq!(
+            drive(&mut t, 40, |r| (100.0 + f64::from(u32::try_from(r % 2).unwrap()) * 4.0, 5.0))
+                .last()
+                .map(|d| d.target),
+            Some(t.target())
+        );
         assert!(t.target().get() <= 2, "{}", t.target());
     }
 
@@ -841,7 +847,10 @@ mod tests {
         let mut t = tuner(1);
         // From one to two readers: 3% more, at four times the latency. Two never wins (gain under 12%). Twenty windows
         // settle before the first probe.
-        drive(&mut t, 20, |r| if r == 1 { (100.0, 10.0) } else { (103.0, 40.0) });
+        assert_eq!(
+            drive(&mut t, 20, |r| if r == 1 { (100.0, 10.0) } else { (103.0, 40.0) }).last().map(|d| d.target),
+            Some(t.target())
+        );
         assert_eq!(t.target().get(), 1);
     }
 
@@ -849,7 +858,7 @@ mod tests {
     fn a_collapse_backs_off_and_holds_down() {
         let mut t = tuner(1);
         let up_to_four = |r: usize| (50.0 * f64::from(u32::try_from(r.min(4)).unwrap()), 5.0);
-        drive(&mut t, 30, up_to_four);
+        assert_eq!(drive(&mut t, 30, up_to_four).last().map(|d| d.target), Some(t.target()));
         assert_eq!(t.target().get(), 4, "climbed to four");
         // The disk starts thrashing at four readers.
         let decisions = drive(&mut t, 12, |r| if r >= 4 { (60.0, 5.0) } else { up_to_four(r) });
@@ -862,7 +871,10 @@ mod tests {
     fn the_latency_guard_backs_off_when_a_gain_fades_at_a_much_higher_latency() {
         let mut t = tuner(2);
         // Two readers first gain 15% over one, at four times the latency: two is kept.
-        drive(&mut t, 20, |r| if r == 1 { (100.0, 10.0) } else { (115.0, 40.0) });
+        assert_eq!(
+            drive(&mut t, 20, |r| if r == 1 { (100.0, 10.0) } else { (115.0, 40.0) }).last().map(|d| d.target),
+            Some(t.target())
+        );
         assert_eq!(t.target().get(), 2);
         // The gain fades to 3%, the latency stays: back to one.
         let decisions = drive(&mut t, 8, |r| if r == 1 { (100.0, 10.0) } else { (103.0, 40.0) });
@@ -930,7 +942,10 @@ mod tests {
     #[test]
     fn a_probe_that_reads_as_well_is_kept() {
         let mut t = tuner(4);
-        drive(&mut t, 40, |r| if r >= 4 { (120.0, 5.0) } else { (60.0, 5.0) });
+        assert_eq!(
+            drive(&mut t, 40, |r| if r >= 4 { (120.0, 5.0) } else { (60.0, 5.0) }).last().map(|d| d.target),
+            Some(t.target())
+        );
         assert_eq!(t.target().get(), 4);
         // The cache warms: every count reads as fast, so the probe down is kept, and explored on from.
         let decisions = drive(&mut t, 120, |_| (120.0, 5.0));
@@ -968,7 +983,7 @@ mod tests {
     #[test]
     fn what_was_learned_is_the_count_and_its_read_bound_time() {
         let mut t = tuner(2);
-        drive(&mut t, 60, exos);
+        assert_eq!(drive(&mut t, 60, exos).last().map(|d| d.target), Some(t.target()));
         let learned = t.learned();
         assert_eq!(learned.readers, t.target());
         assert!(learned.read_bound >= Duration::from_secs(60), "{learned:?}");

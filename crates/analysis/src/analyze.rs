@@ -75,7 +75,8 @@ fn file_hash_of(path: &Path, stopped: &dyn Fn() -> bool) -> io::Result<Option<Fi
         pg_span::tick();
         total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
         let mut step = pg_span::tally_timer(VIDEO_HASH);
-        hasher.update(chunk.get(..read).unwrap_or_default());
+        // `Write::write_all` is `update` for a blake3 hasher: it never fails, so the `?` is never taken.
+        io::Write::write_all(&mut hasher, chunk.get(..read).unwrap_or_default())?;
         step.items(u64::try_from(read).unwrap_or(u64::MAX));
     }
     pg_span::trace("hashes.video_bytes", total);

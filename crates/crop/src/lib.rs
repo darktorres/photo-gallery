@@ -264,7 +264,7 @@ impl VolumeFolders {
         let rules = catalog.rules();
         let mut labels: BTreeMap<u64, String> = catalog.volume_labels()?.into_iter().collect();
         for m in mounts.mounts() {
-            labels.insert(m.volume, m.label.clone());
+            *labels.entry(m.volume).or_default() = m.label.clone();
         }
         let key = |label: &str| rules.name_key(&Name::from(label));
         let mut uses: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
@@ -477,7 +477,8 @@ pub fn save_with(
         None,
         |Sunk { index, item: job, settled, read: len }| {
             let Settled::Ran(result) = settled else { return Ok(true) };
-            done.insert(index);
+            let fresh = done.insert(index);
+            debug_assert!(fresh, "a job settles once");
             let result = ran(result);
             ctl.add(len, result.is_err());
             match result {
@@ -767,7 +768,8 @@ pub fn cut_with(
         None,
         |Sunk { index, item: job, settled, read: len }| {
             let Settled::Ran(result) = settled else { return Ok(true) };
-            done.insert(index);
+            let fresh = done.insert(index);
+            debug_assert!(fresh, "a job settles once");
             let result = ran(result).and_then(|written| match written {
                 CutWritten::Saved { after } => {
                     // The original is cut whatever the catalog says after this, so its thumbnails are forgotten either way.

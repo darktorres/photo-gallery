@@ -356,13 +356,16 @@ mod tests {
         assert_eq!(answers.len(), long.len());
         assert!(answers.iter().enumerate().all(|(i, &current)| current == (i % 2 == 0)), "{answers:?}");
 
-        c.conn
-            .execute(
-                "INSERT INTO file_writes(file_id, kind, value, queued, temp_volume, temp, temp_value)
-                 VALUES (1, 'rotation', 1, 0, (SELECT min(id) FROM volumes), x'00', 1)",
-                [],
-            )
-            .unwrap();
+        assert_eq!(
+            c.conn
+                .execute(
+                    "INSERT INTO file_writes(file_id, kind, value, queued, temp_volume, temp, temp_value)
+                     VALUES (1, 'rotation', 1, 0, (SELECT min(id) FROM volumes), x'00', 1)",
+                    [],
+                )
+                .unwrap(),
+            1
+        );
         assert_eq!(c.currents(&files[..1]).unwrap(), [false]);
         assert!(!c.is_current(id, &listed(10, 0)).unwrap());
     }
@@ -397,14 +400,14 @@ mod stamp_tests {
     #[test]
     fn a_renamed_file_keeps_its_stamp() {
         let (c, _) = one_file(PathRules::Windows);
-        c.conn.execute("UPDATE links SET name = ?1 WHERE file_id = 1", [&b"renamed.jpg"[..]]).unwrap();
+        assert_eq!(c.conn.execute("UPDATE links SET name = ?1 WHERE file_id = 1", [&b"renamed.jpg"[..]]).unwrap(), 1);
         assert_eq!(c.find_by_stamp(the_file()).unwrap(), Some(FileId::new(1)));
     }
 
     #[test]
     fn a_missing_file_is_not_selected() {
         let (c, _) = one_file(PathRules::Windows);
-        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 1", []).unwrap();
+        assert_eq!(c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 1", []).unwrap(), 1);
         assert_eq!(c.find_by_stamp(the_file()).unwrap(), None);
     }
 
@@ -425,7 +428,7 @@ mod stamp_tests {
     fn a_stamp_finds_its_file_by_identity_whatever_its_row_id() {
         // The same file, with file reference 2, is row 1 here: a stamp that names it finds row 1, not an id it had before.
         let (c, _) = one_file(PathRules::Windows);
-        c.conn.execute("UPDATE files SET file_ref = 2 WHERE id = 1", []).unwrap();
+        assert_eq!(c.conn.execute("UPDATE files SET file_ref = 2 WHERE id = 1", []).unwrap(), 1);
         assert_eq!(
             c.find_by_stamp(FileStamp { identity: FileIdentity::new(1, 2), size: 10, mtime: 100 }).unwrap(),
             Some(FileId::new(1))

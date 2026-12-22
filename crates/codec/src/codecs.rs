@@ -118,7 +118,9 @@ mod tests {
         // A buffer left dirty by an earlier image, as a worker's is.
         let mut out = Rgb { width: 0, height: 0, pixels: vec![0xA5; 1000] };
         codecs.decode(bytes, format, &mut out).map_err(|e| e.to_string())?;
-        assert_eq!(out.pixels.len(), out.width * out.height * 3);
+        if out.pixels.len() != out.width * out.height * 3 {
+            return Err(format!("{} pixel bytes for a {}x{} picture", out.pixels.len(), out.width, out.height));
+        }
         Ok((out.width, out.height, out.pixels))
     }
 
@@ -433,7 +435,7 @@ mod tests {
             ("iCCP bad zlib", b"iCCP", b"icc\0\0junk".to_vec()),
             ("iCCP empty name", b"iCCP", [b"\0\0".to_vec(), zlib(b"x")].concat()),
             ("iCCP no name end", b"iCCP", b"icc".to_vec()),
-            ("iCCP 80-byte name", b"iCCP", [long.clone(), zlib(b"x")].concat()),
+            ("iCCP 80-byte name", b"iCCP", [long, zlib(b"x")].concat()),
         ];
         for (name, kind, data) in cases {
             let bytes = png_with_chunk(&png, kind, &data);

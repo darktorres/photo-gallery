@@ -15,6 +15,8 @@ workspace = true
 [dependencies]
 pg-model = { path = "../model" }
 rusqlite.workspace = true
+# The read-ahead's failures are logged at debug (`ahead.rs`).
+tracing.workspace = true
 
 [dev-dependencies]
 pg-testkit = { path = "../testkit" }

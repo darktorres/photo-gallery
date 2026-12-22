@@ -46,17 +46,22 @@ proptest! {
         prop_assert_eq!(rest, request.id());
     }
 
-    // Any provider and id are read or refused, never a panic.
+    // Any provider and id are read or refused, never a panic; an id that is read reads back to the same request.
     #[test]
     fn an_image_request_parse_never_panics(provider in 0usize..4, id in ".*") {
-        let _ = ImageRequest::parse(Provider::ALL[provider], &id);
+        if let Some(request) = ImageRequest::parse(Provider::ALL[provider], &id) {
+            prop_assert_eq!(ImageRequest::parse(request.provider(), &request.id()), Some(request));
+        }
     }
 
-    // A whole URL is read back to the request it was built from, and any text is read or refused, never a panic.
+    // A whole URL is read back to the request it was built from, and any text is read or refused, never a panic; a URL that
+    // is read reads back to the same request.
     #[test]
     fn a_whole_url_reads_back_to_its_request(id in any::<u64>(), text in ".*") {
         let request = ImageRequest::Yandex { id, original: true };
         prop_assert_eq!(ImageRequest::from_url(&request.url()), Some(request));
-        let _ = ImageRequest::from_url(&text);
+        if let Some(read) = ImageRequest::from_url(&text) {
+            prop_assert_eq!(ImageRequest::from_url(&read.url()), Some(read));
+        }
     }
 }

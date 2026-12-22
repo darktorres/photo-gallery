@@ -85,7 +85,7 @@ fn a_notice_another_process_posts_is_seen() {
     std::fs::write(&release, b"").unwrap();
     assert!(other.wait().unwrap().success(), "the holder ends");
     drop(c);
-    let _ = std::fs::remove_dir_all(&dir);
+    pg_testkit::remove_app_folder(&dir).unwrap();
 }
 
 /// An open waits for a rebuild another process is making (it holds the catalog exclusively), and gets the catalog once
@@ -101,7 +101,6 @@ fn open_waits_for_a_rebuild_in_another_process() {
 
     // The other process lets go a second after the open starts.
     let releaser = std::thread::spawn({
-        let release = release.clone();
         move || {
             std::thread::sleep(Duration::from_secs(1));
             std::fs::write(release, b"").unwrap();

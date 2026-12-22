@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 #[macro_use]
 #[path = "probe/bail.rs"]
 mod bail;
+#[macro_use]
+#[path = "probe/ensure.rs"]
+mod ensure;
 #[path = "probe/result.rs"]
 mod result;
 #[path = "probe/wal.rs"]
@@ -28,7 +31,7 @@ use result::Result;
 use rusqlite::{Connection, params};
 use wal::wal_of;
 
-const INSERTS: i64 = 100_000;
+const INSERTS: usize = 100_000;
 const LOOKUPS: usize = 200_000;
 
 /// The exact-bytes index the function's is compared with: the same columns, the name's bytes in the key's place.
@@ -39,11 +42,15 @@ fn main() -> Result<()> {
     let Some(source) = std::env::args().nth(1) else { bail!("usage: name_index_probe <catalog.sqlite>") };
     let dir = pg_testkit::run_folder("scratch_catalog", "name-index-probe")?;
     let db = dir.join("catalog.sqlite");
-    std::fs::copy(&source, &db)?;
+    let size = std::fs::metadata(&source)?.len();
+    let copied = std::fs::copy(&source, &db)?;
+    ensure!(copied == size, "copied {copied} bytes of a {size}-byte catalog");
     // A WAL-mode catalog keeps its newest pages in its log until a checkpoint: the copy takes the log too.
     let log = wal_of(Path::new(&source));
     if log.try_exists()? {
-        std::fs::copy(&log, wal_of(&db))?;
+        let size = std::fs::metadata(&log)?.len();
+        let copied = std::fs::copy(&log, wal_of(&db))?;
+        ensure!(copied == size, "copied {copied} bytes of a {size}-byte log");
     }
     // The catalog's own opener (its settings, its functions), for the rules the copy records. What this probe varies: the
     // page cache, and the foreign keys, which the catalog keeps on.
@@ -52,6 +59,12 @@ fn main() -> Result<()> {
     pg_dbfile::set_cache_size(&conn, 256 * u64::MIB)?;
     conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
     let mut out = std::io::stdout().lock();
+
+    // The catalog's links in id order: the inserts copy them, the lookups pin them.
+    let names: Vec<(i64, i64, Vec<u8>)> = conn
+        .prepare("SELECT id, mid, name FROM links ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
 
     // The builds, each on a table without the other.
     conn.execute_batch("DROP INDEX links_mn")?;
@@ -64,19 +77,15 @@ fn main() -> Result<()> {
     // index's better run is the one compared.
     let (mut keyed_inserts, mut exact_inserts) = (Duration::MAX, Duration::MAX);
     for _ in 0..2 {
-        keyed_inserts = keyed_inserts.min(inserts(&conn)?);
+        keyed_inserts = keyed_inserts.min(inserts(&conn, &names)?);
         conn.execute_batch(&format!("DROP INDEX links_mn; {EXACT}"))?;
-        exact_inserts = exact_inserts.min(inserts(&conn)?);
+        exact_inserts = exact_inserts.min(inserts(&conn, &names)?);
         conn.execute_batch(&format!("DROP INDEX probe_exact; {KEYED}"))?;
     }
     writeln!(out, "{INSERTS} inserts: keyed {} ms, exact {} ms", ms(keyed_inserts), ms(exact_inserts))?;
 
     // The lookups, with both indexes there, each pinned, each run twice (the better run).
     conn.execute_batch(EXACT)?;
-    let names: Vec<(i64, i64, Vec<u8>)> = conn
-        .prepare("SELECT id, mid, name FROM links ORDER BY id")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
     let keyed_sql = "SELECT id FROM links INDEXED BY links_mn WHERE mid = ?1 AND missing IN (0, 1)
          AND path_name_key(name) = path_name_key(?2) AND name = ?2 AND id <> ?3";
     let exact_sql = "SELECT id FROM links INDEXED BY probe_exact WHERE mid = ?1 AND missing IN (0, 1) AND name = ?2
@@ -109,7 +118,7 @@ fn main() -> Result<()> {
     }
     drop(out);
     drop(conn);
-    std::fs::remove_dir_all(&dir)?;
+    pg_testkit::remove_app_folder(&dir)?;
     Ok(())
 }
 
@@ -129,10 +138,12 @@ fn ms(d: Duration) -> u128 {
     d.as_millis()
 }
 
-/// `INSERTS` new links, each a copy of an existing one (its file, folder and codes) under a name no link has, in one
-/// transaction that is rolled back. A link id with no row (ids reused after a delete) copies nothing.
-fn inserts(conn: &Connection) -> Result<Duration> {
+/// `INSERTS` new links, each a copy of one of `links` (cycled in id order: its file, folder and codes) under a name no
+/// link has, in one transaction that is rolled back. Every insert must store its row: the copies come from existing
+/// links, so none is skipped.
+fn inserts(conn: &Connection, links: &[(i64, i64, Vec<u8>)]) -> Result<Duration> {
     conn.execute_batch("BEGIN")?;
+    let mut stored = 0_usize;
     let elapsed = timed(|| {
         let mut insert = conn.prepare(
             "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
@@ -140,12 +151,12 @@ fn inserts(conn: &Connection) -> Result<Duration> {
                  changed
              FROM links WHERE id = ?2",
         )?;
-        let high: i64 = conn.query_row("SELECT max(id) FROM links", [], |r| r.get(0))?;
-        for n in 0..INSERTS {
-            insert.execute(params![(1_i64 << 60) + n, 1 + n % high])?;
+        for (n, (id, _, _)) in links.iter().cycle().take(INSERTS).enumerate() {
+            stored += insert.execute(params![(1_i64 << 60) + i64::try_from(n)?, id])?;
         }
         Ok(())
     })?;
+    ensure!(stored == INSERTS, "{stored} links inserted, not {INSERTS}");
     conn.execute_batch("ROLLBACK")?;
     Ok(elapsed)
 }

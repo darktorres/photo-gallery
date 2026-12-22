@@ -421,27 +421,32 @@ fn upsert(rules: PathRules, tx: &Connection, notice: &Notice, times: u64, now: i
     // kept only when the stored bytes are the same: a same-bytes refailure is not news. Changed bytes are news: the count
     // rises, the revision rises, and both marks are cleared. In the SET clause the column references are the old row's,
     // so `data IS excluded.data` compares the stored and the new bytes.
-    tx.prepare_cached(
-        "INSERT INTO notices(key, part, root, level, source, kind, data, created, updated, count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
-         ON CONFLICT(key) DO UPDATE SET level = excluded.level, data = excluded.data,
-             count = CASE WHEN data IS excluded.data THEN count ELSE count + excluded.count END,
-             updated = excluded.updated,
-             rev = CASE WHEN data IS excluded.data THEN rev ELSE rev + 1 END,
-             read = CASE WHEN data IS excluded.data THEN read END,
-             dismissed = CASE WHEN data IS excluded.data THEN dismissed END",
-    )?
-    .execute(params![
-        key,
-        part,
-        root,
-        notice.level().code(),
-        notice.source().key(),
-        notice.code(),
-        data,
-        now,
-        times
-    ])?;
+    let changed = tx
+        .prepare_cached(
+            "INSERT INTO notices(key, part, root, level, source, kind, data, created, updated, count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
+             ON CONFLICT(key) DO UPDATE SET level = excluded.level, data = excluded.data,
+                 count = CASE WHEN data IS excluded.data THEN count ELSE count + excluded.count END,
+                 updated = excluded.updated,
+                 rev = CASE WHEN data IS excluded.data THEN rev ELSE rev + 1 END,
+                 read = CASE WHEN data IS excluded.data THEN read END,
+                 dismissed = CASE WHEN data IS excluded.data THEN dismissed END",
+        )?
+        .execute(params![
+            key,
+            part,
+            root,
+            notice.level().code(),
+            notice.source().key(),
+            notice.code(),
+            data,
+            now,
+            times
+        ])?;
+    // An upsert writes exactly one row, a new one or the kept one: any other count is a write that did not land.
+    if changed != 1 {
+        return Err(rusqlite::Error::StatementChangedRows(changed).into());
+    }
     Ok(match key {
         Some(key) => Upserted::State(key),
         None => Upserted::Event,
@@ -547,14 +552,14 @@ mod tests {
     // (its id reused), does nothing.
     fn a_repeat_is_new_again_and_a_stale_mark_does_nothing(rules: PathRules) {
         let c = catalog(rules);
-        c.post_notice(&failed("a"), 10).unwrap();
+        assert!(c.post_notice(&failed("a"), 10).unwrap());
         let first = c.inbox_entries(10, false).unwrap()[0].id;
         assert!(c.dismiss(first, 11).unwrap());
         assert!(!c.dismiss(first, 11).unwrap(), "dismissed already");
         assert!(c.inbox_entries(10, false).unwrap().is_empty());
-        c.post_notice(&failed("a"), 12).unwrap();
+        assert!(c.post_notice(&failed("a"), 12).unwrap());
         assert!(c.inbox_entries(10, false).unwrap().is_empty(), "the same data stays dismissed");
-        c.post_notice(&failed("b"), 12).unwrap();
+        assert!(c.post_notice(&failed("b"), 12).unwrap());
         let again = c.inbox_entries(10, false).unwrap()[0].clone();
         // The same bytes posted again did not count (`a` once); the new bytes do (`b`, twice in all).
         assert_eq!((again.id.entry(), again.read, total(&again)), (first.entry(), false, Some(2)));
@@ -564,12 +569,12 @@ mod tests {
         assert_eq!(c.unread().unwrap(), 1);
         assert!(c.mark_read(&[again.id], 12).unwrap());
         assert!(!c.mark_read(&[again.id], 12).unwrap(), "read already");
-        c.post_notice(&failed("b"), 13).unwrap();
+        assert!(c.post_notice(&failed("b"), 13).unwrap());
         assert_eq!(c.unread().unwrap(), 0);
         // The row goes and its id is taken by another: the old pair names nothing.
         assert!(c.clear_notices(&Key::all("edit-failed", None)).unwrap());
         assert!(!c.clear_notices(&Key::all("edit-failed", None)).unwrap(), "nothing left to clear");
-        c.post_notice(&Notice::FolderNotAdded { error: "x".into() }, 13).unwrap();
+        assert!(c.post_notice(&Notice::FolderNotAdded { error: "x".into() }, 13).unwrap());
         let other = c.inbox_entries(10, false).unwrap()[0].id;
         let (EntryId::Row { id: a, uid: was, .. }, EntryId::Row { id: b, uid: now, .. }) = (again.id, other) else {
             panic!("rows")
@@ -591,14 +596,14 @@ mod tests {
     // count again, at a new revision that is unread.
     fn a_same_bytes_refailure_is_not_news_and_does_not_count(rules: PathRules) {
         let c = catalog(rules);
-        c.post_notice(&failed("a"), 10).unwrap();
+        assert!(c.post_notice(&failed("a"), 10).unwrap());
         let first = c.inbox_entries(10, false).unwrap()[0].clone();
         assert!(c.mark_read(&[first.id], 11).unwrap());
-        c.post_notice(&failed("a"), 12).unwrap();
+        assert!(c.post_notice(&failed("a"), 12).unwrap());
         let same = c.inbox_entries(10, false).unwrap()[0].clone();
         assert_eq!((total(&same), same.id, same.read), (Some(1), first.id, true), "same bytes: no count, no news");
         assert_eq!(c.unread().unwrap(), 0);
-        c.post_notice(&failed("b"), 13).unwrap();
+        assert!(c.post_notice(&failed("b"), 13).unwrap());
         let news = c.inbox_entries(10, false).unwrap()[0].clone();
         assert_eq!((total(&news), news.read), (Some(2), false), "new bytes: counted, and unread");
         assert_ne!(news.id, first.id, "a new revision");
@@ -614,8 +619,8 @@ mod tests {
     // A dismissed event's row goes at once; a dismissed state's stays (dismissed) until its time is up.
     fn a_dismissed_event_goes_and_a_dismissed_state_is_kept(rules: PathRules) {
         let c = catalog(rules);
-        c.post_notice(&event(1), 10).unwrap();
-        c.post_notice(&failed("a"), 11).unwrap();
+        assert!(c.post_notice(&event(1), 10).unwrap());
+        assert!(c.post_notice(&failed("a"), 11).unwrap());
         let ids: Vec<EntryId> = c.inbox_entries(10, false).unwrap().iter().map(|e| e.id).collect();
         assert!(c.dismiss_all(&ids, 12).unwrap());
         let rows: i64 = c.conn.query_row("SELECT count(*) FROM notices", [], |r| r.get(0)).unwrap();
@@ -640,9 +645,9 @@ mod tests {
     // their state, so a later row is not read by an earlier one's mark.
     fn a_mark_of_an_older_row_leaves_the_later_rows_unread(rules: PathRules) {
         let c = catalog(rules);
-        c.post_notice(&event(1), 10).unwrap();
-        c.post_notice(&event(2), 11).unwrap();
-        c.post_notice(&event(3), 12).unwrap();
+        assert!(c.post_notice(&event(1), 10).unwrap());
+        assert!(c.post_notice(&event(2), 11).unwrap());
+        assert!(c.post_notice(&event(3), 12).unwrap());
         let listed = c.inbox_entries(10, false).unwrap();
         assert_eq!(listed.iter().map(|e| e.notice.clone()).collect::<Vec<_>>(), [event(3), event(2), event(1)]);
         assert!(c.mark_read(&[listed[1].id], 13).unwrap());
@@ -656,10 +661,10 @@ mod tests {
     #[test]
     fn the_all_operations_reach_only_what_was_displayed() {
         let c = catalog(PathRules::Posix);
-        c.post_notice(&failed("a"), 10).unwrap();
-        c.post_notice(&event(1), 11).unwrap();
+        assert!(c.post_notice(&failed("a"), 10).unwrap());
+        assert!(c.post_notice(&event(1), 11).unwrap());
         let displayed: Vec<EntryId> = c.inbox_entries(10, false).unwrap().iter().map(|e| e.id).collect();
-        c.post_notice(&event(2), 12).unwrap();
+        assert!(c.post_notice(&event(2), 12).unwrap());
         assert!(c.mark_read(&displayed, 13).unwrap());
         assert_eq!(c.unread().unwrap(), 1, "the one posted since is unread");
         assert!(c.dismiss_all(&displayed, 14).unwrap());
@@ -690,13 +695,15 @@ mod tests {
         assert!(c.post_notice(&note(&root, ScanNote::Ambiguous), 4).unwrap());
         let entries = c.inbox_entries(10, false).unwrap();
         let kept = entries.iter().find(|e| e.notice == note(&root, ScanNote::Ambiguous)).unwrap().id;
-        c.replace_notices(&Key::all("scan-note", Some(&root)), &[note(&root, ScanNote::Ambiguous)], 6).unwrap();
+        assert!(
+            c.replace_notices(&Key::all("scan-note", Some(&root)), &[note(&root, ScanNote::Ambiguous)], 6).unwrap()
+        );
         let notes: Vec<EntryId> = c.inbox_entries(10, false).unwrap().iter().map(|e| e.id.entry()).collect();
         assert_eq!(notes, [kept.entry()]);
-        c.post_notice(&Notice::ScanFailed { root: root.clone(), error: "e".into(), walk: false }, 6).unwrap();
-        c.post_notice(&failed("a"), 7).unwrap();
+        assert!(c.post_notice(&Notice::ScanFailed { root: root.clone(), error: "e".into(), walk: false }, 6).unwrap());
+        assert!(c.post_notice(&failed("a"), 7).unwrap());
         let id = c.roots().unwrap()[0].id;
-        c.remove_root(id).unwrap();
+        assert!(c.remove_root(id).unwrap().is_some(), "the root is removed");
         let left: Vec<String> =
             c.inbox_entries(10, false).unwrap().iter().map(|e| e.notice.code().to_string()).collect();
         assert_eq!(left, ["edit-failed"]);
@@ -718,11 +725,10 @@ mod tests {
     fn a_row_this_build_cant_read_is_unknown(rules: PathRules) {
         let c = catalog(rules);
         c.conn
-            .execute(
+            .execute_batch(
                 "INSERT INTO notices(level, source, kind, data, created, updated)
                  VALUES (1, 'app', 'from-later', '{\"kind\":\"from-later\"}', 1, 1),
                         (1, 'edit', 'edit-failed', '{\"kind\":\"edit-failed\"}', 2, 2)",
-                [],
             )
             .unwrap();
         let entries = c.inbox_entries(10, false).unwrap();
@@ -750,18 +756,20 @@ mod tests {
         assert!(c.add_root(&root).unwrap());
         let id = c.roots().unwrap()[0].id.get();
         let data = r#"{"kind":"scan-note","root":{"volume":1,"parts":["p"]},"note":"duplicates","count":2}"#;
-        c.conn
+        let inserted = c
+            .conn
             .execute(
                 "INSERT INTO notices(key, part, root, level, source, kind, data, created, updated)
                  VALUES (?1, 'duplicates', ?2, 0, 'scan', 'scan-note', ?3, 1, 1)",
                 params![key_text("scan-note", Some(id), Some("duplicates")), id, data],
             )
             .unwrap();
+        assert_eq!(inserted, 1, "the retired note is one row");
         let entries = c.inbox_entries(10, false).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].notice, Notice::Unknown { code: "scan-note".into() });
         assert_eq!(entries[0].decode_error, None, "a retired note is expected, not an error");
-        c.replace_notices(&Key::all("scan-note", Some(&root)), &[], 2).unwrap();
+        assert!(c.replace_notices(&Key::all("scan-note", Some(&root)), &[], 2).unwrap(), "the stored note is removed");
         assert!(c.inbox_entries(10, false).unwrap().is_empty(), "the folder's walk replaced it");
     }
 
@@ -790,7 +798,7 @@ mod tests {
             &[crate::fixture::File::new(file, pg_model::ids::FolderId::new(1), "a.jpg", 10, 100)],
         )
         .unwrap();
-        c.post_notice(&failed("a"), 10).unwrap();
+        assert!(c.post_notice(&failed("a"), 10).unwrap());
         let failure = ledger::Failure {
             file_id: file,
             mtime: 100,
@@ -799,7 +807,7 @@ mod tests {
             error: "x".into(),
             retry: false,
         };
-        c.record_failures(FilePass::Thumbs, &[failure], 20).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure], 20).unwrap());
         let listed = c.inbox_entries(10, false).unwrap();
         assert_eq!(listed.iter().map(|e| e.notice.code()).collect::<Vec<_>>(), ["thumbs-failed", "edit-failed"]);
         assert_eq!(listed[0].counts, None, "no counts while the inbox isn't viewed");
@@ -826,14 +834,14 @@ mod tests {
     fn events_past_the_bound_go_oldest_first_and_never_the_one_just_posted() {
         let c = catalog(PathRules::Posix);
         for i in 0..KEPT_EVENTS {
-            c.post_notice(&event(i), 100 + i).unwrap();
+            assert!(c.post_notice(&event(i), 100 + i).unwrap());
         }
         // The newest read: it goes before the unread ones.
         let newest = c.inbox_entries(1, false).unwrap()[0].id;
-        c.mark_read(&[newest], 0).unwrap();
+        assert!(c.mark_read(&[newest], 0).unwrap());
         // Two more, posted with an old time: they stay, and the read one and the oldest unread go.
-        c.post_notice(&event(KEPT_EVENTS), 1).unwrap();
-        c.post_notice(&event(KEPT_EVENTS + 1), 1).unwrap();
+        assert!(c.post_notice(&event(KEPT_EVENTS), 1).unwrap());
+        assert!(c.post_notice(&event(KEPT_EVENTS + 1), 1).unwrap());
         let kept = events(&c);
         assert_eq!(i64::try_from(kept.len()).unwrap(), KEPT_EVENTS);
         let has = |i: i64| kept.iter().any(|d| *d == serde_json::to_string(&event(i)).unwrap());
@@ -847,7 +855,8 @@ mod tests {
     #[test]
     fn states_are_never_pruned_and_an_update_prunes_nothing() {
         let c = catalog(PathRules::Posix);
-        c.conn
+        let inserted = c
+            .conn
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
                  INSERT INTO notices(key, level, source, kind, data, created, updated, dismissed)
@@ -855,8 +864,9 @@ mod tests {
                 [KEPT_EVENTS + 5],
             )
             .unwrap();
+        assert_eq!(inserted, usize::try_from(KEPT_EVENTS + 5).unwrap(), "one row per state");
         for i in 0..3 {
-            c.post_notice(&event(i), 10).unwrap();
+            assert!(c.post_notice(&event(i), 10).unwrap());
         }
         let states: i64 =
             c.conn.query_row("SELECT count(*) FROM notices WHERE key IS NOT NULL", [], |r| r.get(0)).unwrap();
@@ -864,12 +874,12 @@ mod tests {
         assert_eq!(events(&c).len(), 3);
         // Fill the Events to the bound; a state posted again (an update) deletes none of them.
         for i in 3..KEPT_EVENTS {
-            c.post_notice(&event(i), 10).unwrap();
+            assert!(c.post_notice(&event(i), 10).unwrap());
         }
-        c.post_notice(&failed("a"), 11).unwrap();
-        c.post_notice(&failed("b"), 12).unwrap();
+        assert!(c.post_notice(&failed("a"), 11).unwrap());
+        assert!(c.post_notice(&failed("b"), 12).unwrap());
         assert_eq!(i64::try_from(events(&c).len()).unwrap(), KEPT_EVENTS);
-        c.post_notice(&event(KEPT_EVENTS), 13).unwrap();
+        assert!(c.post_notice(&event(KEPT_EVENTS), 13).unwrap());
         assert_eq!(i64::try_from(events(&c).len()).unwrap(), KEPT_EVENTS);
         // The insert trigger keeps the Events at the bound, so an update could only prune past it with that trigger off.
         // Off, the Events go past the bound; a state's update (a post again) prunes none of them; the trigger, put back
@@ -881,7 +891,8 @@ mod tests {
             })
             .unwrap();
         c.conn.execute_batch("DROP TRIGGER notices_uid").unwrap();
-        c.conn
+        let inserted = c
+            .conn
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
                  INSERT INTO notices(level, source, kind, data, created, updated)
@@ -889,11 +900,12 @@ mod tests {
                 [3],
             )
             .unwrap();
+        assert_eq!(inserted, 3, "three events are inserted");
         assert_eq!(i64::try_from(events(&c).len()).unwrap(), KEPT_EVENTS + 3);
-        c.post_notice(&failed("c"), 14).unwrap();
+        assert!(c.post_notice(&failed("c"), 14).unwrap());
         assert_eq!(i64::try_from(events(&c).len()).unwrap(), KEPT_EVENTS + 3, "an update prunes no Event");
         c.conn.execute_batch(&trigger).unwrap();
-        c.post_notice(&event(KEPT_EVENTS + 9), 15).unwrap();
+        assert!(c.post_notice(&event(KEPT_EVENTS + 9), 15).unwrap());
         assert_eq!(i64::try_from(events(&c).len()).unwrap(), KEPT_EVENTS, "the trigger is back at the bound");
     }
 
@@ -918,10 +930,10 @@ mod tests {
         let c = catalog(PathRules::Windows);
         // A failed edit is kept until the next edit of its kind succeeds (its resolver).
         let success = Trigger::Op(pg_model::notice::Op::Edit(EditOp::Rate));
-        c.post_notice(&failed("disk full"), 1).unwrap();
+        assert!(c.post_notice(&failed("disk full"), 1).unwrap());
         let seen = c.kept_resolvable(success).unwrap();
         assert_eq!(seen.len(), 1);
-        c.post_notice(&failed("disk full"), 2).unwrap();
+        assert!(c.post_notice(&failed("disk full"), 2).unwrap());
         assert!(!c.clear_seen(&seen).unwrap(), "the row was reposted: the version read is gone, nothing is removed");
         assert_eq!(c.kept_resolvable(success).unwrap().len(), 1, "the repost is kept");
         let fresh = c.kept_resolvable(success).unwrap();
@@ -935,7 +947,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let rules = pg_platform::native::PATH_RULES;
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
-        c.post_notice(&failed("a"), 10).unwrap();
+        assert!(c.post_notice(&failed("a"), 10).unwrap());
         let id = c.inbox_entries(10, false).unwrap()[0].id;
         assert!(c.dismiss(id, 11).unwrap());
         drop(c);
@@ -943,12 +955,12 @@ mod tests {
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
         assert!(c.inbox_entries(10, false).unwrap().is_empty(), "dismissed, and still so after a reopen");
         assert_eq!(c.unread().unwrap(), 0);
-        c.post_notice(&failed("a"), 12).unwrap();
+        assert!(c.post_notice(&failed("a"), 12).unwrap());
         assert!(c.inbox_entries(10, false).unwrap().is_empty(), "the same data posted again stays dismissed");
-        c.post_notice(&failed("b"), 13).unwrap();
+        assert!(c.post_notice(&failed("b"), 13).unwrap());
         let back = c.inbox_entries(10, false).unwrap();
         assert_eq!((back.len(), back[0].read), (1, false), "new data is listed again, unread");
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

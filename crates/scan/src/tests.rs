@@ -3,8 +3,8 @@
 
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pg_catalog::{Catalog, Role};
@@ -21,6 +21,7 @@ use pg_platform::native::{PATH_RULES, Unit};
 
 use crate::error::{Error, ScanError, Space, out_of_space};
 use crate::fake::{self, TreeEntry, TreeListing};
+use crate::gauge::Gauge;
 use crate::pace::{BATCH, Pacing, RENEW_EVERY};
 use crate::pool::AHEAD_ENTRIES;
 use crate::run;
@@ -142,7 +143,10 @@ fn scan_fake<S: AsRef<str> + Clone>(
 ) -> ScanStats {
     let rules = catalog.rules();
     let root = fake_root_under(rules);
-    catalog.add_root(&at(&root)).unwrap();
+    // The first scan of the catalog adds the root; a later one finds it in the library (`add_root` adds nothing then).
+    if catalog.root_id(&at(&root)).unwrap().is_none() {
+        assert!(catalog.add_root(&at(&root)).unwrap(), "the root is new to the library, so it is added");
+    }
     let tree = if files_volume == FAKE_VOLUME { tree.to_vec() } else { on(files_volume, tree) };
     let mut lister = TreeListing::under(rules, FAKE_VOLUME, &tree);
     walk(catalog, &root, &Control::new(), &mut lister).unwrap()
@@ -192,7 +196,7 @@ fn a_reparse_file_keeps_its_row_and_gets_no_content() {
     // by the second scan, and keeps the size it had (nothing is read from the placeholder). b.jpg is new and a
     // placeholder: it gets no row at all.
     let mut c = catalog();
-    scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1)])], 1);
+    assert!(scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1)])], 1).complete);
     let placeholder = TreeEntry { reparse: true, ..file("a.jpg", 7, 99) };
     let stats = scan_fake(&mut c, &[("", vec![placeholder, TreeEntry { reparse: true, ..file("b.jpg", 8, 5) }])], 1);
     assert_eq!(stats.skipped_reparse, 2);
@@ -206,7 +210,7 @@ fn a_reparse_file_keeps_its_row_and_gets_no_content() {
 #[test]
 fn a_reparse_folder_is_not_descended_and_its_rows_are_kept() {
     let mut c = catalog();
-    scan_fake(&mut c, &[("", vec![folder("sub", 20)]), ("sub", vec![file("a.jpg", 9, 1)])], 1);
+    assert!(scan_fake(&mut c, &[("", vec![folder("sub", 20)]), ("sub", vec![file("a.jpg", 9, 1)])], 1).complete);
     let link = TreeEntry { reparse: true, ..folder("sub", 20) };
     let stats = scan_fake(&mut c, &[("", vec![link]), ("sub", vec![])], 1);
     assert_eq!(stats.skipped_reparse, 1);
@@ -223,7 +227,7 @@ fn a_renumbered_volume_rebinds_every_row_and_loses_none() {
     // new identity, none is ambiguous, and none is missing.
     let mut c = catalog();
     let tree = [("", vec![file("a.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![file("b.jpg", 8, 2)])];
-    scan_fake(&mut c, &tree, 1);
+    assert!(scan_fake(&mut c, &tree, 1).complete);
     let stats = scan_fake(&mut c, &tree, 2);
     assert_eq!(
         (stats.pairing.rebound, stats.pairing.ambiguous, stats.pairing.unpaired_with_data, stats.missing),
@@ -239,7 +243,7 @@ fn a_complete_scan_with_a_reparse_folder_still_pairs_the_rest_of_the_root() {
     // kept as it was (neither missing nor a candidate).
     let mut c = catalog();
     let before = [("", vec![file("c.jpg", 5, 3), folder("sub", 20)]), ("sub", vec![file("a.jpg", 9, 1)])];
-    scan_fake(&mut c, &before, 1);
+    assert!(scan_fake(&mut c, &before, 1).complete);
     let link = TreeEntry { reparse: true, ..folder("sub", 20) };
     let stats = scan_fake(&mut c, &[("", vec![file("d.jpg", 5, 3), link]), ("sub", vec![])], 2);
     assert!(stats.complete);
@@ -254,7 +258,7 @@ fn an_unreadable_folder_is_skipped_and_the_rest_of_the_root_is_paired() {
     // As above, with sub unreadable (the fake has no listing for it): the same pairing, and one error.
     let mut c = catalog();
     let before = [("", vec![file("c.jpg", 5, 3), folder("sub", 20)]), ("sub", vec![file("a.jpg", 9, 1)])];
-    scan_fake(&mut c, &before, 1);
+    assert!(scan_fake(&mut c, &before, 1).complete);
     let stats = scan_fake(&mut c, &[("", vec![file("d.jpg", 5, 3), folder("sub", 20)])], 2);
     assert!(stats.complete);
     assert_eq!((stats.errors, stats.pairing.rebound), (1, 1));
@@ -339,7 +343,7 @@ fn a_mount_refused_by_its_file_system_is_not_walked_and_its_rows_stay() {
     // "mnt" is on another device (volume 2) under the root. It is walked on the first scan; the second refuses it, and
     // then its file is neither walked nor marked missing (its folder was not seen, as an unreadable one is not).
     let mut c = catalog();
-    c.add_root(&at(&fake_root())).unwrap();
+    assert!(c.add_root(&at(&fake_root())).unwrap());
     let mnt = TreeEntry { device: Some(2), ..folder("mnt", 30) };
     let tree = [("", vec![file("a.jpg", 7, 1), mnt]), ("mnt", vec![file("m.jpg", 8, 1)])];
     let first = walk(&mut c, &fake_root(), &Control::new(), &mut fake_listing(1, &tree)).unwrap();
@@ -388,7 +392,7 @@ fn a_renamed_hard_link_keeps_its_entry_and_the_other_name_keeps_its_own() {
     // holds b.jpg), the other stays, and a complete walk leaves no stale name behind.
     let mut c = catalog();
     let tree = [("", vec![file("a.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![file("b.jpg", 7, 1)])];
-    scan_fake(&mut c, &tree, 1);
+    assert!(scan_fake(&mut c, &tree, 1).complete);
     let before = present_links(&c);
     let renamed = [("", vec![file("a.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![file("c.jpg", 7, 1)])];
     let stats = scan_fake(&mut c, &renamed, 1);
@@ -403,7 +407,7 @@ fn a_renamed_hard_link_keeps_its_entry_and_the_other_name_keeps_its_own() {
 #[test]
 fn an_entry_with_no_file_id_in_the_walk_keeps_its_siblings_unchanged() {
     let mut c = catalog();
-    scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1)])], 1);
+    assert!(scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1)])], 1).complete);
     let mut lister = fake_listing(1, &[("", vec![file("a.jpg", 7, 9), file("b.jpg", 0, 1)])]);
     let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
     assert_eq!(stats.errors, 1, "the folder is unreadable");
@@ -463,7 +467,7 @@ fn a_paused_walk_holds_no_write_lock() {
     let pausing = ctl.clone();
     let lister = fake_listing(1, &three_folders()).on_listing("b", move || {
         pausing.set_paused(true);
-        let _ = listed.send(());
+        listed.send(()).expect("the test waits for the listing");
     });
     let (walk_ctl, walk_path) = (ctl.clone(), path.clone());
     let walking = std::thread::spawn(move || {
@@ -484,7 +488,7 @@ fn a_slow_listing_holds_no_write_lock() {
     let path = on_disk("scan-slow");
     let (listing, at_b) = mpsc::channel();
     let lister = fake_listing(1, &three_folders()).on_listing("b", move || {
-        let _ = listing.send(());
+        listing.send(()).expect("the test waits for the listing");
         std::thread::sleep(Duration::from_millis(1500));
     });
     let walk_path = path.clone();
@@ -500,7 +504,7 @@ fn a_slow_listing_holds_no_write_lock() {
 #[test]
 fn a_stop_mid_walk_keeps_what_it_listed_and_marks_nothing_missing() {
     let mut c = catalog();
-    scan_fake(&mut c, &three_folders(), 1);
+    assert!(scan_fake(&mut c, &three_folders(), 1).complete);
     // Then every file is bigger and c.jpg is gone; the walk is stopped as it lists b, so a is never listed.
     let mut tree = three_folders();
     for (_, entries) in &mut tree {
@@ -532,7 +536,7 @@ fn a_first_import_sets_its_indexes_aside_and_makes_them_again_unless_stopped() {
         let mut c = open(&path);
         let ctl = Arc::new(Control::new());
         let gated = Arc::new(std::sync::Mutex::new(None));
-        let (stopping, gated_in, path_in) = (ctl.clone(), gated.clone(), path.clone());
+        let (stopping, gated_in, path_in) = (ctl.clone(), gated.clone(), path);
         let mut lister = fake_listing(1, &three_folders()).on_listing("b", move || {
             let other = open(&path_in);
             *gated_in.lock().unwrap() = Some(other.walks_ready().is_err());
@@ -556,7 +560,7 @@ fn a_first_import_sets_its_indexes_aside_and_makes_them_again_unless_stopped() {
 #[test]
 fn a_walk_that_panics_gives_its_lease_back() {
     let mut c = catalog();
-    c.add_root(&at(&fake_root())).unwrap();
+    assert!(c.add_root(&at(&fake_root())).unwrap());
     let mut lister = fake_listing(1, &three_folders()).on_listing("b", || panic!("the listing panicked"));
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         walk(&mut c, &fake_root(), &Control::new(), &mut lister).map(|_| ())
@@ -568,13 +572,13 @@ fn a_walk_that_panics_gives_its_lease_back() {
 #[test]
 fn an_overlapping_walk_is_refused_while_one_runs_and_runs_after_it() {
     let path = on_disk("scan-overlap");
-    scan_fake(&mut open(&path), &three_folders(), 1);
+    assert!(scan_fake(&mut open(&path), &three_folders(), 1).complete);
     let ctl = Arc::new(Control::new());
     let (listed, at_b) = mpsc::channel();
     let pausing = ctl.clone();
     let lister = fake_listing(1, &three_folders()).on_listing("b", move || {
         pausing.set_paused(true);
-        let _ = listed.send(());
+        listed.send(()).expect("the test waits for the listing");
     });
     let (walk_ctl, walk_path) = (ctl.clone(), path.clone());
     let walking = std::thread::spawn(move || {
@@ -600,7 +604,7 @@ fn a_write_back_between_the_listing_and_the_batch_is_kept_and_a_real_change_is_n
     let path = on_disk("scan-write-back");
     let tree = [("", vec![file("f.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![file("g.jpg", 8, 1)])];
     let mut c = open(&path);
-    scan_fake(&mut c, &tree, 1);
+    assert!(scan_fake(&mut c, &tree, 1).complete);
     state::stub_analysis_of_all(&c).unwrap();
     let f = state::file_id(&c, "f.jpg").unwrap();
     assert_eq!(c.status().unwrap().pending, 0);
@@ -625,9 +629,9 @@ fn a_write_back_between_the_listing_and_the_batch_is_kept_and_a_real_change_is_n
     // imported again): the guard compares the row's size and time, not its stamps.
     let mut changed = tree.clone();
     changed[0].1[0].size = 5;
-    let hook_path = path.clone();
+    let hook_path = path;
     let mut lister = fake_listing(1, &changed).on_listing("sub", move || {
-        open(&hook_path).mark_pending(&[f]).unwrap();
+        assert_eq!(open(&hook_path).mark_pending(&[f]).unwrap(), 1, "the file is marked");
     });
     let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
     assert_eq!(stats.changed, 1);
@@ -642,9 +646,9 @@ fn a_write_back_while_its_own_folder_is_listed_is_kept() {
     let path = on_disk("scan-write-back-own-folder");
     let tree = [("", vec![file("f.jpg", 7, 1)])];
     let mut c = open(&path);
-    scan_fake(&mut c, &tree, 1);
+    assert!(scan_fake(&mut c, &tree, 1).complete);
     let f = state::file_id(&c, "f.jpg").unwrap();
-    let hook_path = path.clone();
+    let hook_path = path;
     let mut lister = fake_listing(1, &tree).after_listing("", move || {
         state::change_mtime(&open(&hook_path), f, 999).unwrap();
     });
@@ -665,7 +669,7 @@ fn a_write_back_through_another_name_of_a_file_is_kept() {
     let path = on_disk("scan-write-back-hard-link");
     let first = [("", vec![folder("a", 20), folder("b", 21)]), ("a", vec![file("p.jpg", 7, 1)]), ("b", vec![])];
     let mut c = open(&path);
-    scan_fake(&mut c, &first, 1);
+    assert!(scan_fake(&mut c, &first, 1).complete);
     let f = state::file_id(&c, "p.jpg").unwrap();
     // b now holds a second name of the file, and the walk lists it first (it takes the root's last folder first).
     let linked = [
@@ -673,7 +677,7 @@ fn a_write_back_through_another_name_of_a_file_is_kept() {
         ("a", vec![TreeEntry { mtime: 999, ..file("p.jpg", 7, 1) }]),
         ("b", vec![file("q.jpg", 7, 1)]),
     ];
-    let hook_path = path.clone();
+    let hook_path = path;
     let mut lister = fake_listing(1, &linked).after_listing("b", move || {
         state::change_mtime(&open(&hook_path), f, 999).unwrap();
     });
@@ -692,7 +696,7 @@ fn a_write_back_through_another_name_of_a_file_is_kept() {
 fn a_folder_removed_while_it_is_walked_is_not_written_again() {
     let path = on_disk("scan-removed");
     let mut c = open(&path);
-    scan_fake(&mut c, &three_folders(), 1);
+    assert!(scan_fake(&mut c, &three_folders(), 1).complete);
     // Every file is changed on disk, so the walk has its files to write.
     let mut changed = three_folders();
     for (_, entries) in &mut changed {
@@ -701,7 +705,7 @@ fn a_folder_removed_while_it_is_walked_is_not_written_again() {
         }
     }
     let root = c.root_id(&at(&fake_root())).unwrap().unwrap();
-    let hook_path = path.clone();
+    let hook_path = path;
     let mut lister = fake_listing(1, &changed).after_listing("b", move || {
         assert_eq!(open(&hook_path).remove_root(root).unwrap(), Some(3));
     });
@@ -719,12 +723,12 @@ fn a_version_bump_between_the_listing_and_the_batch_is_not_undone() {
     let path = on_disk("scan-version-bump");
     let tree = [("", vec![file("f.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![file("g.jpg", 8, 1)])];
     let mut c = open(&path);
-    scan_fake(&mut c, &tree, 1);
+    assert!(scan_fake(&mut c, &tree, 1).complete);
     state::stub_analysis_of_all(&c).unwrap();
     assert_eq!(c.status().unwrap().pending, 0);
 
     // The bump is made while sub is listed, so both batches are written after it.
-    let hook_path = path.clone();
+    let hook_path = path;
     let mut lister = fake_listing(1, &tree).on_listing("sub", move || {
         // One newer than this build's: the import's version is bumped while the walk lists.
         let bumped =
@@ -763,7 +767,7 @@ fn a_retry_between_the_listing_and_the_batch_is_not_undone() {
     let path = on_disk("scan-retry");
     let tree = [("", vec![file("f.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![file("g.jpg", 8, 1)])];
     let mut c = open(&path);
-    scan_fake(&mut c, &tree, 1);
+    assert!(scan_fake(&mut c, &tree, 1).complete);
     state::stub_analysis_of_all(&c).unwrap();
     let f = state::file_id(&c, "f.jpg").unwrap();
     // f.jpg is 1 byte (`file`'s third argument), mtime 1, at its first content generation.
@@ -771,9 +775,9 @@ fn a_retry_between_the_listing_and_the_batch_is_not_undone() {
     // f.jpg's thumbnail failed; the user retries it while sub is listed.
     let failure =
         Failure { file_id: f, mtime: 1, size: 1, turns: Turns::NONE, error: "does not decode".into(), retry: true };
-    c.record_failures(FilePass::Thumbs, &[failure], 1).unwrap();
+    assert!(c.record_failures(FilePass::Thumbs, &[failure], 1).unwrap());
     assert!(c.any_failures(FilePass::Thumbs).unwrap());
-    let hook_path = path.clone();
+    let hook_path = path;
     let mut lister = fake_listing(1, &tree).on_listing("sub", move || {
         open(&hook_path).retry_failures(FilePass::Thumbs).unwrap();
     });
@@ -805,7 +809,7 @@ fn a_folder_of_25_000_entries_is_written_whole_across_the_batch_size() {
 #[test]
 fn a_pairing_across_the_batch_boundary_still_finds_its_rows() {
     let mut c = catalog();
-    c.add_root(&at(&fake_root())).unwrap();
+    assert!(c.add_root(&at(&fake_root())).unwrap());
     let folders = |moved_into: &str| -> Vec<(String, Vec<TreeEntry>)> {
         let mut tree = vec![(String::new(), (0..5u64).map(|f| folder(&format!("f{f}"), 100 + f)).collect())];
         for f in 0..5u64 {
@@ -836,10 +840,10 @@ fn a_file_of_another_root_gets_a_link_here_and_a_missing_one_moves_here() {
     let mut c = catalog();
     let a = fake_root().child(&Name::from("a"));
     let b = fake_root().child(&Name::from("b"));
-    c.add_root(&at(&a)).unwrap();
-    c.add_root(&at(&b)).unwrap();
+    assert!(c.add_root(&at(&a)).unwrap());
+    assert!(c.add_root(&at(&b)).unwrap());
     let both = [("a", vec![file("p.jpg", 7, 1), file("q.jpg", 8, 1)]), ("b", vec![file("p.jpg", 7, 1)])];
-    walk(&mut c, &a, &Control::new(), &mut fake_listing(1, &both)).unwrap();
+    assert!(walk(&mut c, &a, &Control::new(), &mut fake_listing(1, &both)).unwrap().complete);
     let linked = walk(&mut c, &b, &Control::new(), &mut fake_listing(1, &both)).unwrap();
     assert_eq!(linked.changed, 1, "b's p.jpg is a new link of a's file");
     assert_eq!(c.status().unwrap().files, 2);
@@ -905,12 +909,12 @@ fn a_walk_whose_lease_was_taken_ends_with_an_error() {
     assert!(next.complete, "the next walk is not refused");
 }
 
-/// A batch of `BATCH` new files is the longest hold; the bound is several times what it takes, so a listing or a
-/// pause inside a hold (seconds, or for ever) fails the test, and a slow machine doesn't.
-const HOLD_BOUND: Duration = Duration::from_secs(3);
+/// The most SQL work one write transaction may do, in ticks of 100 000 virtual-machine steps: twice what the largest
+/// batch of `BATCH` new files does (73). A count of work, so it does not move with the machine or its load.
+const HOLD_BOUND: u64 = 150;
 
-// Every write transaction of a walk of 200 000 files, the pairing and the missing marks included, holds the write
-// lock for at most this long (wall clock, in a debug build, whose SQLite is optimized: `profile.dev.package."*"`).
+// A walk of 200 000 files lists no folder while it holds the write lock, and every write transaction of it, the pairing
+// and the missing marks included, does at most this much SQL work.
 #[test]
 fn no_write_transaction_of_a_200_000_file_walk_holds_the_lock_long() {
     let mut c = catalog();
@@ -921,13 +925,28 @@ fn no_write_transaction_of_a_200_000_file_walk_holds_the_lock_long() {
         let files = (0..100u64).map(|i| file(&format!("{i:03}.jpg"), 1 + f * 100 + i, 1)).collect();
         tree.push((format!("f{f:04}"), files));
     }
+    // Every listing asks whether a transaction is open. A catalog in memory has no workers, so the walk's own thread,
+    // the one watched, lists every folder.
+    let root = fake_root_under(c.rules());
+    assert!(c.add_root(&at(&root)).unwrap(), "the root is new to the library, so it is added");
+    let mut lister = TreeListing::under(c.rules(), FAKE_VOLUME, &tree);
+    // For each listing, whether a write transaction was open when it began.
+    let listed: Arc<Mutex<Vec<bool>>> = Arc::default();
+    for (rel, _) in &tree {
+        let listed = Arc::clone(&listed);
+        lister = lister.on_listing(rel, move || listed.lock().unwrap().push(WriteHolds::holding()));
+    }
     let holds = WriteHolds::watch();
-    let stats = scan_fake(&mut c, &tree, 1);
+    let stats = walk(&mut c, &root, &Control::new(), &mut lister).unwrap();
     let held = holds.take();
     assert_eq!((stats.files, stats.complete), (200_000, true));
+    let listed = listed.lock().unwrap();
+    assert!(listed.len() >= tree.len(), "every folder's listing asked");
+    assert!(!listed.contains(&true), "no folder is listed under the write lock");
     assert!(held.len() >= 200_000 / BATCH, "the batches were written in {} transactions", held.len());
-    let longest = held.iter().max().copied().unwrap_or_default();
-    assert!(longest <= HOLD_BOUND, "a write transaction held the lock for {longest:?}");
+    let work: Vec<u64> = held.iter().map(|used| used.expect("the thread has a SQL counter")).collect();
+    let longest = work.iter().copied().max().unwrap_or_default();
+    assert!(longest <= HOLD_BOUND, "a write transaction did {longest} ticks of SQL work while it held the lock");
 }
 
 #[test]
@@ -936,12 +955,12 @@ fn an_unreadable_folder_is_in_the_folder_ledger_until_a_walk_reads_it() {
     let mut c = open(&path);
     // sub has no listing: unreadable.
     let unreadable = [("", vec![file("a.jpg", 7, 1), folder("sub", 20)])];
-    scan_fake(&mut c, &unreadable, 1);
+    assert!(scan_fake(&mut c, &unreadable, 1).complete);
     let failed = c.failed_folders(10).unwrap();
     let [one] = &failed[..] else { panic!("one failed folder: {}", failed.len()) };
     assert_eq!((one.location.parts().last(), one.failure), (Some(&Name::from("sub")), FolderFailure::Unreadable));
     // Readable again: the next complete walk sweeps it.
-    scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![])], 1);
+    assert!(scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![])], 1).complete);
     assert!(c.failed_folders(10).unwrap().is_empty());
 }
 
@@ -992,18 +1011,23 @@ fn walk_of_tree(prefix: &str, tree: &[(&str, Vec<TreeEntry>)], workers: usize) -
 
 #[test]
 fn the_walk_record_names_what_no_step_covers() {
-    // The capture collects the span's close with its fields; the step tallies are the span's own totals, which the
-    // subscriber writes at close and the capture does not read.
+    // The walk's counts, its unaccounted time among them, are said in an event inside its span (`scan.walk: its counts`):
+    // the span's own fields are its pacing, and its totals are written at close, which the capture does not read.
     let ((_, files, _), records) = pg_testkit::capture(|| walk_of_tree("walk-steps", &judged_tree(), 0));
     assert!(files > 0, "the walk saw files");
-    let walk = records
+    assert!(
+        records.iter().any(|r| r.kind == pg_testkit::Kind::Close && r.name == "scan.walk"),
+        "the walk's span closed"
+    );
+    // The span is made in the walk's module, so the event's target is that module's path.
+    let counts = records
         .iter()
-        .find(|r| r.kind == pg_testkit::Kind::Close && r.name == "scan.walk")
-        .expect("the walk's span closed");
-    // The span is made in the walk's module, so its target is that module's path.
-    assert_eq!(walk.target, "pg_scan::walk", "{walk:?}");
-    let unaccounted = walk.field("unaccounted_ms").and_then(|ms| ms.parse::<f64>().ok());
-    assert!(unaccounted.is_some_and(|ms| ms >= 0.0), "{walk:?}");
+        .find(|r| {
+            r.kind == pg_testkit::Kind::Event && r.target == "pg_scan::walk" && r.field("unaccounted_ms").is_some()
+        })
+        .expect("the walk's counts event");
+    let unaccounted = counts.field("unaccounted_ms").and_then(|ms| ms.parse::<f64>().ok());
+    assert!(unaccounted.is_some_and(|ms| ms >= 0.0), "{counts:?}");
 }
 
 #[test]
@@ -1080,7 +1104,7 @@ fn a_pause_with_workers_listing_holds_no_lock_and_resumes_with_the_same_judgment
     let pausing = ctl.clone();
     let mut lister = fake_listing(1, &judged_tree()).refusing("mnt").on_listing("b", move || {
         pausing.set_paused(true);
-        let _ = listed.send(());
+        listed.send(()).expect("the test waits for the listing");
     });
     let (walk_ctl, walk_path) = (ctl.clone(), path.clone());
     let walking = std::thread::spawn(move || {
@@ -1107,17 +1131,20 @@ fn a_stop_during_a_pause_with_workers_parked_returns_at_once() {
     let pausing = ctl.clone();
     let mut lister = fake_listing(1, &judged_tree()).on_listing("b", move || {
         pausing.set_paused(true);
-        let _ = listed.send(());
+        listed.send(()).expect("the test waits for the listing");
     });
-    let (walk_ctl, walk_path) = (ctl.clone(), path.clone());
+    let (walk_ctl, walk_path) = (ctl.clone(), path);
     let (done, returned) = mpsc::channel();
-    std::thread::spawn(move || {
+    let walker = std::thread::spawn(move || {
         let result = walk_paced(&mut open(&walk_path), &fake_root(), &walk_ctl, &mut lister, paced(4));
-        let _ = done.send(result.map(|s| s.complete).map_err(|e| e.to_string()));
+        done.send(result.map(|s| s.complete).map_err(|e| e.to_string())).expect("the test waits for the walk's end");
     });
     at_b.recv_timeout(Duration::from_secs(30)).unwrap();
     ctl.request_stop();
-    let complete = returned.recv_timeout(Duration::from_secs(10)).expect("the stopped walk returns");
+    // The pause is never lifted, so any return shows that the stop ended it: the limit is for a walk that hangs, and is
+    // far past what a busy machine takes.
+    let complete = returned.recv_timeout(Duration::from_secs(60)).expect("the stopped walk returns");
+    walker.join().unwrap();
     assert_eq!(complete, Ok(false), "a stopped walk is not complete");
 }
 
@@ -1264,13 +1291,13 @@ fn the_workers_list_a_deep_tree_ahead_of_the_walk_down_every_level() {
         }
     }
     let total = u64::try_from(deep_folders.len()).unwrap();
-    let by_workers = Arc::new(AtomicU64::new(0));
+    let by_workers = Arc::new(Mutex::new(0u64));
     let mut lister = fake_listing(1, &tree).slow_opens(Duration::from_millis(2));
     for rel in &deep_folders {
         let counted = Arc::clone(&by_workers);
         lister = lister.on_listing(rel, move || {
             if std::thread::current().name().is_some_and(|n| n.contains("scan-worker")) {
-                counted.fetch_add(1, Ordering::SeqCst);
+                *counted.lock().unwrap() += 1;
             }
         });
     }
@@ -1280,7 +1307,7 @@ fn the_workers_list_a_deep_tree_ahead_of_the_walk_down_every_level() {
     lister = lister.on_listing("s", move || {
         if listings.fetch_add(1, Ordering::SeqCst) == 1 {
             let bound = Instant::now() + Duration::from_secs(10);
-            while seen.load(Ordering::SeqCst) < total && Instant::now() < bound {
+            while *seen.lock().unwrap() < total && Instant::now() < bound {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1293,7 +1320,7 @@ fn the_workers_list_a_deep_tree_ahead_of_the_walk_down_every_level() {
     assert!(stats.complete);
     let alone = walk_with("deep-alone", &tree, Pacing { inline_entries: 8, ..paced(0) });
     assert_eq!((stats.folders, stats.files), (alone.0.folders, alone.0.files), "a single-threaded walk's judgments");
-    assert_eq!(by_workers.load(Ordering::SeqCst), total, "a worker listed every deep folder, once");
+    assert_eq!(*by_workers.lock().unwrap(), total, "a worker listed every deep folder, once");
     let from_worker = walk_flow(&records, "scan.from_worker");
     let by_walk = walk_flow(&records, "scan.listed_by_walk");
     assert!(from_worker >= total, "the walk took {from_worker} folders from the workers, of {total} deep ones");
@@ -1316,14 +1343,14 @@ fn the_walk_bumps_the_calling_threads_pulse_once_per_entry() {
 /// A walk's share of the seen count leaves the total when it is dropped, having added what it held.
 #[test]
 fn a_walks_seen_share_leaves_the_total_when_it_ends() {
-    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static TOTAL: Gauge = Gauge::new();
     {
         let mut share = SeenCount::new(&TOTAL);
         share.added();
         share.added();
-        assert_eq!(TOTAL.load(Ordering::Relaxed), 2);
+        assert_eq!(TOTAL.get(), 2);
     }
-    assert_eq!(TOTAL.load(Ordering::Relaxed), 0, "the share is taken back when the walk ends");
+    assert_eq!(TOTAL.get(), 0, "the share is taken back when the walk ends");
 }
 
 /// The walk of `tree` with `pacing`, in a catalog of its own on disk: its stats, and the catalog's file and missing
@@ -1657,17 +1684,17 @@ fn folders_back_from_the_spill_are_listed_by_the_workers() {
     for i in 0..8u64 {
         tree.push((format!("f{i}"), vec![file(&format!("p{i}.jpg"), 100 + i, 1)]));
     }
-    let by_worker = Arc::new(AtomicU64::new(0));
+    let by_worker = Arc::new(Mutex::new(0u64));
     let mut lister = fake_listing(1, &tree);
     for i in 0..4 {
         let counted = Arc::clone(&by_worker);
         lister = lister.on_listing(&format!("f{i}"), move || {
             if std::thread::current().name().is_some_and(|n| n.contains("scan-worker")) {
-                counted.fetch_add(1, Ordering::SeqCst);
+                *counted.lock().unwrap() += 1;
                 return;
             }
             let bound = Instant::now() + Duration::from_secs(5);
-            while counted.load(Ordering::SeqCst) == 0 && Instant::now() < bound {
+            while *counted.lock().unwrap() == 0 && Instant::now() < bound {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
@@ -1677,7 +1704,7 @@ fn folders_back_from_the_spill_are_listed_by_the_workers() {
     let stats = walk_paced(&mut open(&path), &fake_root(), &Control::new(), &mut lister, pacing).unwrap();
     assert!(stats.complete);
     assert_eq!((stats.files, stats.folders), (8, 9));
-    assert!(by_worker.load(Ordering::SeqCst) > 0, "a folder that came back from the spill was listed by a worker");
+    assert!(*by_worker.lock().unwrap() > 0, "a folder that came back from the spill was listed by a worker");
 }
 
 /// A stopped walk's workers break their listings (D-8): the stop is asked as the wide folder's listing begins, and no
@@ -1693,16 +1720,16 @@ fn a_stopped_walks_workers_break_their_listings() {
     ];
     let ctl = Arc::new(Control::new());
     let stop = Arc::clone(&ctl);
-    let ended = Arc::new(AtomicU64::new(0));
+    let ended = Arc::new(Mutex::new(0u64));
     let ending = Arc::clone(&ended);
     let mut lister =
         fake_listing(1, &tree).on_listing("wide", move || stop.request_stop()).after_listing("wide", move || {
-            ending.fetch_add(1, Ordering::SeqCst);
+            *ending.lock().unwrap() += 1;
         });
     let path = on_disk("stop-breaks-workers");
     let stats = walk_paced(&mut open(&path), &fake_root(), &ctl, &mut lister, paced(4)).unwrap();
     assert!(!stats.complete, "the walk stopped");
-    assert_eq!(ended.load(Ordering::SeqCst), 0, "a listing of the wide folder ran to its end after the stop");
+    assert_eq!(*ended.lock().unwrap(), 0, "a listing of the wide folder ran to its end after the stop");
 }
 
 /// Out of space is typed (3.1, "Out of space"): a full scratch disk is `Space::Scratch`, and other errors are not out of space.

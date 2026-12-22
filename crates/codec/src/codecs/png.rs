@@ -9,7 +9,7 @@ use image::error::{
 use image::{ColorType, ExtendedColorType, ImageError, ImageFormat, ImageResult};
 
 use super::convert::{finish, target};
-use super::limits::{max_decode_bytes, reserve};
+use super::limits::{check_reserve, max_decode_bytes};
 use crate::pixels::Rgb;
 
 /// `image`'s `PngDecoder::with_limits` and `read_image`, in the buffers of the PNG before (vendored png's
@@ -48,9 +48,16 @@ pub(super) fn decode(scratch: &mut png::Scratch, raw: &mut Vec<u8>, bytes: &[u8]
 fn read(reader: &mut png::Reader<Cursor<&[u8]>>, raw: &mut Vec<u8>, out: &mut Rgb) -> ImageResult<()> {
     let color = png_color(reader.output_color_type())?;
     let (w, h) = reader.info().size();
-    reserve(color, w, h)?;
+    check_reserve(color, w, h)?;
     let buf = target(color, w, h, out, raw);
-    reader.next_frame(buf).map_err(png_error)?;
+    let frame = reader.next_frame(buf).map_err(png_error)?;
+    // The buffer is the header's size, and the frame must fill it: a PNG's first frame is the whole canvas.
+    if (frame.width, frame.height) != (w, h) {
+        return Err(ImageError::Decoding(DecodingError::new(
+            ImageFormat::Png.into(),
+            "the PNG's frame is not the size of its header",
+        )));
+    }
     // PNG's samples are big-endian; `read_image` gives them in native order.
     if color.bytes_per_pixel() / color.channel_count() == 2 {
         for c in buf.as_chunks_mut::<2>().0 {

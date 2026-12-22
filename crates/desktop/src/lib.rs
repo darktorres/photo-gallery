@@ -8,6 +8,10 @@
 // (E0446); none of it is reachable from the crate root.
 #[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
 #[expect(
+    clippy::float_cmp,
+    reason = "cxx-qt's generated setters compare each f64 property exactly, to skip a set that changes nothing"
+)]
+#[expect(
     unreachable_pub,
     reason = "cxx and cxx-qt write `pub` on the items they generate, and the state structs they name are `pub` (E0446)"
 )]
@@ -111,7 +115,7 @@ pub fn check_live_reload_mapping() -> Vec<String> {
         let mut checked = 0;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".qml") {
+            if !name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("qml")) {
                 continue;
             }
             let url = QUrl::from(format!("{}{name}", qrc_folder(uri)).as_str());
@@ -271,7 +275,9 @@ fn refuse_screenshot(bad: &[command_line::BadOption]) -> i32 {
 fn refusal(bad: &[command_line::BadOption], out: &mut impl Write) -> i32 {
     for bad in bad {
         // A console that can't take the line is no reason to run the window: the status says the run was refused anyway.
-        let _ = writeln!(out, "screenshot: refused: {bad}");
+        if let Err(e) = writeln!(out, "screenshot: refused: {bad}") {
+            tracing::debug!("the console took no refusal line: {e}");
+        }
     }
     2
 }
@@ -285,7 +291,9 @@ fn fatal(message: &str) -> i32 {
     // Logged and printed: `error_box` is a no-op off Windows, so the message would otherwise be lost there.
     tracing::error!("{message}");
     // A console that can't take the line is no reason to skip the error box below.
-    let _ = writeln!(std::io::stderr(), "{message}");
+    if let Err(e) = writeln!(std::io::stderr(), "{message}") {
+        tracing::debug!("the console took no error line: {e}");
+    }
     pg_desktop_core::alert::error_box(message);
     1
 }
@@ -316,7 +324,7 @@ mod refusal_tests {
     #[test]
     fn a_refusal_of_nothing_writes_nothing() {
         let mut out = Vec::new();
-        refusal(&[], &mut out);
+        assert_eq!(refusal(&[], &mut out), 2, "the refusal ends with its status all the same");
         assert!(out.is_empty());
     }
 }

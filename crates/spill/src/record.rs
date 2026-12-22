@@ -8,13 +8,23 @@ use crate::error::{Error, Result};
 /// The longest record a spill holds, in bytes. The files store a record's length in a `u32`, so this is well inside it.
 pub const MAX_RECORD: usize = usize::GIB;
 
+/// The error for a record of `len` bytes that is over the limit.
+fn too_large(len: usize) -> Error {
+    Error::TooLarge { len, max: MAX_RECORD }
+}
+
+/// Checks that `record` may be spilled: at most [`MAX_RECORD`] bytes, or [`Error::TooLarge`].
+pub(crate) fn check_record_len(record: &[u8]) -> Result<()> {
+    if record.len() > MAX_RECORD || u32::try_from(record.len()).is_err() {
+        return Err(too_large(record.len()));
+    }
+    Ok(())
+}
+
 /// The length of `record` as the files store it, or [`Error::TooLarge`].
 pub(crate) fn record_len(record: &[u8]) -> Result<u32> {
-    let too_large = Error::TooLarge { len: record.len(), max: MAX_RECORD };
-    if record.len() > MAX_RECORD {
-        return Err(too_large);
-    }
-    u32::try_from(record.len()).map_err(|_| too_large)
+    check_record_len(record)?;
+    u32::try_from(record.len()).map_err(|_| too_large(record.len()))
 }
 
 /// A record length read from a file, checked against [`MAX_RECORD`] before anything is allocated for it.

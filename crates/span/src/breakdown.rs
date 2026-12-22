@@ -8,7 +8,6 @@
 //! summed as `other`), so a unit never allocates until it is reported.
 
 use std::cell::{Cell, RefCell};
-use std::fmt::Write as _;
 
 use crate::clock;
 use crate::names;
@@ -84,13 +83,13 @@ impl Frame {
             if !text.is_empty() {
                 text.push(',');
             }
-            let _ = write!(text, "{}={:.1}", names::name(sum.code).unwrap_or("?"), clock::ms_of_ns(sum.ns));
+            text.push_str(&format!("{}={:.1}", names::name(sum.code).unwrap_or("?"), clock::ms_of_ns(sum.ns)));
         }
         if self.other.count > 0 {
             if !text.is_empty() {
                 text.push(',');
             }
-            let _ = write!(text, "other={:.1}", clock::ms_of_ns(self.other.ns));
+            text.push_str(&format!("other={:.1}", clock::ms_of_ns(self.other.ns)));
         }
         text
     }
@@ -121,14 +120,17 @@ pub(crate) fn child_closed(level: u32, code: u32, ns: u64) {
     if CHILD_LEVEL.try_with(Cell::get).unwrap_or(NO_LEVEL) != level {
         return;
     }
-    let _ = UNITS.try_with(|units| {
-        if let Ok(mut units) = units.try_borrow_mut() {
-            let innermost = units.depth.checked_sub(1);
-            if let Some(frame) = innermost.and_then(|i| units.frames.get_mut(i)) {
-                frame.add(code, ns);
+    // A thread at teardown has no open unit to add to.
+    UNITS
+        .try_with(|units| {
+            if let Ok(mut units) = units.try_borrow_mut() {
+                let innermost = units.depth.checked_sub(1);
+                if let Some(frame) = innermost.and_then(|i| units.frames.get_mut(i)) {
+                    frame.add(code, ns);
+                }
             }
-        }
-    });
+        })
+        .unwrap_or_default();
     if trace::enabled() {
         trace::emit(TraceOp::Step, code, current_unit(), ns / 1000);
     }
@@ -138,14 +140,17 @@ pub(crate) fn child_closed(level: u32, code: u32, ns: u64) {
 /// pause is inside it as well), which its close takes out of its time. A unit nested past [`UNIT_DEPTH`] keeps no frame,
 /// so its own time keeps the pause.
 pub(crate) fn paused(ns: u64) {
-    let _ = UNITS.try_with(|units| {
-        if let Ok(mut units) = units.try_borrow_mut() {
-            let open = units.depth.min(UNIT_DEPTH);
-            for frame in units.frames.iter_mut().take(open) {
-                frame.paused_ns = frame.paused_ns.saturating_add(ns);
+    // A thread at teardown has no open unit to charge.
+    UNITS
+        .try_with(|units| {
+            if let Ok(mut units) = units.try_borrow_mut() {
+                let open = units.depth.min(UNIT_DEPTH);
+                for frame in units.frames.iter_mut().take(open) {
+                    frame.paused_ns = frame.paused_ns.saturating_add(ns);
+                }
             }
-        }
-    });
+        })
+        .unwrap_or_default();
 }
 
 /// Opens a breakdown whose children close at `child_level`. Returns the previous child level, for the close.
@@ -169,7 +174,7 @@ pub(crate) fn open_frame(child_level: u32) -> u32 {
 
 /// Closes the innermost breakdown and restores the previous child level; returns the breakdown if it was kept.
 pub(crate) fn close_frame(previous_level: u32) -> Option<Frame> {
-    let _ = CHILD_LEVEL.try_with(|c| c.set(previous_level));
+    CHILD_LEVEL.try_with(|c| c.set(previous_level)).unwrap_or_default();
     UNITS
         .try_with(|units| {
             let mut units = units.try_borrow_mut().ok()?;

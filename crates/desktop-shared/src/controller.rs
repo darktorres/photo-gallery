@@ -206,16 +206,25 @@ pub fn set_counts(counts: Read<Counts, ()>) {
 /// The filter bar's query was edited: the listing takes it at once; the list is shown after the controller's pause
 /// (`Event::QueryEdited`, reported by the shell).
 pub fn query_changed(query: pg_model::query::Query) {
-    // The commands are discarded on purpose: a query change alone gives none. The client's listing policy returns
-    // nothing for `QueryChanged` (`listing_event`, pg-client's controller), and the list is opened later by the pause
-    // that `QueryEdited` arms (`Timer::ApplyQuery`, which gives `listing_now`). So `_commands` is always empty here.
-    let _commands = update(Event::Listing(Box::new(pg_client::controller::listing::Event::QueryChanged(query))));
+    let commands = update(Event::Listing(Box::new(pg_client::controller::listing::Event::QueryChanged(query))));
+    // A query change gives no command: the client's listing policy returns nothing for `QueryChanged` (`listing_event`,
+    // pg-client's controller), and the list is opened later by the pause that `QueryEdited` arms (`Timer::ApplyQuery`).
+    log_stray_commands(&commands, "a query change");
 }
 
-/// The user chose a filter style: the core holds it for the run (a start's `--filter-style` is replaced). The commands are
-/// discarded on purpose: the choice is saved and shown by `Settings`, which made it, and a style change gives no other command.
+/// The user chose a filter style: the core holds it for the run (a start's `--filter-style` is replaced). The choice is
+/// saved and shown by `Settings`, which made it, and a style change gives no command.
 pub fn set_filter_style(style: pg_model::filter_style::FilterStyle) {
-    let _commands = update(Event::Panel(pg_client::controller::panels::Event::SetFilterStyle(style)));
+    let commands = update(Event::Panel(pg_client::controller::panels::Event::SetFilterStyle(style)));
+    log_stray_commands(&commands, "a filter style change");
+}
+
+/// Logs the commands a change gave where the change gives none (the invariants above). Nothing here carries commands out,
+/// so one that came is said: the invariant is broken, and the log is where that shows.
+fn log_stray_commands(commands: &[Command], change: &str) {
+    if !commands.is_empty() {
+        tracing::warn!(count = commands.len(), "{change} gave commands, which are not carried out here");
+    }
 }
 
 #[cfg(test)]

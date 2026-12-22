@@ -52,14 +52,14 @@ fn the_viewer_flag_reports_only_real_changes_and_leaves_the_others() {
 fn nested_modals_close_by_their_kind() {
     let mut panels = Panels::default();
     assert_eq!(panels.update(Event::PanelOpened(PanelKind::Library)), vec![]);
-    panels.update(Event::PanelOpened(PanelKind::FolderPicker));
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::FolderPicker)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::Library, PanelKind::FolderPicker]);
-    panels.update(Event::PanelClosed(PanelKind::Library));
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::Library)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::FolderPicker]);
-    panels.update(Event::PanelClosed(PanelKind::FolderPicker));
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::FolderPicker)), vec![]);
     assert!(panels.modals().is_empty());
     // A close of a kind that isn't open changes nothing.
-    panels.update(Event::PanelClosed(PanelKind::Log));
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::Log)), vec![]);
     assert!(panels.modals().is_empty());
 }
 
@@ -68,11 +68,11 @@ fn nested_modals_close_by_their_kind() {
 #[test]
 fn a_window_reload_clears_the_modal_mirror() {
     let mut panels = Panels::default();
-    panels.update(Event::PanelOpened(PanelKind::Inbox));
-    panels.update(Event::PanelOpened(PanelKind::Library));
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::Inbox)), vec![]);
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::Library)), vec![]);
     assert_eq!(panels.update(Event::WindowReloaded), vec![]);
     assert!(panels.modals().is_empty());
-    panels.update(Event::PanelOpened(PanelKind::Inbox));
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::Inbox)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::Inbox]);
 }
 
@@ -80,14 +80,14 @@ fn a_window_reload_clears_the_modal_mirror() {
 #[test]
 fn a_duplicate_open_moves_the_kind_to_the_top() {
     let mut panels = Panels::default();
-    panels.update(Event::PanelOpened(PanelKind::Inbox));
-    panels.update(Event::PanelOpened(PanelKind::Library));
-    panels.update(Event::PanelOpened(PanelKind::Inbox));
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::Inbox)), vec![]);
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::Library)), vec![]);
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::Inbox)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::Library, PanelKind::Inbox]);
-    panels.update(Event::PanelOpened(PanelKind::Inbox));
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::Inbox)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::Library, PanelKind::Inbox]);
     // One close takes it off: no second entry was left behind.
-    panels.update(Event::PanelClosed(PanelKind::Inbox));
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::Inbox)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::Library]);
     assert!(!panels.is_open(PanelKind::Inbox));
 }
@@ -96,8 +96,8 @@ fn a_duplicate_open_moves_the_kind_to_the_top() {
 #[test]
 fn a_close_of_a_kind_not_open_changes_nothing() {
     let mut panels = Panels::default();
-    panels.update(Event::PanelOpened(PanelKind::ViewsMenu));
-    panels.update(Event::PanelClosed(PanelKind::Yandex));
+    assert_eq!(panels.update(Event::PanelOpened(PanelKind::ViewsMenu)), vec![]);
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::Yandex)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::ViewsMenu]);
 }
 
@@ -106,14 +106,14 @@ fn a_close_of_a_kind_not_open_changes_nothing() {
 fn nested_closes_out_of_order_keep_the_others_order() {
     let mut panels = Panels::default();
     for kind in [PanelKind::Library, PanelKind::FolderPicker, PanelKind::Yandex, PanelKind::YandexPreview] {
-        panels.update(Event::PanelOpened(kind));
+        assert_eq!(panels.update(Event::PanelOpened(kind)), vec![]);
     }
-    panels.update(Event::PanelClosed(PanelKind::FolderPicker));
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::FolderPicker)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::Library, PanelKind::Yandex, PanelKind::YandexPreview]);
-    panels.update(Event::PanelClosed(PanelKind::Library));
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::Library)), vec![]);
     assert_eq!(panels.modals(), [PanelKind::Yandex, PanelKind::YandexPreview]);
-    panels.update(Event::PanelClosed(PanelKind::YandexPreview));
-    panels.update(Event::PanelClosed(PanelKind::Yandex));
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::YandexPreview)), vec![]);
+    assert_eq!(panels.update(Event::PanelClosed(PanelKind::Yandex)), vec![]);
     assert!(panels.modals().is_empty());
 }
 
@@ -123,7 +123,7 @@ fn the_modals_are_bounded_by_the_kinds() {
     let mut panels = Panels::default();
     for _ in 0..3 {
         for kind in PanelKind::ALL {
-            panels.update(Event::PanelOpened(kind));
+            assert_eq!(panels.update(Event::PanelOpened(kind)), vec![]);
         }
     }
     assert_eq!(panels.modals(), PanelKind::ALL);
@@ -189,9 +189,9 @@ fn the_dev_mode_key_saves_it_and_the_start_does_not() {
 #[test]
 fn the_log_key_toggles_the_log() {
     let mut c = controller();
-    report(&mut c, Report::Panel(Event::SetDevMode(true)));
+    assert_eq!(report(&mut c, Report::Panel(Event::SetDevMode(true))), vec![Command::Panel(Change::DevMode(true))]);
     assert_eq!(report(&mut c, Report::Global(Global::Log)), vec![Command::OpenPanel(PanelKind::Log)]);
-    report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Log)));
+    assert_eq!(report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Log))), vec![]);
     assert_eq!(report(&mut c, Report::Global(Global::Log)), vec![Command::ClosePanel(PanelKind::Log)]);
 }
 
@@ -199,8 +199,8 @@ fn the_log_key_toggles_the_log() {
 #[test]
 fn turning_dev_mode_off_closes_the_log() {
     let mut c = controller();
-    report(&mut c, Report::Panel(Event::SetDevMode(true)));
-    report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Log)));
+    assert_eq!(report(&mut c, Report::Panel(Event::SetDevMode(true))), vec![Command::Panel(Change::DevMode(true))]);
+    assert_eq!(report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Log))), vec![]);
     assert_eq!(
         report(&mut c, Report::Global(Global::DevMode)),
         vec![Command::Panel(Change::DevMode(false)), Command::SaveDevMode(false), Command::ClosePanel(PanelKind::Log)]
@@ -212,10 +212,10 @@ fn turning_dev_mode_off_closes_the_log() {
 fn the_inbox_key_opens_and_closes_it() {
     let mut c = controller();
     assert_eq!(report(&mut c, Report::Global(Global::Inbox)), vec![Command::OpenPanel(PanelKind::Inbox)]);
-    report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Inbox)));
+    assert_eq!(report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Inbox))), vec![]);
     assert_eq!(report(&mut c, Report::Global(Global::Inbox)), vec![Command::ClosePanel(PanelKind::Inbox)]);
-    report(&mut c, Report::Panel(Event::PanelClosed(PanelKind::Inbox)));
-    report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Log)));
+    assert_eq!(report(&mut c, Report::Panel(Event::PanelClosed(PanelKind::Inbox))), vec![]);
+    assert_eq!(report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Log))), vec![]);
     assert_eq!(
         report(&mut c, Report::Global(Global::Inbox)),
         vec![Command::ClosePanel(PanelKind::Log), Command::OpenPanel(PanelKind::Inbox)]
@@ -226,8 +226,8 @@ fn the_inbox_key_opens_and_closes_it() {
 #[test]
 fn the_log_key_switches_from_the_inbox() {
     let mut c = controller();
-    report(&mut c, Report::Panel(Event::SetDevMode(true)));
-    report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Inbox)));
+    assert_eq!(report(&mut c, Report::Panel(Event::SetDevMode(true))), vec![Command::Panel(Change::DevMode(true))]);
+    assert_eq!(report(&mut c, Report::Panel(Event::PanelOpened(PanelKind::Inbox))), vec![]);
     assert_eq!(
         report(&mut c, Report::Global(Global::Log)),
         vec![Command::ClosePanel(PanelKind::Inbox), Command::OpenPanel(PanelKind::Log)]
@@ -238,16 +238,16 @@ fn the_log_key_switches_from_the_inbox() {
 #[test]
 fn another_modal_takes_the_global_keys() {
     let mut c = controller();
-    report(&mut c, Report::Panel(Event::SetDevMode(true)));
+    assert_eq!(report(&mut c, Report::Panel(Event::SetDevMode(true))), vec![Command::Panel(Change::DevMode(true))]);
     for kind in PanelKind::ALL.into_iter().filter(|k| !k.is_switchable()) {
-        report(&mut c, Report::Panel(Event::PanelOpened(kind)));
+        assert_eq!(report(&mut c, Report::Panel(Event::PanelOpened(kind))), vec![], "{kind:?}");
         assert_eq!(report(&mut c, Report::Global(Global::Log)), vec![Command::GlobalRefused(Global::Log)], "{kind:?}");
         assert_eq!(
             report(&mut c, Report::Global(Global::DevMode)),
             vec![Command::GlobalRefused(Global::DevMode)],
             "{kind:?}"
         );
-        report(&mut c, Report::Panel(Event::PanelClosed(kind)));
+        assert_eq!(report(&mut c, Report::Panel(Event::PanelClosed(kind))), vec![], "{kind:?}");
     }
     assert!(c.panels().dev_mode());
 }

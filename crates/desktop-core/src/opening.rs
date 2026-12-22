@@ -212,15 +212,17 @@ mod tests {
     /// Waits for the opening's end, as the window does: by being told.
     fn ended<A: Send + 'static>(opening: &Opening<A>) -> Outcome<A> {
         let (told, ends) = mpsc::channel();
-        // The one message ends the wait; a send that finds the receiver gone has nobody left to tell.
-        opening.on_end(move || {
-            let _ = told.send(());
-        });
+        // The one message ends the wait, and the wait is still on when it comes (`ends` is held until the end is read).
+        opening.on_end(move || told.send(()).expect("the wait for the end is still on"));
         let heard = ends.recv_timeout(Duration::from_secs(30));
+        check_ended(opening, &heard);
+        opening.take().expect("an outcome")
+    }
+
+    /// The end was told, and the opening is over by then.
+    fn check_ended<A: Send + 'static>(opening: &Opening<A>, heard: &Result<(), mpsc::RecvTimeoutError>) {
         assert!(heard.is_ok(), "the end is told, not {heard:?}");
         assert!(opening.over());
-        let Some(outcome) = opening.take() else { panic!("an outcome") };
-        outcome
     }
 
     #[test]

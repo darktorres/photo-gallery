@@ -52,6 +52,12 @@ const COUNT: &str =
 
 type Row = (i64, [Option<i64>; VALUES]);
 
+/// The count of a statement that writes one row of the probe's own tables: any other count means the probe did not file
+/// the photo it read.
+fn one(changed: usize) -> Result<()> {
+    if changed == 1 { Ok(()) } else { Err(format!("{changed} rows changed where one was written").into()) }
+}
+
 /// The step of a sort's value that the scrollbar counts by: the value itself for a type and a side, a day for a time, and
 /// an eighth of a doubling for a size.
 fn steps(row: &Row) -> [(i64, Option<i64>); 8] {
@@ -82,7 +88,7 @@ fn turn(conn: &Connection, rows: &[Row]) -> Result<(f64, f64)> {
             for (i, value) in values.iter().enumerate() {
                 add.raw_bind_parameter(i + 2, value)?;
             }
-            add.raw_execute()?;
+            one(add.raw_execute()?)?;
         }
     }
     let counting = Instant::now();
@@ -94,7 +100,7 @@ fn turn(conn: &Connection, rows: &[Row]) -> Result<(f64, f64)> {
     }
     let mut count = conn.prepare_cached(COUNT)?;
     for ((sort, range, step), n) in counts {
-        count.execute((sort, range, step, n))?;
+        one(count.execute((sort, range, step, n))?)?;
     }
     let counted = counting.elapsed().as_secs_f64();
     conn.execute_batch("COMMIT")?;
@@ -144,6 +150,7 @@ pub(super) fn made_up(probe: &Probe, rng: &mut Rng) -> Result<()> {
         tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
     }
     let files: i64 = tx.query_row("SELECT max(id) FROM files", [], |r| r.get(0))?;
+    let mut typed_links = 0;
     {
         let mut analyse = tx.prepare(
             "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, content_gen, analyzed, width, height, frames, taken)
@@ -163,7 +170,7 @@ pub(super) fn made_up(probe: &Probe, rng: &mut Rng) -> Result<()> {
             };
             let taken =
                 if rng.below(10) < 7 { Some(i64::try_from(1_200_000_000 + rng.below(600_000_000))?) } else { None };
-            analyse.execute((id, width, height, taken))?;
+            one(analyse.execute((id, width, height, taken))?)?;
             let kind = match rng.below(100) {
                 0..=79 => 0,
                 80..=91 => 1,
@@ -171,7 +178,7 @@ pub(super) fn made_up(probe: &Probe, rng: &mut Rng) -> Result<()> {
                 _ => 3,
             };
             if kind > 0 {
-                typed.execute((id, types[kind]))?;
+                typed_links += typed.execute((id, types[kind]))?;
             }
         }
     }
@@ -180,7 +187,7 @@ pub(super) fn made_up(probe: &Probe, rng: &mut Rng) -> Result<()> {
     }
     tx.commit()?;
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-    say!("{files} files made up in {:.0} s", start.elapsed().as_secs_f64());
+    say!("{files} files made up in {:.0} s, {typed_links} links typed", start.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -231,7 +238,9 @@ pub(super) fn fill(probe: &Probe, scratch: &str, each: usize) -> Result<()> {
         drop(send);
         let (mut waiting, mut due, mut part) = (BTreeMap::new(), 0, (0_usize, 0.0));
         for (n, found) in receive {
-            waiting.insert(n, found);
+            if waiting.insert(n, found).is_some() {
+                return Err(format!("range {n} came twice").into());
+            }
             while let Some(found) = waiting.remove(&due) {
                 for some in found.chunks(each) {
                     let (took, counted) = turn(&out, some)?;
@@ -391,7 +400,7 @@ pub(super) fn file(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
                 for (i, value) in values.iter().enumerate() {
                     add.raw_bind_parameter(i + 2, value)?;
                 }
-                add.raw_execute()?;
+                one(add.raw_execute()?)?;
             }
             conn.execute_batch("COMMIT")?;
             turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -413,7 +422,7 @@ pub(super) fn file(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
         let start = Instant::now();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         for link in links {
-            conn.prepare_cached("UPDATE r SET range = ?2 WHERE link = ?1")?.execute((link, ranges))?;
+            one(conn.prepare_cached("UPDATE r SET range = ?2 WHERE link = ?1")?.execute((link, ranges))?)?;
         }
         conn.execute_batch("COMMIT")?;
         turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -458,7 +467,7 @@ pub(super) fn apart(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let mut add = conn.prepare_cached("INSERT INTO v VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
             for (link, v) in some {
-                add.execute((link, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]))?;
+                one(add.execute((link, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]))?)?;
             }
             conn.execute_batch("COMMIT")?;
             turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -472,7 +481,7 @@ pub(super) fn apart(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
                 conn.execute_batch("BEGIN IMMEDIATE")?;
                 let mut add = conn.prepare_cached(&format!("INSERT INTO s_{name} VALUES (?1, ?2, ?3, ?4)"))?;
                 for entry in some {
-                    add.execute(*entry)?;
+                    one(add.execute(*entry)?)?;
                 }
                 conn.execute_batch("COMMIT")?;
                 turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -558,13 +567,17 @@ pub(super) fn apart(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
             was.sort_unstable();
             for (range, time, folder, link) in was {
                 let now = time + 10_000_000;
-                conn.prepare_cached("UPDATE v SET modified = ?2 WHERE link = ?1")?.execute((link, now))?;
-                conn.prepare_cached(
-                    "DELETE FROM s_modified WHERE range = ?1 AND value = ?2 AND folder = ?3 AND link = ?4",
-                )?
-                .execute((range, time, folder, link))?;
-                conn.prepare_cached("INSERT INTO s_modified VALUES (?1, ?2, ?3, ?4)")?
+                one(conn.prepare_cached("UPDATE v SET modified = ?2 WHERE link = ?1")?.execute((link, now))?)?;
+                let removed = conn
+                    .prepare_cached(
+                        "DELETE FROM s_modified WHERE range = ?1 AND value = ?2 AND folder = ?3 AND link = ?4",
+                    )?
+                    .execute((range, time, folder, link))?;
+                one(removed)?;
+                let added = conn
+                    .prepare_cached("INSERT INTO s_modified VALUES (?1, ?2, ?3, ?4)")?
                     .execute((range, now, folder, link))?;
+                one(added)?;
             }
             conn.execute_batch("COMMIT")?;
             turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -636,7 +649,9 @@ impl Library {
     ) -> Result<(Vec<i64>, usize)> {
         let mut folders: BTreeMap<usize, BTreeSet<i64>> = BTreeMap::new();
         for (link, folder) in of {
-            folders.entry(self.place[folder]).or_default().insert(*link);
+            if !folders.entry(self.place[folder]).or_default().insert(*link) {
+                return Err(format!("link {link} is listed twice").into());
+            }
         }
         let (mut skip, mut found, mut walked) = (skip, Vec::with_capacity(n), 0);
         for (place, links) in folders {
@@ -861,7 +876,10 @@ impl<'a> Groups<'a> {
             page.extend(found);
             if self.given >= of.len() {
                 self.given = 0;
-                self.heap.pop();
+                // The entry peeked above is the top still: it leaves the heap now.
+                if self.heap.pop().is_none() {
+                    return Err("the heap emptied under a page".into());
+                }
                 self.next_value(pair, range, Some(value))?;
             }
         }
@@ -941,26 +959,27 @@ pub(super) fn ties(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
                     .collect(),
             ),
         ] {
-            let (mut first, mut next, mut most) = (Vec::new(), Vec::new(), 0);
+            let (mut first, mut next, mut most, mut shown) = (Vec::new(), Vec::new(), 0, 0);
             for (n, scope) in scopes.into_iter().enumerate() {
                 let mut pairs = pairs(probe, scratch, 8)?;
                 let start = Instant::now();
                 let mut groups = Groups::open(&library, &mut pairs, tied, rank, scope, n % 2 == 1)?;
-                groups.page(&pairs[0])?;
+                shown += groups.page(&pairs[0])?.len();
                 first.push(start.elapsed().as_secs_f64() * 1e3);
                 for _ in 0..10 {
                     let start = Instant::now();
-                    groups.page(&pairs[0])?;
+                    shown += groups.page(&pairs[0])?.len();
                     next.push(start.elapsed().as_secs_f64() * 1e3);
                 }
                 most = most.max(groups.walked);
             }
             spread(&format!("    {what}: the first 200"), first)?;
             spread("    the next 200", next)?;
-            say!("    most names walked for 11 pages: {most}");
+            say!("    most names walked for 11 pages: {most}; {shown} names shown");
         }
         // A jump: 200 photos from the middle of a random group, among the photos of one value in one range.
         let mut jumps = Vec::new();
+        let (mut jump_shown, mut jump_walked) = (0, 0);
         for _ in 0..tries {
             let pairs = pairs(probe, scratch, 1)?;
             let range = rng.below(library.plan.chunks.len());
@@ -981,10 +1000,13 @@ pub(super) fn ties(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
                 ))?
                 .query_map((i64::try_from(range)?, value), |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            library.by_name(&pairs[0].catalog, range, &of, of.len() / 2, PAGE_ROWS)?;
+            let (found, walked) = library.by_name(&pairs[0].catalog, range, &of, of.len() / 2, PAGE_ROWS)?;
             jumps.push(start.elapsed().as_secs_f64() * 1e3);
+            jump_shown += found.len();
+            jump_walked += walked;
         }
         spread("    a jump into the middle of a group", jumps)?;
+        say!("    the jumps: {jump_shown} names shown, {jump_walked} names walked");
     }
     Ok(())
 }
@@ -1068,7 +1090,9 @@ pub(super) fn filter(probe: &Probe, scratch: &str, rng: &mut Rng) -> Result<()> 
             })?;
             let mut times: Vec<(i64, i64)> = times.into_iter().flatten().collect();
             times.sort_unstable_by(|a, b| b.cmp(a));
-            std::hint::black_box(&times);
+            if std::hint::black_box(&times).is_empty() {
+                return Err("no photos by date: the matches were not found".into());
+            }
             say!(
                 "    by date, collected: {:.0} ms ({collected:.0} ms to find them)",
                 start.elapsed().as_secs_f64() * 1e3

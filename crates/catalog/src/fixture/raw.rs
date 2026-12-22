@@ -76,29 +76,38 @@ pub(crate) fn slow_count(c: &Catalog) -> rusqlite::Result<i64> {
 /// present JPEG images of size 10 and mtime 100 on the volume of serial 1, with the import's `pending` flag, each with one
 /// link of the file's id in the folder `folder`, named `name` (SQL expressions of the file's number, `i`).
 pub(crate) fn bulk_files(c: &Catalog, first: i64, last: i64, folder: &str, name: &str, pending: i64) {
-    c.conn
-        .execute(
-            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
-             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed, content_gen)
-             SELECT i, (SELECT id FROM volumes WHERE serial = 1), i, ?3, 10, 100, 0, 0, ?4, 0, 0, 1 FROM n",
-            params![first, last, pg_model::media::Kind::Image.code(), pending],
-        )
-        .unwrap();
-    c.conn
-        .execute(
-            &format!(
+    let made = i64::try_from(
+        c.conn
+            .execute(
                 "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
-                 INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
-                 SELECT i, i, {folder}, (SELECT mid FROM folders WHERE id = {folder}), {name}, ?3, 10, 100, 0, 0 FROM n"
-            ),
-            params![first, last, pg_model::media::Ext::of("jpg").unwrap().code()],
-        )
-        .unwrap();
+                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed, content_gen)
+                 SELECT i, (SELECT id FROM volumes WHERE serial = 1), i, ?3, 10, 100, 0, 0, ?4, 0, 0, 1 FROM n",
+                params![first, last, pg_model::media::Kind::Image.code(), pending],
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(made, last - first + 1, "one file per number");
+    let made = i64::try_from(
+        c.conn
+            .execute(
+                &format!(
+                    "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                     INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                     SELECT i, i, {folder}, (SELECT mid FROM folders WHERE id = {folder}), {name}, ?3, 10, 100, 0, 0 FROM n"
+                ),
+                params![first, last, pg_model::media::Ext::of("jpg").unwrap().code()],
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(made, last - first + 1, "one link per file");
 }
 
 /// A file goes missing: its links do, and it follows them (`links_file_updated`).
 pub(crate) fn set_missing(c: &Catalog, id: FileId) {
-    c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = ?1", [id.get()]).unwrap();
+    let links = c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = ?1", [id.get()]).unwrap();
+    assert!(links > 0, "file {} has links to go missing", id.get());
 }
 
 /// A file's volume by its serial as the catalog stores it (`None` for a displaced row, which is missing: its links go
@@ -107,26 +116,32 @@ pub(crate) fn set_missing(c: &Catalog, id: FileId) {
 pub(crate) fn set_volume(c: &Catalog, id: FileId, volume: Option<i64>) {
     match volume {
         Some(serial) => {
-            c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (?1)", [serial]).unwrap();
+            // A volume the catalog has already is not inserted again: zero rows is normal, and the count is logged.
+            let added = c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (?1)", [serial]).unwrap();
+            tracing::debug!(serial, added, "fixture.volume.interned");
         }
         None => set_missing(c, id),
     }
-    c.conn
-        .execute(
-            "UPDATE files SET volume = (SELECT id FROM volumes WHERE serial = ?2) WHERE id = ?1",
-            params![id.get(), volume],
-        )
-        .unwrap();
+    assert_eq!(
+        c.conn
+            .execute(
+                "UPDATE files SET volume = (SELECT id FROM volumes WHERE serial = ?2) WHERE id = ?1",
+                params![id.get(), volume],
+            )
+            .unwrap(),
+        1
+    );
 }
 
 /// A file's size changed in the catalog alone, on its links (the triggers move it to the file and the thumbnail source).
 pub(crate) fn set_size(c: &Catalog, id: FileId, size: i64) {
-    c.conn.execute("UPDATE links SET size = ?2 WHERE file_id = ?1", params![id.get(), size]).unwrap();
+    let links = c.conn.execute("UPDATE links SET size = ?2 WHERE file_id = ?1", params![id.get(), size]).unwrap();
+    assert!(links > 0, "file {} has links to take the size", id.get());
 }
 
 /// The turns the catalog keeps for a file (its `files.turns`).
 pub(crate) fn set_rotation(c: &Catalog, id: FileId, turns: Turns) {
-    c.conn.execute("UPDATE files SET turns = ?2 WHERE id = ?1", params![id.get(), turns.get()]).unwrap();
+    assert_eq!(c.conn.execute("UPDATE files SET turns = ?2 WHERE id = ?1", params![id.get(), turns.get()]).unwrap(), 1);
 }
 
 pub(crate) fn file_size(c: &Catalog, id: FileId) -> i64 {
@@ -204,35 +219,47 @@ pub(crate) fn border_marks(c: &Catalog) -> i64 {
 
 /// A placeholder for a file, made at its identity and the current version, as the Placeholders pass stores it.
 pub(crate) fn set_placeholder(c: &Catalog, id: FileId, bytes: &[u8]) {
-    c.conn
-        .execute(
-            "INSERT OR REPLACE INTO placeholders(file_id, size, mtime, rotation, version, hash)
-             SELECT id, size, mtime, turns, ?2, ?3 FROM files WHERE id = ?1",
-            params![id.get(), PLACEHOLDER_VERSION, bytes],
-        )
-        .unwrap();
+    assert_eq!(
+        c.conn
+            .execute(
+                "INSERT OR REPLACE INTO placeholders(file_id, size, mtime, rotation, version, hash)
+                 SELECT id, size, mtime, turns, ?2, ?3 FROM files WHERE id = ?1",
+                params![id.get(), PLACEHOLDER_VERSION, bytes],
+            )
+            .unwrap(),
+        1
+    );
 }
 
 pub(crate) fn set_file_hash(c: &Catalog, ids: &[i64], bytes: &[u8]) {
     for id in ids {
-        c.conn.execute("UPDATE analysis SET file_hash = ?2 WHERE file_id = ?1", params![id, bytes]).unwrap();
+        assert_eq!(
+            c.conn.execute("UPDATE analysis SET file_hash = ?2 WHERE file_id = ?1", params![id, bytes]).unwrap(),
+            1
+        );
     }
 }
 
 pub(crate) fn set_pixel_hash(c: &Catalog, ids: &[i64], bytes: &[u8]) {
     for id in ids {
-        c.conn.execute("UPDATE analysis SET pixel_hash = ?2 WHERE file_id = ?1", params![id, bytes]).unwrap();
+        assert_eq!(
+            c.conn.execute("UPDATE analysis SET pixel_hash = ?2 WHERE file_id = ?1", params![id, bytes]).unwrap(),
+            1
+        );
     }
 }
 
 pub(crate) fn set_taken(c: &Catalog, id: i64, seconds: i64) {
-    c.conn.execute("UPDATE analysis SET taken = ?2 WHERE file_id = ?1", params![id, seconds]).unwrap();
+    assert_eq!(c.conn.execute("UPDATE analysis SET taken = ?2 WHERE file_id = ?1", params![id, seconds]).unwrap(), 1);
 }
 
 /// A pair of files close enough to list as duplicates (the dedup's tier 1). What their analyses owe (`pairs_owed`) stays
 /// as it is: the test seeds the pair as the pairing pass would have stored it.
 pub(crate) fn add_pdq_pair(c: &Catalog, a: i64, b: i64, distance: i64) {
-    c.conn.execute("INSERT INTO pdq_pairs(a, b, distance) VALUES (?1, ?2, ?3)", params![a, b, distance]).unwrap();
+    assert_eq!(
+        c.conn.execute("INSERT INTO pdq_pairs(a, b, distance) VALUES (?1, ?2, ?3)", params![a, b, distance]).unwrap(),
+        1
+    );
 }
 
 /// An analysis row as a test sets it up: the columns the browse tests read, at the import version
@@ -282,27 +309,30 @@ pub(crate) fn insert_analysis(c: &Catalog, row: &AnalysisRow) {
     let format = row
         .format
         .map(|f| pg_model::format::Format::from_key(f).unwrap_or_else(|| panic!("no format is named {f:?}")).code());
-    c.conn
-        .execute(
-            "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, format, width, height, frames,
-                                  duration_ms, error, content_gen)
-             VALUES (?1, ?11, ?2, ?3, 0, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10,
-                     coalesce((SELECT content_gen FROM files WHERE id = ?1), 1))",
-            params![
-                row.file,
-                row.size,
-                row.mtime,
-                kind_code(row.kind),
-                format,
-                row.width,
-                row.height,
-                row.frames,
-                row.duration_ms,
-                row.error,
-                IMPORT_VERSION
-            ],
-        )
-        .unwrap();
+    assert_eq!(
+        c.conn
+            .execute(
+                "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, format, width, height, frames,
+                                      duration_ms, error, content_gen)
+                 VALUES (?1, ?11, ?2, ?3, 0, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10,
+                         coalesce((SELECT content_gen FROM files WHERE id = ?1), 1))",
+                params![
+                    row.file,
+                    row.size,
+                    row.mtime,
+                    kind_code(row.kind),
+                    format,
+                    row.width,
+                    row.height,
+                    row.frames,
+                    row.duration_ms,
+                    row.error,
+                    IMPORT_VERSION
+                ],
+            )
+            .unwrap(),
+        1
+    );
     crate::writers::touch_analysis(&c.conn, row.file).unwrap();
 }
 
@@ -319,34 +349,46 @@ pub(crate) fn older_import_version(c: &Catalog) {
 
 /// This build starts on the catalog: its import version is taken, and the files it changes are due again.
 pub(crate) fn start_import_version(c: &Catalog) {
-    set_import_version(&c.conn, IMPORT_VERSION).unwrap();
+    // Raised when the stored version was older, Same when it was this build's already: the caller's own checks say which.
+    let change = set_import_version(&c.conn, IMPORT_VERSION).unwrap();
+    tracing::debug!(?change, "fixture.start.import_version");
 }
 
 /// The stored borders version, older than this build's detector. 0 is the sentinel for an older build's mark: the
 /// registry starts at 1, so no build writes 0.
 pub(crate) fn older_borders_version(c: &Catalog) {
-    c.conn.execute("UPDATE meta SET value = 0 WHERE key = 'borders_version'", []).unwrap();
+    assert_eq!(c.conn.execute("UPDATE meta SET value = 0 WHERE key = 'borders_version'", []).unwrap(), 1);
 }
 
 /// This build starts on the catalog: its detector's version is taken.
 pub(crate) fn start_borders_version(c: &Catalog) {
-    set_borders_version(&c.conn, BORDERS_VERSION).unwrap();
+    // Raised when the stored version was older, Same when it was this build's already: the caller's own checks say which.
+    let change = set_borders_version(&c.conn, BORDERS_VERSION).unwrap();
+    tracing::debug!(?change, "fixture.start.borders_version");
 }
 
 /// A later build's detector has taken the catalog's borders mark: this build's detections are refused.
 pub(crate) fn newer_borders_version(c: &Catalog) {
-    c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'borders_version'", [BORDERS_VERSION + 1]).unwrap();
+    assert_eq!(
+        c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'borders_version'", [BORDERS_VERSION + 1]).unwrap(),
+        1
+    );
 }
 
 /// The thumbnails' version as an older build left it: the stored mark (`meta.thumbs_version`), older than this build's
 /// thumbnailer.
 pub(crate) fn older_thumbs_version(c: &Catalog) {
-    c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'thumbs_version'", [THUMBS_VERSION - 1]).unwrap();
+    assert_eq!(
+        c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'thumbs_version'", [THUMBS_VERSION - 1]).unwrap(),
+        1
+    );
 }
 
 /// This build starts on the catalog: its thumbnailer's version is taken, and a failure of an older one is listed again.
 pub(crate) fn start_thumbs_version(c: &Catalog) {
-    set_thumbs_version(&c.conn, THUMBS_VERSION, crate::ledger::failure::relist_thumbs_panics).unwrap();
+    // Raised when the stored version was older, Same when it was this build's already: the caller's own checks say which.
+    let change = set_thumbs_version(&c.conn, THUMBS_VERSION, crate::ledger::failure::relist_thumbs_panics).unwrap();
+    tracing::debug!(?change, "fixture.start.thumbs_version");
 }
 
 /// The rating the catalog holds for a file (`ratings`), unrated as `None`.

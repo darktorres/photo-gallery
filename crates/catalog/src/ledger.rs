@@ -224,7 +224,7 @@ impl Catalog {
     pub fn retry_failures(&self, pass: FilePass) -> Result<()> {
         let tx = durable_transaction(&self.conn)?;
         if pass == FilePass::Import {
-            tx.execute(IMPORT_RETRY, [])?;
+            tx.execute_batch(IMPORT_RETRY)?;
             tx.commit()?;
             return Ok(());
         }
@@ -571,13 +571,15 @@ mod tests {
     /// The import storing an analysis of file `id` made from the bytes it read (`size`, `mtime`), failed with `error`
     /// or not: `INSERT OR REPLACE` at this build's import version, as the import writes it.
     fn analysis(c: &Catalog, id: i64, size: i64, mtime: i64, error: Option<&str>) {
-        c.conn
+        let changed = c
+            .conn
             .execute(
                 "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error, content_gen)
                  VALUES (?1, ?2, ?3, ?4, 0, 0, 5, ?5, (SELECT content_gen FROM files WHERE id = ?1))",
                 params![id, versions().import, size, mtime, error],
             )
             .unwrap();
+        assert_eq!(changed, 1, "an analysis is one row");
         crate::writers::touch_analysis(&c.conn, id).unwrap();
     }
 
@@ -618,7 +620,7 @@ mod tests {
         // Read at another state: not recorded.
         assert!(!c.record_failures(FilePass::Thumbs, &[Failure { mtime: 99, ..failure(3, "c") }], 30).unwrap());
         // The file changes: its rows go; the other file's stay.
-        c.record_failures(FilePass::Borders, &[failure(2, "b")], 30).unwrap();
+        assert!(c.record_failures(FilePass::Borders, &[failure(2, "b")], 30).unwrap());
         raw::set_size(&c, FileId::new(2), 11);
         assert_eq!(serials(&c, "thumbs").iter().map(|s| s.0).collect::<Vec<_>>(), [1]);
         assert!(serials(&c, "borders").is_empty());
@@ -628,17 +630,17 @@ mod tests {
         // A missing file is not recorded; one gone missing after keeps its row, hidden; a deleted one takes its rows.
         raw::set_missing(&c, FileId::new(4));
         assert!(!c.record_failures(FilePass::Thumbs, &[failure(4, "d")], 40).unwrap());
-        c.record_failures(FilePass::Thumbs, &[failure(3, "c")], 40).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(3, "c")], 40).unwrap());
         raw::set_missing(&c, FileId::new(3));
         assert_eq!(serials(&c, "thumbs").len(), 1);
         assert!(!state(&c, THUMBS).live);
-        c.conn.execute("DELETE FROM files WHERE id = 3", []).unwrap();
+        c.conn.execute_batch("DELETE FROM files WHERE id = 3").unwrap();
         assert!(serials(&c, "thumbs").is_empty());
         // The import's ledger is its analyses'.
         assert!(c.record_failures(FilePass::Import, &[failure(1, "x")], 50).is_err());
         assert!(c.clear_failures(FilePass::Import, &[FileId::new(1)]).is_ok(), "nothing held: no write to refuse");
         drop((c, other));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     // A pass's ledger is one entry: unread until read up to its newest failure, gone once dismissed, and back, unread,
@@ -646,7 +648,7 @@ mod tests {
     fn a_ledger_is_one_entry_new_again_with_a_new_failure(rules: PathRules) {
         let c = catalog(rules);
         assert!(c.ledger_entries(true).unwrap().is_empty());
-        c.record_failures(FilePass::Thumbs, &[failure(1, "a"), failure(2, "b")], 10).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(1, "a"), failure(2, "b")], 10).unwrap());
         let [entry] = c.ledger_entries(true).unwrap()[..] else { panic!("one entry") };
         let two_new = Counts { total: 2, new: 2, since_dismissed: 0 };
         assert_eq!((entry.kind, entry.counts, entry.read), (THUMBS, Some(two_new), false));
@@ -659,9 +661,9 @@ mod tests {
         assert!(c.dismiss_ledger(THUMBS, entry.newest, 12).unwrap());
         assert!(c.ledger_entries(false).unwrap().is_empty());
         // The same failures again: still dismissed.
-        c.record_failures(FilePass::Thumbs, &[failure(1, "a"), failure(2, "b")], 13).unwrap();
+        assert!(!c.record_failures(FilePass::Thumbs, &[failure(1, "a"), failure(2, "b")], 13).unwrap());
         assert!(c.ledger_entries(false).unwrap().is_empty());
-        c.record_failures(FilePass::Thumbs, &[failure(3, "c")], 14).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(3, "c")], 14).unwrap());
         let [again] = c.ledger_entries(true).unwrap()[..] else { panic!("one entry") };
         assert_eq!((again.counts, again.read), (Some(Counts { total: 3, new: 1, since_dismissed: 1 }), false));
         assert_eq!(again.notice(), Notice::ThumbsFailed { counts: Some(LedgerCounts { new: 1, earlier: 2 }) });
@@ -696,14 +698,14 @@ mod tests {
     #[test]
     fn a_dismissed_entry_that_comes_back_stays_when_read() {
         let c = catalog(PathRules::Posix);
-        c.record_failures(FilePass::Thumbs, &[failure(1, "a")], 10).unwrap();
-        c.dismiss_ledger(THUMBS, newest(&c, THUMBS), 11).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(1, "a")], 10).unwrap());
+        assert!(c.dismiss_ledger(THUMBS, newest(&c, THUMBS), 11).unwrap());
         assert!(!state(&c, THUMBS).shown);
-        c.record_failures(FilePass::Thumbs, &[failure(2, "b")], 12).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(2, "b")], 12).unwrap());
         let back = state(&c, THUMBS);
         assert!(back.shown && back.unread && back.since_dismissed, "{back:?}");
         // Opened: read up to what was listed. It stays listed, read.
-        c.mark_ledger_read(THUMBS, back.newest.unwrap().serial, 13).unwrap();
+        assert!(c.mark_ledger_read(THUMBS, back.newest.unwrap().serial, 13).unwrap());
         let read = state(&c, THUMBS);
         assert!(read.shown && !read.unread && read.since_dismissed, "{read:?}");
         assert_eq!(counts(&c, THUMBS), Counts { total: 2, new: 0, since_dismissed: 1 });
@@ -734,7 +736,7 @@ mod tests {
         assert!(serials(&c, "import").is_empty());
         analysis(&c, 2, 10, 100, Some("no"));
         assert_eq!(serials(&c, "import").len(), 1);
-        c.conn.execute("DELETE FROM analysis WHERE file_id = 2", []).unwrap();
+        c.conn.execute_batch("DELETE FROM analysis WHERE file_id = 2").unwrap();
         assert!(serials(&c, "import").is_empty());
         // Its Retry leaves the rows: it marks the files pending, and the rows are hidden while they wait.
         analysis(&c, 3, 10, 100, Some("no"));
@@ -827,7 +829,10 @@ mod tests {
             )
         };
         assert_eq!(hidden(&c), [(1, 0), (2, 0)], "analysed as the files are: listed");
-        crate::lifecycle::set_import_version(&c.conn, versions().import + 1).unwrap();
+        assert_eq!(
+            crate::lifecycle::set_import_version(&c.conn, versions().import + 1).unwrap(),
+            crate::lifecycle::MarkChange::Raised
+        );
         assert_eq!(hidden(&c), [(1, 1), (2, 1)], "pending now, so hidden");
     }
 
@@ -838,7 +843,7 @@ mod tests {
     fn a_turn_written_back_moves_the_import_rows_rotation_and_keeps_its_serial() {
         let c = catalog(PathRules::Posix);
         analysis(&c, 1, 10, 100, Some("no"));
-        c.mark_ledger_read(IMPORT, newest(&c, IMPORT), 1).unwrap();
+        assert!(c.mark_ledger_read(IMPORT, newest(&c, IMPORT), 1).unwrap());
         let seen = serials(&c, "import");
         let rotations = |c: &Catalog| {
             raw::rows_of(c, "SELECT rotation FROM file_failures WHERE pass = 'import'", [], |r| r.get::<_, i64>(0))
@@ -851,27 +856,32 @@ mod tests {
             attempts: 0,
         };
         let rewrite = queue::Rewrite { before: None, after: (10, 100), metadata_only: None };
-        c.write_done(
-            &job,
-            queue::WriteEffect::TurnedBack {
-                rewrite,
-                turns: Turns::new(1),
-                exif: pg_model::orientation::Orientation::UPRIGHT,
-            },
-        )
-        .unwrap();
+        // The file's content generation steps up by one for the rewrite, and the write returns the two.
+        let generations = c
+            .write_done(
+                &job,
+                queue::WriteEffect::TurnedBack {
+                    rewrite,
+                    turns: Turns::new(1),
+                    exif: pg_model::orientation::Orientation::UPRIGHT,
+                },
+            )
+            .unwrap();
+        assert!(generations.as_ref().is_some_and(|g| g.after == g.before + 1), "one generation up: {generations:?}");
         // One turn back is rotation 3 (`analysis_turned_back`): the row takes it, and is the same failure.
         assert_eq!(rotations(&c), [3]);
         assert_eq!(serials(&c, "import"), seen, "the same failure, turned: not news");
         // The Retry, and the same bytes analysed again at that rotation: the row is kept.
         c.retry_failures(FilePass::Import).unwrap();
-        c.conn
+        let changed = c
+            .conn
             .execute(
                 "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error, content_gen)
                  VALUES (1, ?1, 10, 100, 3, 0, 5, 'no', (SELECT content_gen FROM files WHERE id = 1))",
                 (versions().import,),
             )
             .unwrap();
+        assert_eq!(changed, 1, "the analysis is one row");
         crate::writers::touch_analysis(&c.conn, 1).unwrap();
         assert_eq!(rotations(&c), [3]);
         assert_eq!(serials(&c, "import"), seen, "a retry of the same bytes is the same failure");
@@ -887,14 +897,14 @@ mod tests {
             c.conn.query_row("SELECT hidden FROM file_failures WHERE file_id = 1", [], |r| r.get(0)).unwrap()
         };
         assert_eq!(hidden(&c), 0);
-        c.conn.execute("UPDATE file_failures SET hidden = 7 WHERE file_id = 1", []).unwrap();
-        c.conn.execute("UPDATE files SET pending = pending WHERE id = 1", []).unwrap();
+        c.conn.execute_batch("UPDATE file_failures SET hidden = 7 WHERE file_id = 1").unwrap();
+        c.conn.execute_batch("UPDATE files SET pending = pending WHERE id = 1").unwrap();
         assert_eq!(hidden(&c), 7, "neither pending nor missing changed: the row is not rewritten");
-        c.conn.execute("UPDATE files SET pending = 1 - pending WHERE id = 1", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET pending = 1 - pending WHERE id = 1").unwrap();
         assert_eq!(hidden(&c), 1, "pending now: hidden");
-        c.conn.execute("UPDATE files SET pending = 0 WHERE id = 1", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET pending = 0 WHERE id = 1").unwrap();
         assert_eq!(hidden(&c), 0, "not pending: listed");
-        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 1", []).unwrap();
+        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 1").unwrap();
         assert_eq!(hidden(&c), 1, "missing: hidden");
     }
 
@@ -906,8 +916,11 @@ mod tests {
         analysis(&c, 1, 10, 100, Some("no"));
         analysis(&c, 2, 10, 100, Some("no"));
         raw::set_size(&c, FileId::new(2), 11);
-        c.conn.execute("UPDATE file_failures SET hidden = 7 WHERE file_id = 2", []).unwrap();
-        crate::lifecycle::set_import_version(&c.conn, versions().import + 1).unwrap();
+        c.conn.execute_batch("UPDATE file_failures SET hidden = 7 WHERE file_id = 2").unwrap();
+        assert_eq!(
+            crate::lifecycle::set_import_version(&c.conn, versions().import + 1).unwrap(),
+            crate::lifecycle::MarkChange::Raised
+        );
         let hidden = raw::rows_of(
             &c,
             "SELECT file_id, hidden FROM file_failures WHERE pass = 'import' ORDER BY file_id",
@@ -924,7 +937,7 @@ mod tests {
     fn the_imports_rows_come_back_with_their_serials() {
         let c = catalog(PathRules::Posix);
         analysis(&c, 1, 10, 100, Some("no"));
-        c.mark_ledger_read(IMPORT, newest(&c, IMPORT), 1).unwrap();
+        assert!(c.mark_ledger_read(IMPORT, newest(&c, IMPORT), 1).unwrap());
         let seen = serials(&c, "import");
         let quiet = |c: &Catalog, what: &str| {
             let s = state(c, IMPORT);
@@ -935,7 +948,7 @@ mod tests {
         raw::set_missing(&c, FileId::new(1));
         assert!(!state(&c, IMPORT).live);
         assert!(c.failed_files(FilePass::Import, 10).unwrap().is_empty());
-        c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 1", []).unwrap();
+        c.conn.execute_batch("UPDATE links SET missing = 0 WHERE file_id = 1").unwrap();
         quiet(&c, "back from missing");
         // A new IMPORT_VERSION: pending, so not listed; failing again on the same bytes, listed as it was.
         raw::older_import_version(&c);
@@ -945,7 +958,7 @@ mod tests {
         analysis(&c, 1, 10, 100, Some("no"));
         quiet(&c, "a new import version");
         // A thumbnail Retry moves `files.seq`, which the import's ledger doesn't read.
-        c.record_failures(FilePass::Thumbs, &[failure(1, "t")], 2).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(1, "t")], 2).unwrap());
         c.retry_failures(FilePass::Thumbs).unwrap();
         quiet(&c, "a thumbnail retry");
         // A metadata-only write-back: the analysis follows the file, and so does its row; a Retry failing the same
@@ -958,7 +971,9 @@ mod tests {
             after: (12, 102),
             metadata_only: Some(pg_model::analysis::FileHash([0; 32])),
         };
-        c.write_done(&job, queue::WriteEffect::FileRating { rewrite, rating: Some(rating) }).unwrap();
+        // The file's content generation steps up by one for the rewrite, and the write returns the two.
+        let generations = c.write_done(&job, queue::WriteEffect::FileRating { rewrite, rating: Some(rating) }).unwrap();
+        assert!(generations.as_ref().is_some_and(|g| g.after == g.before + 1), "one generation up: {generations:?}");
         let moved = raw::rows_of(&c, "SELECT size, mtime FROM file_failures WHERE pass = 'import'", [], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         });
@@ -975,7 +990,7 @@ mod tests {
         for id in 1..=10 {
             analysis(&c, id, 10, 100, Some("no"));
         }
-        c.mark_ledger_read(IMPORT, newest(&c, IMPORT), 1).unwrap();
+        assert!(c.mark_ledger_read(IMPORT, newest(&c, IMPORT), 1).unwrap());
         for id in 1..=5 {
             analysis(&c, id, 10, 100, None);
         }
@@ -991,12 +1006,12 @@ mod tests {
     #[test]
     fn a_thumbs_row_survives_an_offline_blip() {
         let c = catalog(PathRules::Posix);
-        c.record_failures(FilePass::Thumbs, &[failure(1, "a")], 10).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(1, "a")], 10).unwrap());
         let before = serials(&c, "thumbs");
-        c.mark_ledger_read(THUMBS, newest(&c, THUMBS), 11).unwrap();
+        assert!(c.mark_ledger_read(THUMBS, newest(&c, THUMBS), 11).unwrap());
         raw::set_missing(&c, FileId::new(1));
         assert!(!state(&c, THUMBS).shown);
-        c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 1", []).unwrap();
+        c.conn.execute_batch("UPDATE links SET missing = 0 WHERE file_id = 1").unwrap();
         assert_eq!(serials(&c, "thumbs"), before);
         let back = state(&c, THUMBS);
         assert!(back.shown && !back.new && !back.unread, "{back:?}");
@@ -1007,9 +1022,15 @@ mod tests {
     #[test]
     fn a_new_version_starts_its_ledger_anew() {
         let c = catalog(PathRules::Posix);
-        c.record_failures(FilePass::Thumbs, &[failure(1, "panicked"), Failure { retry: true, ..failure(2, "b") }], 1)
-            .unwrap();
-        c.record_failures(FilePass::Borders, &[failure(3, "c")], 1).unwrap();
+        assert!(
+            c.record_failures(
+                FilePass::Thumbs,
+                &[failure(1, "panicked"), Failure { retry: true, ..failure(2, "b") }],
+                1
+            )
+            .unwrap()
+        );
+        assert!(c.record_failures(FilePass::Borders, &[failure(3, "c")], 1).unwrap());
         let (one, two) = (raw::file_seq(&c, FileId::new(1)), raw::file_seq(&c, FileId::new(2)));
         raw::start_thumbs_version(&c);
         assert_eq!(serials(&c, "thumbs").len(), 2, "the same version changes nothing");
@@ -1020,7 +1041,7 @@ mod tests {
         assert_eq!(raw::file_seq(&c, FileId::new(2)), two);
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
         // A later version is a raised mark, which starts its failures anew (a lower one is refused, not reset).
-        crate::lifecycle::set_borders_version(&c.conn, 2).unwrap();
+        assert_eq!(crate::lifecycle::set_borders_version(&c.conn, 2).unwrap(), crate::lifecycle::MarkChange::Raised);
         assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
     }
 
@@ -1029,7 +1050,7 @@ mod tests {
     #[test]
     fn a_retry_relists_exactly_the_failing_files() {
         let c = catalog(PathRules::Posix);
-        c.record_failures(FilePass::Thumbs, &[failure(1, "a"), failure(3, "c")], 1).unwrap();
+        assert!(c.record_failures(FilePass::Thumbs, &[failure(1, "a"), failure(3, "c")], 1).unwrap());
         let checkpoint = raw::meta_seq(&c);
         c.retry_failures(FilePass::Thumbs).unwrap();
         let relisted =
@@ -1046,7 +1067,7 @@ mod tests {
         drop(tx);
         assert!(serials(&c, "borders").is_empty(), "rolled back with the batch");
         let tx = c.tx().unwrap();
-        tx.ledger_writer().record(FilePass::Borders, &[failure(1, "a"), failure(2, "b")], 1).unwrap();
+        assert!(tx.ledger_writer().record(FilePass::Borders, &[failure(1, "a"), failure(2, "b")], 1).unwrap());
         assert!(tx.ledger_writer().clear(FilePass::Borders, &[FileId::new(2)]).unwrap());
         assert!(tx.ledger_writer().record(FilePass::Import, &[failure(3, "c")], 1).is_err());
         tx.commit().unwrap();
@@ -1071,7 +1092,7 @@ mod tests {
             "recorded once the fault is gone"
         );
         drop((a, b));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
 
     /// A ledger in memory has no file to scope a fault to, so the fault is refused for it.
@@ -1162,7 +1183,10 @@ mod tests {
             && !sql.contains("new.")
             && !sql.starts_with("-- TRIGGER")
         {
-            TRACED_FAILURE_STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Only the one test that installs this callback writes the counter, on its own thread: a load and a store
+            // make the step, with no other writer to lose it.
+            let count = TRACED_FAILURE_STATEMENTS.load(std::sync::atomic::Ordering::SeqCst);
+            TRACED_FAILURE_STATEMENTS.store(count + 1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 

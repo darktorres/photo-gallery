@@ -7,6 +7,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use pg_testkit::RunFolder;
+
 /// The records of a run file, one JSON object per line.
 fn records_of(path: &Path) -> Vec<serde_json::Value> {
     let text = std::fs::read_to_string(path).unwrap();
@@ -16,6 +18,7 @@ fn records_of(path: &Path) -> Vec<serde_json::Value> {
 #[test]
 fn a_pinned_reader_count_is_the_one_the_pipeline_reads_with() {
     let dir = pg_testkit::run_folder_with("pg_driver_tests", "pin-readers", &["home", "images"]).unwrap();
+    let dir = RunFolder::new(dir);
     for name in ["a.png", "b.png", "c.png"] {
         std::fs::write(dir.join("images").join(name), pg_codec::fixtures::png_rgb(8, 8, &[0; 192]).unwrap()).unwrap();
     }
@@ -50,12 +53,12 @@ fn a_pinned_reader_count_is_the_one_the_pipeline_reads_with() {
         .collect();
     assert!(!readers.is_empty(), "the run's passes record their pipelines in {}", run_file.display());
     assert!(readers.iter().all(|&count| count == 2), "every pipeline reads with the pinned two readers: {readers:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_missing_home_is_refused_unless_it_is_created() {
     let dir = pg_testkit::run_folder("scratch_driver", "missing-home").unwrap();
+    let dir = RunFolder::new(dir);
     let home = dir.join("nowhere");
     let refused =
         Command::new(env!("CARGO_BIN_EXE_pg-driver")).arg("status").arg("--home").arg(&home).output().unwrap();
@@ -70,5 +73,4 @@ fn a_missing_home_is_refused_unless_it_is_created() {
         .unwrap();
     assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
     assert!(home.join("catalog").is_dir(), "with --create the home is made");
-    let _ = std::fs::remove_dir_all(&dir);
 }

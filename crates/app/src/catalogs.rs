@@ -146,6 +146,6 @@ mod tests {
         let reopened = Catalog::open_for(&path, PATH_RULES, Role::Pool, "test.reopen").unwrap();
         assert!(reopened.volume_records().unwrap().iter().any(|r| r.serial == 7), "the write is kept");
         reopened.close().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

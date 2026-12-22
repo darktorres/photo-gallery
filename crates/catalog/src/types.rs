@@ -163,11 +163,15 @@ pub(crate) fn folders_under(conn: &Connection, rules: PathRules, loc: &Location)
 }
 
 /// The interned id of the volume `serial` (`volumes.id`) on `conn` (a transaction's too), its row made when the volume
-/// is first written.
+/// is first written. One statement: the row it makes, or the one it has (a no-op update of the serial returns it).
 pub(crate) fn volume_id(conn: &Connection, serial: u64) -> Result<i64> {
     let serial = identity_to_sql(serial);
-    conn.prepare_cached("INSERT INTO volumes(serial) VALUES (?1) ON CONFLICT(serial) DO NOTHING")?.execute([serial])?;
-    Ok(conn.prepare_cached("SELECT id FROM volumes WHERE serial = ?1")?.query_row([serial], |r| r.get(0))?)
+    Ok(conn
+        .prepare_cached(concat!(
+            "INSERT INTO volumes(serial) VALUES (?1) ",
+            "ON CONFLICT(serial) DO UPDATE SET serial = excluded.serial RETURNING id"
+        ))?
+        .query_row([serial], |r| r.get(0))?)
 }
 
 /// The folders a scan did not list: each folder of `skipped` (whatever the reason: one it couldn't read, a mount it
@@ -290,6 +294,10 @@ pub(crate) struct BadValue {
 }
 
 impl std::fmt::Display for BadValue {
+    #[expect(
+        clippy::use_debug,
+        reason = "the stored value is shown quoted and escaped, so its quotes and control characters stay visible"
+    )]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} holds {:?}, which this build does not read", self.column, self.value)
     }

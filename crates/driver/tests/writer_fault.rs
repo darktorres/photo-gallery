@@ -11,6 +11,7 @@ use pg_library::layout::Layout;
 use pg_library::mask::PassMask;
 use pg_model::turns::Turns;
 use pg_platform::native::PATH_RULES;
+use pg_testkit::RunFolder;
 use pg_writeback::fault::Fault;
 
 /// How long a run may take in a test: generous, so a loaded machine does not fail one.
@@ -19,6 +20,7 @@ const WAIT: Duration = Duration::from_secs(120);
 #[test]
 fn a_writer_that_ends_ends_the_write_run_with_the_changes_still_queued() {
     let dir = pg_testkit::run_folder_with("pg_driver_tests", "writer-ends", &["home", "images"]).unwrap();
+    let dir = RunFolder::new(dir);
     // The folder as the disk spells it (the catalog keys a folder by its real path): see `headless::library`.
     let images = pg_platform::names::real_path(&dir.join("images")).unwrap();
     let home = dir.join("home");
@@ -30,15 +32,14 @@ fn a_writer_that_ends_ends_the_write_run_with_the_changes_still_queued() {
     writing.writer = true;
     writing.writer_fault = Some(Fault::PanicInDrain);
     let headless = Headless::open(&writing).unwrap();
-    headless.add_folder(&images).unwrap();
+    assert!(headless.add_folder(&images).unwrap().new);
     headless.run(PassMask::ALL, WAIT).unwrap();
 
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let folder = pg_platform::testing::located(&images).unwrap().1;
     let file = catalog.files_under(&folder).unwrap()[0];
-    catalog.queue_rotation(file, Turns::new(1)).unwrap();
+    assert_eq!(catalog.queue_rotation(file, Turns::new(1)).unwrap(), (Turns::new(1), 1));
 
     let result = headless.write_pending(WAIT);
     assert!(matches!(result, Err(Error::WriterStopped { .. })), "{result:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }

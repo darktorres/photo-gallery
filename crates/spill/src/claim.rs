@@ -23,7 +23,8 @@ impl Drop for Claim {
         if let Some(held) = ledger.get_mut(&self.owner) {
             *held = held.saturating_sub(self.bytes);
             if *held == 0 {
-                ledger.remove(&self.owner);
+                let removed = ledger.remove(&self.owner);
+                debug_assert_eq!(removed, Some(0), "the count that was 0 is the one removed");
             }
         }
     }

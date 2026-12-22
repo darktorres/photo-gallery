@@ -21,7 +21,11 @@ static THREAD_HOOKS: std::sync::OnceLock<ThreadHooks> = std::sync::OnceLock::new
 
 /// Installs the mounts' thread hooks (see [`ThreadHooks`]). The first call stays; later ones are ignored.
 pub fn set_thread_hooks(hooks: ThreadHooks) {
-    let _ = THREAD_HOOKS.set(hooks);
+    if THREAD_HOOKS.set(hooks).is_err() {
+        // An app that opens again in this process installs the same hooks, so the first set stays; the later
+        // one is traced.
+        tracing::trace!("mounts.thread_hooks: already set, the first hooks stay");
+    }
 }
 
 /// A thread the mounts started is running: registered with the watchdog, with `note` as what it is on.

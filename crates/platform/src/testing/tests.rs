@@ -293,7 +293,8 @@ fn child_holds_a_run_folder() {
     let folder = run_in(&base(SCRATCH), &prefix).unwrap();
     println!("PG_TESTING_HELD {}", folder.display());
     let mut rest = Vec::new();
-    std::io::stdin().read_to_end(&mut rest).unwrap();
+    let read = std::io::stdin().read_to_end(&mut rest).unwrap();
+    assert_eq!(read, rest.len(), "stdin was read to its end");
 }
 
 #[test]

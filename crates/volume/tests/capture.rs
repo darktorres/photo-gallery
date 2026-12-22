@@ -34,7 +34,7 @@ fn the_records_parse_as_the_mft_crate_parses_them() {
             let n: u64 = n.parse().unwrap();
             let raw = std::fs::read(&path).unwrap();
             let theirs = mft::MftEntry::from_buffer(raw.clone(), n).unwrap();
-            let mut ours = raw.clone();
+            let mut ours = raw;
             let header = record::parse(&mut ours).unwrap();
             assert_eq!(theirs.header.sequence, header.sequence);
             assert_eq!(theirs.header.hard_link_count, header.links);

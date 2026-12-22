@@ -86,6 +86,13 @@ pub(crate) fn replace_current(unit: Option<Unit>) -> Option<Unit> {
     CURRENT.try_with(|c| c.replace(unit)).ok().flatten()
 }
 
+/// Makes `unit` the calling thread's current unit, for a caller that restores a unit it replaced itself. A thread
+/// past its thread-local teardown has no current unit to set, so the call does nothing there, as [`replace_current`]
+/// does.
+pub(crate) fn set_current(unit: Option<Unit>) {
+    CURRENT.try_with(|c| c.set(unit)).unwrap_or_default();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

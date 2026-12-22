@@ -177,18 +177,7 @@ pub fn pair_at(
 ) -> Result<PairStats> {
     // The pass's span. Each stage is a step added to it as it ends (on the thread it ran on); its transactions' time is
     // rolled up into it at each child's close.
-    let pass = run_span!(
-        level,
-        "pairing.run",
-        pass = "pairing",
-        tally_scope = true,
-        malformed = tracing::field::Empty,
-        repended = tracing::field::Empty,
-        pairs = tracing::field::Empty,
-        guarded = tracing::field::Empty,
-        slices = tracing::field::Empty,
-        complete = tracing::field::Empty
-    );
+    let pass = run_span!(level, "pairing.run", pass = "pairing", tally_scope = true);
     let _pass = pass.enter();
     let workers = opts.workers.get();
     let parts = settings.load_parts.unwrap_or(workers);
@@ -249,7 +238,7 @@ pub fn pair_at(
     // Another build prepared the catalog since this one did: its pairing owes the pairs, and these would not be its.
     if work.marks.version != pg_model::versions::PAIRING_VERSION {
         stats.complete = false;
-        pass.record("complete", false);
+        at_level!(level, complete = false, "pairing.totals");
         return Ok(stats);
     }
     // The stored hashes that don't read (section 6) were left out of the load, and are counted, said once per pass (its
@@ -257,11 +246,11 @@ pub fn pair_at(
     stats.malformed = work.malformed.len();
     if !work.malformed.is_empty() {
         let _repend = pg_span::tally_timer(REPEND);
-        pass.record("malformed", count_u64(stats.malformed));
+        at_level!(level, malformed = count_u64(stats.malformed), "pairing.malformed");
         let tx = catalog.tx()?;
         stats.repended = tx.pairs_writer()?.repend_malformed(&work)?;
         tx.commit()?;
-        pass.record("repended", count_u64(stats.repended));
+        at_level!(level, repended = count_u64(stats.repended), "pairing.repended");
     }
     let owed: Vec<usize> = work.owed.iter().enumerate().filter(|&(_, &o)| o).map(|(i, _)| i).collect();
     // The owed pictures are the pass's total, and its `pending` record.
@@ -275,7 +264,7 @@ pub fn pair_at(
         tracing::debug!(count = pending, "pending.pairing");
     }
     if owed.is_empty() {
-        pass.record("complete", true);
+        at_level!(level, complete = true, "pairing.totals");
         return Ok(stats);
     }
     let building = Instant::now();
@@ -328,11 +317,12 @@ pub fn pair_at(
         (joined, joining.elapsed())
     };
     let slices: Vec<&[usize]> = owed.chunks(settings.slice.max(1)).collect();
-    pass.record("slices", count_u64(slices.len()));
+    at_level!(level, slices = count_u64(slices.len()), "pairing.slices");
     std::thread::scope(|scope| -> Result<()> {
         // Dropped when this closure returns, before the scope joins a join still running.
         let _abort = AbortOnDrop { abort: &abort, ctl };
-        spawn_named(scope, "pair-free".to_string(), pass.clone(), move || {
+        // The thread frees the load's hashes on its own, beside the joins. It is joined where the closure ends (below).
+        let free = spawn_named(scope, "pair-free".to_string(), pass.clone(), move || {
             start();
             drop(hashes);
         });
@@ -372,12 +362,17 @@ pub fn pair_at(
                 break;
             }
         }
+        free.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         Ok(())
     })?;
     pass.items(count_u64(stats.files));
-    pass.record("pairs", count_u64(stats.pairs));
-    pass.record("guarded", count_u64(stats.guarded));
-    pass.record("complete", stats.complete);
+    at_level!(
+        level,
+        pairs = count_u64(stats.pairs),
+        guarded = count_u64(stats.guarded),
+        complete = stats.complete,
+        "pairing.totals"
+    );
     pass.paused(ctl.paused_total().saturating_sub(paused_before));
     Ok(stats)
 }

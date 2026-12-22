@@ -72,8 +72,9 @@ impl Pager<'_> {
             .query_row((mid, from, i64::try_from(skip)?), |r| r.get(0))?)
     }
 
-    /// The page of rows after `at` (or before it, the nearest first), with every column of the grid's entry.
-    fn page(&self, at: &At, back: bool) -> Result<Vec<(At, f64)>> {
+    /// The page of rows after `at` (or before it, the nearest first), with every column of the grid's entry, and the XOR of
+    /// those columns over the page: a checksum that shows the reads were used.
+    fn page(&self, at: &At, back: bool) -> Result<(Vec<(At, f64)>, i64)> {
         let (cmp, dir) = if back { ("<", "DESC") } else { (">", "ASC") };
         let sql = format!(
             "SELECT path_name_key(l.name), {} FROM links l INDEXED BY links_mn{}
@@ -83,33 +84,36 @@ impl Pager<'_> {
             self.columns, self.joins
         );
         let mut page: Vec<(At, f64)> = Vec::with_capacity(ROWS);
+        let mut checksum = 0_i64;
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let (mut folder, mut name, mut link) = (at.folder, at.name.clone(), at.link);
         loop {
-            let mut rows =
-                stmt.query((self.starts.folders[folder].1, &name, link, i64::try_from(ROWS - page.len())?))?;
-            while let Some(r) = rows.next()? {
-                let mut sum = 0;
-                for i in 2..24 {
-                    if let ValueRef::Integer(n) = r.get_ref(i)? {
-                        sum ^= n;
+            {
+                // Scoped so that the rows, which borrow the statement, are finished before its status is read.
+                let mut rows =
+                    stmt.query((self.starts.folders[folder].1, &name, link, i64::try_from(ROWS - page.len())?))?;
+                while let Some(r) = rows.next()? {
+                    let mut sum = 0;
+                    for i in 2..24 {
+                        if let ValueRef::Integer(n) = r.get_ref(i)? {
+                            sum ^= n;
+                        }
                     }
+                    checksum ^= sum;
+                    let (w, h): (Option<f64>, Option<f64>) = (r.get("width")?, r.get("height")?);
+                    let aspect = match (w, h) {
+                        (Some(w), Some(h)) if h > 0.0 => w / h,
+                        _ => 1.0,
+                    };
+                    page.push((At { folder, name: r.get(0)?, link: r.get(1)? }, aspect));
                 }
-                std::hint::black_box(sum);
-                let (w, h): (Option<f64>, Option<f64>) = (r.get("width")?, r.get("height")?);
-                let aspect = match (w, h) {
-                    (Some(w), Some(h)) if h > 0.0 => w / h,
-                    _ => 1.0,
-                };
-                page.push((At { folder, name: r.get(0)?, link: r.get(1)? }, aspect));
             }
-            drop(rows);
             if stmt.get_status(StatementStatus::Sort) != 0 {
                 return Err("the page sorted".into());
             }
             let next =
                 if back { folder.checked_sub(1) } else { Some(folder + 1).filter(|n| *n < self.starts.folders.len()) };
-            let (Some(next), true) = (next, page.len() < ROWS) else { return Ok(page) };
+            let (Some(next), true) = (next, page.len() < ROWS) else { return Ok((page, checksum)) };
             folder = next;
             // A key no name's is above or below.
             (name, link) = if back { (vec![0xff; 600], i64::MAX) } else { (Vec::new(), 0) };
@@ -154,8 +158,11 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
         (starts.folders.len() * size_of::<(usize, i64)>()) as f64 / 1e6
     );
     let again = Instant::now();
-    std::hint::black_box(Starts::read(&conn)?);
+    let read_again = Starts::read(&conn)?;
     say!("read again: {:.2} s", again.elapsed().as_secs_f64());
+    if read_again.folders.len() != starts.folders.len() || read_again.rows != starts.rows {
+        return Err("the folders' starts, read again, differ from the first read".into());
+    }
     let sizes: Vec<usize> = (0..starts.folders.len()).map(|n| starts.folder_of(starts.folders[n].0).3).collect();
     for over in [1_000, 16_384, 100_000, 1_000_000] {
         let large: Vec<usize> = sizes.iter().copied().filter(|s| *s > over).collect();
@@ -200,7 +207,9 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
             say!("marks of a folder of {n} files: {took:.1} s, {:.0} rows/s, {} marks", n as f64 / took, names.len());
         }
         (all, walked) = (all + took, walked + n);
-        marks.insert(folder, names);
+        if marks.insert(folder, names).is_some() {
+            return Err(format!("folder {folder} is marked twice").into());
+        }
     }
     say!(
         "marks of {} folders of {}: {walked} rows in {all:.1} s, {:.2} MB kept",
@@ -212,6 +221,7 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
     // Jumps to rows spread over the list: to the name, then its page.
     let (mut small, mut walk, mut marked) = (Vec::new(), Vec::new(), Vec::new());
     let mut means = Vec::new();
+    let mut checksum = 0_i64;
     for _ in 0..jumps {
         let at = rng.below(starts.rows);
         let (folder, mid, row, rows) = starts.folder_of(at);
@@ -222,7 +232,8 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
             None if rows > MARKED => pager.name_at(mid, &[], row.min(1_000_000))?,
             None => pager.name_at(mid, &[], row)?,
         };
-        let page = pager.page(&At { folder, name, link: 0 }, false)?;
+        let (page, sum) = pager.page(&At { folder, name, link: 0 }, false)?;
+        checksum ^= sum;
         let took = ms(start);
         means.push(page.iter().map(|(_, aspect)| aspect).sum::<f64>() / page.len().max(1) as f64);
         match (marks.contains_key(&folder), rows > MARKED) {
@@ -243,7 +254,8 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
         let mut at = first.clone();
         for _ in 0..40 {
             let start = Instant::now();
-            let page = pager.page(&at, false)?;
+            let (page, sum) = pager.page(&at, false)?;
+            checksum ^= sum;
             on.push(ms(start));
             read += page.len();
             let Some((last, _)) = page.last() else { break };
@@ -252,7 +264,8 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
         let mut at = first;
         for _ in 0..20 {
             let start = Instant::now();
-            let page = pager.page(&at, true)?;
+            let (page, sum) = pager.page(&at, true)?;
+            checksum ^= sum;
             back.push(ms(start));
             let Some((last, _)) = page.last() else { break };
             at = last.clone();
@@ -262,6 +275,7 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
     spread("scroll on, a page of 200", on)?;
     spread("scroll back, a page of 200", back)?;
     say!("scrolling on without a pause: {:.0} rows/s", read as f64 / seconds);
+    say!("checksum of the pages read (the XOR of their columns): {checksum:x}");
 
     // The height of the whole list from the mean shape of the pages looked at: how far a guess from them is off.
     let n = means.len() as f64;
@@ -347,17 +361,22 @@ pub(super) fn sorted(probe: &Probe, rng: &mut Rng) -> Result<()> {
     let conn = pg_catalog::fixture::open_raw(std::path::Path::new(&probe.file), PathRules::Windows)?;
     let files: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
     let pages = || -> Result<i64> { Ok(conn.query_row("PRAGMA page_count", [], |r| r.get(0))?) };
-    let change = || -> Result<f64> {
-        let start = Instant::now();
+    // One change of a file in thirty, rolled back: the update untimed (`touch`), and timed (`change`).
+    let touch = || -> Result<()> {
         conn.execute_batch(
             "BEGIN IMMEDIATE; UPDATE files SET mtime = mtime + 864000000000 * (id % 4000) WHERE id % 30 = 7; ROLLBACK;",
         )?;
+        Ok(())
+    };
+    let change = || -> Result<f64> {
+        let start = Instant::now();
+        touch()?;
         Ok(start.elapsed().as_secs_f64() * 1e6 / (files as f64 / 30.0))
     };
     conn.execute_batch("DROP INDEX IF EXISTS probe_mtime")?;
     // Times spread as a library's are, so the index's order is not the files'.
     conn.execute_batch("UPDATE files SET mtime = 130000000000000000 + (id * 2654435761 % 4000000007) * 800000")?;
-    change()?;
+    touch()?;
     let without = change()?;
     let (before, start) = (pages()?, Instant::now());
     conn.execute_batch("CREATE INDEX probe_mtime ON files(mtime)")?;
@@ -366,7 +385,7 @@ pub(super) fn sorted(probe: &Probe, rng: &mut Rng) -> Result<()> {
         start.elapsed().as_secs_f64(),
         (pages()? - before) as f64 * PAGE as f64 / files as f64
     );
-    change()?;
+    touch()?;
     say!("a change of one file's time: {without:.1} us without the index, {:.1} us with it", change()?);
     let (columns, joins) = built(STAGES.len());
     let joins = joins.replacen(" CROSS JOIN files f ON f.id = l.file_id", "", 1);

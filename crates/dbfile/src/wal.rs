@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(done.frames_left(), 0);
         assert!(done.wal_bytes_before > 0, "{done:?}");
         assert_eq!(wal_lag_frames_of(&key), 0, "the checkpoint moved what the commits left");
-        conn.execute("INSERT INTO t VALUES (4)", []).unwrap();
+        assert_eq!(conn.execute("INSERT INTO t VALUES (4)", []).unwrap(), 1);
         assert!(wal_lag_frames_of(&key) > 0, "a commit after it is owed again");
         let merged = checkpoint(&conn, CheckpointMode::Truncate).unwrap();
         assert!(!merged.busy);
@@ -168,7 +168,7 @@ mod tests {
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN; SELECT count(*) FROM t;").unwrap();
         for i in 0..50 {
-            conn.execute("INSERT INTO t VALUES (?1)", [i]).unwrap();
+            assert_eq!(conn.execute("INSERT INTO t VALUES (?1)", [i]).unwrap(), 1);
         }
         let done = checkpoint(&conn, CheckpointMode::Passive).unwrap();
         assert!(done.frames_left() > 0, "the frames after the reader's snapshot stay: {done:?}");

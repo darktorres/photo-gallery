@@ -3,9 +3,8 @@
 //! marked the dead run. One scenario per process, since the pipeline's install and attach are process-wide: the shutdown
 //! scenario runs in a child process of this test binary (see [`shutdown_waits_for_the_pass_so_a_quick_exit_does_not_cut_it_short`]).
 
-#![expect(clippy::unwrap_used, reason = "an integration test: a failed read or write is the test failing, and says so")]
-
 use std::path::Path;
+use std::process::ExitStatus;
 
 use pg_log::pipeline::{Attach, attach, install, path, shutdown};
 
@@ -56,38 +55,41 @@ const CHILD_HOME: &str = "PG_LOG_RESTART_SHUTDOWN_HOME";
 #[test]
 fn shutdown_waits_for_the_pass_so_a_quick_exit_does_not_cut_it_short() {
     match std::env::var_os(CHILD_HOME) {
-        Some(home) => shutdown_scenario(Path::new(&home)),
-        None => run_in_child(),
+        Some(home) => {
+            let text = child_shutdown(Path::new(&home)).unwrap();
+            assert!(text.contains("\"died\":true"), "shutdown returned before the pass marked the dead run: {text}");
+        }
+        None => {
+            let (status, marked) = run_in_child().unwrap();
+            assert!(status.success(), "the child's scenario held: {status}");
+            assert_eq!(marked.matches("\"kind\":\"session_end\"").count(), 1, "the dead run is marked once");
+            assert!(marked.contains("\"died\":true"), "the mark says the run died");
+        }
     }
 }
 
-/// The parent: a dead run in a fresh home, then this test again in a child process with the home named.
-fn run_in_child() {
-    let home = pg_platform::testing::run_folder("pg_log_tests", "restart-shutdown").unwrap();
+/// The parent: a dead run in a fresh home, then this test again in a child process with the home named. Returns the child's
+/// exit status, and the dead run's text as the child left it.
+fn run_in_child() -> Result<(ExitStatus, String), Box<dyn std::error::Error>> {
+    let home = pg_platform::testing::run_folder("pg_log_tests", "restart-shutdown")?;
     let logs = home.join("logs");
-    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::create_dir_all(&logs)?;
     let dead = logs.join("20200101-000000-000-1.log");
-    std::fs::write(&dead, "{\"kind\":\"snapshot\",\"fields\":{\"spans\":[{\"name\":\"pass.scan\"}]}}\n").unwrap();
-    std::fs::write(logs.join("20200101-000000-000-1.live"), "").unwrap();
+    std::fs::write(&dead, "{\"kind\":\"snapshot\",\"fields\":{\"spans\":[{\"name\":\"pass.scan\"}]}}\n")?;
+    std::fs::write(logs.join("20200101-000000-000-1.live"), "")?;
 
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", "shutdown_waits_for_the_pass_so_a_quick_exit_does_not_cut_it_short", "--nocapture"])
         .env(CHILD_HOME, &home)
-        .status()
-        .unwrap();
-    assert!(status.success(), "the child's scenario held: {status}");
-    let marked = std::fs::read_to_string(&dead).unwrap();
-    assert_eq!(marked.matches("\"kind\":\"session_end\"").count(), 1, "the dead run is marked once");
-    assert!(marked.contains("\"died\":true"), "the mark says the run died");
+        .status()?;
+    Ok((status, std::fs::read_to_string(&dead)?))
 }
 
-/// The child: attach starts the pass, and shutdown is called at once, with no wait for the pass. The dead run's mark must be
-/// there when shutdown returns.
-fn shutdown_scenario(home: &Path) {
+/// The child: attach starts the pass, and shutdown is called at once, with no wait for the pass. Returns the dead run's text
+/// as shutdown left it.
+fn child_shutdown(home: &Path) -> Result<String, Box<dyn std::error::Error>> {
     install("restart-shutdown test", Attach::Now);
-    attach(home).unwrap();
+    attach(home)?;
     shutdown();
-    let dead = home.join("logs").join("20200101-000000-000-1.log");
-    let text = std::fs::read_to_string(&dead).unwrap();
-    assert!(text.contains("\"died\":true"), "shutdown returned before the pass marked the dead run: {text}");
+    Ok(std::fs::read_to_string(home.join("logs").join("20200101-000000-000-1.log"))?)
 }

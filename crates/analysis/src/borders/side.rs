@@ -115,7 +115,8 @@ fn solid_side(v: &View, p: &Params, depth_max: usize, lines: &mut SolidLines, su
     let mut hi = [i32::MIN; 3];
     for m in meds {
         for (((hist, &value), low), high) in hists.iter_mut().zip(m).zip(&mut lo).zip(&mut hi) {
-            tally(hist, value);
+            let counted = tally(hist, value);
+            debug_assert!(counted, "a doubled median is in 0..=510, a bin of its histogram");
             *low = (*low).min(value);
             *high = (*high).max(value);
         }

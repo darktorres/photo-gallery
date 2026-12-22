@@ -2,8 +2,8 @@
 //! state is under its lock: no catalog read or write is made under it.
 //!
 //! The pool's depths are gauges (`scan.pool_pending`, `scan.pool_taken`, `scan.pool_held`): each pool adds what changed
-//! of its own depths to process-wide sums as it changes them, under its lock, and takes its share back when it is dropped,
-//! so the gauges read the walks in flight with one atomic load each.
+//! of its own depths to process-wide sums as it changes them, under its lock, and takes its share back when it is dropped
+//! (`gauge::Gauge`, which keeps a slot per thread that moves a sum), so the gauges read the walks in flight as their shares.
 //!
 //! **Nearest first.** Keys sort in walk order (the smallest is the walk's next folder: the walk's module docs), and a
 //! worker takes the nearest offer it may. Offers come from two places:
@@ -49,6 +49,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use pg_jobs::control::Control;
 use pg_model::rules::Path as RulePath;
 
+use crate::error::{Error, Result};
+use crate::gauge::Gauge;
 use crate::job::{Job, Key, Outcome};
 
 /// The offer window: the most folders the walk offers the workers at once and no worker has taken, the pending frames
@@ -66,11 +68,11 @@ pub(crate) const CHILDREN_AHEAD: usize = 64;
 pub(crate) const AHEAD_ENTRIES: usize = 50_000;
 
 /// The offers no worker has taken, summed over the pools in flight: the gauge `scan.pool_pending`.
-pub(crate) static PENDING: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PENDING: Gauge = Gauge::new();
 /// The folders the workers are listing, summed over the pools: the gauge `scan.pool_taken`.
-pub(crate) static TAKEN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TAKEN: Gauge = Gauge::new();
 /// The weight of the listings delivered and not yet consumed (their entries), summed over the pools: `scan.pool_held`.
-pub(crate) static HELD: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HELD: Gauge = Gauge::new();
 
 pub(crate) struct Pool {
     state: Mutex<PoolState>,
@@ -108,6 +110,9 @@ pub(crate) struct PoolState {
     published: [u64; 3],
     /// `dropped` as last published: the pool's `Pool::dropped`.
     dropped_now: Arc<AtomicU64>,
+    /// The first failure of the pool's own bookkeeping (an offer or a listing that was already there), for the walk to
+    /// raise ([`Pool::fail`], [`Pool::take_failure`]).
+    failure: Option<Error>,
 }
 
 /// A folder offered by a worker's listing, or one whose listing was dropped (`PoolState::found`).
@@ -181,14 +186,15 @@ impl PoolState {
     /// listings held, and listings in progress (which `Pool::deliver` then drops). Each goes once, from the front of its
     /// map, so this costs nothing while there is nothing to drop.
     fn pass(&mut self, key: &Key) {
+        // Dropping each popped entry is the point of this walk: what the walk has passed is released.
         while self.pending.first_key_value().is_some_and(|(k, _)| k < key) {
-            self.pending.pop_first();
+            drop(self.pending.pop_first());
         }
         while self.found.first_key_value().is_some_and(|(k, _)| k < key) {
-            self.found.pop_first();
+            drop(self.found.pop_first());
         }
         while self.taken.first_key_value().is_some_and(|(k, _)| k < key) {
-            self.taken.pop_first();
+            drop(self.taken.pop_first());
         }
         while self.results.first_key_value().is_some_and(|(k, _)| k < key) {
             if let Some((_, held)) = self.results.pop_first() {
@@ -244,19 +250,23 @@ impl PoolState {
     /// The next folder for a worker, if one may be taken now ([`Pool::claim`], the walk running): farther listings
     /// dropped to make room for the nearest offer, then that offer taken while the listings held and in progress weigh
     /// under the bound. Its progress is the listing's entries so far, which weigh in the bound while it lists.
-    fn claim_now(&mut self) -> Option<(Job, Arc<AtomicU64>)> {
-        if self.make_room() {
+    fn claim_now(&mut self) -> Result<Option<(Job, Arc<AtomicU64>)>> {
+        if self.make_room()? {
             self.publish();
         }
         if self.load() >= self.ahead {
-            return None;
+            return Ok(None);
         }
-        let key = self.next_offer()?;
-        let (job, again) = self.take_offer(&key)?;
+        let Some(key) = self.next_offer() else { return Ok(None) };
+        let Some((job, again)) = self.take_offer(&key) else { return Ok(None) };
         let progress = Arc::new(AtomicU64::new(0));
-        self.taken.insert(job.key.clone(), InProgress { progress: Arc::clone(&progress), again });
+        // A folder is taken once: no offer of a folder being listed is made (`offer_found`, `add`), so its key is new here.
+        let previous = self.taken.insert(job.key.clone(), InProgress { progress: Arc::clone(&progress), again });
+        if previous.is_some() {
+            return Err(Error::invalid("a folder was taken for listing while a listing of it was in progress"));
+        }
         self.publish();
-        Some((job, progress))
+        Ok(Some((job, progress)))
     }
 
     /// Takes the offer of `key` for a worker, the walk's or the workers': its job, and whether the folder's listing was
@@ -269,26 +279,31 @@ impl PoolState {
     }
 
     /// Offers `job`'s folder among the workers' offers (unless it is offered, listed or held already), parked when it is
-    /// a dropped folder (with its dropped listing's weight): then the farthest of them goes past [`OFFER_WINDOW`]. Whether
-    /// it was offered.
-    fn offer_found(&mut self, job: Job, parked: Option<usize>) -> bool {
+    /// a dropped folder (with its dropped listing's weight): then the farthest of them goes past [`OFFER_WINDOW`]. A folder
+    /// already offered, listed or held is not offered again, so nothing is said of it: the walk takes the one it has.
+    fn offer_found(&mut self, job: Job, parked: Option<usize>) -> Result<()> {
         let key = &job.key;
         if self.pending.contains_key(key)
             || self.found.contains_key(key)
             || self.taken.contains_key(key)
             || self.results.contains_key(key)
         {
-            return false;
+            return Ok(());
         }
         // The trace's look-ahead event (F19): the folder is offered.
         if pg_span::trace_enabled() {
             pg_span::trace_unit(AHEAD_OFFER, listing_unit(key), 0);
         }
-        self.found.insert(job.key.clone(), Offer { job, parked });
-        while self.found.len() > OFFER_WINDOW {
-            self.found.pop_last();
+        // The check above holds the key absent from `found`, so the insert is new.
+        let previous = self.found.insert(job.key.clone(), Offer { job, parked });
+        if previous.is_some() {
+            return Err(Error::invalid("a folder was offered for listing twice"));
         }
-        true
+        // The farthest offers past the window are dropped: dropping them is what makes room.
+        while self.found.len() > OFFER_WINDOW {
+            drop(self.found.pop_last());
+        }
+        Ok(())
     }
 
     /// While the listings held and in progress fill the bound and an offer of the walk's is waiting that comes before an
@@ -299,12 +314,12 @@ impl PoolState {
     /// it, taken with the room the bound has left; one that dropped a listing held would trade a listing the walk will
     /// take for one it may not, and a synthetic tree with nothing to wait on (`first_import_probe`, 1M) dropped 1,862
     /// listings that way, each parked folder then read by every worker's claim under the lock.
-    fn make_room(&mut self) -> bool {
+    fn make_room(&mut self) -> Result<bool> {
         let mut load = self.load();
         if load < self.ahead {
-            return false;
+            return Ok(false);
         }
-        let Some(first) = self.pending.keys().next().cloned() else { return false };
+        let Some(first) = self.pending.keys().next().cloned() else { return Ok(false) };
         let mut dropped = false;
         while load >= self.ahead {
             let farthest = self
@@ -325,11 +340,11 @@ impl PoolState {
             load = load.saturating_sub(weight);
             // Parked among the workers' offers until the walk is within reach of it: the walk's offer of its frame leaves
             // it parked (`Pool::add`).
-            self.offer_found(held.job, Some(weight));
+            self.offer_found(held.job, Some(weight))?;
             self.dropped = self.dropped.saturating_add(1);
             dropped = true;
         }
-        dropped
+        Ok(dropped)
     }
 
     /// Adds what changed of this pool's depths since they were last published to the gauges' sums. Called under the
@@ -337,7 +352,7 @@ impl PoolState {
     pub(crate) fn publish(&mut self) {
         let now = [count(self.pending.len() + self.found.len()), count(self.taken.len()), count(self.held)];
         for ((gauge, was), now) in [&PENDING, &TAKEN, &HELD].into_iter().zip(self.published.iter_mut()).zip(now) {
-            move_gauge(gauge, *was, now);
+            gauge.change(*was, now);
             *was = now;
         }
         self.dropped_now.store(self.dropped, Ordering::Relaxed);
@@ -390,15 +405,6 @@ pub(crate) fn listing_unit(key: &Key) -> pg_span::Unit {
 /// A count as the gauges hold it.
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
-}
-
-/// Moves `gauge` from this owner's share `was` to `now`.
-fn move_gauge(gauge: &AtomicU64, was: u64, now: u64) {
-    if now >= was {
-        gauge.fetch_add(now - was, Ordering::Relaxed);
-    } else {
-        gauge.fetch_sub(was - now, Ordering::Relaxed);
-    }
 }
 
 impl Pool {
@@ -455,7 +461,10 @@ impl Pool {
             if traced && !st.pending.contains_key(&job.key) {
                 pg_span::trace_unit(AHEAD_OFFER, listing_unit(&job.key), 0);
             }
-            st.pending.insert(job.key.clone(), job);
+            // A newer job for the key replaces the offer, as the walk's latest frame for the folder: the replaced job is said.
+            if st.pending.insert(job.key.clone(), job).is_some() {
+                tracing::debug!("scan: a newer frame replaced a folder's offer");
+            }
         }
         st.publish();
         drop(st);
@@ -464,17 +473,14 @@ impl Pool {
 
     /// Withdraws the walk's offers of `keys` that no worker has taken: the walk offers those folders again when its window
     /// comes back to them, or lists them itself. A folder a worker is listing, or has listed, keeps its listing: the walk
-    /// takes it when it comes to the folder; one a worker's listing offered stays offered. The offers withdrawn.
-    pub(crate) fn withdraw(&self, keys: &[Key]) -> usize {
+    /// takes it when it comes to the folder; one a worker's listing offered stays offered.
+    pub(crate) fn withdraw(&self, keys: &[Key]) {
         let mut st = self.lock();
-        let mut withdrawn = 0;
         for key in keys {
-            if st.pending.remove(key).is_some() {
-                withdrawn += 1;
-            }
+            // Dropping the removed offer is what withdrawing it does: the folder's job is let go with it.
+            drop(st.pending.remove(key));
         }
         st.publish();
-        withdrawn
     }
 
     /// Drops every trace of the children of folder `parent`, which the walk will never take (the frames a failed relist of
@@ -492,8 +498,9 @@ impl Pool {
             .filter(|k| under(k))
             .cloned()
             .collect();
+        // Each removed offer is dropped: removing the folder's offer is what this does.
         for key in &pending {
-            st.pending.remove(key);
+            drop(st.pending.remove(key));
         }
         let found: Vec<Key> = st
             .found
@@ -504,7 +511,7 @@ impl Pool {
             .cloned()
             .collect();
         for key in &found {
-            st.found.remove(key);
+            drop(st.found.remove(key));
         }
         st.taken.retain(|key, _| !under(key));
         let held: Vec<Key> = st
@@ -540,17 +547,18 @@ impl Pool {
     /// waits for the walk to come within reach of it), once the walk isn't paused and the listings held and in progress
     /// weigh under the pool's bound (farther listings dropped to make room for it, [`PoolState::make_room`]). Waits for
     /// that, marked idle with the reason it waits ([`idle_reason`]: no folder offered, the walk paused, or the look-ahead
-    /// full of nearer listings). `None` once the pool or the walk has stopped. The worker counts its listing's entries in
-    /// the progress given: they weigh in the bound while it lists.
-    pub(crate) fn claim(&self, ctl: &Control) -> Option<(Job, Arc<AtomicU64>)> {
+    /// full of nearer listings). `Ok(None)` once the pool or the walk has stopped; an error when the pool's bookkeeping
+    /// finds a folder already taken or offered twice. The worker counts its listing's entries in the progress given: they
+    /// weigh in the bound while it lists.
+    pub(crate) fn claim(&self, ctl: &Control) -> Result<Option<(Job, Arc<AtomicU64>)>> {
         let mut st = self.lock();
         loop {
             if st.stopped || ctl.stop_requested() {
-                return None;
+                return Ok(None);
             }
             let paused = ctl.is_paused();
-            if !paused && let Some(claimed) = st.claim_now() {
-                return Some(claimed);
+            if !paused && let Some(claimed) = st.claim_now()? {
+                return Ok(Some(claimed));
             }
             let idle = pg_span::idle_for(idle_reason(st.next_offer().is_some(), paused, st.load() >= st.ahead));
             st = self.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
@@ -560,31 +568,59 @@ impl Pool {
 
     /// [`Pool::claim`] that does not wait: the next folder for a worker, if one may be taken now (the tests' workers).
     #[cfg(test)]
-    pub(crate) fn try_claim(&self) -> Option<(Job, Arc<AtomicU64>)> {
+    pub(crate) fn try_claim(&self) -> Result<Option<(Job, Arc<AtomicU64>)>> {
         self.lock().claim_now()
     }
 
     /// A worker's listing of `job`'s folder, for the walk, with the subfolders it offers ahead of the walk (`found`, at
     /// most [`CHILDREN_AHEAD`]: `walk::children_ahead`). Dropped, offers and all, once the pool stopped, or when the folder
     /// was discarded or passed by the walk while it was listed (which takes its `taken` mark).
-    pub(crate) fn deliver(&self, job: Job, outcome: Outcome, found: Vec<Job>) {
+    pub(crate) fn deliver(&self, job: Job, outcome: Outcome, found: Vec<Job>) -> Result<()> {
         let mut st = self.lock();
         let Some(listing) = st.taken.remove(&job.key) else {
             st.publish();
-            return;
+            return Ok(());
         };
         if st.stopped {
             st.publish();
-            return;
+            return Ok(());
         }
         st.held += outcome.weight();
-        st.results.insert(job.key.clone(), Held { job, outcome, again: listing.again });
+        // A folder's listing is held once: its key was taken (`claim_now`), and no listing is held for a taken folder.
+        let previous = st.results.insert(job.key.clone(), Held { job, outcome, again: listing.again });
+        if previous.is_some() {
+            return Err(Error::invalid("a folder's listing was delivered while another listing of it was held"));
+        }
         for child in found {
-            st.offer_found(child, None);
+            st.offer_found(child, None)?;
         }
         st.publish();
         drop(st);
         self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Records `error` as the pool's failure, for the walk to raise ([`Pool::take_failure`]), and stops the pool: the workers
+    /// take no more folders. The first failure is kept; a later one is said in the log.
+    pub(crate) fn fail(&self, error: Error) {
+        {
+            let mut st = self.lock();
+            if st.failure.is_none() {
+                st.failure = Some(error);
+            } else {
+                tracing::warn!(error = %error, "scan: the pool failed again after an earlier failure");
+            }
+        }
+        self.stop();
+    }
+
+    /// The pool's failure, if one was recorded ([`Pool::fail`]): the walk ends with it.
+    pub(crate) fn take_failure(&self) -> Result<()> {
+        let failure = self.lock().failure.take();
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Wakes the workers: the walk resumed, so they may take folders again, or it paused, so they wait for that (and
@@ -617,7 +653,7 @@ impl Drop for Pool {
     fn drop(&mut self) {
         let st = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         for (gauge, was) in [&PENDING, &TAKEN, &HELD].into_iter().zip(st.published) {
-            move_gauge(gauge, was, 0);
+            gauge.change(was, 0);
         }
         st.published = [0; 3];
     }
@@ -670,9 +706,9 @@ mod tests {
 
     /// A worker's claim of the next folder, which must be `key`, and its delivery of `outcome`.
     fn list(pool: &Pool, ctl: &Control, key: u64, outcome: Outcome) {
-        let (taken, _) = pool.claim(ctl).expect("a folder is offered");
+        let (taken, _) = pool.claim(ctl).expect("no failure").expect("a folder is offered");
         assert_eq!(taken.key, vec![key]);
-        pool.deliver(taken, outcome, Vec::new());
+        pool.deliver(taken, outcome, Vec::new()).expect("the listing is delivered");
     }
 
     /// The keys of the workers' offers.
@@ -700,7 +736,7 @@ mod tests {
         // The walk descends: folder 10, nearer than all of them, is offered. Taking it drops 90 only (dropping it is
         // room enough).
         pool.add(vec![job(10)]);
-        let (taken, _) = pool.claim(&ctl).expect("the nearer folder is taken");
+        let (taken, _) = pool.claim(&ctl).expect("no failure").expect("the nearer folder is taken");
         assert_eq!(taken.key, vec![10]);
         let mut st = pool.lock();
         assert_eq!(st.results.keys().cloned().collect::<Vec<_>>(), vec![vec![70], vec![80]], "90 dropped, 70 kept");
@@ -713,7 +749,7 @@ mod tests {
         assert!(st.take_result(&vec![80]).is_some());
         assert_eq!(st.next_offer(), None, "10 is still being listed, nearer than 90");
         drop(st);
-        pool.deliver(taken, inline(0), Vec::new());
+        pool.deliver(taken, inline(0), Vec::new()).expect("the listing is delivered");
         let mut st = pool.lock();
         assert_eq!(st.next_offer(), None, "10's listing is held, nearer than 90");
         assert!(st.take_result(&vec![10]).is_some());
@@ -755,7 +791,7 @@ mod tests {
         // A nearer folder is offered: the bound is full, and 90's listing is not dropped again for it.
         pool.add(vec![job(20)]);
         let mut st = pool.lock();
-        assert!(!st.make_room(), "90's second listing is kept");
+        assert!(!st.make_room().expect("no failure"), "90's second listing is kept");
         assert_eq!((st.dropped, st.results.len()), (1, 1));
         assert!(st.take_result(&vec![90]).is_some(), "the walk takes it");
     }
@@ -767,12 +803,12 @@ mod tests {
         let pool = Pool::new(BOUND);
         let ctl = Control::new();
         pool.add(vec![job(10), job(20)]);
-        let (_ten, progress) = pool.claim(&ctl).expect("10 is taken");
+        let (_ten, progress) = pool.claim(&ctl).expect("no failure").expect("10 is taken");
         assert_eq!(pool.lock().load(), 1, "a listing just taken weighs one");
         progress.store(u64::try_from(BOUND).unwrap(), Ordering::Relaxed);
         assert!(pool.lock().load() > BOUND, "its entries so far weigh in the bound");
         let mut st = pool.lock();
-        assert!(!st.make_room(), "nothing held to drop");
+        assert!(!st.make_room().expect("no failure"), "nothing held to drop");
         assert_eq!(st.pending.len(), 1, "20 waits");
     }
 
@@ -784,18 +820,18 @@ mod tests {
         let pool = Pool::new(AHEAD_ENTRIES);
         let ctl = Control::new();
         pool.add(vec![job(10), job(20)]);
-        let (ten, _) = pool.claim(&ctl).expect("10 is taken");
-        pool.deliver(ten, inline(1), vec![child(10, 0), child(10, 1)]);
+        let (ten, _) = pool.claim(&ctl).expect("no failure").expect("10 is taken");
+        pool.deliver(ten, inline(1), vec![child(10, 0), child(10, 1)]).expect("the listing is delivered");
         assert_eq!(found_keys(&pool), vec![child(10, 1).key, child(10, 0).key], "the last subfolder is the nearest");
         // 10's subfolders come before 20, its later sibling.
-        let (next, _) = pool.claim(&ctl).expect("an offer is taken");
+        let (next, _) = pool.claim(&ctl).expect("no failure").expect("an offer is taken");
         assert_eq!(next.key, child(10, 1).key);
         pool.add(vec![child(10, 0)]);
         assert_eq!(pool.offered_keys(), vec![vec![20]], "the walk's offer of a found folder leaves it found");
         // A listing of many subfolders offers the nearest within the window.
-        let (sub, _) = pool.claim(&ctl).expect("an offer is taken");
+        let (sub, _) = pool.claim(&ctl).expect("no failure").expect("an offer is taken");
         let many: Vec<Job> = (0..u64::try_from(OFFER_WINDOW + 10).unwrap()).map(|at| child(30, at)).collect();
-        pool.deliver(sub, inline(1), many);
+        pool.deliver(sub, inline(1), many).expect("the listing is delivered");
         let found = found_keys(&pool);
         assert_eq!(found.len(), OFFER_WINDOW);
         assert_eq!(found.first(), Some(&child(30, u64::try_from(OFFER_WINDOW + 9).unwrap()).key), "the nearest kept");
@@ -808,9 +844,9 @@ mod tests {
         let pool = Pool::new(AHEAD_ENTRIES);
         let ctl = Control::new();
         pool.add(vec![job(10), job(20), job(30), job(40), job(50)]);
-        let (ten, _) = pool.claim(&ctl).expect("10 is taken");
-        let (twenty, _) = pool.claim(&ctl).expect("20 is taken");
-        pool.deliver(ten, inline(3), vec![child(10, 0)]);
+        let (ten, _) = pool.claim(&ctl).expect("no failure").expect("10 is taken");
+        let (twenty, _) = pool.claim(&ctl).expect("no failure").expect("20 is taken");
+        pool.deliver(ten, inline(3), vec![child(10, 0)]).expect("the listing is delivered");
         let mut st = pool.lock();
         // The walk comes to 25 (a folder never offered): 10's listing and its subfolder's offer, and 20's listing in
         // progress go; 30 and the rest stay.
@@ -818,7 +854,7 @@ mod tests {
         assert_eq!((st.held, st.results.len(), st.taken.len(), st.found.len()), (0, 0, 0, 0));
         assert_eq!(st.pending.keys().cloned().collect::<Vec<_>>(), vec![vec![30], vec![40], vec![50]]);
         drop(st);
-        pool.deliver(twenty, inline(1), vec![child(20, 0)]);
+        pool.deliver(twenty, inline(1), vec![child(20, 0)]).expect("the listing is delivered");
         assert!(pool.lock().results.is_empty() && found_keys(&pool).is_empty(), "a listing passed by is dropped");
         // 30 is listed, and the walk comes to key 30 for another folder: the listing is not taken.
         list(&pool, &ctl, 30, inline(2));
@@ -839,7 +875,7 @@ mod tests {
         list(&pool, &ctl, 10, inline(BOUND));
         pool.add(vec![job(90)]);
         let mut st = pool.lock();
-        assert!(!st.make_room(), "nothing held is farther than 90");
+        assert!(!st.make_room().expect("no failure"), "nothing held is farther than 90");
         assert_eq!((st.results.len(), st.pending.len(), st.dropped), (1, 1, 0));
         // The walk takes 10's listing: the bound has room, and 90 can be taken.
         assert!(st.take_result(&vec![10]).is_some());
@@ -870,7 +906,8 @@ mod tests {
         list(&pool, &ctl, 90, inline(BOUND / 2));
         assert_eq!(pool.dropped(), 0);
         pool.add(vec![job(10)]);
-        let _nearer = pool.claim(&ctl).expect("the nearer folder is taken");
+        let (nearer, _) = pool.claim(&ctl).expect("no failure").expect("the nearer folder is taken");
+        assert_eq!(nearer.key, vec![10], "the nearer folder is taken");
         assert_eq!(pool.dropped(), 1, "the drop that made room is published");
         assert_eq!(pool.dropped(), pool.lock().dropped);
     }

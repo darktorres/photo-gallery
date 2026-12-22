@@ -1,8 +1,9 @@
 //! The emitting side of the logging pipeline.
 //!
-//! - [`pg_span!`]: a span with the standard counters declared (`items`, `bytes`, `failed`, `paused_ms`, `total`), so the
-//!   subscriber can record them and read them at close. Other fields (`pass = "scan"`, `lane = 2`, `tally_scope = true`,
-//!   `rollup = true`) are ordinary fields the caller passes. The counters are set with [`Counts`].
+//! - [`pg_span!`]: a span. Its standard counters (`items`, `bytes`, `failed`, `paused_ms`, `total`) are set with
+//!   [`Counts`], which emits a counter event inside the span; the subscriber takes them from those events and reads them
+//!   at close. Other fields (`pass = "scan"`, `lane = 2`, `tally_scope = true`, `rollup = true`) are ordinary fields the
+//!   caller passes.
 //! - [`tick`]: each thread's movement counters. Loops call it and emit nothing; the watchdog in `pg-log` reads the
 //!   counters from live state and decides whether a stalled span is stalled.
 //! - [`tally_here`] and [`TallyHandle`]: a step repeated many times, totalled across the threads that run it, attached
@@ -60,7 +61,7 @@ pub use pulse::{
 pub use sql::{MAX_KEY as SQL_MAX_KEY, sql_reprepared, sql_stat};
 pub use steps::{OpenStep, STEP_DEPTH, StepKind};
 pub use tally::{
-    Balance, Batched, BatchedTimer, Class, FLUSH_EVERY, SHARDS, Scope, TallyData, TallyHandle, Timer, Totals, balance,
+    Balance, Batched, BatchedTimer, Class, FLUSH_EVERY, Scope, TallyData, TallyHandle, Timer, Totals, balance,
     handle as tally_handle, scope_of, tally_here, tally_timer,
 };
 pub use trace::{
@@ -70,8 +71,8 @@ pub use trace::{
 pub use unit::{Unit, current_unit};
 pub use unit_scope::{UnitScope, link_units, unit_here, unit_paused};
 
-/// Declares a span with the standard counters (`items`, `bytes`, `failed`, `paused_ms`, `total`) as Empty fields, then
-/// the caller's fields. The level may be a runtime value, as `tracing`'s macros accept.
+/// Declares a span, then the caller's fields. The level may be a runtime value, as `tracing`'s macros accept. The span's
+/// counters are set with [`Counts`], not declared here.
 ///
 /// ```ignore
 /// let span = pg_span::pg_span!(tracing::Level::INFO, "pass.scan", pass = "scan", tally_scope = true);
@@ -80,17 +81,11 @@ pub use unit_scope::{UnitScope, link_units, unit_here, unit_paused};
 /// ```
 #[macro_export]
 macro_rules! pg_span {
-    ($level:expr, $name:expr $(, $($rest:tt)*)?) => {
-        ::tracing::span!(
-            $level,
-            $name,
-            items = ::tracing::field::Empty,
-            bytes = ::tracing::field::Empty,
-            failed = ::tracing::field::Empty,
-            paused_ms = ::tracing::field::Empty,
-            total = ::tracing::field::Empty,
-            $($($rest)*)?
-        )
+    ($level:expr, $name:expr) => {
+        ::tracing::span!($level, $name)
+    };
+    ($level:expr, $name:expr, $($rest:tt)+) => {
+        ::tracing::span!($level, $name, $($rest)+)
     };
 }
 
@@ -99,31 +94,37 @@ macro_rules! pg_span {
 /// (`parent: None`), so it never keeps open the span its thread was started in (a step of the app's open, a round), and it
 /// is the scope of its own tallies (`tally_scope`). `resident = true` tells the watchdog that its threads all waiting is
 /// the span at rest, not a stall: it is not given the `stalled (all idle)` verdict, while the spans of its work below it
-/// still are. The standard counters are declared as with [`pg_span!`], and other fields follow the name.
+/// still are. Other fields follow the name.
 ///
 /// ```ignore
 /// let span = pg_span::resident!("service.mounts");
 /// ```
 #[macro_export]
 macro_rules! resident {
-    ($name:expr $(, $($rest:tt)*)?) => {
+    ($name:expr) => {
+        ::tracing::span!(parent: None, ::tracing::Level::INFO, $name, resident = true, tally_scope = true)
+    };
+    ($name:expr, $($rest:tt)+) => {
         ::tracing::span!(
             parent: None,
             ::tracing::Level::INFO,
             $name,
-            items = ::tracing::field::Empty,
-            bytes = ::tracing::field::Empty,
-            failed = ::tracing::field::Empty,
-            paused_ms = ::tracing::field::Empty,
-            total = ::tracing::field::Empty,
             resident = true,
             tally_scope = true,
-            $($($rest)*)?
+            $($rest)+
         )
     };
 }
 
+/// The target of the counter events [`Counts`] emits. A subscriber reads their fields as the span's counters (the last
+/// set of each wins) and writes no record for them.
+pub const COUNT_TARGET: &str = "pg_span::count";
+
 /// The standard counters of a span, set while it is open. A disabled span ignores them.
+///
+/// Each call emits one counter event inside the span (target [`COUNT_TARGET`], at `INFO`) with the value; the subscriber
+/// keeps the last value set for each counter and reports it at the span's close. A value known when the span is created
+/// is better declared as a field of the span instead.
 pub trait Counts {
     /// Items this step processed.
     fn items(&self, n: u64);
@@ -140,23 +141,24 @@ pub trait Counts {
 
 impl Counts for tracing::Span {
     fn items(&self, n: u64) {
-        self.record("items", n);
+        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, items = n);
     }
 
     fn bytes(&self, n: u64) {
-        self.record("bytes", n);
+        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, bytes = n);
     }
 
     fn failed(&self, n: u64) {
-        self.record("failed", n);
+        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, failed = n);
     }
 
     fn paused(&self, d: Duration) {
-        self.record("paused_ms", d.as_secs_f64() * 1000.0);
+        let paused_ms = d.as_secs_f64() * 1000.0;
+        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, paused_ms = paused_ms);
     }
 
     fn total(&self, n: u64) {
-        self.record("total", n);
+        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, total = n);
     }
 }
 
@@ -165,8 +167,9 @@ impl Counts for tracing::Span {
 /// stalled as soon as the spawner leaves it.
 pub fn adopt(span: &tracing::Span) {
     let entered = span.clone().entered();
-    // A thread already tearing down cannot hold anything: the span is then simply not entered there.
-    let _ = ADOPTED.try_with(|held| held.borrow_mut().push(entered));
+    // A thread already tearing down cannot hold anything: the span is then simply not entered there (the guard drops
+    // with the closure, which exits the span at once).
+    ADOPTED.try_with(|held| held.borrow_mut().push(entered)).unwrap_or_default();
 }
 
 /// Releases what [`adopt`] held on the calling thread. A spawner that joins its thread waits for the thread's work, not for
@@ -293,7 +296,7 @@ mod integration {
         const CLAIM: Class = Class::nested("test.unit.claim");
         let labels = std::sync::atomic::AtomicU32::new(0);
         let label = || {
-            labels.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(labels.fetch_add(1, std::sync::atomic::Ordering::Relaxed), 0, "the label runs once");
             "folder a".to_string()
         };
         let events = with_layer(|| {
@@ -376,7 +379,7 @@ mod integration {
     #[test]
     fn tally_here_follows_the_current_span_to_its_scope() {
         const STEP: Class = Class::nested("test.here.step");
-        with_layer(|| {
+        let events = with_layer(|| {
             let a = tracing::info_span!("test.here.a", tally_scope = true);
             let b = tracing::info_span!("test.here.b", tally_scope = true);
             {
@@ -397,12 +400,13 @@ mod integration {
             assert_eq!(totals_of(&a, "test.here.step").map(|t| (t.count, t.items)), Some((3, 3)));
             assert_eq!(totals_of(&b, "test.here.step").map(|t| (t.count, t.items)), Some((1, 5)));
         });
+        assert!(events.is_empty(), "a tally writes no record: {events:?}");
     }
 
     #[test]
     fn a_closed_scope_is_not_used_again() {
         const STEP: Class = Class::nested("test.closed.step");
-        with_layer(|| {
+        let events = with_layer(|| {
             {
                 let first = tracing::info_span!("test.closed.first", tally_scope = true);
                 let _first = first.enter();
@@ -413,11 +417,12 @@ mod integration {
             tally_here(STEP, None, 2);
             assert_eq!(totals_of(&second, "test.closed.step").map(|t| t.items), Some(2));
         });
+        assert!(events.is_empty(), "a tally writes no record: {events:?}");
     }
 
     #[test]
     fn a_balance_and_sql_statements_land_on_the_scope() {
-        with_layer(|| {
+        let events = with_layer(|| {
             let pass = tracing::info_span!("test.flow.pass", tally_scope = true);
             balance(&pass, "test.flow.entries", &["test.flow.kept", "test.flow.ignored"]);
             let _entered = pass.enter();
@@ -450,6 +455,7 @@ mod integration {
             assert_eq!((flow.count, flow.items), (1, 10));
             assert!(flow.total_ms.abs() < 1e-12, "a flow is never timed");
         });
+        assert!(events.is_empty(), "a tally writes no record: {events:?}");
     }
 
     #[test]

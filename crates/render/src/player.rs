@@ -433,7 +433,7 @@ mod tests {
         std::fs::write(&file, pg_codec::fixtures::gif(3).unwrap()).unwrap();
 
         let sink = Arc::new(Record::default());
-        let player = Player::start(read_file(file.clone()), sink.clone(), false);
+        let player = Player::start(read_file(file), sink.clone(), false);
         // Three frames a pass, so seeing four shows the loop started again.
         pg_testkit::wait_until(
             Duration::from_secs(10),
@@ -488,7 +488,7 @@ mod tests {
         std::fs::write(&file, pg_codec::fixtures::gif(3).unwrap()).unwrap();
 
         let sink = Arc::new(Record::default());
-        let player = Player::start(read_file(file.clone()), sink.clone(), false);
+        let player = Player::start(read_file(file), sink.clone(), false);
         pg_testkit::wait_until(
             Duration::from_secs(10),
             || "the player to show its frames",

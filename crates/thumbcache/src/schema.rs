@@ -7,7 +7,7 @@ use pg_dbfile::{Damage, Expected, Schema};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, one_row};
 use crate::maintenance::heal_is_due;
 use pg_model::bytes::ByteUnits;
 use pg_model::notice::StartOverReason;
@@ -189,8 +189,7 @@ const DAMAGE_KEY: &str = "damaged";
 /// Records, in the open file's `meta`, that the check met damage `detail` (see [`DAMAGE_KEY`]). A write that fails
 /// leaves nothing recorded: the check's walk is not done, so the next open runs it again and meets the damage again.
 pub(crate) fn record_damage(conn: &Connection, detail: &str) -> rusqlite::Result<()> {
-    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)", [DAMAGE_KEY, detail])?;
-    Ok(())
+    one_row(conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)", [DAMAGE_KEY, detail])?)
 }
 
 /// The cache's layout as the expectation makes it: the catalog's id is not part of the schema (only the keys of its
@@ -212,9 +211,12 @@ fn make_layout(conn: &Connection, catalog_id: &str, cap_bytes: i64) -> rusqlite:
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", CACHE_VERSION)?;
     conn.pragma_update(None, "application_id", APPLICATION_ID)?;
-    conn.execute("INSERT INTO limits VALUES (1, ?1)", [cap_bytes])?;
-    conn.execute("INSERT INTO meta VALUES ('catalog_id', ?1)", [catalog_id])?;
-    conn.execute("INSERT INTO meta VALUES ('thumb_output_version', ?1)", [pg_model::versions::THUMB_OUTPUT_VERSION])?;
+    one_row(conn.execute("INSERT INTO limits VALUES (1, ?1)", [cap_bytes])?)?;
+    one_row(conn.execute("INSERT INTO meta VALUES ('catalog_id', ?1)", [catalog_id])?)?;
+    one_row(conn.execute(
+        "INSERT INTO meta VALUES ('thumb_output_version', ?1)",
+        [pg_model::versions::THUMB_OUTPUT_VERSION],
+    )?)?;
     Ok(())
 }
 
@@ -417,17 +419,20 @@ fn open_once(path: &Path, catalog_id: &str, cap_bytes: Option<i64>, thumbs_versi
     } else {
         None
     };
-    if why.is_some() {
+    // Where the old file is now, which the start-over event names.
+    let moved = if why.is_some() {
         // With its sidecars, the sidecars first: a `-wal` left beside a new file would be replayed into it. Moved, not
         // deleted: deleting tens of gigabytes takes a while, and the new file needs only the name.
-        pg_dbfile::move_aside(path, STALE_MARK).map_err(|e| {
+        Some(pg_dbfile::move_aside(path, STALE_MARK).map_err(|e| {
             Error::invalid(format!(
                 "{}: made for another catalog or layout, and can't be started over while another program has it open: \
                  {e}",
                 path.display()
             ))
-        })?;
-    }
+        })?)
+    } else {
+        None
+    };
     let (conn, heal_due) = match ready(path, catalog_id, cap_bytes.or(cap), thumbs_version, !usable) {
         Ok(ready) => ready,
         // The connection is closed (`ready` dropped it) and the exclusive hold goes with this return.
@@ -436,7 +441,7 @@ fn open_once(path: &Path, catalog_id: &str, cap_bytes: Option<i64>, thumbs_versi
     // The file is made: the exclusive hold gives way to the shared one the connection keeps.
     drop(exclusive);
     let live = hold_shared(path)?;
-    let started_over = why.map(|why| (why, path.to_path_buf()));
+    let started_over = why.zip(moved);
     Ok(Attempt::Opened(OpenedWriter { conn, started_over, heal_due, live }))
 }
 
@@ -459,7 +464,13 @@ fn ready(
     // This write's failures are judged like the open's: damage moves the file aside (`open_once`), any other failure
     // is an error. The row is there: a file judged usable has it, and a stale one was made anew above.
     if let Some(cap) = cap_bytes {
-        conn.execute("UPDATE limits SET cap = ?1", [cap])?;
+        let set = conn.execute("UPDATE limits SET cap = ?1", [cap])?;
+        if set != 1 {
+            return Err(Error::invalid(format!(
+                "{}: its limits row is missing, so the cap can't be set",
+                path.display()
+            )));
+        }
     }
     set_thumbs_version(&mut conn, thumbs_version)?;
     Ok((conn, heal_due))
@@ -479,9 +490,9 @@ fn set_thumbs_version(conn: &mut Connection, current: i64) -> Result<()> {
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if stored(&tx)? != Some(current) {
-        tx.execute("UPDATE checked SET evictions = evictions + 1", [])?;
-        tx.execute("DELETE FROM checkpoints", [])?;
-        tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('thumbs_version', ?1)", [current])?;
+        tx.execute_batch("UPDATE checked SET evictions = evictions + 1;")?;
+        tx.execute_batch("DELETE FROM checkpoints;")?;
+        one_row(tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('thumbs_version', ?1)", [current])?)?;
     }
     tx.commit()?;
     Ok(())

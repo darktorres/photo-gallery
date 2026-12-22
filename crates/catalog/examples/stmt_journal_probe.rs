@@ -53,9 +53,9 @@ const SERIAL: i64 = 2049;
 const NEW_FILE: &str =
     "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed, content_gen)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7, ?7, 1) RETURNING id";
-/// The writer's new link (`ScanWriter`'s `new_link`), of the file `?1`.
+/// A new link of the file `?1`, as the scan's writer makes it. The probe reads no id back, so the statement returns none.
 const NEW_LINK: &str = "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9) RETURNING id";
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)";
 /// The writer's `known` lookup (`ScanWriter`'s `known`), with the root's range bound as no bound (`?3`, `?4`).
 const KNOWN: &str = "SELECT f.id, f.created, f.missing, f.unpaired, f.kind = ?5,
         EXISTS (SELECT 1 FROM links o JOIN folders d ON d.id = o.folder_id
@@ -268,7 +268,14 @@ fn run(path: &std::path::Path, variant: &Variant, files: &[File]) -> Result<()> 
     if !variant.fk {
         conn.execute_batch("PRAGMA foreign_keys = OFF")?;
     }
-    lookaside(&conn)?;
+    // The counters since the connection opened, the setup's: this read also starts the timed part's count.
+    let [setup_hit, setup_size, setup_full, setup_used] = lookaside(&conn)?;
+    writeln!(
+        std::io::stdout(),
+        "{}\tsetup\tlookaside hits {setup_hit}, misses for size {setup_size}, misses with \
+         slots full {setup_full}, slots used at most {setup_used}",
+        variant.key
+    )?;
     let start = Instant::now();
     timed_part(&conn, &ctx, variant.action)?;
     let millis = start.elapsed().as_millis();
@@ -371,10 +378,9 @@ fn timed_rows(conn: &Connection, ctx: &Ctx, action: Action) -> Result<()> {
                 ensure!(lookup(&mut known, ctx, f, false)?.is_none(), "the known lookup of {} found a row", f.file_ref);
                 let file: i64 = new_file
                     .query_row(params![ctx.volume, f.file_ref, none, f.kind, f.size, f.mtime, change], |r| r.get(0))?;
-                let _link: i64 = new_link
-                    .query_row(params![file, folder_id, mid, f.name, f.ext, f.size, f.mtime, none, change], |r| {
-                        r.get(0)
-                    })?;
+                let linked =
+                    new_link.execute(params![file, folder_id, mid, f.name, f.ext, f.size, f.mtime, none, change])?;
+                ensure!(linked == 1, "the new link of {} is one row", f.file_ref);
             }
         }
         Action::Set => {
@@ -384,11 +390,13 @@ fn timed_rows(conn: &Connection, ctx: &Ctx, action: Action) -> Result<()> {
                 "INSERT INTO temp.stage(file_ref, folder_id, mid, name, ext, kind, size, mtime)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
+            let mut staged = 0_usize;
             for f in &ctx.files {
                 let (folder_id, mid) = *ctx.folders.get(f.folder).context("the file's folder")?;
                 ensure!(lookup(&mut known, ctx, f, false)?.is_none(), "the known lookup of {} found a row", f.file_ref);
-                stage.execute(params![f.file_ref, folder_id, mid, f.name, f.ext, f.kind, f.size, f.mtime])?;
+                staged += stage.execute(params![f.file_ref, folder_id, mid, f.name, f.ext, f.kind, f.size, f.mtime])?;
             }
+            ensure!(staged == ctx.files.len(), "{staged} files staged, not {}", ctx.files.len());
             let files: Vec<i64> = conn
                 .prepare(
                     "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed,
@@ -409,7 +417,8 @@ fn timed_rows(conn: &Connection, ctx: &Ctx, action: Action) -> Result<()> {
                 .query_map(params![ctx.volume, change], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             ensure!(links.len() == ctx.files.len(), "{} links written", links.len());
-            conn.execute("DELETE FROM temp.stage", [])?;
+            let cleared = conn.execute("DELETE FROM temp.stage", [])?;
+            ensure!(cleared == staged, "{cleared} staged files cleared, not the {staged} staged");
         }
         Action::Changed => {
             let mut known = conn.prepare(KNOWN)?;

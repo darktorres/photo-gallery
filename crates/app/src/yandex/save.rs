@@ -109,7 +109,7 @@ mod tests {
         assert_eq!(path, folder.join("IMG_1234 (yandex 1920x1080).jpg"));
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
         assert_eq!(names_in(&folder), [OsString::from("IMG_1234 (yandex 1920x1080).jpg")], "no temporary is left");
-        let _ = std::fs::remove_dir_all(&folder);
+        pg_testkit::remove_app_folder(&folder).unwrap();
     }
 
     #[test]
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(std::fs::read(&first).unwrap(), b"first", "the first is not written over");
         assert_eq!(std::fs::read(&second).unwrap(), b"second");
         assert_eq!(names_in(&folder).len(), 2, "no temporary is left");
-        let _ = std::fs::remove_dir_all(&folder);
+        pg_testkit::remove_app_folder(&folder).unwrap();
     }
 
     #[test]
@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(at, temp, "the error names where it failed");
         assert!(!folder.join("IMG_1234 (yandex 1920x1080).jpg").exists(), "no partial or empty file at the name");
         assert_eq!(names_in(&folder), [temp.file_name().unwrap().to_os_string()], "only the folder put there");
-        let _ = std::fs::remove_dir_all(&folder);
+        pg_testkit::remove_app_folder(&folder).unwrap();
     }
 
     #[test]
@@ -149,7 +149,7 @@ mod tests {
         assert_eq!(at, folder.join("IMG_1234 (yandex 1920x1080).jpg"), "the error names the claimed name");
         assert_eq!(error.to_string(), "rename refused");
         assert!(names_in(&folder).is_empty(), "neither the claim nor the temporary is left");
-        let _ = std::fs::remove_dir_all(&folder);
+        pg_testkit::remove_app_folder(&folder).unwrap();
     }
 
     #[test]

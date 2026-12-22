@@ -11,6 +11,7 @@ use super::console;
 use super::driver;
 use super::file;
 use super::install::{self, Attach};
+use super::record::{Kind, Level, Record};
 use super::trace;
 
 /// The bound on the trace drain's last drain at shutdown.
@@ -60,5 +61,10 @@ pub fn shutdown() {
     install::shutdown();
     driver::wait_background(std::time::Duration::from_millis(install::SHUTDOWN_WAIT_MS));
     // The pass's warnings went to the writer's queue after the session end: they are written before the process exits.
-    let _ = install::flush(Duration::from_millis(TRACE_STOP_MS));
+    if !install::flush(Duration::from_millis(TRACE_STOP_MS)) {
+        // The writer is stuck past the bound: the run file can't take the warning, so it goes to the fallback file.
+        let record =
+            Record::new(Kind::Event, Level::Warn, "pg_log::lifecycle", "the log did not finish writing at shutdown");
+        driver::append_fallback(&record);
+    }
 }

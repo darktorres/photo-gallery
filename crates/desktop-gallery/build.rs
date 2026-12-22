@@ -26,5 +26,5 @@ fn main() {
     .qt_module("Quick")
     .qt_module("Multimedia")
     .files(["src/bridges/gallery_bridge.rs", "src/bridges/viewport_bridge.rs"]);
-    builder.build();
+    builder.build().export();
 }

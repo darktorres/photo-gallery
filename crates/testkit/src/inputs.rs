@@ -80,6 +80,7 @@ pub struct InputError {
 }
 
 impl std::fmt::Display for InputError {
+    #[expect(clippy::use_debug, reason = "the value is shown quoted and escaped, so what was typed stays visible")]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {:?} is not a value this input takes", self.input, self.value)
     }

@@ -181,8 +181,11 @@ impl Point {
         for (_, job) in waiting {
             job(Given::Stopped);
         }
-        if let Some(thread) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let _ = thread.join();
+        let thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(thread) = thread
+            && thread.join().is_err()
+        {
+            tracing::error!("the point lane's thread ended in a panic");
         }
     }
 
@@ -276,7 +279,9 @@ mod tests {
         let first = answer.clone();
         point.query(
             move |_| {
-                let _ = held.recv();
+                match held.recv() {
+                    Ok(()) | Err(_) => {}
+                }
                 Ok(0)
             },
             move |r: Result<i32>| first.send(r).unwrap(),
@@ -290,7 +295,7 @@ mod tests {
         let order: Vec<i32> = (0..4).map(|_| got(&replies).unwrap()).collect();
         assert_eq!(order, [0, 1, 2, 3]);
         point.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A stopped lane answers every request still waiting with an error, and the one running is answered as usual; a
@@ -306,8 +311,10 @@ mod tests {
         point.query(
             move |_| {
                 // Says the request is running: a stop before this would answer it as waiting, not hold it.
-                let _ = started.send(());
-                let _ = held.recv();
+                started.send(()).unwrap();
+                match held.recv() {
+                    Ok(()) | Err(_) => {}
+                }
                 Ok(7)
             },
             move |r: Result<i32>| first.send(r).unwrap(),
@@ -324,14 +331,13 @@ mod tests {
             let reply = got(&replies);
             assert!(reply.is_err(), "a queued request is answered with an error");
         }
-        let late = answer.clone();
-        point.query(|_| Ok(9), move |r: Result<i32>| late.send(r).unwrap());
+        point.query(|_| Ok(9), move |r: Result<i32>| answer.send(r).unwrap());
         assert!(got(&replies).is_err(), "a request after the stop is answered at once");
         hold.send(()).unwrap();
         assert_eq!(got(&replies).unwrap(), 7, "the running request is answered as usual");
         stopper.join().unwrap();
         point.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // The removals not finished are read on the lane too: a catalog with none says so.
@@ -342,7 +348,7 @@ mod tests {
         point.removals(move |r| answer.send(r).unwrap());
         assert!(got(&replies).unwrap().is_empty());
         point.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A file of the catalog is read by its path; one the catalog doesn't have is UnknownFile, not an empty path.
@@ -350,10 +356,9 @@ mod tests {
     fn a_file_path_is_read_on_the_lane_and_an_unknown_file_is_an_error() {
         let (point, dir) = lane("point-file-path");
         let (answer, replies) = channel();
-        let unknown = answer.clone();
-        point.file_path(FileId::new(99), move |r| unknown.send(r).unwrap());
+        point.file_path(FileId::new(99), move |r| answer.send(r).unwrap());
         assert!(matches!(got(&replies), Err(Error::UnknownFile(id)) if id == FileId::new(99)));
         point.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

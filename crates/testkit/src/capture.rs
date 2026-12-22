@@ -13,7 +13,7 @@
 //! records of slow units. [`assert_coverage`] checks a span's exclusive steps against its active time.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use serde_json::Value;
 
@@ -63,7 +63,7 @@ static RECORDS: Mutex<Option<Vec<Value>>> = Mutex::new(None);
 /// Serialises captures: one collects at a time.
 static CAPTURING: Mutex<()> = Mutex::new(());
 /// Installs the global subscriber once per test binary.
-static INSTALLED: OnceLock<()> = OnceLock::new();
+static INSTALLED: Once = Once::new();
 
 /// The fields a span was created and recorded with, kept in its extensions until it closes.
 struct SpanFields {
@@ -140,29 +140,36 @@ struct Collect {
     fields: BTreeMap<String, String>,
 }
 
+impl Collect {
+    /// Keeps a field's value as text. A field recorded again keeps its last value.
+    fn put(&mut self, field: &Field, value: String) {
+        *self.fields.entry(field.name().to_string()).or_default() = value;
+    }
+}
+
 impl Visit for Collect {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.fields.insert(field.name().to_string(), format!("{value:?}"));
+        self.put(field, format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.fields.insert(field.name().to_string(), value.to_string());
+        self.put(field, value.to_string());
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields.insert(field.name().to_string(), value.to_string());
+        self.put(field, value.to_string());
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields.insert(field.name().to_string(), value.to_string());
+        self.put(field, value.to_string());
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields.insert(field.name().to_string(), value.to_string());
+        self.put(field, value.to_string());
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.fields.insert(field.name().to_string(), value.to_string());
+        self.put(field, value.to_string());
     }
 }
 
@@ -179,9 +186,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Installs the capture subscriber for this test binary, once: the capture layer, then pg-log's file layer with its records
 /// routed to [`route`]. A binary that already set a global subscriber keeps its own, and its captures are empty.
 fn install() {
-    INSTALLED.get_or_init(|| {
+    INSTALLED.call_once(|| {
         let subscriber = Registry::default().with(CaptureLayer).with(pg_log::pipeline::capture_layer(route));
-        let _ = tracing::subscriber::set_global_default(subscriber);
+        // A binary that set its own global subscriber first keeps it: the error is said once, and its captures stay empty.
+        if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
+            pg_platform::testing::say(&format!("the capture subscriber is not installed: {error}"));
+        }
     });
 }
 
@@ -259,7 +269,7 @@ pub fn own_records(records: &[Value]) -> Vec<Value> {
         let on_me = me.is_some() && record.get("thread").and_then(Value::as_str) == me.as_deref();
         let under_mine = record.get("parent_sid").and_then(Value::as_u64).is_some_and(|parent| mine.contains(&parent));
         if on_me || under_mine {
-            let _ = mine.insert(sid);
+            assert!(mine.insert(sid), "span {sid} began twice in one capture");
         }
     }
     records
@@ -274,22 +284,27 @@ pub fn own_records(records: &[Value]) -> Vec<Value> {
 /// steps (see [`coverage`]), and that there is at least one. On failure the message names the span, its covered and
 /// uncovered shares and the steps that make up the covered part.
 #[track_caller]
-#[expect(clippy::panic, reason = "an assertion helper: a failed check is the test failing, and says why")]
 pub fn assert_coverage(records: &[Value], span: &str, min: f64) {
     let found = coverage(&own_records(records), span);
     assert!(!found.is_empty(), "no closed `{span}` span with active time in the {} records captured", records.len());
     for (share, steps) in found {
-        if share + 1e-9 < min {
-            let listed: Vec<String> = steps.iter().map(|(name, ms)| format!("{name} {ms:.1} ms")).collect();
-            panic!(
-                "`{span}`: the exclusive steps cover {:.1}% of its active time, under {:.1}%; {:.1}% is uncovered (steps: {})",
-                share * 100.0,
-                min * 100.0,
-                (1.0 - share).max(0.0) * 100.0,
-                if listed.is_empty() { "none".to_string() } else { listed.join(", ") }
-            );
-        }
+        assert!(
+            share + 1e-9 >= min,
+            "`{span}`: the exclusive steps cover {:.1}% of its active time, under {:.1}%; {:.1}% is uncovered (steps: {})",
+            share * 100.0,
+            min * 100.0,
+            (1.0 - share).max(0.0) * 100.0,
+            describe_steps(&steps)
+        );
     }
+}
+
+/// The steps of a coverage, as `name ms`, or `none`: the message of [`assert_coverage`].
+fn describe_steps(steps: &[(String, f64)]) -> String {
+    if steps.is_empty() {
+        return "none".to_string();
+    }
+    steps.iter().map(|(name, ms)| format!("{name} {ms:.1} ms")).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
@@ -308,20 +323,28 @@ mod tests {
         });
         let event = records.iter().find(|r| r.kind == Kind::Event && r.field("unique") == Some("a7f1"));
         assert!(event.is_some());
+        // A field given at the span's creation is kept on its close; a counter (`Counts::items`) is an event of its own,
+        // which the file layer reads into the span's end record (see `capture_records`).
         let close = records.iter().find(|r| r.kind == Kind::Close && r.name == "capture.test.span");
-        assert_eq!(close.and_then(|c| c.field("items")), Some("3"));
+        assert_eq!(close.and_then(|c| c.field("pass")), Some("capture-test"));
+        let count = records.iter().find(|r| r.kind == Kind::Event && r.target == pg_span::COUNT_TARGET);
+        assert_eq!(count.and_then(|c| c.field("items")), Some("3"));
     }
 
     #[test]
     fn a_tally_on_a_scope_span_reaches_the_scope() {
-        let (_, _) = capture(|| {
+        let (totals, records) = capture(|| {
             let span = pg_span::pg_span!(tracing::Level::INFO, "capture.test.scope", tally_scope = true);
             let class = pg_span::Class::step("capture.test.tally");
             let handle = pg_span::tally_handle(&span, class);
             handle.add(Some(std::time::Duration::from_millis(2)), 5);
-            let totals = handle.totals();
-            assert_eq!(totals.map(|t| t.items), Some(5));
+            handle.totals()
         });
+        assert_eq!(totals.map(|t| t.items), Some(5));
+        assert!(
+            records.iter().any(|r| r.kind == Kind::Close && r.name == "capture.test.scope"),
+            "the scope span closed"
+        );
     }
 
     /// The records capture gives the file layer's records: a span's end with its own step tally, and the coverage check

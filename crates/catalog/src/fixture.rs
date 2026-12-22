@@ -15,7 +15,7 @@ pub use plan::{
 use std::path::Path;
 
 use crate::core::Catalog;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, changed_rows};
 use crate::schema::{apply_settings, register};
 use pg_model::ids::{FileId, FolderId};
 use pg_model::location::Location;
@@ -80,14 +80,16 @@ impl Drop for LedgerWritesFail {
     fn drop(&mut self) {
         let mut faulted = crate::writers::LEDGER_FAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(at) = faulted.iter().position(|f| *f == self.0) {
-            faulted.remove(at);
+            // The removal is the effect: the fault's name goes with it, and nothing needs it back.
+            drop(faulted.remove(at));
         }
     }
 }
 
-/// The write transactions this thread begins, timed while this is held: how long each held the catalog's write lock,
-/// from its begin to its commit or rollback (`transaction::write_transaction`; every catalog write but the
-/// preparation's version marks takes it). What a test of a walk measures: no hold may span a listing or a pause.
+/// The write transactions this thread begins, watched while this is held: the SQL work each did while it held the
+/// catalog's write lock, from its begin to its commit or rollback (`transaction::write_transaction`; every catalog write
+/// but the preparation's version marks takes it), and whether one is open now ([`WriteHolds::holding`]). What a test of a
+/// walk checks: no hold may span a listing or a pause.
 pub struct WriteHolds(());
 
 impl WriteHolds {
@@ -97,9 +99,17 @@ impl WriteHolds {
         WriteHolds(())
     }
 
-    /// The holds that ended since the watch began or was last taken, in the order they ended.
-    pub fn take(&self) -> Vec<std::time::Duration> {
+    /// The holds that ended since the watch began or was last taken, in the order they ended: each one's SQL work, in the
+    /// thread's SQL ticks of 100 000 virtual-machine steps (`pg_dbfile::install_progress`; `None` on a thread that has no
+    /// counter). A count of work, not a time, so the same work counts the same on any machine however busy.
+    pub fn take(&self) -> Vec<Option<u64>> {
         crate::transaction::take_holds()
+    }
+
+    /// Whether the calling thread has a watched write transaction open now: what a lister asks, to hold a walk to listing
+    /// nothing under the write lock.
+    pub fn holding() -> bool {
+        crate::transaction::holding()
     }
 }
 
@@ -126,10 +136,14 @@ fn retarget(conn: &Connection, from: i64, to: i64) -> Result<()> {
         .collect::<rusqlite::Result<_>>()?;
     let was_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 0;
     conn.pragma_update(None, "foreign_keys", false)?;
+    // A table with no row that names `from` moves none: zero is normal, and the rows moved are logged.
+    let mut moved = 0;
     for (table, column) in &refs {
-        conn.execute(&format!("UPDATE \"{table}\" SET \"{column}\" = ?1 WHERE \"{column}\" = ?2"), [to, from])?;
+        moved +=
+            conn.execute(&format!("UPDATE \"{table}\" SET \"{column}\" = ?1 WHERE \"{column}\" = ?2"), [to, from])?;
     }
-    conn.execute("UPDATE folders SET id = ?1 WHERE id = ?2", [to, from])?;
+    tracing::debug!(from, to, moved, "fixture.retarget.references");
+    changed_rows(conn.execute("UPDATE folders SET id = ?1 WHERE id = ?2", [to, from])?, 1)?;
     conn.pragma_update(None, "foreign_keys", was_on)?;
     Ok(())
 }
@@ -154,12 +168,11 @@ fn free_id(conn: &Connection, id: i64) -> Result<()> {
 pub(crate) fn fixture_folder(c: &Catalog, id: Option<i64>, path: &str) -> Result<i64> {
     let (conn, rules) = (&c.conn, c.rules());
     let location = location(rules, path)?;
-    conn.execute(
-        "INSERT INTO sqlite_sequence(name, seq) SELECT 'folders', ?1
-         WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'folders')",
-        [FIXTURE_IDS],
-    )?;
-    conn.execute("UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'folders' AND seq < ?1", [FIXTURE_IDS])?;
+    conn.execute_batch(&format!(
+        "INSERT INTO sqlite_sequence(name, seq) SELECT 'folders', {FIXTURE_IDS}
+         WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'folders');
+         UPDATE sqlite_sequence SET seq = {FIXTURE_IDS} WHERE name = 'folders' AND seq < {FIXTURE_IDS};"
+    ))?;
     let Some(id) = id else {
         return Ok(crate::tree::ensure_place(conn, rules, &location)?.0);
     };
@@ -232,7 +245,7 @@ fn kind_code(name: &str) -> Result<i64> {
 /// and its folder's merged folder. The link's id is the file's, so a test names a file's one grid entry by the file's id.
 pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
     let conn = &catalog.conn;
-    conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (1)", [])?;
+    conn.execute_batch("INSERT OR IGNORE INTO volumes(serial) VALUES (1)")?;
     for f in files {
         let mid: i64 =
             conn.query_row("SELECT mid FROM folders WHERE id = ?1", [f.folder.get()], |r| r.get(0)).map_err(|e| {
@@ -247,18 +260,24 @@ pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
         // A new row's change number, as the scan's writer takes it: one `meta.seq` a file, as the trigger it replaces took.
         let change: i64 =
             conn.query_row("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?;
-        conn.execute(
-            "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed, content_gen)
-             VALUES (?1, (SELECT id FROM volumes WHERE serial = 1), ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, 1)",
-            params![f.id.get(), f.file_ref, kind_code(f.kind)?, f.size, f.mtime, f.missing, f.turns.get(), change],
-        )
-        .map_err(|e| Error::step(format!("insert {}", name.display()), e))?;
-        conn.execute(
-            "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
-             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![f.id.get(), f.folder.get(), mid, f.name, ext.code(), f.size, f.mtime, f.missing, change],
-        )
-        .map_err(|e| Error::step(format!("link {}", name.display()), e))?;
+        changed_rows(
+            conn.execute(
+                "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed, content_gen)
+                 VALUES (?1, (SELECT id FROM volumes WHERE serial = 1), ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, 1)",
+                params![f.id.get(), f.file_ref, kind_code(f.kind)?, f.size, f.mtime, f.missing, f.turns.get(), change],
+            )
+            .map_err(|e| Error::step(format!("insert {}", name.display()), e))?,
+            1,
+        )?;
+        changed_rows(
+            conn.execute(
+                "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![f.id.get(), f.folder.get(), mid, f.name, ext.code(), f.size, f.mtime, f.missing, change],
+            )
+            .map_err(|e| Error::step(format!("link {}", name.display()), e))?,
+            1,
+        )?;
     }
     Ok(())
 }
@@ -267,10 +286,14 @@ pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
 /// so a file rewritten on disk is seen as changed only once this has run (the `files_pending_changed` trigger fires as it would).
 /// Written to its links, which the file takes its values from (`links_file_updated`).
 pub fn set_state(catalog: &Catalog, id: FileId, size: i64, mtime: i64) -> Result<()> {
-    catalog
+    let links = catalog
         .conn
         .execute(crate::queue::REWRITTEN_LINKS, params![id.get(), size, mtime])
         .map_err(|e| Error::step(format!("set the state of file {}", id.get()), e))?;
+    // A file in the catalog has links, and each of them takes the state: none means the file is not there.
+    if links == 0 {
+        return Err(Error::NotInCatalog { id: id.get() });
+    }
     Ok(())
 }
 

@@ -88,8 +88,7 @@ impl<T> WorkList<T> {
             Some(folder) => folder,
             None => {
                 let folder = read_folder(&mut self.folders)?;
-                self.folder_paths.insert(folder_id, folder);
-                folder
+                *self.folder_paths.entry(folder_id).or_insert(folder)
             }
         };
         Ok(FilePath { folder, name: self.names.push(name) })
@@ -197,9 +196,11 @@ impl FolderCache {
     fn touch(&mut self, folder: FolderId) {
         let tick = self.next_tick();
         if let Some(cached) = self.folders.get_mut(&folder) {
-            self.by_use.remove(&cached.used);
+            let removed = self.by_use.remove(&cached.used);
+            debug_assert_eq!(removed, Some(folder), "a cached folder's tick names it in by_use");
             cached.used = tick;
-            self.by_use.insert(tick, folder);
+            let replaced = self.by_use.insert(tick, folder);
+            debug_assert!(replaced.is_none(), "ticks never repeat");
         }
     }
 
@@ -208,8 +209,10 @@ impl FolderCache {
     fn insert(&mut self, folder: FolderId, path: Arc<[u8]>) {
         let tick = self.next_tick();
         self.bytes = self.bytes.saturating_add(path.len());
-        self.folders.insert(folder, CachedFolder { path, used: tick });
-        self.by_use.insert(tick, folder);
+        let replaced = self.folders.insert(folder, CachedFolder { path, used: tick });
+        debug_assert!(replaced.is_none(), "insert is only called for a folder that is not cached");
+        let replaced = self.by_use.insert(tick, folder);
+        debug_assert!(replaced.is_none(), "ticks never repeat");
         while self.bytes > FOLDER_CACHE_BYTES && self.folders.len() > 1 {
             let Some((_, oldest)) = self.by_use.pop_first() else { break };
             if let Some(gone) = self.folders.remove(&oldest) {
@@ -329,18 +332,18 @@ mod tests {
         let mut reads = Vec::new();
         // Eight folders of a MiB fill the 8 MiB working set exactly, so none is evicted yet.
         for folder in 0..8 {
-            fetch(&mut cache, folder, &mut reads);
+            assert_eq!(fetch(&mut cache, folder, &mut reads), usize::MIB);
         }
         assert_eq!(reads, [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!((cache.len(), cache.bytes()), (8, 8 * usize::MIB));
         // Folder 0 is used again, so folder 1 is now the least recently used.
-        fetch(&mut cache, 0, &mut reads);
-        fetch(&mut cache, 8, &mut reads);
+        assert_eq!(fetch(&mut cache, 0, &mut reads), usize::MIB);
+        assert_eq!(fetch(&mut cache, 8, &mut reads), usize::MIB);
         assert_eq!((cache.len(), cache.bytes()), (8, 8 * usize::MIB));
         reads.clear();
-        fetch(&mut cache, 0, &mut reads);
+        assert_eq!(fetch(&mut cache, 0, &mut reads), usize::MIB);
         assert!(reads.is_empty(), "folder 0 is still cached");
-        fetch(&mut cache, 1, &mut reads);
+        assert_eq!(fetch(&mut cache, 1, &mut reads), usize::MIB);
         assert_eq!(reads, [1], "folder 1 was evicted and is read again");
     }
 
@@ -355,7 +358,7 @@ mod tests {
         assert_eq!(long, FOLDER_CACHE_BYTES + usize::MIB);
         assert_eq!((cache.len(), cache.bytes()), (1, FOLDER_CACHE_BYTES + usize::MIB));
         // The next folder pushes the long one out.
-        fetch(&mut cache, 2, &mut reads);
+        assert_eq!(fetch(&mut cache, 2, &mut reads), usize::MIB);
         assert_eq!((cache.len(), cache.bytes()), (1, usize::MIB));
     }
 }

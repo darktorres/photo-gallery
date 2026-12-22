@@ -315,8 +315,8 @@ impl<T> Cursor<T> {
                 }
                 live.items(self.reads.examined.saturating_sub(before));
             }
-            span.record("spilled", walk.sort.is_some());
-            span.items(self.reads.examined);
+            // `record` returns the span itself, so its items are set on the same chain.
+            span.record("spilled", walk.sort.is_some()).items(self.reads.examined);
             span.total(walk.owed);
             drop(entered);
             walk.ready = Some(walk.finish(SORT_STEP)?);
@@ -977,9 +977,13 @@ impl Catalog {
                 "INSERT INTO placeholder_marks(volume, version, through) SELECT id, ?2, ?3 FROM volumes WHERE id = ?1
                  ON CONFLICT(volume) DO UPDATE SET version = excluded.version, through = excluded.through",
             )?;
+            let mut stored = 0;
             for &volume in &mark.volumes {
-                store.execute(rusqlite::params![volume, PLACEHOLDER_VERSION, mark.through])?;
+                // A row per volume that is still there: a volume removed since its read has none, by design, and is not an
+                // error. The rows stored are counted, so the gap is visible.
+                stored += store.execute(rusqlite::params![volume, PLACEHOLDER_VERSION, mark.through])?;
             }
+            tracing::debug!(volumes = mark.volumes.len(), stored, "placeholders.checked.stored");
         }
         tx.commit()?;
         Ok(true)
@@ -1260,11 +1264,10 @@ mod tests {
         insert(&c, &[file]).unwrap();
         raw::set_volume(&c, FileId::new(8), Some(i64::from(b'D')));
         c.conn
-            .execute(
+            .execute_batch(
                 "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                  SELECT file_id, 5, (SELECT mid FROM folders WHERE id = 5), name, ext, size, mtime, 0, changed
                  FROM links WHERE file_id = 8",
-                [],
             )
             .unwrap();
         let all = every_root(&c);
@@ -1305,13 +1308,14 @@ mod tests {
         let (_, before) = check(&c, x);
         assert!(before.contains(&9), "before the move, D:\\x lists file 9: {before:?}");
 
-        crate::tree::move_folder(
+        let moved = crate::tree::move_folder(
             &c.conn,
             PathRules::Windows,
             6,
             &crate::fixture::location(PathRules::Windows, r"D:\y\m").unwrap(),
         )
         .unwrap();
+        assert_eq!(moved.0, 6, "the moved folder keeps its row");
 
         let (x_total, x_list) = check(&c, x);
         assert!(!x_list.contains(&9), "after the move, D:\\x no longer lists file 9: {x_list:?}");
@@ -1345,13 +1349,14 @@ mod tests {
             (total, drain(cursor, 1024, |i| i.id.get()))
         };
 
-        crate::tree::move_folder(
+        let moved = crate::tree::move_folder(
             &c.conn,
             PathRules::Windows,
             6,
             &crate::fixture::location(PathRules::Windows, r"D:\y\m").unwrap(),
         )
         .unwrap();
+        assert_eq!(moved.0, 6, "the moved folder keeps its row");
 
         let (x_total, x_list) = check(&c, x);
         assert!(!x_list.contains(&9), "D:\\x no longer lists file 9: {x_list:?}");
@@ -1532,7 +1537,8 @@ mod tests {
         let mut moving = r"D:\x\m";
         let mut g_root = r"G:\z";
         let mut e_root = 0;
-        made(moving);
+        let made_id = made(moving);
+        assert_eq!(row(moving), Some(made_id), "the folder that moves has its row");
         crate::root_sets::owe(&c.conn);
         // xorshift: a fixed sequence, so a failure names a write that repeats.
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -1597,7 +1603,8 @@ mod tests {
                         file_in(made(&format!(r"{moving}\k")));
                         merged += 1;
                     }
-                    crate::tree::move_folder(&c.conn, rules, folder, &at(to)).unwrap();
+                    let moved = crate::tree::move_folder(&c.conn, rules, folder, &at(to)).unwrap();
+                    assert_eq!(moved.0, folder, "the moved folder keeps its row");
                     moving = to;
                 }
                 // The G root's row is merged into another row, as the keys step merges two spellings of one place: the other is
@@ -1609,7 +1616,13 @@ mod tests {
                     }
                     let (keep, drop) = (made(other), row(g_root).expect("the G root has its row"));
                     file_in(keep);
-                    crate::tree::merge_folder(&c.conn, rules, keep, drop).unwrap();
+                    // The links moved are the links the dropped row held: all of them move, and the count says so.
+                    let held: i64 = c
+                        .conn
+                        .query_row("SELECT count(*) FROM links WHERE folder_id = ?1", [drop], |r| r.get(0))
+                        .unwrap();
+                    let moved = crate::tree::merge_folder(&c.conn, rules, keep, drop).unwrap();
+                    assert_eq!(moved, u64::try_from(held).unwrap(), "the links the dropped row held moved");
                     g_root = other;
                     merged += 1;
                 }
@@ -1618,10 +1631,11 @@ mod tests {
                     match e_root {
                         0 => assert!(c.add_root(&at(r"E:\")).unwrap()),
                         1 => {
-                            c.remove_root(root_of(&c, r"E:\")).unwrap();
+                            assert!(c.remove_root(root_of(&c, r"E:\")).unwrap().is_some(), "the E root is removed");
                             if row(moving).is_none() {
                                 moving = r"D:\x\m";
-                                made(moving);
+                                let made_id = made(moving);
+                                assert_eq!(row(moving), Some(made_id), "the folder that moves has its row");
                             }
                         }
                         _ => assert!(c.add_root(&at(r"E:\y")).unwrap()),
@@ -1633,7 +1647,13 @@ mod tests {
                     if counted_below(&c) == crate::counts::IDLE && chance.is_multiple_of(8) {
                         crate::root_sets::owe(&c.conn);
                     }
-                    let _ = c.upgrade_step_sized("test", batch).unwrap();
+                    // The test is the only holder of the upgrade's lease, so a step is never `Busy`.
+                    let progress = c.upgrade_step_sized("test", batch).unwrap();
+                    assert_ne!(
+                        progress,
+                        crate::upgrade::Progress::Busy,
+                        "after write {op}: the test's own lease is never busy"
+                    );
                 }
             }
             assert_eq!(
@@ -1738,13 +1758,13 @@ mod tests {
         let (c, _dir) = catalog();
         let all = every_root(&c);
         c.conn
-            .execute("UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2", [])
+            .execute_batch("UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2")
             .unwrap();
         let cursor = c.import_cursor(&all).unwrap().with_page(1024);
         assert_eq!(cursor.total(), 2, "file 2 is marked in this run");
         assert_eq!(drain(cursor, 1024, |i| i.id.get()), vec![6, 5]);
 
-        c.conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'run'", []).unwrap();
+        c.conn.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'run'").unwrap();
         let cursor = c.import_cursor(&all).unwrap().with_page(1024);
         assert_eq!(cursor.total(), 3, "the mark is of an earlier run now");
         assert_eq!(drain(cursor, 1024, |i| i.id.get()), vec![2, 6, 5]);
@@ -1761,12 +1781,12 @@ mod tests {
             (cursor.total(), drain(cursor, 1024, |i| i.id.get()))
         };
         c.conn
-            .execute("UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2", [])
+            .execute_batch("UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2")
             .unwrap();
         assert_eq!(listed(), (2, vec![6, 5]), "file 2 is marked in this run");
-        c.conn.execute("UPDATE files SET borders_due = 1 - borders_due WHERE id = 2", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET borders_due = 1 - borders_due WHERE id = 2").unwrap();
         assert_eq!(listed(), (2, vec![6, 5]), "its borders are not its content");
-        c.conn.execute("UPDATE files SET mtime = mtime + 1 WHERE id = 2", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET mtime = mtime + 1 WHERE id = 2").unwrap();
         assert_eq!(listed(), (3, vec![2, 6, 5]), "its content changed, in the same run");
     }
 
@@ -1838,7 +1858,9 @@ mod tests {
                 let Some(batch) = cursor.take(page).unwrap() else { break };
                 for item in &batch.items {
                     done.push(item.id.get());
-                    c.conn.execute("UPDATE files SET pending = 0 WHERE id = ?1", [item.id.get()]).unwrap();
+                    let changed =
+                        c.conn.execute("UPDATE files SET pending = 0 WHERE id = ?1", [item.id.get()]).unwrap();
+                    assert_eq!(changed, 1, "file {} is updated", item.id.get());
                 }
                 stops += 1;
                 examined += cursor.examined();
@@ -1865,7 +1887,7 @@ mod tests {
         assert!(cursor.total_known());
         assert_eq!(total, 3, "the counts' pending files at S0");
         // Changed after S0: `files_source_changed` stamps its change number past S0, so the walk must not yield it.
-        c.conn.execute("UPDATE files SET size = size + 1 WHERE id = 6", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET size = size + 1 WHERE id = 6").unwrap();
         let mut yielded = Vec::new();
         while let Some(page) = cursor.take(1024).unwrap() {
             yielded.extend(page.items.iter().map(|i| i.id.get()));
@@ -1886,7 +1908,7 @@ mod tests {
         let mut cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(1024);
         let total = cursor.total();
         assert_eq!(total, 3, "the snapshot is files 2, 5 and 6: file 4 is not pending at S0");
-        c.conn.execute("UPDATE files SET pending = 1 WHERE id = 4", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET pending = 1 WHERE id = 4").unwrap();
         let mut yielded = Vec::new();
         while let Some(page) = cursor.take(1024).unwrap() {
             yielded.extend(page.items.iter().map(|i| i.id.get()));
@@ -1903,7 +1925,7 @@ mod tests {
     #[test]
     fn a_null_file_ref_is_listed_first_on_its_volume_and_the_pages_continue() {
         let (c, _dir) = catalog();
-        c.conn.execute("UPDATE files SET file_ref = NULL WHERE id = 2", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET file_ref = NULL WHERE id = 2").unwrap();
         let want: Vec<i64> = c.pending_import(&every_root(&c)).unwrap().items.iter().map(|i| i.id.get()).collect();
         assert_eq!(want.first(), Some(&2), "the NULL record sorts first: {want:?}");
         for page in [1, 2, 7, 1024] {
@@ -1923,13 +1945,15 @@ mod tests {
         while let Some(page) = cursor.take(1).unwrap() {
             for item in &page.items {
                 seen.push(item.id.get());
-                c.conn.execute("UPDATE files SET pending = 0 WHERE id = ?1", [item.id.get()]).unwrap();
+                let changed = c.conn.execute("UPDATE files SET pending = 0 WHERE id = ?1", [item.id.get()]).unwrap();
+                assert_eq!(changed, 1, "file {} is updated", item.id.get());
             }
             step += 1;
             if step == 1 {
                 // A processed file is made due again, and a due file changes: both get a change number past S0.
-                c.conn.execute("UPDATE files SET pending = 1 WHERE id = ?1", [seen[0]]).unwrap();
-                c.conn.execute("UPDATE files SET size = size + 1 WHERE id = 6", []).unwrap();
+                let changed = c.conn.execute("UPDATE files SET pending = 1 WHERE id = ?1", [seen[0]]).unwrap();
+                assert_eq!(changed, 1, "the processed file is made due again");
+                c.conn.execute_batch("UPDATE files SET size = size + 1 WHERE id = 6").unwrap();
             }
         }
         let mut unique = seen.clone();
@@ -2031,7 +2055,7 @@ mod tests {
         // File 3's analysis changes (its poster time; `analysis_changed` stamps the file and it stays analysed): its change
         // number passes the mark, and it alone is read and yielded. A turn would not do: it makes the file pending, and a
         // pending file owes its import first, not a placeholder.
-        c.conn.execute("UPDATE analysis SET poster_ms = coalesce(poster_ms, 0) + 1 WHERE file_id = 3", []).unwrap();
+        c.conn.execute_batch("UPDATE analysis SET poster_ms = coalesce(poster_ms, 0) + 1 WHERE file_id = 3").unwrap();
         let mut changed = c.placeholders_cursor(&every_root(&c)).unwrap();
         let mut yielded = Vec::new();
         while let Some(page) = changed.take(1024).unwrap() {

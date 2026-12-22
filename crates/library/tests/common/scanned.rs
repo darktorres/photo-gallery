@@ -17,7 +17,11 @@ pub(crate) fn scanned(prefix: &str, write: impl FnOnce(&Path) -> Result<()>) -> 
     let mut c = Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES)?;
     let ctl = Control::new();
     let root = location(&images)?;
-    c.add_root(&root)?;
-    pg_scan::scan(&mut c, &root, &mounts(), &ctl)?;
+    if !c.add_root(&root)? {
+        return Err("the images folder is already a root".into());
+    }
+    if !pg_scan::scan(&mut c, &root, &mounts(), &ctl)?.complete {
+        return Err("the scan was stopped".into());
+    }
     Ok((c, ctl, dir))
 }

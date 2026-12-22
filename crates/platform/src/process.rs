@@ -5,27 +5,37 @@
 //! window and ends with the process that started it: `spawn_background` arranges that (a job object on Windows, a
 //! parent-death signal on Linux). The figures are read at the call, and a figure the OS does not report is 0.
 
+use std::ffi::OsStr;
 use std::io;
 use std::process::{Child, Command};
 
-/// Keep a child process from opening a console window (on Windows).
+/// Starts `cmd` as a child process that does not open a console window (on Windows). The window flag is set on the
+/// command as the start is made: `creation_flags` returns the command, which has no use here, so the start is chained
+/// onto it.
 #[cfg(windows)]
-pub fn hide_console_window(cmd: &mut Command) {
+pub fn spawn_hidden(cmd: &mut Command) -> io::Result<Child> {
     use std::os::windows::process::CommandExt;
     /// CREATE_NO_WINDOW.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW).spawn()
 }
 
-/// Elsewhere there is no console window to keep from opening.
+/// Starts `cmd` as a child process. Elsewhere there is no console window to keep from opening.
 #[cfg(not(windows))]
-pub fn hide_console_window(_cmd: &mut Command) {}
+pub fn spawn_hidden(cmd: &mut Command) -> io::Result<Child> {
+    cmd.spawn()
+}
 
-/// Starts `cmd` as a child process that ends when this process does, however it ends: the app quitting runs no
-/// destructors, so a stay-open ExifTool would otherwise outlive it.
+/// Starts `program` as a child process that ends when this process does, however it ends: the app quitting runs no
+/// destructors, so a stay-open ExifTool would otherwise outlive it. It has no console window on Windows. `configure`
+/// sets the command's arguments and streams, and returns the command it configured.
 #[cfg(windows)]
-pub fn spawn_background(mut cmd: Command) -> io::Result<Child> {
-    let mut child = cmd.spawn()?;
+pub fn spawn_background<F>(program: &OsStr, configure: F) -> io::Result<Child>
+where
+    F: for<'a> FnOnce(&'a mut Command) -> &'a mut Command + Send + 'static,
+{
+    let mut cmd = Command::new(program);
+    let mut child = spawn_hidden(configure(&mut cmd))?;
     if let Err(error) = die_with_parent(&child) {
         // Without the job the child would outlive this process, so it is ended here and the start fails. A kill that
         // finds the child already gone is the expected end, so both of these are traces.
@@ -40,28 +50,41 @@ pub fn spawn_background(mut cmd: Command) -> io::Result<Child> {
     Ok(child)
 }
 
-/// Starts `cmd` as a child that the kernel ends when this process does, however it ends. Linux's parent-death signal is
-/// sent when the thread that started the child ends, so the starts are made on one thread that lives as long as the
-/// process (`spawner`): a child started on a short-lived thread would be killed when that thread ended.
+/// Starts `program` as a child that the kernel ends when this process does, however it ends. Linux's parent-death signal
+/// is sent when the thread that started the child ends, so the starts are made on one thread that lives as long as the
+/// process (`spawner`): a child started on a short-lived thread would be killed when that thread ended. `configure` runs
+/// on that thread and returns the command it configured.
 #[cfg(target_os = "linux")]
-pub fn spawn_background(cmd: Command) -> io::Result<Child> {
+pub fn spawn_background<F>(program: &OsStr, configure: F) -> io::Result<Child>
+where
+    F: for<'a> FnOnce(&'a mut Command) -> &'a mut Command + Send + 'static,
+{
     use std::sync::mpsc;
     let (reply, result) = mpsc::channel();
     let gone = || io::Error::other("the child spawner thread has ended");
-    spawner()?.send((cmd, reply)).map_err(|_| gone())?;
+    let configure: Configure = Box::new(configure);
+    spawner()?.send((program.to_owned(), configure, reply)).map_err(|_| gone())?;
     result.recv().map_err(|_| gone())?
 }
 
 /// Elsewhere nothing ends a child with this process. The app's own exit ends a stay-open ExifTool through its `Drop`;
 /// after a crash, a stay-open ExifTool keeps running, since it does not end when its pipes close.
 #[cfg(all(not(windows), not(target_os = "linux")))]
-pub fn spawn_background(mut cmd: Command) -> io::Result<Child> {
-    cmd.spawn()
+pub fn spawn_background<F>(program: &OsStr, configure: F) -> io::Result<Child>
+where
+    F: for<'a> FnOnce(&'a mut Command) -> &'a mut Command + Send + 'static,
+{
+    let mut cmd = Command::new(program);
+    configure(&mut cmd).spawn()
 }
 
-/// A start for the spawner thread: the command, and the channel its child (or its error) goes back on.
+/// A configuration of a command, run on the spawner thread: it sets the command's arguments and streams and returns it.
 #[cfg(target_os = "linux")]
-type Start = (Command, std::sync::mpsc::Sender<io::Result<Child>>);
+type Configure = Box<dyn for<'a> FnOnce(&'a mut Command) -> &'a mut Command + Send>;
+
+/// A start for the spawner thread: the program, its configuration, and the channel its child (or its error) goes back on.
+#[cfg(target_os = "linux")]
+type Start = (std::ffi::OsString, Configure, std::sync::mpsc::Sender<io::Result<Child>>);
 
 /// The queue to the spawner thread, which starts on first use. If the thread can't start, each start is an error.
 #[cfg(target_os = "linux")]
@@ -74,9 +97,10 @@ fn spawner() -> io::Result<&'static std::sync::mpsc::Sender<Start>> {
             std::thread::Builder::new()
                 .name("child spawner".to_string())
                 .spawn(move || {
-                    for (mut cmd, reply) in rx {
+                    for (program, configure, reply) in rx {
+                        let mut cmd = Command::new(&program);
                         // The caller has gone only if its reply can't be sent, and then nothing is left to tell it.
-                        if reply.send(spawn_with_parent_death(&mut cmd)).is_err() {
+                        if reply.send(spawn_with_parent_death(configure(&mut cmd))).is_err() {
                             tracing::trace!("process.spawn_reply_dropped");
                         }
                     }
@@ -98,9 +122,10 @@ fn spawn_with_parent_death(cmd: &mut Command) -> io::Result<Child> {
     // prctl takes its option's argument as an unsigned long. A signal number is positive, so unsigned_abs is its value;
     // the conversion is made here, not in the child.
     let sigkill = libc::c_ulong::from(libc::SIGKILL.unsigned_abs());
+    // The builder returns the command for chaining; the start below uses that returned command.
     // SAFETY: the closure runs in the forked child before exec, where only async-signal-safe calls are allowed. prctl and
     // getppid are, and the closure does not allocate: its error is a raw OS error.
-    unsafe {
+    let cmd = unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, sigkill) != 0 {
                 return Err(io::Error::last_os_error());
@@ -111,8 +136,8 @@ fn spawn_with_parent_death(cmd: &mut Command) -> io::Result<Child> {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }
             Ok(())
-        });
-    }
+        })
+    };
     cmd.spawn()
 }
 
@@ -161,7 +186,9 @@ fn kill_on_close_job() -> io::Result<usize> {
         }
         if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) == 0 {
             let error = io::Error::last_os_error();
-            CloseHandle(job);
+            if CloseHandle(job) == 0 {
+                crate::diag::failure("close_job", &io::Error::last_os_error().to_string());
+            }
             return Err(error);
         }
         Ok(job.addr())
@@ -390,7 +417,9 @@ pub fn threads() -> Vec<ThreadInfo> {
         more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
     }
     // SAFETY: the snapshot is this call's own handle, closed once.
-    unsafe { CloseHandle(snapshot) };
+    if unsafe { CloseHandle(snapshot) } == 0 {
+        crate::diag::failure("close_snapshot", &io::Error::last_os_error().to_string());
+    }
     found
 }
 
@@ -410,7 +439,9 @@ fn thread_times(tid: u32) -> Option<ThreadInfo> {
     // SAFETY: GetThreadTimes writes only the four FILETIMEs it is given; the handle is open for the call.
     let ok = unsafe { GetThreadTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) } != 0;
     // SAFETY: the handle is this call's own, closed once.
-    unsafe { CloseHandle(handle) };
+    if unsafe { CloseHandle(handle) } == 0 {
+        crate::diag::failure("close_thread", &io::Error::last_os_error().to_string());
+    }
     ok.then(|| ThreadInfo {
         id: u64::from(tid),
         created_ms: filetime_epoch_ms(created),
@@ -504,7 +535,9 @@ pub fn thread_name(id: u64) -> Option<String> {
     // below; the handle is open for the call.
     let hr = unsafe { GetThreadDescription(handle, &mut name) };
     // SAFETY: the handle is this call's own, closed once.
-    unsafe { CloseHandle(handle) };
+    if unsafe { CloseHandle(handle) } == 0 {
+        crate::diag::failure("close_thread", &io::Error::last_os_error().to_string());
+    }
     if hr < 0 || name.is_null() {
         return None;
     }
@@ -517,7 +550,9 @@ pub fn thread_name(id: u64) -> Option<String> {
         String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
     };
     // SAFETY: the buffer came from GetThreadDescription and is freed once, here.
-    unsafe { LocalFree(name.cast()) };
+    if !unsafe { LocalFree(name.cast()) }.is_null() {
+        crate::diag::failure("local_free", &io::Error::last_os_error().to_string());
+    }
     Some(text)
 }
 
@@ -1047,15 +1082,15 @@ mod figures_tests {
             .spawn(move || {
                 let start = std::time::Instant::now();
                 while start.elapsed() < Duration::from_millis(50) {
-                    std::hint::black_box(start);
+                    std::hint::spin_loop();
                 }
-                let _ = spun.send(current_thread_id());
-                let _ = released.recv();
+                spun.send(current_thread_id()).expect("the test is listening for the thread's id");
+                released.recv().expect("the test releases the thread");
             })
             .unwrap();
         let worker_id = spun_done.recv().unwrap();
         let listed = threads();
-        let _ = release.send(());
+        release.send(()).expect("the thread is waiting for its release");
         worker.join().unwrap();
         let seen = listed.iter().find(|thread| thread.id == worker_id).expect("the spinning thread is listed");
         assert!(seen.cpu_ms > 0.0, "{seen:?}");
@@ -1076,7 +1111,7 @@ mod figures_tests {
         let worker = std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
-                let _ = sent.send(current_thread_id());
+                sent.send(current_thread_id()).expect("the test is listening for the thread's id");
                 std::thread::sleep(Duration::from_millis(500));
             })
             .unwrap();
@@ -1129,10 +1164,10 @@ mod figures_tests {
         let worker = std::thread::spawn(move || {
             let start = std::time::Instant::now();
             while start.elapsed() < Duration::from_millis(100) {
-                std::hint::black_box(start);
+                std::hint::spin_loop();
             }
-            let _ = spun.send(current_thread_id());
-            let _ = released.recv();
+            spun.send(current_thread_id()).expect("the test is listening for the thread's id");
+            released.recv().expect("the test releases the thread");
         });
         let worker_id = spun_done.recv().unwrap();
         // The worker blocks soon after it reports; the list is read until it shows the wait, for up to 5 s.
@@ -1144,7 +1179,7 @@ mod figures_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let _ = release.send(());
+        release.send(()).expect("the thread is waiting for its release");
         worker.join().unwrap();
         assert_eq!(seen.state, "waiting", "{seen:?}");
         assert!(seen.wait_reason.is_some(), "{seen:?}");
@@ -1157,12 +1192,14 @@ mod figures_tests {
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn the_thread_cpu_clock_counts_a_spin_and_no_more_than_the_wall_clock() {
-        // The first call measures the cycle rate on Windows; it is made before the timed part.
-        let _ = current_thread_cpu_ns().expect("the thread CPU clock is read");
+        // The first call measures the cycle rate on Windows; it is made before the timed part, and its reading must not be
+        // ahead of the timed part's first one.
+        let warm_up = current_thread_cpu_ns().expect("the thread CPU clock is read");
         let wall = std::time::Instant::now();
         let first = current_thread_cpu_ns().unwrap();
+        assert!(warm_up <= first, "the thread CPU clock went back: {warm_up} then {first}");
         while wall.elapsed() < Duration::from_millis(50) {
-            std::hint::black_box(wall);
+            std::hint::spin_loop();
         }
         let last = current_thread_cpu_ns().unwrap();
         let elapsed = u64::try_from(wall.elapsed().as_nanos()).unwrap();
@@ -1194,10 +1231,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// `sleep` for `secs` seconds, with no input or output of its own.
-    fn sleeper(secs: u32) -> Command {
-        let mut cmd = Command::new("sleep");
-        cmd.arg(secs.to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        cmd
+    fn sleeper(secs: u32) -> impl for<'a> FnOnce(&'a mut Command) -> &'a mut Command + Send + 'static {
+        move |cmd| cmd.arg(secs.to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
     }
 
     /// Whether `pid` is still a process that runs or waits. A zombie (ended, not yet reaped) is not.
@@ -1211,12 +1246,15 @@ mod tests {
 
     #[test]
     fn a_child_outlives_the_thread_that_started_it() {
-        let mut child = std::thread::spawn(|| spawn_background(sleeper(30))).join().unwrap().unwrap();
+        let mut child = std::thread::spawn(|| spawn_background(std::ffi::OsStr::new("sleep"), sleeper(30)))
+            .join()
+            .unwrap()
+            .unwrap();
         // The thread has ended; the child has not.
         std::thread::sleep(Duration::from_millis(200));
         assert!(alive(child.id()), "the child ended with the thread that started it");
         child.kill().unwrap();
-        child.wait().unwrap();
+        assert!(!child.wait().unwrap().success(), "a killed child does not exit successfully");
     }
 
     // The helper for the next test: starts a child and exits at once, without running destructors. It does nothing
@@ -1227,7 +1265,7 @@ mod tests {
         if std::env::var_os("PG_PLATFORM_SPAWN_HELPER").is_none() {
             return;
         }
-        let child = spawn_background(sleeper(60)).unwrap();
+        let child = spawn_background(std::ffi::OsStr::new("sleep"), sleeper(60)).unwrap();
         println!("pid={}", child.id());
         std::process::exit(0);
     }
@@ -1254,7 +1292,12 @@ mod tests {
         }
         let outlived = alive(pid);
         if outlived {
-            let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+            // Cleaned up before the failure is reported: a kill that fails is named in the message too.
+            let killed = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+            assert!(
+                killed.is_ok_and(|status| status.success()),
+                "the child {pid} outlived the process, and kill failed"
+            );
         }
         assert!(!outlived, "the child {pid} outlived the process that started it");
     }

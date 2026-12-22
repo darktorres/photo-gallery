@@ -77,6 +77,8 @@ impl Default for StartConfig {
 }
 
 /// The writer as `start` asks for it: with the test fault it names, when there is one.
+/// The writer as the app runs it, or with the fault `start` names (the `fault` feature's tests).
+#[cfg(feature = "fault")]
 fn spawn_writer(
     catalog_path: PathBuf,
     thumbs: Arc<ThumbCache>,
@@ -85,11 +87,22 @@ fn spawn_writer(
     mounts: Arc<Mounts>,
     start: &StartConfig,
 ) -> pg_writeback::Result<Writer> {
-    #[cfg(feature = "fault")]
     if let Some(fault) = start.writer_fault {
         return Writer::start_with_fault(catalog_path, thumbs, changes, fault, notices, mounts);
     }
-    let _ = start;
+    Writer::start(catalog_path, thumbs, changes, notices, mounts)
+}
+
+/// The writer as the app runs it (without the `fault` feature, `StartConfig` has no fault to name).
+#[cfg(not(feature = "fault"))]
+fn spawn_writer(
+    catalog_path: PathBuf,
+    thumbs: Arc<ThumbCache>,
+    changes: Arc<Bus<Change>>,
+    notices: Arc<dyn NoticeSink>,
+    mounts: Arc<Mounts>,
+    _start: &StartConfig,
+) -> pg_writeback::Result<Writer> {
     Writer::start(catalog_path, thumbs, changes, notices, mounts)
 }
 
@@ -249,7 +262,7 @@ impl Library {
             return;
         }
         let now = Instant::now();
-        let due = *slot.retry_at.get_or_insert(now + RESTART_WAIT * 2u32.pow(slot.restarts));
+        let due = *slot.retry_at.get_or_insert_with(|| now + RESTART_WAIT * 2u32.pow(slot.restarts));
         if now < due {
             return;
         }
@@ -300,7 +313,9 @@ impl Library {
         if let Some(mut slot) = self.writer() {
             slot.stopping = true;
             // A writer still in a copy is finished from its temp at the next start: its wait isn't in the result.
-            slot.writer.stop(wait);
+            if !slot.writer.stop(wait) {
+                tracing::warn!("the library's writer did not end within its stop wait");
+            }
         }
         self.runner.stop(wait)
     }
@@ -549,12 +564,7 @@ impl LibraryService {
         }
         // The start is one span (`library.start`, info, owning its transactions' tallies), and its steps its children: the
         // keys, the parks and the services (`pg_library`), the writer, the pending scans and the leftovers (here).
-        let span = pg_span::pg_span!(
-            tracing::Level::INFO,
-            "library.start",
-            outcome = tracing::field::Empty,
-            tally_scope = true
-        );
+        let span = pg_span::pg_span!(tracing::Level::INFO, "library.start", tally_scope = true);
         let _start = span.enter();
         let cache_opening = self.thumbs.is_opening();
         let library = Library::start(
@@ -569,23 +579,27 @@ impl LibraryService {
         let library = match library {
             Ok(library) => library,
             Err(e) => {
-                span.record("outcome", "failed");
-                tracing::warn!(error = %e, "library.start: the library did not start; the next use tries again");
+                tracing::warn!(
+                    outcome = "failed",
+                    error = %e,
+                    "library.start: the library did not start; the next use tries again"
+                );
                 return Err(e);
             }
         };
         // The scans asked for before the app quit are walked now: their requests are kept until each complete walk ends.
         {
-            let pending =
-                pg_span::pg_span!(tracing::Level::INFO, "library.start.pending_scans", roots = tracing::field::Empty);
+            let pending = pg_span::pg_span!(tracing::Level::INFO, "library.start.pending_scans");
             let _pending = pending.enter();
             match self.catalogs.with_catalog(|c| c.pending_scans()) {
-                Ok(roots) if roots.is_empty() => {
-                    pending.record("roots", 0u64);
-                }
                 Ok(roots) => {
-                    pending.record("roots", u64::try_from(roots.len()).unwrap_or(u64::MAX));
-                    library.scan(roots);
+                    tracing::info!(
+                        roots = roots.len(),
+                        "library.start.pending_scans: the scans kept from the last run"
+                    );
+                    if !roots.is_empty() {
+                        library.scan(roots);
+                    }
                 }
                 Err(e) => self.inbox.post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
             }
@@ -597,7 +611,7 @@ impl LibraryService {
             let _leftovers = pg_span::pg_span!(tracing::Level::INFO, "library.start.leftovers").entered();
             self.retry_leftovers();
         }
-        span.record("outcome", "started");
+        tracing::info!(outcome = "started", "library.start: the library is running");
         let running = self.cell.get_or_init(|| library);
         // A table change that came before the job was in its cell was not heard (the first read of the drives among them): the
         // coordinator compares its lanes again now, and the writer looks at the drives again.
@@ -668,19 +682,17 @@ impl LibraryService {
     /// drives are read again and the add tried once more (the wait is for that read, not for the catalog). An add made
     /// before the drives were first read waits for that read.
     ///
-    /// The add is one span (`library.add_folder`, info, owning its transactions' tallies), with whether it waited for a read
-    /// of the drives (`reread`) and whether it finished removals first (`finished_removals`).
+    /// The add is one span (`library.add_folder`, info, owning its transactions' tallies). Whether it waited for a read of
+    /// the drives (`reread`) and whether it finished removals first (`finished_removals`) are said as events inside it.
     pub fn add_folder(&self, path: &std::path::Path) -> Result<Added> {
         let span = pg_span::pg_span!(
             tracing::Level::INFO,
             "library.add_folder",
-            reread = tracing::field::Empty,
-            finished_removals = tracing::field::Empty,
             running = self.running().is_some(),
             tally_scope = true
         );
         let _add = span.enter();
-        self.mount_watch.known(Some(Instant::now() + ADD_WAIT), &|| false);
+        self.mount_watch.wait_known(Some(Instant::now() + ADD_WAIT), &|| false);
         let add = || -> Result<Added> {
             let mounts = self.mounts().table();
             self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, &mounts, path)))?.map_err(
@@ -697,7 +709,7 @@ impl LibraryService {
             Err(Error::FolderRefused { folder, reason: RefusedReason::NoStableIdentity })
                 if self.mounts().table().locate(&folder).is_none() =>
             {
-                span.record("reread", true);
+                tracing::info!(reread = true, "library.add_folder: the volume is unknown; the drives are read again");
                 let ticket = self.mount_watch.request_read();
                 match self.mount_watch.wait_for(ticket, Instant::now() + ADD_WAIT) {
                     Wait::Read => add()?,
@@ -710,7 +722,10 @@ impl LibraryService {
             // A removal kept for its unfinished writes refuses the add. With the library not running nothing else finishes
             // it, so the removals are finished here, and the add is tried again.
             Err(Error::FolderRefused { .. }) if self.running().is_none() => {
-                span.record("finished_removals", true);
+                tracing::info!(
+                    finished_removals = true,
+                    "library.add_folder: the kept removals are finished here first"
+                );
                 self.finish_removals_here()?;
                 add()?
             }
@@ -774,8 +789,15 @@ impl LibraryService {
             // Ends with the watch when the app closes first: the records stay for the next start.
             let mounts = watch.known(None, &|| false);
             if mounts.known() {
+                let mut left = 0usize;
                 for temp in &leftovers {
-                    unlink_leftover(&catalogs, &mounts, temp);
+                    left += usize::from(unlink_leftover(&catalogs, &mounts, temp).is_some());
+                }
+                if left > 0 {
+                    tracing::info!(
+                        files = left,
+                        "temp files left behind weren't deleted; the next start tries them again"
+                    );
                 }
             }
         });
@@ -986,7 +1008,7 @@ mod tests {
         let (library, sink, dir) = library("library-start");
         assert_eq!(sink.calls()[..1], ["resolve Status"]);
         assert!(library.stop());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // `write-stopped` is posted where the restarts run out, once; a writer stopped at shutdown posts nothing.
@@ -995,7 +1017,7 @@ mod tests {
         let (library, sink, dir) = library("library-given-up");
         {
             let mut slot = library.writer().expect("the library has a writer");
-            slot.writer.stop(JOB_STOP_WAIT);
+            assert!(slot.writer.stop(JOB_STOP_WAIT), "an idle writer stops in time");
             slot.restarts = MAX_RESTARTS;
             library.tend(&mut slot);
             assert!(slot.given_up);
@@ -1006,7 +1028,7 @@ mod tests {
         assert_eq!(stopped(&sink), 1);
         assert!(library.stop());
         assert_eq!(stopped(&sink), 1, "a stop posts nothing");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A restart posts nothing: a writer that has ended is started again once its wait is over, and that is not news
@@ -1019,7 +1041,7 @@ mod tests {
         let before = posts(&sink);
         {
             let mut slot = library.writer().expect("the library has a writer");
-            slot.writer.stop(JOB_STOP_WAIT);
+            assert!(slot.writer.stop(JOB_STOP_WAIT), "an idle writer stops in time");
             // Its wait is over: the restart is due now.
             slot.retry_at = Some(Instant::now());
             library.tend(&mut slot);
@@ -1029,7 +1051,7 @@ mod tests {
         }
         assert_eq!(posts(&sink), before, "a restart posts nothing: {:?}", sink.calls());
         assert!(library.stop());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A writer that has run for `RESTART_RESET` is healthy: its restart count starts over, so its next failure gets the
@@ -1051,7 +1073,7 @@ mod tests {
         }
         assert_eq!(sink.calls().len(), before, "a reset posts nothing: {:?}", sink.calls());
         assert!(library.stop());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The writer's `write-stopped` state of one run is cleared by the next run's start, which is the healthy restart:
@@ -1062,7 +1084,7 @@ mod tests {
         let (first, first_sink, dir) = library("library-restart-given-up");
         {
             let mut slot = first.writer().expect("the library has a writer");
-            slot.writer.stop(JOB_STOP_WAIT);
+            assert!(slot.writer.stop(JOB_STOP_WAIT), "an idle writer stops in time");
             slot.restarts = MAX_RESTARTS;
             first.tend(&mut slot);
             assert!(slot.given_up);
@@ -1090,6 +1112,6 @@ mod tests {
         assert!(!second.status().writer_stopped, "the new run's writer is not given up");
         assert!(!sink.calls().iter().any(|c| c == "post write-stopped"), "{:?}", sink.calls());
         assert!(second.stop());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

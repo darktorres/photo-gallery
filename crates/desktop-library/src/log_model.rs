@@ -392,7 +392,8 @@ impl qobject::LogModel {
         let dropped = front_to_drop(&self.rows, end);
         if dropped > 0 {
             self.as_mut().begin_remove_rows(&root, 0, qt_int(dropped - 1));
-            self.as_mut().rust_mut().rows.drain(..dropped);
+            // The rows are removed when the `Drain` is dropped: dropping it is the removal.
+            drop(self.as_mut().rust_mut().rows.drain(..dropped));
             self.as_mut().end_remove_rows();
         }
         let start = self.rows.front().map_or(end, |record| record.offset);
@@ -841,7 +842,12 @@ fn delete_run(dir: &Path, name: &str) -> bool {
         pg_platform::diag::failure("run_file_not_deleted", &format!("{}: {e}", log.display()));
         return false;
     }
-    let _ = fs::remove_file(log.with_extension("live"));
+    // The sidecar is there only for a run that was live, so its absence is normal; any other failure is counted.
+    if let Err(e) = fs::remove_file(log.with_extension("live"))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        pg_platform::diag::failure("live_sidecar_not_deleted", &format!("{}: {e}", log.display()));
+    }
     true
 }
 

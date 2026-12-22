@@ -45,7 +45,7 @@
 )]
 
 use std::io::Write as _;
-use std::sync::Barrier;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_model::bytes::ByteUnits;
@@ -99,6 +99,37 @@ const STAGES: [(&str, &str, &str); 6] = [
 
 const NAMED: &str = "mfolders mf CROSS JOIN links l INDEXED BY links_mn ON l.mid = mf.id";
 
+/// The threads of one `threads` round, held until all of them have arrived, so that they start together.
+struct StartGate {
+    threads: usize,
+    arrived: Mutex<Arrived>,
+    all_arrived: Condvar,
+}
+
+/// How many threads have reached the gate.
+#[derive(Default)]
+struct Arrived {
+    count: usize,
+}
+
+impl StartGate {
+    fn new(threads: usize) -> Self {
+        Self { threads, arrived: Mutex::new(Arrived::default()), all_arrived: Condvar::new() }
+    }
+
+    /// Waits until `threads` threads have called this. A poisoned lock is taken as it is: the count is still right.
+    fn wait(&self) {
+        let mut arrived = self.arrived.lock().unwrap_or_else(PoisonError::into_inner);
+        arrived.count += 1;
+        if arrived.count == self.threads {
+            self.all_arrived.notify_all();
+        }
+        while arrived.count < self.threads {
+            arrived = self.all_arrived.wait(arrived).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
 /// A place in the list: a merged folder and a name in it.
 struct Place {
     link: i64,
@@ -134,13 +165,16 @@ fn cpu() -> Duration {
     Duration::from_nanos(pg_platform::process::current_thread_cpu_ns().unwrap_or(0))
 }
 
-fn misses(conn: &Connection) -> i64 {
+fn misses(conn: &Connection) -> Result<i64> {
     let (mut current, mut highwater) = (0, 0);
     // SAFETY: an open connection's handle, on its own thread between statements; the out pointers are locals.
-    unsafe {
+    let status = unsafe {
         ffi::sqlite3_db_status(conn.handle(), ffi::SQLITE_DBSTATUS_CACHE_MISS, &raw mut current, &raw mut highwater, 0)
     };
-    i64::from(current)
+    if status != ffi::SQLITE_OK {
+        return Err(format!("sqlite3_db_status returned {status}").into());
+    }
+    Ok(i64::from(current))
 }
 
 struct Probe {
@@ -205,8 +239,11 @@ impl Probe {
                 &mut kept,
             )?;
         }
-        let took = Took { wall: wall.elapsed(), cpu: cpu() - cpu0, misses: misses(&conn), rows: kept.len() };
-        std::hint::black_box(&kept);
+        let took =
+            Took { wall: wall.elapsed(), cpu: cpu().saturating_sub(cpu0), misses: misses(&conn)?, rows: kept.len() };
+        if std::hint::black_box(&kept).len() > rows {
+            return Err("more rows than asked for".into());
+        }
         Ok(took)
     }
 
@@ -225,7 +262,7 @@ impl Probe {
             [place.link],
             &mut kept,
         )?;
-        Ok(Took { wall: wall.elapsed(), cpu: cpu() - cpu0, misses: misses(&conn), rows: kept.len() })
+        Ok(Took { wall: wall.elapsed(), cpu: cpu().saturating_sub(cpu0), misses: misses(&conn)?, rows: kept.len() })
     }
 }
 
@@ -241,17 +278,19 @@ fn built(stages: usize) -> (String, String) {
 fn take(conn: &Connection, sql: &str, params: impl Params, kept: &mut Vec<[i64; 10]>) -> Result<()> {
     let mut stmt = conn.prepare(sql)?;
     let columns = stmt.column_count();
-    let mut rows = stmt.query(params)?;
-    while let Some(row) = rows.next()? {
-        let mut entry = [0_i64; 10];
-        for i in 0..columns {
-            if let ValueRef::Integer(n) = row.get_ref(i)? {
-                entry[i % 10] ^= n;
+    {
+        // Scoped so that the rows, which borrow the statement, are finished before its status is read.
+        let mut rows = stmt.query(params)?;
+        while let Some(row) = rows.next()? {
+            let mut entry = [0_i64; 10];
+            for i in 0..columns {
+                if let ValueRef::Integer(n) = row.get_ref(i)? {
+                    entry[i % 10] ^= n;
+                }
             }
+            kept.push(entry);
         }
-        kept.push(entry);
     }
-    drop(rows);
     if stmt.get_status(StatementStatus::Sort) != 0 {
         return Err("the statement sorted: it is not the list's plan".into());
     }
@@ -326,16 +365,16 @@ fn threads(probe: &Probe, rounds: usize, rows: usize, rng: &mut Rng) -> Result<(
     for round in 0..rounds {
         for n in [1_usize, 2, 4, 8, 12] {
             let places = probe.places(n, rng)?;
-            let barrier = Barrier::new(n);
+            let gate = StartGate::new(n);
             let cache = GRID_CACHE / count_u64(n);
             let start = Instant::now();
             let took = std::thread::scope(|s| {
                 let running: Vec<_> = places
                     .iter()
                     .map(|place| {
-                        let barrier = &barrier;
+                        let gate = &gate;
                         s.spawn(move || {
-                            barrier.wait();
+                            gate.wait();
                             probe.named(place, rows, STAGES.len(), cache)
                         })
                     })
@@ -570,10 +609,11 @@ fn processor(probe: &Probe, places: &[Place], rows: usize) -> Result<()> {
     kinds.push(("the name index alone".into(), ("l.id".into(), String::new()), true));
     let mut totals = vec![Took::default(); kinds.len()];
     let mut reopened = Took::default();
+    let mut warm = Took::default();
     for place in places {
         let conn = probe.open(u64::GIB)?;
         let run = |conn: &Connection, (columns, joins): &(String, String), read: bool| -> Result<Took> {
-            let (before, cpu0, wall) = (misses(conn), cpu(), Instant::now());
+            let (before, cpu0, wall) = (misses(conn)?, cpu(), Instant::now());
             let mut kept = Vec::with_capacity(rows);
             let sql = |of: &str, order: &str, left: usize| {
                 format!(
@@ -591,14 +631,25 @@ fn processor(probe: &Probe, places: &[Place], rows: usize) -> Result<()> {
             if left > 0 {
                 take_if(conn, &sql("mf.key > ?1", "mf.key, ", left), [&place.folder], &mut kept, read)?;
             }
-            Ok(Took { wall: wall.elapsed(), cpu: cpu() - cpu0, misses: misses(conn) - before, rows: kept.len() })
+            Ok(Took {
+                wall: wall.elapsed(),
+                cpu: cpu().saturating_sub(cpu0),
+                misses: misses(conn)? - before,
+                rows: kept.len(),
+            })
         };
-        run(&conn, &kinds[0].1, true)?;
+        warm.add(run(&conn, &kinds[0].1, true)?);
         for ((_, statement, read), total) in kinds.iter().zip(&mut totals) {
             total.add(run(&conn, statement, *read)?);
         }
         reopened.add(run(&probe.open(GRID_CACHE)?, &kinds[0].1, true)?);
     }
+    say!(
+        "the warm-up runs, not in the totals: {:5.2} us a row (wall {:5.2}, {:.4} pages a row)",
+        warm.each(warm.cpu),
+        warm.each(warm.wall),
+        warm.misses as f64 / warm.rows as f64
+    );
     for ((name, ..), t) in kinds.iter().zip(&totals) {
         say!(
             "{name:<32} {:5.2} us a row (wall {:5.2}, {:.4} pages a row)",

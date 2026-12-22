@@ -22,13 +22,13 @@ pub struct AppendFile {
 /// but not for deleting (on Windows), so it cannot be unlinked while the returned handle lives.
 pub fn open(path: &Path) -> io::Result<AppendFile> {
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    let options = options.create(true).append(true);
     #[cfg(windows)]
-    {
+    let options = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-    }
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+    };
     let file = options.open(path)?;
     Ok(AppendFile { file: Arc::new(file), path: Arc::from(path) })
 }

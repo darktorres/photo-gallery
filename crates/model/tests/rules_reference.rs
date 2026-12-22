@@ -44,7 +44,9 @@ fn unescape(field: &str) -> Fallible<String> {
         match chars.next() {
             Some('\\') => out.push('\\'),
             Some('u') => {
-                assert_eq!(chars.next(), Some('{'), "a \\u escape: {field:?}");
+                if chars.next() != Some('{') {
+                    return Err(format!("a \\u escape: {field:?}").into());
+                }
                 let hex: String = chars.by_ref().take_while(|&c| c != '}').collect();
                 let cp = u32::from_str_radix(&hex, 16).map_err(|e| format!("hex {hex:?} in {field:?}: {e}"))?;
                 out.push(char::from_u32(cp).ok_or_else(|| format!("{cp:#x} is not a scalar value, in {field:?}"))?);
@@ -92,15 +94,14 @@ fn new_fold(c: char) -> Vec<u16> {
 }
 
 #[test]
-fn the_corpus_has_its_rows() -> Fallible<()> {
-    let rows = rows()?;
+fn the_corpus_has_its_rows() {
+    let rows = rows().expect("the corpus reads");
     assert_eq!(
         rows.len(),
         1934,
         "the corpus has 1934 rows: a change to the reference corpus changes what this test covers"
     );
     assert_eq!(rows.iter().filter(|r| r.kind == "folder").count(), 1008);
-    Ok(())
 }
 
 /// A row repeated in the corpus adds no coverage: each row is distinct (RV-0285).
@@ -114,26 +115,28 @@ fn the_corpus_rows_are_distinct() {
 }
 
 #[test]
-fn the_fold_changed_only_for_the_intended_characters() -> Fallible<()> {
-    let chars: BTreeSet<char> =
-        rows()?.iter().flat_map(|r| r.input.chars().chain(r.merged.chars()).collect::<Vec<_>>()).collect();
-    let mut unexpected = BTreeSet::new();
+fn the_fold_changed_only_for_the_intended_characters() {
+    let chars: BTreeSet<char> = rows()
+        .expect("the corpus reads")
+        .iter()
+        .flat_map(|r| r.input.chars().chain(r.merged.chars()).collect::<Vec<_>>())
+        .collect();
+    let mut unexpected = Vec::new();
     for &a in &chars {
         for &b in &chars {
             let old = old_fold(a) == old_fold(b);
             let new = new_fold(a) == new_fold(b);
             let intended = |c: char| INTENDED.contains(&c) || u32::from(c) > 0xFFFF;
             if old != new && !(intended(a) && intended(b)) {
-                unexpected.insert((a, b));
+                unexpected.push((a, b));
             }
         }
     }
     assert!(unexpected.is_empty(), "characters whose fold changed without being listed: {unexpected:?}");
-    Ok(())
 }
 
 #[test]
-fn a_folder_key_is_each_parts_name_key_escaped_then_its_terminator() -> Fallible<()> {
+fn a_folder_key_is_each_parts_name_key_escaped_then_its_terminator() {
     let escaped = |key: &[u8]| -> Vec<u8> {
         key.iter()
             .flat_map(|&b| match b {
@@ -143,7 +146,7 @@ fn a_folder_key_is_each_parts_name_key_escaped_then_its_terminator() -> Fallible
             })
             .collect()
     };
-    for row in rows()?.iter().filter(|r| r.kind == "folder") {
+    for row in rows().expect("the corpus reads").iter().filter(|r| r.kind == "folder") {
         let parts = components(&row.merged);
         for rules in [PathRules::Windows, PathRules::Posix] {
             let expected: Vec<u8> =
@@ -153,7 +156,6 @@ fn a_folder_key_is_each_parts_name_key_escaped_then_its_terminator() -> Fallible
         let posix: Vec<u8> = parts.iter().flat_map(|p| [escaped(p.as_bytes()), vec![0x01]].concat()).collect();
         assert_eq!(PathRules::Posix.folder_key(&parts), posix, "Posix keys are the exact bytes: {:?}", row.merged);
     }
-    Ok(())
 }
 
 #[test]

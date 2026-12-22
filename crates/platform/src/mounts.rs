@@ -24,6 +24,8 @@ use std::sync::{Arc, RwLock};
 use pg_model::location::{Location, ShowLocation};
 use pg_model::rules::PathRules;
 
+#[cfg(any(test, feature = "testing"))]
+mod holds;
 mod label;
 mod points;
 mod reader;
@@ -31,9 +33,11 @@ mod source;
 mod table;
 mod threads;
 
+#[cfg(any(test, feature = "testing"))]
+pub use holds::{Held, Holds};
 pub use label::display_label;
 pub use points::{Identity, Listed, MountPoint, Probe, Refusal};
-pub use reader::{CEILING, DEADLINE, Identify, Listing, SystemReader};
+pub use reader::{CEILING, DEADLINE, Expiry, Identify, Listing, ReadError, SystemReader, Waiting};
 pub use source::{Event, EventKind, MountSource, ReadKey, Sink, Watching, system_source};
 pub use table::{Fingerprint, Mount, MountTable, Reachability, Status, Unready};
 pub use threads::{ThreadHooks, set_thread_hooks};
@@ -115,11 +119,13 @@ impl MountsWriter {
             let visible = !current.same_for_consumers(&table);
             // The swap is first, then the count: a reader that sees the new generation sees the table it counts.
             let old = std::mem::replace(&mut *current, Arc::new(table));
+            if differs {
+                // Bumped under the write lock, so no other replacement counts between this load and the store.
+                let next = self.mounts.generation.load(Ordering::Relaxed) + 1;
+                self.mounts.generation.store(next, Ordering::Release);
+            }
             (old, differs, visible)
         };
-        if differs {
-            self.mounts.generation.fetch_add(1, Ordering::Release);
-        }
         Replaced { old, differs, visible }
     }
 
@@ -127,7 +133,13 @@ impl MountsWriter {
     pub fn refresh(&self) {
         match read_system() {
             Ok(table) => {
-                self.set(table);
+                let replaced = self.set(table);
+                if replaced.visible {
+                    tracing::debug!(
+                        differs = replaced.differs,
+                        "mounts.refreshed: the table changed for its consumers"
+                    );
+                }
             }
             Err(e) => crate::diag::failure("mounts_unreadable", &e.to_string()),
         }
@@ -148,7 +160,7 @@ pub(crate) fn read_or_unknown() -> MountTable {
 /// file IDs, a Linux file system with no UUID, a mount another covers) is refused; the pseudo file systems (`/proc`,
 /// `/sys`) are left out.
 pub fn read_system() -> io::Result<MountTable> {
-    SystemReader::system().read(&BTreeSet::new(), true)
+    SystemReader::system().read(&BTreeSet::new(), true).map_err(io::Error::from)
 }
 
 impl SystemReader {
@@ -218,7 +230,9 @@ mod windows {
             }
         };
         // SAFETY: `find` came from FindFirstVolumeW and is closed only here.
-        unsafe { FindVolumeClose(find) };
+        if unsafe { FindVolumeClose(find) } == 0 {
+            crate::diag::failure("find_volume_close", &io::Error::last_os_error().to_string());
+        }
         result
     }
 
@@ -227,8 +241,11 @@ mod windows {
     /// removed disk's "no disk" dialog from waiting for a click.
     pub(super) fn identify(listed: &Listed) -> io::Result<Probe> {
         let mut old = 0;
-        // SAFETY: `old` is a valid out-pointer for the previous mode; the new mode is a plain flag.
-        unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old) };
+        // SAFETY: `old` is a valid out-pointer for the previous mode; the new mode is a plain flag. Without the mode, a
+        // removed disk could raise its dialog and hold the read, so the identity is not read then.
+        if unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
         let mut lister = crate::dir::Lister::new();
         let dir = lister.open(&crate::names::units_of(listed.guid_path.as_bytes()))?;
         let device = lister.device(&dir);
@@ -324,7 +341,7 @@ mod linux {
         let Some(first) = listed.points.first() else { return Ok(Probe::NoIdentity) };
         let mut bytes = rules.join(&first.at);
         if bytes.len() > 1 && bytes.last() == Some(&rules.sep_byte()) {
-            bytes.pop();
+            bytes.truncate(bytes.len() - 1);
         }
         let units = crate::names::units_of(&bytes);
         if pseudo(&units) {
@@ -591,7 +608,7 @@ mod tests {
             (path(PathRules::Windows, r"F:\x"), Refusal::NoIdentity),
         ]);
         assert_eq!(a, b, "order-independent");
-        let c = b.clone().with_refused(vec![]);
+        let c = b.with_refused(vec![]);
         assert_ne!(a, c, "equality covers the refusals");
     }
 

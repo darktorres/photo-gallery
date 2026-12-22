@@ -542,7 +542,7 @@ mod tests {
     fn a_cut_block_is_corrupt_and_a_long_name_is_refused() {
         let frame = Frame { volume: 3, id: 9, name: "cut".encode_utf16().collect(), aux: Some(4), ..Frame::default() };
         let mut encoder = BlockEncoder::new();
-        encoder.push(&frame).unwrap();
+        assert!(encoder.push(&frame).unwrap().is_none(), "one small frame fills no block");
         let block = encoder.finish().unwrap();
         assert!(decode_block(&block[..block.len() - 1]).is_err());
         let long = Frame { name: vec![0x61; MAX_NAME_UNITS + 1], ..Frame::default() };

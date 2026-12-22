@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -68,7 +67,7 @@ pub struct TreeListing {
     /// How long each open takes (a disk's seek): none by default.
     open_delay: Duration,
     /// The entries given by every listing so far (shared by the forks).
-    given: Arc<AtomicU64>,
+    given: Arc<Mutex<u64>>,
 }
 
 impl TreeListing {
@@ -95,7 +94,7 @@ impl TreeListing {
     /// error part-way through a directory's read).
     pub fn failing_after_entries(mut self, rel: &str, entries: usize) -> TreeListing {
         let folder = at(self.rules, rel);
-        Arc::make_mut(&mut self.failing_at).insert(folder, entries);
+        Arc::make_mut(&mut self.failing_at).extend([(folder, entries)]);
         self
     }
 
@@ -107,14 +106,14 @@ impl TreeListing {
 
     /// The entries every listing of the tree has given so far, the forks' included.
     pub fn entries_given(&self) -> u64 {
-        self.given.load(Ordering::Relaxed)
+        *self.given.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The same tree, with the `nth` listing of the folder at `rel` failing after it gave all its entries (an error at
     /// the end of a directory's read): the walk has decided them all, and pushed its subfolders, when it fails.
     pub fn failing_after(mut self, rel: &str, nth: usize) -> TreeListing {
         let folder = at(self.rules, rel);
-        Arc::make_mut(&mut self.failing_after).insert(folder, nth);
+        Arc::make_mut(&mut self.failing_after).extend([(folder, nth)]);
         self
     }
 
@@ -122,24 +121,23 @@ impl TreeListing {
     /// walk's relist of a folder it has validated).
     pub fn failing_listing(mut self, rel: &str, nth: usize) -> TreeListing {
         let folder = at(self.rules, rel);
-        Arc::make_mut(&mut self.failing).insert(folder, nth);
+        Arc::make_mut(&mut self.failing).extend([(folder, nth)]);
         self
     }
 
     /// The tree of `tree`: each folder with its entries, by its path relative to the fake root (see [`path_of`]).
     /// A folder named twice keeps its first entries.
     pub fn under<S: AsRef<str>>(rules: PathRules, root_volume: u64, tree: &[(S, Vec<TreeEntry>)]) -> TreeListing {
-        let mut folders = BTreeMap::new();
-        for (rel, entries) in tree {
-            folders.entry(at(rules, rel.as_ref())).or_insert_with(|| entries.clone());
-        }
+        // Reversed, so the collect (which keeps the last value of a key) keeps each folder's first entries.
+        let folders: BTreeMap<Vec<Unit>, Vec<TreeEntry>> =
+            tree.iter().rev().map(|(rel, entries)| (at(rules, rel.as_ref()), entries.clone())).collect();
         TreeListing::new(rules, root_volume, folders)
     }
 
     /// The same tree, with the mount of the folder at `rel` refused by its file system.
     pub fn refusing(mut self, rel: &str) -> TreeListing {
         let folder = at(self.rules, rel);
-        Arc::make_mut(&mut self.refused).insert(folder);
+        Arc::make_mut(&mut self.refused).extend([folder]);
         self
     }
 
@@ -261,7 +259,7 @@ impl Listing for TreeListing {
             if fails_at == Some(i) {
                 return Err(io::Error::other("the fake listing fails part-way"));
             }
-            self.given.fetch_add(1, Ordering::Relaxed);
+            *self.given.lock().unwrap_or_else(PoisonError::into_inner) += 1;
             let flow = each(Entry {
                 name: &e.name,
                 folder: e.folder,

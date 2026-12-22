@@ -8,9 +8,11 @@ use std::sync::OnceLock;
 /// The data folder, set once at the start.
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 
-/// Sets the data folder. Once: a later call does nothing.
+/// Sets the data folder. Once: a later call does nothing, and is logged.
 pub fn set_home(home: &Path) {
-    let _ = HOME.set(home.to_path_buf());
+    if HOME.set(home.to_path_buf()).is_err() {
+        tracing::debug!(home = %home.display(), "the data folder is set already; this one is not used");
+    }
 }
 
 /// The data folder, once it is set.

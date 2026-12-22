@@ -84,11 +84,13 @@ impl<E: Clone> Bus<E> {
     /// Publishes `event` to every subscriber that is still listening; a subscriber that falls behind loses its oldest events.
     pub fn publish(&self, event: E) {
         let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
+        // A few subscribers per bus (its listeners), so the scan is bounded by them.
         subscribers.retain(|s| s.strong_count() > 0);
         for inbox in subscribers.iter().filter_map(Weak::upgrade) {
             let mut queue = inbox.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if queue.items.len() == self.cap {
-                queue.items.pop_front();
+                // The oldest event is dropped: the drain removes it when it drops, and that removal is the point.
+                drop(queue.items.drain(..1));
                 queue.lagged += 1;
             }
             queue.items.push_back(event.clone());

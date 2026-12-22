@@ -244,8 +244,8 @@ pub fn rank_from_qml(x: f64) -> Option<Rank> {
         return None;
     }
     let rank = f64_to_u64(x);
-    // In range, a whole number comes back as the same `f64`; a fraction is cut short and does not.
-    (size(rank) == x).then_some(Rank(rank))
+    // In range, a whole number is its own truncation (as bits, so `-0.0` stays a zero); a fraction is cut short and is not.
+    (x.trunc().to_bits() == x.to_bits()).then_some(Rank(rank))
 }
 
 #[cfg(test)]

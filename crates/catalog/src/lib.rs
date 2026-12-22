@@ -86,7 +86,7 @@ pub use roots::{FolderRowReader, VolumeRecord};
 pub use scan_lease::ScanLease;
 pub use seen::{Probe, Relist};
 pub use step::Step;
-pub use transaction::{Patience, PatienceGuard, wait_for_writers};
+pub use transaction::{GiveUpGuard, Patience, PatienceGuard, give_up_writes_at, wait_for_writers};
 pub use tx::Tx;
 pub use types::{
     CatalogCounts, CropGap, CropSource, Folder, FolderRows, Listed, PairingMarks, PairingWork, PlaceholderWork, Prior,

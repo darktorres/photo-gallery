@@ -360,8 +360,10 @@ impl Watchdog {
         };
         let mut record = Record::new(Kind::Event, level, "pg_log::watchdog", msg);
         if let Some((free, threshold)) = fields {
-            let _ = record.fields.insert("free_bytes".to_string(), serde_json::json!(free));
-            let _ = record.fields.insert("threshold_bytes".to_string(), serde_json::json!(threshold));
+            record.fields.extend([
+                ("free_bytes".to_string(), serde_json::json!(free)),
+                ("threshold_bytes".to_string(), serde_json::json!(threshold)),
+            ]);
         }
         install::submit(record);
     }
@@ -380,7 +382,7 @@ impl Watchdog {
         self.blocked_reported = Some(started);
         let secs = age / 1_000;
         let record = Record::new(Kind::Event, Level::Warn, "pg_log::writer", &format!("log write blocked {secs} s"));
-        let _ = file::write_fallback(&record.to_line());
+        append_fallback(&record);
     }
 
     /// Reports the write failures that happened since the last report, to the fallback file (the failure may be the run
@@ -390,8 +392,8 @@ impl Watchdog {
         if total > self.failures_seen {
             self.failures_seen = total;
             let mut record = Record::new(Kind::Event, Level::Warn, "pg_log::writer", "log writes have failed");
-            let _ = record.fields.insert("count".to_string(), serde_json::json!(total));
-            let _ = file::write_fallback(&record.to_line());
+            record.fields.extend([("count".to_string(), serde_json::json!(total))]);
+            append_fallback(&record);
         }
     }
 }
@@ -558,6 +560,45 @@ fn write_emit(emit: Emit) {
     install::submit_within(record, EMIT_WAIT);
 }
 
+/// Appends a watchdog record to the fallback file: the place a report goes when the run file may be the thing that is
+/// stuck or failing. The fallback is the last place a record can go, so a failed append is reported to the run file.
+pub(crate) fn append_fallback(record: &Record) {
+    if let Err(error) = file::write_fallback(&record.to_line()) {
+        let mut report =
+            Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "a record did not reach the fallback file");
+        report.fields.extend([("error".to_string(), serde_json::json!(error.to_string()))]);
+        install::submit(report);
+    }
+}
+
+/// Reports a retention sweep through the install: a debug record of what it removed (when it removed any), or a warning
+/// with its failure.
+fn report_sweep(what: &str, removed: std::io::Result<usize>) {
+    match removed {
+        Ok(0) => {}
+        Ok(count) => {
+            let mut record = Record::new(
+                Kind::Event,
+                Level::Debug,
+                "pg_log::watchdog",
+                &format!("the retention sweep removed {what}"),
+            );
+            record.fields.extend([("count".to_string(), serde_json::json!(count))]);
+            install::submit(record);
+        }
+        Err(error) => {
+            let mut record = Record::new(
+                Kind::Event,
+                Level::Warn,
+                "pg_log::watchdog",
+                &format!("the retention sweep of {what} failed"),
+            );
+            record.fields.extend([("error".to_string(), serde_json::json!(error.to_string()))]);
+            install::submit(record);
+        }
+    }
+}
+
 /// The restart story: for every run (the current one excluded) whose sidecar is dead and which has no session end, the last
 /// snapshot is read, and each run whose death this process claims is returned with the spans its snapshot had open (the
 /// caller writes one warning for each). The claim is the sidecar's lock, so two instances never both mark a run; a run
@@ -614,8 +655,9 @@ pub(crate) fn start_background() {
 }
 
 /// Waits for the background pass to finish, for at most `bound`: its thread's `is_finished` is polled every 10 ms. A pass
-/// that has finished is joined (a panic in it is ignored: the pass never panics by design). A pass still running at the
-/// bound is left: its handle is dropped, which detaches the thread, and the next start marks the runs it did not reach.
+/// that has finished is joined (a panic in it is reported as a warning: the pass never panics by design). A pass still
+/// running at the bound is left: its handle is dropped, which detaches the thread, and the next start marks the runs it
+/// did not reach.
 ///
 /// The handle is taken out of its lock before the wait, and the lock is released at the end of that statement, so no lock
 /// is held across the wait. The pass writes its warnings through the install's state, so the caller must not hold that
@@ -629,7 +671,10 @@ pub(crate) fn wait_background(bound: Duration) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let _ = handle.join();
+    // The pass never panics by design: if it did, the run says so.
+    if handle.join().is_err() {
+        install::submit(Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "the background pass panicked"));
+    }
 }
 
 /// Spawns the background pass's thread over the run files in `logs`: the retention sweep of the run files and of their
@@ -640,16 +685,15 @@ pub(crate) fn wait_background(bound: Duration) {
 pub(crate) fn spawn_background(logs: PathBuf, current: PathBuf, sweep_temp: bool) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name("pg-restart".to_string()).spawn(move || {
         let wall = pg_platform::clock::unix_now_ms();
-        let _ = file::sweep_runs(&logs, wall);
-        let _ = file::sweep_side_files(&logs, &current);
+        report_sweep("run files", file::sweep_runs(&logs, wall));
+        report_sweep("side files", file::sweep_side_files(&logs, &current));
         if sweep_temp {
-            let _ = file::sweep_fallback(wall);
+            report_sweep("fallback files", Ok(file::sweep_fallback(wall)));
         }
         for (name, spans) in restart_pass(&logs, &current) {
             let mut record =
                 Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "previous run ended with these spans open");
-            let _ = record.fields.insert("file".to_string(), serde_json::json!(name));
-            let _ = record.fields.insert("spans".to_string(), spans);
+            record.fields.extend([("file".to_string(), serde_json::json!(name)), ("spans".to_string(), spans)]);
             install::submit(record);
         }
     })
@@ -661,24 +705,30 @@ pub(crate) fn start() {
     STARTED.call_once(spawn_watchdog);
 }
 
+/// The watchdog's loop: the process's clock for its snapshots. It runs until the process ends, as `start` says, and has no
+/// shutdown to leave by, so its return type says it never returns.
+fn watchdog_loop() -> ! {
+    let clock = SystemClock;
+    let space = VolumeSpace;
+    let mut watchdog = Watchdog::new(Config::default());
+    loop {
+        clock.wait(Duration::from_millis(watch::Config::default().tick_ms));
+        watchdog.tick(&clock, &space);
+    }
+}
+
 /// Spawns the watchdog thread. `start` calls it once per process.
-#[expect(
-    clippy::infinite_loop,
-    reason = "the watchdog is the process's clock for its snapshots: it runs until the process ends, as `start` says, and \
-              has no shutdown to leave by"
-)]
 fn spawn_watchdog() {
     let spawned = std::thread::Builder::new().name("pg-watchdog".to_string()).spawn(|| {
-        let clock = SystemClock;
-        let space = VolumeSpace;
-        let mut watchdog = Watchdog::new(Config::default());
-        loop {
-            clock.wait(Duration::from_millis(watch::Config::default().tick_ms));
-            watchdog.tick(&clock, &space);
-        }
+        watchdog_loop();
     });
-    // A thread that can't be started leaves the log without its snapshots; the records it would write are not lost.
-    let _ = spawned;
+    // A thread that can't be started leaves the log without its snapshots: the run says so.
+    if let Err(error) = spawned {
+        let mut record =
+            Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "the watchdog thread could not start");
+        record.fields.extend([("error".to_string(), serde_json::json!(error.to_string()))]);
+        install::submit(record);
+    }
 }
 
 #[cfg(test)]
@@ -792,7 +842,8 @@ mod tests {
         let current = logs.join("20200103-000000-000-3.log");
         std::fs::write(&current, "{}\n").expect("the current run");
         let held = live::LiveFile::hold(&current.with_extension("live")).expect("the current run is live");
-        restart_pass(&logs, &current);
+        let claimed = restart_pass(&logs, &current);
+        assert_eq!(claimed.len(), 1, "only the dead run is claimed: {claimed:?}");
         let text = std::fs::read_to_string(&dead).expect("the dead run");
         assert!(text.contains("\"kind\":\"session_end\""), "the dead run is marked died");
         let untouched = std::fs::read_to_string(&ended).expect("the clean run");
@@ -843,7 +894,7 @@ mod tests {
         std::fs::write(&current, "{}\n").expect("the current run");
         let held = live::LiveFile::hold(&current.with_extension("live")).expect("the current run is live");
         // No watchdog tick runs here: the pass is started the way the attach starts it, and only the poll below waits.
-        let pass = spawn_background(logs.clone(), current.clone(), false).expect("the thread starts");
+        let pass = spawn_background(logs, current.clone(), false).expect("the thread starts");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let marked = loop {
             if file::has_session_end(&dead).unwrap_or(false) {
@@ -882,7 +933,7 @@ mod tests {
     #[test]
     fn the_free_space_guard_reads_at_most_every_thirty_seconds_and_follows_the_volume() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _serial = FREE_SPACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let one_at_a_time = FREE_SPACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let volume = Volume { total: GIB_100, free: std::sync::atomic::AtomicU64::new(50 * u64::GIB) };
         let mut dog = Watchdog::new(Config::default());
         let dir = Path::new("scratch-logs");
@@ -899,6 +950,8 @@ mod tests {
         volume.free.store(16 * u64::GIB, SeqCst);
         dog.free_space(90_000, dir, &volume);
         assert!(dog.guard.floored_since.is_none(), "above 1.5 times the threshold: the detail is back");
+        // Releasing the test's turn at the shared filter state is the point of the guard's end.
+        drop(one_at_a_time);
     }
 
     /// The file layer as the process's default subscriber, as the install sets it. A thread's last span releases its parent
@@ -908,7 +961,11 @@ mod tests {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             use tracing_subscriber::layer::SubscriberExt;
-            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer::FileLayer));
+            // The global default is set once per process: a test that ran first set it, and its stack stays in force.
+            let set = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer::FileLayer));
+            if let Err(error) = set {
+                tracing::debug!(%error, "the global default subscriber was already set");
+            }
         });
     }
 
@@ -923,10 +980,12 @@ mod tests {
             let parent = tracing::info_span!("test.group.parent");
             let child = tracing::info_span!(parent: &parent, "test.group.child");
             pg_span::adopt(&child);
-            let _wait = idle.then(pg_span::idle);
+            let wait = idle.then(pg_span::idle);
             let serial = pg_span::current().map_or(0, |pulse| pulse.serial());
-            let _ = ready_tx.send(serial);
-            let _ = done_rx.recv();
+            ready_tx.send(serial).expect("the test waits for the worker's serial");
+            done_rx.recv().expect("the test ends the worker");
+            // The idle mark ends with the worker's wait: releasing it is its effect.
+            drop(wait);
         });
         let serial = ready_rx.recv().unwrap_or(0);
         (serial, done_tx, handle)
@@ -951,7 +1010,7 @@ mod tests {
             let span = classifier_view("test.group.parent").expect("the parent is live while the worker is inside it");
             assert!(span.threads.contains(&serial), "the worker is in its span's subtree: {:?}", span.threads);
             assert_eq!(span.attached_threads_idle_all, all_idle, "idle wait {idle}");
-            let _ = done.send(());
+            done.send(()).expect("the worker waits for its end");
             worker.join().expect("the worker ends normally");
         }
     }
@@ -961,12 +1020,12 @@ mod tests {
     #[test]
     fn the_free_space_floor_takes_the_session_directives_off_and_restores_them() {
         use std::sync::atomic::Ordering::SeqCst;
-        let _serial = FREE_SPACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let one_at_a_time = FREE_SPACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::{EnvFilter, Registry, reload};
         let (layer, handle) =
             reload::Layer::<EnvFilter, Registry>::new(filter::build("pg_scan=debug").expect("valid directives"));
-        let _stack = Registry::default().with(layer);
+        let stack = Registry::default().with(layer);
         filter::set_in_force("pg_scan=debug");
         filter::install_control(handle.clone());
         let directives = || handle.with_current(|env| env.to_string()).unwrap_or_default();
@@ -984,5 +1043,8 @@ mod tests {
         volume.free.store(16 * u64::GIB, SeqCst);
         dog.free_space(90_000, dir, &volume);
         assert!(directives().contains("pg_scan"), "above 1.5 times the threshold: the directives come back");
+        // The stack (the handle's subscriber) and the test's turn at the shared state are released last.
+        drop(stack);
+        drop(one_at_a_time);
     }
 }

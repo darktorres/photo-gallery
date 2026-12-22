@@ -43,6 +43,12 @@ pub(crate) fn is_value(e: &rusqlite::Error) -> bool {
     )
 }
 
+/// Whether a statement changed the one row it must, by its count `changed`: any other count is the error SQLite's own
+/// checks give (`StatementChangedRows`, as the catalog's checks give it).
+pub(crate) fn one_row(changed: usize) -> rusqlite::Result<()> {
+    if changed == 1 { Ok(()) } else { Err(rusqlite::Error::StatementChangedRows(changed)) }
+}
+
 impl Error {
     /// The step `what` failed on `source`.
     pub(crate) fn step<E>(what: impl Into<String>, source: E) -> Error

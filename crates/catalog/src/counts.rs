@@ -145,15 +145,17 @@ fn step(conn: &Connection, family: Family, lo: i64, hi: i64) -> rusqlite::Result
     let totals = conn.query_row(spec.totals, params![lo, hi], |r| {
         (0..spec.width).map(|i| r.get::<_, i64>(i)).collect::<rusqlite::Result<Vec<i64>>>()
     })?;
-    conn.execute(spec.add, params_from_iter(totals.into_iter().chain([hi])))?;
+    let changed = conn.execute(spec.add, params_from_iter(totals.into_iter().chain([hi])))?;
+    if changed != 1 {
+        return Err(rusqlite::Error::StatementChangedRows(changed));
+    }
     Ok(())
 }
 
 /// Clears `family`'s counts and sets its cursor to 0: no key counted, so the triggers leave the family alone until steps
 /// count it.
 fn reset(conn: &Connection, family: Family) -> rusqlite::Result<()> {
-    conn.execute(family.spec().reset, [])?;
-    Ok(())
+    conn.execute_batch(family.spec().reset)
 }
 
 /// Makes every family's counts exact from the rows, in one step over all keys each, and leaves every cursor idle. The
@@ -244,24 +246,28 @@ mod tests {
 
     /// An analysis of `file` stored as the writers store one (`INSERT OR REPLACE`), failed with `error` when given.
     fn analyze(c: &Catalog, file: i64, error: Option<&str>) {
-        c.conn
+        let changed = c
+            .conn
             .execute(
                 "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error, content_gen)
                  VALUES (?1, 1, 10, 100, 0, 0, 0, ?2, 1)",
                 params![file, error],
             )
             .unwrap();
+        assert_eq!(changed, 1, "an analysis is one row");
     }
 
     /// A queued write of `file`, stored as the queue stores one.
     fn queue(c: &Catalog, file: i64, kind: &str, value: i64, attempts: i64, error: Option<&str>, temp: Option<&[u8]>) {
-        c.conn
+        let changed = c
+            .conn
             .execute(
                 "INSERT INTO file_writes(file_id, kind, value, queued, attempts, error, temp, temp_volume)
                  VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, CASE WHEN ?6 IS NOT NULL THEN (SELECT min(id) FROM volumes) END)",
                 params![file, kind, value, attempts, error, temp],
             )
             .unwrap();
+        assert_eq!(changed, 1, "a queued write is one row");
     }
 
     /// Files 2 and 3 and 4 beside the one-file catalog's file 1: each 10 bytes, modified at 100, pending.
@@ -308,15 +314,15 @@ mod tests {
         analyze(&c, 1, None);
         assert_exact(&c, "a REPLACE that makes it an analysis again");
 
-        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
+        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
         assert_exact(&c, "a file goes missing");
-        c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap();
+        c.conn.execute_batch("UPDATE links SET missing = 0 WHERE file_id = 2").unwrap();
         assert_exact(&c, "the file is back");
-        c.conn.execute("UPDATE files SET pending = 0 WHERE id = 3", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET pending = 0 WHERE id = 3").unwrap();
         assert_exact(&c, "a file's import is done");
-        c.conn.execute("UPDATE files SET borders_due = 1 WHERE id = 3", []).unwrap();
+        c.conn.execute_batch("UPDATE files SET borders_due = 1 WHERE id = 3").unwrap();
         assert_exact(&c, "its borders are due");
-        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 3", []).unwrap();
+        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 3").unwrap();
         assert_exact(&c, "a file with borders due goes missing");
 
         queue(&c, 1, "rating", 3, 0, None, None);
@@ -324,29 +330,28 @@ mod tests {
         queue(&c, 3, "rating", 4, MAX_ATTEMPTS, Some("denied"), Some(&[0u8][..]));
         assert_exact(&c, "three queued writes");
         c.conn
-            .execute("UPDATE file_writes SET attempts = attempts + 1, error = 'denied' WHERE file_id = 1", [])
+            .execute_batch("UPDATE file_writes SET attempts = attempts + 1, error = 'denied' WHERE file_id = 1")
             .unwrap();
         assert_exact(&c, "a write fails");
-        c.conn.execute("DELETE FROM file_writes WHERE file_id = 2", []).unwrap();
+        c.conn.execute_batch("DELETE FROM file_writes WHERE file_id = 2").unwrap();
         assert_exact(&c, "a queued write is dropped");
 
         // The import's failure row, as the analysis trigger writes it, then an upsert of it (the pass's retry marks it).
         analyze(&c, 4, Some("undecodable"));
         assert_exact(&c, "a failed analysis of a pending file");
         c.conn
-            .execute(
+            .execute_batch(
                 "INSERT INTO file_failures(file_id, pass, mtime, size, rotation, error, retry, first_seen, hidden)
                  VALUES (4, 'import', 100, 10, 0, 'undecodable', 1, 0, 0)
                  ON CONFLICT(file_id, pass) DO UPDATE SET retry = excluded.retry, hidden = excluded.hidden",
-                [],
             )
             .unwrap();
         assert_exact(&c, "an upsert makes the failure retryable and live");
 
         // Cascades: a present file with an analysis and a write; a missing file with a write.
-        c.conn.execute("DELETE FROM files WHERE id = 1", []).unwrap();
+        c.conn.execute_batch("DELETE FROM files WHERE id = 1").unwrap();
         assert_exact(&c, "a present file with an analysis and a write is deleted");
-        c.conn.execute("DELETE FROM files WHERE id = 3", []).unwrap();
+        c.conn.execute_batch("DELETE FROM files WHERE id = 3").unwrap();
         assert_exact(&c, "a missing file with a queued write is deleted");
     }
 
@@ -363,11 +368,11 @@ mod tests {
                      ON CONFLICT(file_id, pass) DO UPDATE SET retry = excluded.retry, hidden = excluded.hidden";
         // The analysis trigger wrote the row hidden (the file is pending); an upsert that unhides and retries it counts
         // once, and the same upsert again counts nothing more.
-        c.conn.execute(retry, params![1, 0]).unwrap();
+        assert_eq!(c.conn.execute(retry, params![1, 0]).unwrap(), 1, "the upsert is one row");
         assert_eq!(read(&c.conn).unwrap().failed_retryable, 1);
-        c.conn.execute(retry, params![1, 0]).unwrap();
+        assert_eq!(c.conn.execute(retry, params![1, 0]).unwrap(), 1, "the upsert again is one row");
         assert_eq!(read(&c.conn).unwrap().failed_retryable, 1, "the same upsert again is no new retry");
-        c.conn.execute(retry, params![1, 1]).unwrap();
+        assert_eq!(c.conn.execute(retry, params![1, 1]).unwrap(), 1, "the upsert hides it");
         assert_eq!(read(&c.conn).unwrap().failed_retryable, 0, "hidden again, it is not tried by the list");
         assert_exact(&c, "the upserts of one failure");
     }
@@ -380,10 +385,10 @@ mod tests {
         analyze(&c, 2, Some("x"));
         queue(&c, 1, "rating", 2, 0, None, None);
         assert_exact(&c, "the start");
-        c.conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
+        c.conn.execute_batch("DELETE FROM files WHERE id = 2").unwrap();
         let t = read(&c.conn).unwrap();
         assert_eq!((t.failed, t.files, t.present), (0, 3, 3), "the failed analysis of the deleted file is gone once");
-        c.conn.execute("DELETE FROM files WHERE id = 1", []).unwrap();
+        c.conn.execute_batch("DELETE FROM files WHERE id = 1").unwrap();
         let t = read(&c.conn).unwrap();
         assert_eq!((t.analyzed, t.writes, t.writes_left), (0, 0, 0), "the analysis and the write went with the file");
         assert_exact(&c, "both deletes");
@@ -395,7 +400,7 @@ mod tests {
         let (c, _) = one_file(PathRules::Windows);
         queue(&c, 1, "rating", 3, MAX_ATTEMPTS - 1, None, None);
         assert_eq!(read(&c.conn).unwrap().writes_left, 1, "one attempt short of the limit is still to write");
-        c.conn.execute("UPDATE file_writes SET attempts = ?1", [MAX_ATTEMPTS]).unwrap();
+        assert_eq!(c.conn.execute("UPDATE file_writes SET attempts = ?1", [MAX_ATTEMPTS]).unwrap(), 1, "one write");
         assert_eq!(read(&c.conn).unwrap().writes_left, 0, "at the limit it is not");
         assert_exact(&c, "the attempts reached the limit");
     }
@@ -419,8 +424,8 @@ mod tests {
         step(&c.conn, Family::Files, 0, 3).unwrap();
         reset(&c.conn, Family::Analysis).unwrap();
         step(&c.conn, Family::Analysis, 0, 3).unwrap();
-        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
-        c.conn.execute("UPDATE files SET pending = 0 WHERE id = 5", []).unwrap();
+        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
+        c.conn.execute_batch("UPDATE files SET pending = 0 WHERE id = 5").unwrap();
         fixture::insert(&c, &[File::new(FileId::new(6), FolderId::new(1), "f.jpg", 10, 100)]).unwrap();
         analyze(&c, 2, None);
         analyze(&c, 4, Some("y"));
@@ -441,14 +446,14 @@ mod tests {
         three_more(&c);
         analyze(&c, 1, Some("x"));
         queue(&c, 2, "rating", 1, 0, None, None);
-        c.conn.execute("UPDATE counts SET files = 99, analyzed = 7, writes = 5, failed_retryable = 3", []).unwrap();
+        c.conn.execute_batch("UPDATE counts SET files = 99, analyzed = 7, writes = 5, failed_retryable = 3").unwrap();
         recount_family(&c.conn, Family::Files).unwrap();
         recount_family(&c.conn, Family::Analysis).unwrap();
         recount_family(&c.conn, Family::Writes).unwrap();
         recount_family(&c.conn, Family::Retries).unwrap();
         assert_exact(&c, "each family recounted");
 
-        c.conn.execute("UPDATE counts SET files = 0, present = 0, writes_left = 9", []).unwrap();
+        c.conn.execute_batch("UPDATE counts SET files = 0, present = 0, writes_left = 9").unwrap();
         derive(&c.conn).unwrap();
         assert_exact(&c, "derive from the rows");
     }

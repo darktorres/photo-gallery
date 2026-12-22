@@ -28,7 +28,10 @@ impl CacheTally {
     /// Registers `conn`, its entry starting at no cache.
     pub(crate) fn new(conn: &Connection) -> CacheTally {
         let key = pg_dbfile::connection_id(conn);
-        lock(&CONNECTIONS).insert(key, 0);
+        // The entry of a handle is removed before the handle can be reused (`Drop`), so the key is new here.
+        if lock(&CONNECTIONS).insert(key, 0).is_some() {
+            tracing::warn!(key, "catalog: a connection was registered for its cache twice");
+        }
         CacheTally { key }
     }
 }
@@ -36,7 +39,11 @@ impl CacheTally {
 impl Drop for CacheTally {
     fn drop(&mut self) {
         let mut map = lock(&CONNECTIONS);
-        map.remove(&self.key);
+        // Nothing can drop the entry but this registration, so it is there. Drop cannot return an error: a missing entry
+        // is logged.
+        if map.remove(&self.key).is_none() {
+            tracing::warn!(key = self.key, "catalog: a connection's cache tally was not registered");
+        }
         store_total(&map);
     }
 }

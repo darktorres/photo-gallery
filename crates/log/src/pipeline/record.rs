@@ -241,11 +241,11 @@ impl Record {
                 }
                 let Some(Value::Object(fields)) = root.get_mut("fields") else { break };
                 let Some((n, key)) = largest_unelided(fields) else { break };
-                let _previous = fields.insert(key, elided_value(n));
+                fields.extend([(key, elided_value(n))]);
                 elided = true;
             }
             if elided {
-                let _previous = root.insert("elided".to_string(), Value::Bool(true));
+                root.extend([("elided".to_string(), Value::Bool(true))]);
                 line = serde_json::to_vec(&root).unwrap_or_default();
             }
         }
@@ -256,37 +256,43 @@ impl Record {
     /// The record's keys and values, before the size limits. The fields and the tallies are moved, not copied.
     fn into_root(self) -> Map<String, Value> {
         let mut root = Map::new();
-        let _ = root.insert("t".to_string(), json!(self.t));
-        let _ = root.insert("mono_ms".to_string(), json!(self.mono_ms));
-        let _ = root.insert("level".to_string(), json!(self.level.as_str()));
-        let _ = root.insert("target".to_string(), Value::String(self.target));
-        let _ = root.insert("thread".to_string(), Value::String(self.thread));
-        let _ = root.insert("tid".to_string(), json!(self.tid));
-        let _ = root.insert("lane".to_string(), self.lane.map_or(Value::Null, Value::String));
-        let _ = root.insert("span".to_string(), Value::Array(self.span.into_iter().map(Value::String).collect()));
-        let _ = root.insert("msg".to_string(), Value::String(self.msg));
-        let _ = root.insert("fields".to_string(), Value::Object(self.fields));
-        let _ = root.insert("kind".to_string(), json!(self.kind.as_str()));
-        let _ = root.insert("sid".to_string(), json!(self.sid));
-        let _ = root.insert("parent_sid".to_string(), json!(self.parent_sid));
+        root.extend([
+            ("t".to_string(), json!(self.t)),
+            ("mono_ms".to_string(), json!(self.mono_ms)),
+            ("level".to_string(), json!(self.level.as_str())),
+            ("target".to_string(), Value::String(self.target)),
+            ("thread".to_string(), Value::String(self.thread)),
+            ("tid".to_string(), json!(self.tid)),
+            ("lane".to_string(), self.lane.map_or(Value::Null, Value::String)),
+            ("span".to_string(), Value::Array(self.span.into_iter().map(Value::String).collect())),
+            ("msg".to_string(), Value::String(self.msg)),
+            ("fields".to_string(), Value::Object(self.fields)),
+            ("kind".to_string(), json!(self.kind.as_str())),
+            ("sid".to_string(), json!(self.sid)),
+            ("parent_sid".to_string(), json!(self.parent_sid)),
+        ]);
         if let Some(unit) = self.unit {
-            let _ = root.insert("unit".to_string(), Value::String(unit));
+            root.extend([("unit".to_string(), Value::String(unit))]);
         }
         if let Some(end) = self.end {
-            let _ = root.insert("dur_ms".to_string(), num(end.dur_ms));
-            let _ = root.insert("self_ms".to_string(), num(end.self_ms));
-            let _ = root.insert("thread_ms".to_string(), num(end.thread_ms));
-            let _ = root.insert("active_ms".to_string(), num(end.active_ms));
+            root.extend([
+                ("dur_ms".to_string(), num(end.dur_ms)),
+                ("self_ms".to_string(), num(end.self_ms)),
+                ("thread_ms".to_string(), num(end.thread_ms)),
+                ("active_ms".to_string(), num(end.active_ms)),
+            ]);
             if let Some(cpu) = end.cpu_ms {
-                let _ = root.insert("cpu_ms".to_string(), num(cpu));
+                root.extend([("cpu_ms".to_string(), num(cpu))]);
             }
-            let _ = root.insert("items".to_string(), json!(end.items));
-            let _ = root.insert("bytes".to_string(), json!(end.bytes));
-            let _ = root.insert("failed".to_string(), json!(end.failed));
-            let _ = root.insert("paused_ms".to_string(), num(end.paused_ms));
+            root.extend([
+                ("items".to_string(), json!(end.items)),
+                ("bytes".to_string(), json!(end.bytes)),
+                ("failed".to_string(), json!(end.failed)),
+                ("paused_ms".to_string(), num(end.paused_ms)),
+            ]);
             for (key, map) in [("own", end.own), ("rolled", end.rolled), ("flows", end.flows)] {
                 if !map.is_empty() {
-                    let _ = root.insert(key.to_string(), Value::Object(map));
+                    root.extend([(key.to_string(), Value::Object(map))]);
                 }
             }
         }
@@ -393,7 +399,7 @@ mod tests {
     #[test]
     fn a_plain_event_has_the_fixed_keys_and_no_end_figures() {
         let mut record = Record::new(Kind::Event, Level::Info, "pg_scan::walk", "folder done");
-        record.fields.insert("count".to_string(), json!(3));
+        assert!(record.fields.insert("count".to_string(), json!(3)).is_none());
         let value = line_of(&record);
         for key in ["t", "mono_ms", "level", "target", "thread", "tid", "lane", "span", "msg", "fields", "kind", "sid"]
         {
@@ -465,7 +471,7 @@ mod tests {
         assert_eq!(num(f64::NAN), Value::Null);
         assert_eq!(num(f64::INFINITY), Value::Null);
         let mut record = Record::new(Kind::Event, Level::Debug, "pg_scan", "x");
-        record.fields.insert("ratio".to_string(), num(f64::NAN));
+        assert!(record.fields.insert("ratio".to_string(), num(f64::NAN)).is_none());
         assert_eq!(line_of(&record)["fields"]["ratio"], Value::Null);
     }
 
@@ -473,8 +479,8 @@ mod tests {
     fn a_field_over_the_cap_is_elided_and_the_record_says_so() {
         let mut record = Record::new(Kind::Event, Level::Warn, "pg_scan", "big");
         let big = "a".repeat(FIELD_CAP + 10);
-        record.fields.insert("blob".to_string(), json!(big));
-        record.fields.insert("small".to_string(), json!("kept"));
+        assert!(record.fields.insert("blob".to_string(), json!(big)).is_none());
+        assert!(record.fields.insert("small".to_string(), json!("kept")).is_none());
         let value = line_of(&record);
         assert_eq!(value["fields"]["blob"], json!(format!("<elided {} bytes>", FIELD_CAP + 12)));
         assert_eq!(value["fields"]["small"], json!("kept"));
@@ -484,7 +490,7 @@ mod tests {
     #[test]
     fn a_field_just_under_the_cap_is_kept() {
         let mut record = Record::new(Kind::Event, Level::Warn, "pg_scan", "under");
-        record.fields.insert("text".to_string(), json!("b".repeat(FIELD_CAP / 2)));
+        assert!(record.fields.insert("text".to_string(), json!("b".repeat(FIELD_CAP / 2))).is_none());
         let value = line_of(&record);
         assert!(value.get("elided").is_none());
         assert!(value["fields"]["text"].as_str().is_some_and(|s| s.len() == FIELD_CAP / 2));
@@ -494,7 +500,7 @@ mod tests {
     fn a_line_over_one_mebibyte_elides_its_largest_fields_first() {
         let mut record = Record::new(Kind::Event, Level::Warn, "pg_scan", "many");
         for (i, size) in [60_000usize, 300_000, 500_000, 900_000].into_iter().enumerate() {
-            record.fields.insert(format!("f{i}"), json!("c".repeat(size)));
+            assert!(record.fields.insert(format!("f{i}"), json!("c".repeat(size))).is_none());
         }
         let line = record.to_line();
         assert!(line.len() <= LINE_CAP, "the line is under the cap: {}", line.len());

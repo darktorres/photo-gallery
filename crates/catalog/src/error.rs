@@ -386,6 +386,39 @@ pub fn skip_while_upgrading<T>(read: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Checks that a statement changed the one row it names, which the caller has just read or written: `changed` is its count,
+/// and any other count is an error (`what` names the row). Shared by the writers, the pairing's writes (`pair`), and the
+/// modules that write a row of their own, so none of them depends on `writers` for it.
+pub(crate) fn one_row(changed: usize, what: &str) -> Result<()> {
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!("{what}: {changed} rows changed, one was expected")))
+}
+
+/// Checks that an insert-or-ignore changed at most one row: 1 when it inserted the row, 0 when the row was there already (a
+/// normal outcome, as a later tier or a resumed pass meets a row again), and never more than one. `what` names the row.
+pub(crate) fn at_most_one_row(changed: usize, what: &str) -> Result<()> {
+    if changed <= 1 {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!("{what}: {changed} rows changed, at most one was expected")))
+}
+
+/// Checks that a fixture statement changed the `expected` rows it was written for. Any other count means the state is not the
+/// one the fixture says it sets up, so the statement's error is that count. (Here, not in `fixture`, so the fixture's own
+/// `plan` can use it without a cycle.)
+pub(crate) fn changed_rows(changed: usize, expected: usize) -> rusqlite::Result<()> {
+    if changed == expected { Ok(()) } else { Err(rusqlite::Error::StatementChangedRows(changed)) }
+}
+
+/// The rows a write changed when it names one row by its key (or makes it): exactly one. Any other count means the row the
+/// step read is not there, so the write is refused instead of being skipped. (The upgrade steps, the schema and the rebuild
+/// use it from here, so they do not depend on `upgrade`.)
+pub(crate) fn expect_one(changed: usize) -> rusqlite::Result<()> {
+    changed_rows(changed, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

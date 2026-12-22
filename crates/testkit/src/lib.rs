@@ -17,6 +17,7 @@ pub mod inputs;
 
 use std::fmt::Display;
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -74,23 +75,50 @@ pub fn run_folder_with(scratch: &str, prefix: &str, dirs: &[&str]) -> Result<Pat
     Ok(dir)
 }
 
-/// The catalog's scratch folder, beside the catalog file (`<catalog>.scratch`, see `pg-spill`), which the process keeps claimed
-/// until it exits: SQLite's temporary folder is process-wide, so the catalog's claim (`pg-catalog`, `TEMP_CLAIMS`) lasts with the
-/// process. The next start's sweep removes it once the process has ended.
-const SCRATCH_FOLDER: &str = "catalog.sqlite.scratch";
+/// A run folder a test made, removed when the test ends (by [`remove_app_folder`]). Declare it before the handles a test opens
+/// on it: locals drop in reverse order, so the handles close first and the removal is the test's last step. A removal that
+/// fails is reported on stderr, which the test harness shows when the test fails.
+pub struct RunFolder(PathBuf);
 
-/// Removes an app test's run folder as the app's own files go: everything in it, except the catalog's scratch folder (see
-/// `SCRATCH_FOLDER`, which is private). The check after it is [`only_scratch_left`]. An error names the first file that can't be removed.
+impl RunFolder {
+    /// The run folder at `path`, which the test made.
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Deref for RunFolder {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunFolder {
+    fn drop(&mut self) {
+        if let Err(error) = remove_app_folder(&self.0) {
+            pg_platform::testing::say(&format!("could not remove the run folder {}: {error}", self.0.display()));
+        }
+    }
+}
+
+/// Removes an app test's run folder as the app's own files go: everything in it, except the catalog scratch roots that still
+/// hold a live claim (`pg_spill::scratch::is_live_root`). The process keeps a catalog's claim until it exits, so its scratch
+/// root stays until then; a root whose claims have ended is removed like any folder. A folder that holds a live root is
+/// emptied around it and stays; any other folder goes whole. The check after it is [`only_scratch_left`]. An error names the
+/// file that can't be removed.
 pub fn remove_app_folder(dir: &Path) -> io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.file_name().is_some_and(|name| name == "catalog") && path.is_dir() {
-            for child in std::fs::read_dir(&path)? {
-                let child = child?.path();
-                if child.file_name().is_some_and(|name| name != SCRATCH_FOLDER) {
-                    remove_path(&child)?;
-                }
-            }
+    for entry in std::fs::read_dir(dir).map_err(|e| at_path(dir, e))? {
+        let entry = entry.map_err(|e| at_path(dir, e))?;
+        let path = entry.path();
+        // The entry's own type, which does not follow a junction or a link: an alias is removed as a link, not walked.
+        let is_dir = entry.file_type().map_err(|e| at_path(&path, e))?.is_dir();
+        if is_dir && pg_spill::scratch::is_live_root(&path) {
+            continue;
+        }
+        if is_dir && holds_live_root(&path)? {
+            remove_app_folder(&path)?;
         } else {
             remove_path(&path)?;
         }
@@ -98,23 +126,39 @@ pub fn remove_app_folder(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_path(path: &Path) -> io::Result<()> {
-    if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+/// Whether `dir` holds a live scratch root at any depth (walking real folders only).
+fn holds_live_root(dir: &Path) -> io::Result<bool> {
+    for entry in std::fs::read_dir(dir).map_err(|e| at_path(dir, e))? {
+        let entry = entry.map_err(|e| at_path(dir, e))?;
+        let path = entry.path();
+        if entry.file_type().map_err(|e| at_path(&path, e))?.is_dir()
+            && (pg_spill::scratch::is_live_root(&path) || holds_live_root(&path)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// Whether a run folder holds nothing but the catalog's scratch folder (or nothing at all): what [`remove_app_folder`] leaves.
+fn remove_path(path: &Path) -> io::Result<()> {
+    if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.map_err(|e| at_path(path, e))
+}
+
+/// The I/O error with the path it failed on, so a failed cleanup says which file it is.
+fn at_path(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// Whether a run folder holds nothing but live scratch roots (or nothing at all): what [`remove_app_folder`] leaves.
 pub fn only_scratch_left(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return !dir.exists();
     };
     entries.flatten().all(|entry| {
-        if !entry.file_name().eq("catalog") {
-            return false;
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && pg_spill::scratch::is_live_root(&entry.path()) {
+            return true;
         }
-        let Ok(children) = std::fs::read_dir(entry.path()) else {
-            return false;
-        };
-        children.flatten().all(|child| child.file_name() == SCRATCH_FOLDER)
+        entry.file_type().is_ok_and(|t| t.is_dir()) && only_scratch_left(&entry.path())
     })
 }
 
@@ -257,25 +301,35 @@ mod app_folder_tests {
     use super::*;
 
     #[test]
-    fn remove_app_folder_leaves_only_the_catalog_scratch_folder() {
+    fn remove_app_folder_keeps_only_the_live_scratch_roots() {
         let dir = run_folder("testkit", "remove-app").unwrap();
-        std::fs::create_dir_all(dir.join("catalog").join(SCRATCH_FOLDER).join("sqlite")).unwrap();
+        std::fs::create_dir_all(dir.join("catalog")).unwrap();
         std::fs::write(dir.join("catalog").join("catalog.sqlite"), b"x").unwrap();
         std::fs::write(dir.join("catalog").join("thumbs.sqlite.live"), b"").unwrap();
         std::fs::write(dir.join("gallery.json"), b"{}").unwrap();
+        // A catalog's scratch root with a claim this process holds: kept, as the catalog's own claim keeps it.
+        let root = pg_spill::scratch::ScratchRoot::open(&dir.join("catalog").join("catalog.sqlite")).unwrap();
+        let claim = root.claim(pg_spill::owner::Owner::Sqlite, 0, pg_spill::scratch::Priority::Interactive).unwrap();
+        // A scratch root whose claim has ended (no liveness sidecar): an ordinary folder, removed whole.
+        std::fs::create_dir_all(dir.join("old.sqlite.scratch").join("claim")).unwrap();
         assert!(!only_scratch_left(&dir), "the app's files are there before the removal");
         remove_app_folder(&dir).unwrap();
         assert!(only_scratch_left(&dir));
-        assert!(dir.join("catalog").join(SCRATCH_FOLDER).is_dir(), "the scratch folder is kept");
+        assert!(root.root().is_dir(), "the live scratch root is kept");
         assert!(!dir.join("gallery.json").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!dir.join("catalog").join("catalog.sqlite").exists());
+        assert!(!dir.join("old.sqlite.scratch").exists(), "a scratch root whose claims have ended is removed");
+        // The claim's folder goes with the claim, so the root is empty and the run folder can be removed.
+        drop(claim);
+        drop(root);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn an_empty_or_missing_folder_has_only_the_scratch_folder_left() {
         let dir = run_folder("testkit", "remove-empty").unwrap();
         assert!(only_scratch_left(&dir), "an empty folder");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(only_scratch_left(&dir), "a missing folder");
     }
 }

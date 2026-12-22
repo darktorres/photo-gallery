@@ -60,7 +60,8 @@ static WAKE: Condvar = Condvar::new();
 /// that already has one pending replaces it.
 pub(crate) fn request(req: SampleRequest) {
     start();
-    let _ = file::lock(&PENDING).insert(req.serial, req);
+    // A request for a thread that has one pending replaces it (documented above), so the old value is not needed.
+    file::lock(&PENDING).extend([(req.serial, req)]);
     WAKE.notify_one();
 }
 
@@ -69,17 +70,17 @@ pub(crate) fn request(req: SampleRequest) {
 fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("pg-sampler".to_string()).spawn(sampler_loop);
+        if let Err(e) = std::thread::Builder::new().name("pg-sampler".to_string()).spawn(|| {
+            sampler_loop();
+        }) {
+            file::post_failure(format!("the sampler thread could not start: {e}"));
+        }
     });
 }
 
-/// The sampler thread: serves the requests one at a time, forever.
-#[expect(
-    clippy::infinite_loop,
-    reason = "the sampler thread serves the requests for the life of the process: it waits on `WAKE` when none is pending, \
-              and nothing stops it before exit"
-)]
-fn sampler_loop() {
+/// The sampler thread: serves the requests one at a time, forever. It waits on `WAKE` when none is pending, and nothing
+/// stops it before exit, so its return type says it never returns.
+fn sampler_loop() -> ! {
     let mut sampler: Option<Sampler> = None;
     let mut unavailable: Option<String> = None;
     loop {
@@ -120,9 +121,9 @@ fn serve(sampler: &mut Sampler, req: &SampleRequest) -> Record {
     );
     let mut record = Record::new(Kind::Stacks, Level::Info, "pg_log::watchdog", "stacks");
     put_request(&mut record, req);
-    let _ = record.fields.insert("samples".to_string(), json!(folded.taken));
+    record.fields.extend([("samples".to_string(), json!(folded.taken))]);
     if let Some(error) = &folded.last_error {
-        let _ = record.fields.insert("error".to_string(), json!(error));
+        record.fields.extend([("error".to_string(), json!(error))]);
     }
     if folded.taken == 0 {
         return record;
@@ -131,8 +132,7 @@ fn serve(sampler: &mut Sampler, req: &SampleRequest) -> Record {
         match append(&path, &header, &folded, sampler.modules()) {
             Ok(offset) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let _ = record.fields.insert("file".to_string(), json!(name));
-                let _ = record.fields.insert("offset".to_string(), json!(offset));
+                record.fields.extend([("file".to_string(), json!(name)), ("offset".to_string(), json!(offset))]);
             }
             Err(e) => file::post_failure(format!("stacks file: {e}")),
         }
@@ -143,7 +143,7 @@ fn serve(sampler: &mut Sampler, req: &SampleRequest) -> Record {
         .take(RECORD_TOP)
         .map(|(stack, count)| json!({ "count": count, "stack": innermost(stack, RECORD_FRAMES) }))
         .collect();
-    let _ = record.fields.insert("top".to_string(), Value::Array(top));
+    record.fields.extend([("top".to_string(), Value::Array(top))]);
     record
 }
 
@@ -151,18 +151,17 @@ fn serve(sampler: &mut Sampler, req: &SampleRequest) -> Record {
 fn failed_record(req: &SampleRequest, error: &str) -> Record {
     let mut record = Record::new(Kind::Stacks, Level::Info, "pg_log::watchdog", "stacks");
     put_request(&mut record, req);
-    let _ = record.fields.insert("error".to_string(), json!(error));
+    record.fields.extend([("error".to_string(), json!(error))]);
     record
 }
 
 /// The request's thread and reason, as the record's fields.
 fn put_request(record: &mut Record, req: &SampleRequest) {
-    let _ = record.fields.insert("tid".to_string(), json!(req.tid));
-    let _ = record.fields.insert("serial".to_string(), json!(req.serial));
+    record.fields.extend([("tid".to_string(), json!(req.tid)), ("serial".to_string(), json!(req.serial))]);
     if let Some(name) = &req.name {
-        let _ = record.fields.insert("name".to_string(), json!(name));
+        record.fields.extend([("name".to_string(), json!(name))]);
     }
-    let _ = record.fields.insert("reason".to_string(), json!(req.reason));
+    record.fields.extend([("reason".to_string(), json!(req.reason))]);
 }
 
 /// The innermost `frames` frames of a folded stack (root first), with `...;` in front when some were cut.
@@ -207,7 +206,7 @@ impl Folded {
             }
             text.push_str(&frame_text(*frame, modules));
             if frame.module != Frame::NO_MODULE {
-                let _ = self.modules.insert(frame.module);
+                self.modules.extend([frame.module]);
             }
         }
         *self.stacks.entry(text).or_default() += 1;
@@ -370,8 +369,9 @@ mod tests {
                 .name(name.to_string())
                 .spawn(move || {
                     sent.send(pg_platform::process::current_thread_id()).unwrap();
-                    // Blocks until the test ends: the thread lives through every round.
-                    let _ = stop.lock().unwrap().recv();
+                    // Blocks until the test ends: the thread lives through every round. Only the test drops the sender,
+                    // so the receive ends with an error.
+                    assert!(stop.lock().unwrap().recv().is_err(), "the stop channel closes only when the test ends");
                 })
                 .unwrap();
             (received.recv().unwrap(), handle)

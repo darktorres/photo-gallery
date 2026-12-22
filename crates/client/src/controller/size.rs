@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn a_row_change_is_emitted_at_once_and_its_thumbnail_after_the_pause() {
         let mut size = GridSize::new(row(220.0), row(220.0));
-        size.update(Event::Scale(scale(1.0)));
+        assert_eq!(size.update(Event::Scale(scale(1.0))), vec![Change::ThumbHeight(ThumbHeight::new(220).unwrap())]);
         assert_eq!(size.update(Event::Chosen(row(250.0))), vec![Change::RowHeight(row(250.0))]);
         assert_eq!(
             size.settled(),
@@ -171,9 +171,9 @@ mod tests {
     #[test]
     fn a_round_trip_within_one_pause_emits_nothing_when_it_ends_where_it_began() {
         let mut size = GridSize::new(row(220.0), row(220.0));
-        size.update(Event::Scale(scale(1.0)));
-        size.update(Event::Chosen(row(250.0)));
-        size.update(Event::Chosen(row(220.0)));
+        assert_eq!(size.update(Event::Scale(scale(1.0))), vec![Change::ThumbHeight(ThumbHeight::new(220).unwrap())]);
+        assert_eq!(size.update(Event::Chosen(row(250.0))), vec![Change::RowHeight(row(250.0))]);
+        assert_eq!(size.update(Event::Chosen(row(220.0))), vec![Change::RowHeight(row(220.0))]);
         assert!(size.settled().is_empty());
     }
 
@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn steps_stay_in_the_row_range() {
         let mut size = GridSize::new(row(790.0), row(790.0));
-        size.update(Event::Factor(Factor::new(10.0).unwrap()));
+        assert_eq!(size.update(Event::Factor(Factor::new(10.0).unwrap())), vec![Change::RowHeight(RowHeight::MAX)]);
         assert_eq!(size.row_height(), RowHeight::MAX);
     }
 }

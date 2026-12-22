@@ -257,7 +257,7 @@ mod tests {
         for id in 1..=40i64 {
             let a = if id % 3 == 0 { None } else { Some(id % 4) };
             let b = if id % 5 == 0 { None } else { Some(id % 6) };
-            conn.execute("INSERT INTO t(id, a, b) VALUES (?1, ?2, ?3)", params![id, a, b]).unwrap();
+            assert_eq!(conn.execute("INSERT INTO t(id, a, b) VALUES (?1, ?2, ?3)", params![id, a, b]).unwrap(), 1);
         }
         conn
     }

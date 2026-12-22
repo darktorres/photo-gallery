@@ -179,28 +179,37 @@ impl Catalog {
         let Some(root) = covering_root(&tx, rules, &folder_location)? else { return Ok(false) };
         // A healthy present root is left alone: a later park must not make it due, or every failing job would re-open
         // its disk. An absent root is due again: a park on it is a new reason to look.
-        tx.execute(
+        // Zero rows when the root is healthy and present: the usual case, which is left alone.
+        let rooted = tx.execute(
             "INSERT INTO write_parked_roots(root_id, folder_id, recheck_at, state)
              VALUES (?1, (SELECT folder_id FROM roots WHERE id = ?1), ?2, ?3)
              ON CONFLICT(root_id) DO UPDATE SET recheck_at = excluded.recheck_at
              WHERE write_parked_roots.state = ?4 AND write_parked_roots.recheck_at = ?5",
             params![root.id.get(), now, ROOT_PRESENT, ROOT_ABSENT, UNTIL_RELEASED],
         )?;
+        tracing::debug!(root = root.id.get(), rooted, "a root is parked for a probe");
         let folder_recheck = match answer {
             Answer::Offline => UNTIL_RELEASED,
             Answer::Present | Answer::Away => now + FOLDER_RECHECK_SECS,
         };
         // A row at the offline mark yields to an away answer and the reverse; a finite schedule is otherwise kept.
-        tx.execute(
+        // Zero rows when the folder's schedule is kept as it is: the same as the root's.
+        let parked_folder = tx.execute(
             "INSERT INTO write_parked_folders(folder_id, root_id, recheck_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(folder_id) DO UPDATE SET recheck_at = excluded.recheck_at
              WHERE write_parked_folders.recheck_at = ?4 OR excluded.recheck_at = ?4",
             params![folder, root.id.get(), folder_recheck, UNTIL_RELEASED],
         )?;
-        tx.execute(
+        tracing::debug!(folder, parked_folder, "a folder is parked for a probe");
+        let marked = tx.execute(
             "UPDATE file_writes SET parked_folder = ?3 WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key(), folder],
         )?;
+        if marked != 1 {
+            // The job's row is gone (a removal, or a write that finished, took it): nothing is parked, so the caller
+            // counts the failure instead, and the transaction goes back with the rows above.
+            return Ok(false);
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -220,7 +229,10 @@ impl Catalog {
         if let Some(folder) = folder
             && is_parked_folder(&tx, folder)?
         {
-            tx.execute("UPDATE file_writes SET parked_folder = NULL WHERE parked_folder = ?1", [folder])?;
+            // Zero rows when the folder's row is left with no job parked under it: a normal outcome.
+            let released =
+                tx.execute("UPDATE file_writes SET parked_folder = NULL WHERE parked_folder = ?1", [folder])?;
+            tracing::debug!(folder, released, "a folder's parked jobs are released");
             drop_folder_row(&tx, folder)?;
         }
         tx.commit()?;
@@ -280,12 +292,16 @@ impl Catalog {
                 Answer::Offline => (ROOT_ABSENT, UNTIL_RELEASED),
                 Answer::Away => (ROOT_ABSENT, now + ROOT_RECHECK_SECS),
             };
-            tx.execute(
+            // The root's folders are parked under its row, which the park made with them: one row is there.
+            let set = tx.execute(
                 "UPDATE write_parked_roots SET state = ?2, recheck_at = ?3 WHERE root_id = ?1",
                 params![root.get(), state, recheck],
             )?;
+            crate::error::one_row(set, "the parked root's state")?;
         } else {
-            tx.execute("DELETE FROM write_parked_roots WHERE root_id = ?1", [root.get()])?;
+            // Zero rows when the root has no row: there is nothing parked under it to forget.
+            let forgotten = tx.execute("DELETE FROM write_parked_roots WHERE root_id = ?1", [root.get()])?;
+            tracing::debug!(forgotten, "a root with no parked folder is forgotten");
         }
         tx.commit()?;
         Ok(())
@@ -306,11 +322,13 @@ impl Catalog {
             return Ok(());
         }
         if answer == Answer::Present {
-            tx.execute(
+            // Zero rows when no job is parked under the folder: the check below then drops its row.
+            let released = tx.execute(
                 "UPDATE file_writes SET parked_folder = NULL WHERE rowid = (
                      SELECT rowid FROM file_writes WHERE parked_folder = ?1 ORDER BY queued, rowid LIMIT 1)",
                 [key],
             )?;
+            tracing::debug!(folder = key, released, "a present folder's oldest parked job is released");
         }
         let parked: bool =
             tx.query_row("SELECT EXISTS(SELECT 1 FROM file_writes WHERE parked_folder = ?1)", [key], |r| r.get(0))?;
@@ -325,23 +343,32 @@ impl Catalog {
             Answer::Offline => UNTIL_RELEASED,
             Answer::Present | Answer::Away => now + FOLDER_RECHECK_SECS,
         };
-        tx.execute("UPDATE write_parked_folders SET recheck_at = ?2 WHERE folder_id = ?1", params![key, recheck])?;
+        // The folder's row was read above, so it is the one row this updates.
+        let sql = "UPDATE write_parked_folders SET recheck_at = ?2 WHERE folder_id = ?1";
+        let rechecked = tx.execute(sql, params![key, recheck])?;
+        if rechecked != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(rechecked).into());
+        }
         match answer {
             // The drive went with this folder: the root is absent until it is back, and its folders are parked with it.
             Answer::Offline => {
-                tx.execute(
+                // The folder's row names this root, and the park made the root's row with it: one row is there.
+                let set = tx.execute(
                     "UPDATE write_parked_roots SET state = ?2, recheck_at = ?3 WHERE root_id = ?1",
                     params![root, ROOT_ABSENT, UNTIL_RELEASED],
                 )?;
+                crate::error::one_row(set, "the parked root's state")?;
             }
             // A present root is never probed on its own: its folder finding the library folder gone is the reason to
             // ask it again, once per interval, and only while it is at the offline mark (a root already scheduled stays).
             Answer::Away => {
-                tx.execute(
+                // Zero rows when the root is not at the offline mark, or already scheduled: both are kept as they are.
+                let asked = tx.execute(
                     "UPDATE write_parked_roots SET recheck_at = ?2
                      WHERE root_id = ?1 AND state = ?3 AND recheck_at = ?4",
                     params![root, now + ROOT_RECHECK_SECS, ROOT_PRESENT, UNTIL_RELEASED],
                 )?;
+                tracing::debug!(root, asked, "a present root is asked again");
             }
             Answer::Present => {}
         }
@@ -392,8 +419,12 @@ impl Catalog {
     /// starting a writer does not reset this one's offline rows.
     pub fn mark_parked_due(&self) -> Result<()> {
         let tx = durable_transaction(&self.conn)?;
-        tx.execute("UPDATE write_parked_roots SET recheck_at = 0 WHERE recheck_at < ?1", [UNTIL_RELEASED])?;
-        tx.execute("UPDATE write_parked_folders SET recheck_at = 0 WHERE recheck_at < ?1", [UNTIL_RELEASED])?;
+        // Zero rows when nothing is parked below the mark: a normal outcome, so the counts are logged.
+        let roots =
+            tx.execute("UPDATE write_parked_roots SET recheck_at = 0 WHERE recheck_at < ?1", [UNTIL_RELEASED])?;
+        let folders =
+            tx.execute("UPDATE write_parked_folders SET recheck_at = 0 WHERE recheck_at < ?1", [UNTIL_RELEASED])?;
+        tracing::debug!(roots, folders, "the parked rows below the mark are marked due");
         tx.commit()?;
         Ok(())
     }
@@ -401,7 +432,8 @@ impl Catalog {
     /// The folders of `root` not yet at [`UNTIL_RELEASED`] are set there, a chunk to a transaction, until none is left: a
     /// drive gone with 10^5 parked folders costs one commit per chunk, not one per folder.
     fn park_folders_of(&self, root: i64) -> Result<()> {
-        self.in_chunks(|c| c.execute(PARK_FOLDERS, params![UNTIL_RELEASED, root, CHUNK]))?;
+        let parked = self.in_chunks(|c| c.execute(PARK_FOLDERS, params![UNTIL_RELEASED, root, CHUNK]))?;
+        tracing::debug!(root, parked, "the folders of a root whose drive went are parked");
         Ok(())
     }
 
@@ -461,12 +493,18 @@ fn drop_folder_row(conn: &Connection, folder: i64) -> Result<()> {
         .query_row("SELECT root_id FROM write_parked_folders WHERE folder_id = ?1", [folder], |r| r.get(0))
         .optional()?;
     let Some(root) = root else { return Ok(()) };
-    conn.execute("DELETE FROM write_parked_folders WHERE folder_id = ?1", [folder])?;
-    conn.execute(
+    // The row the lookup above found is the one deleted.
+    let deleted = conn.execute("DELETE FROM write_parked_folders WHERE folder_id = ?1", [folder])?;
+    if deleted != 1 {
+        return Err(rusqlite::Error::StatementChangedRows(deleted).into());
+    }
+    // Zero rows when the root still has parked folders: its row stays.
+    let forgotten = conn.execute(
         "DELETE FROM write_parked_roots WHERE root_id = ?1
          AND NOT EXISTS (SELECT 1 FROM write_parked_folders WHERE root_id = ?1)",
         [root],
     )?;
+    tracing::debug!(root, forgotten, "a root with no parked folder left is forgotten");
     Ok(())
 }
 

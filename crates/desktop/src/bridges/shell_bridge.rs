@@ -54,6 +54,10 @@ pub mod qobject {
 
     impl cxx_qt::Threading for Shell {}
 
+    // The object's constructor: Qt makes it, and `Initialize` (shell.rs) dispatches the startup commands once it exists.
+    // Declared here, as cxx-qt requires for a custom constructor.
+    impl cxx_qt::Constructor<()> for Shell {}
+
     unsafe extern "RustQt" {
         /// The deadline timer fired (C++ queues this call on the shell's thread, `deadline.cpp`): the pauses that are due run.
         #[qinvokable]

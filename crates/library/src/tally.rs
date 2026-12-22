@@ -18,7 +18,7 @@ use pg_thumbs::LedgerOutcome;
 
 /// One lane's latest report of a pass's reads: the files it couldn't read, whether the pass ran to its end, and the lane's
 /// drive for people (empty when the drive can't be told).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Reads {
     unreadable: usize,
     complete: bool,
@@ -78,7 +78,7 @@ impl Tally {
             return;
         }
         let reads = Reads { unreadable, complete, drive: drive.to_string() };
-        state.reads.entry(pass).or_default().insert(lane, reads);
+        *state.reads.entry(pass).or_default().entry(lane).or_default() = reads;
         self.settle_reads(&state, pass);
     }
 
@@ -113,16 +113,17 @@ impl Tally {
             RoundEnd::Failed(error) => {
                 let error = tidy(&error, ERROR_CAP);
                 self.notices.post(Notice::RoundFailed { error: error.clone() });
-                state.rounds.insert(lane, error);
+                *state.rounds.entry(lane).or_default() = error;
             }
             RoundEnd::Panicked(message) => {
                 let message = tidy(&message, ERROR_CAP);
                 self.notices.post(Notice::RoundPanicked { message: message.clone() });
-                state.rounds.insert(lane, message);
+                *state.rounds.entry(lane).or_default() = message;
             }
             RoundEnd::Said => {}
             RoundEnd::Done => {
-                state.rounds.remove(&lane);
+                // The lanes are few (one per drive), so a scan of the failed ones is as cheap as a lookup.
+                state.rounds.retain(|&held, _| held != lane);
                 if state.rounds.is_empty() {
                     self.notices.resolve(Trigger::Op(Op::Round));
                 }
@@ -136,7 +137,7 @@ impl Tally {
         if state.retired.contains(&lane) {
             return;
         }
-        state.full.insert(lane, (height, made));
+        *state.full.entry(lane).or_insert((height, made)) = (height, made);
         let total: usize = state.full.values().map(|(_, n)| *n).sum();
         self.notices.post(Notice::CacheFull { height, made: count_u64(total) });
     }
@@ -160,7 +161,7 @@ impl Tally {
             LedgerOutcome::Failed(error) => {
                 let error = tidy(&error, ERROR_CAP);
                 self.notices.post(Notice::LedgerNotWritten { error: error.clone() });
-                state.ledger.insert(lane, error);
+                *state.ledger.entry(lane).or_default() = error;
             }
             LedgerOutcome::Written => {
                 if state.ledger.remove(&lane).is_some() && state.ledger.is_empty() {
@@ -174,11 +175,12 @@ impl Tally {
     /// Lane `lane` was retired: it holds nothing any more, so the notices that it alone held are settled as the others are.
     pub(crate) fn lane_retired(&self, lane: usize) {
         let mut state = self.state();
-        state.retired.insert(lane);
+        state.retired.extend([lane]);
         let passes: Vec<FilePass> = state.reads.keys().copied().collect();
         for pass in passes {
             if let Some(lanes) = state.reads.get_mut(&pass) {
-                lanes.remove(&lane);
+                // The lanes are few (one per drive), so a scan of this pass's is as cheap as a lookup.
+                lanes.retain(|&held, _| held != lane);
             }
             self.settle_reads(&state, pass);
         }
@@ -261,7 +263,7 @@ mod tests {
     fn one_lanes_clean_pass_does_not_clear_another_lanes_unreadable_files() {
         let (tally, sink) = tally();
         tally.files_read(0, "", FilePass::Import, 4, true);
-        said(&sink);
+        assert_eq!(said(&sink), vec![unreadable(4)]);
         tally.files_read(1, "", FilePass::Import, 0, true);
         // Lane 0 still can't read four files: the notice stays, with the same count.
         assert_eq!(said(&sink), vec![unreadable(4)]);
@@ -283,7 +285,7 @@ mod tests {
         let (tally, sink) = tally();
         tally.round(0, RoundEnd::Failed("boom".to_string()));
         tally.round(1, RoundEnd::Failed("bang".to_string()));
-        said(&sink);
+        sink.0.lock().unwrap().clear();
         tally.round(0, RoundEnd::Done);
         assert!(said(&sink).is_empty(), "lane 1's round still failed");
         tally.round(1, RoundEnd::Done);
@@ -308,7 +310,7 @@ mod tests {
         let (tally, sink) = tally();
         tally.files_read(0, "", FilePass::Import, 2, false);
         tally.files_read(1, "", FilePass::Import, 0, true);
-        said(&sink);
+        sink.0.lock().unwrap().clear();
         tally.lane_retired(0);
         assert_eq!(said(&sink), vec!["resolve Pass(Import)".to_string()]);
     }
@@ -319,7 +321,7 @@ mod tests {
     fn a_report_from_a_retired_lane_is_not_kept() {
         let (tally, sink) = tally();
         tally.lane_retired(0);
-        said(&sink);
+        sink.0.lock().unwrap().clear();
         tally.files_read(0, "", FilePass::Import, 2, false);
         tally.round(0, RoundEnd::Failed("late".to_string()));
         tally.ledger(0, LedgerOutcome::Failed("late".to_string()));
@@ -334,7 +336,7 @@ mod tests {
         let height = ThumbHeight::DEFAULT;
         tally.cache_full(0, height, 3);
         tally.cache_full(1, height, 4);
-        said(&sink);
+        sink.0.lock().unwrap().clear();
         tally.cache_room(0);
         assert!(said(&sink).is_empty());
         tally.cache_room(1);

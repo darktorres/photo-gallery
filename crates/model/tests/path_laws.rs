@@ -87,7 +87,7 @@ proptest! {
         below.push(Name::from(sub.as_str()));
         let key = rules.folder_key(&below);
         prop_assert!(lo <= key && key < hi);
-        let mut sibling = folder.clone();
+        let mut sibling = folder;
         if let Some(last) = sibling.last_mut() {
             *last = Name::from(format!("{}{tail}\u{1}", parts.last().map_or("", String::as_str)).as_str());
         }

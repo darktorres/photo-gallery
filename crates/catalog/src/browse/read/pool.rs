@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::ScopedJoinHandle;
 
 use pg_model::grid::{Entry, GridPart, GridSplit, GridTotals};
 use pg_model::query::{Query, Sort};
@@ -193,7 +194,9 @@ impl ListPool {
         self.shared = true;
         let Ended::Read { examined } = ended? else { return Ok(()) };
         // A sorted list: every key is read, and the list follows in parts.
-        sorter.hand_on(split, examined, &mut emit);
+        if !sorter.hand_on(split, examined, &mut emit) {
+            return Ok(());
+        }
         Ok(())
     }
 }
@@ -248,13 +251,17 @@ impl Job<'_> {
         handles.push(totals.conn.get_interrupt_handle());
         // Each thread takes its connection (a connection is used by one thread at a time).
         std::thread::scope(|threads| {
-            threads.spawn(move || {
-                let _ = totals_tx.send(self.totals(&totals.conn));
+            let totals_thread = threads.spawn(move || {
+                // The receiver is gone when the list ended before its totals were asked for: nothing waits for them then.
+                if totals_tx.send(self.totals(&totals.conn)).is_err() {
+                    tracing::debug!("catalog.list_pool.totals_unclaimed");
+                }
             });
+            let mut reader_threads = Vec::with_capacity(readers.len());
             for reader in readers.iter_mut() {
                 let read_tx = read_tx.clone();
                 let (work, stop) = (&work, &stop);
-                threads.spawn(move || self.read_pieces(&reader.conn, work, stop, &read_tx));
+                reader_threads.push(threads.spawn(move || self.read_pieces(&reader.conn, work, stop, &read_tx)));
             }
             drop(read_tx);
             let cancel = self.cancel.clone();
@@ -266,6 +273,9 @@ impl Job<'_> {
             drop(work_tx);
             if !matches!(ended, Ok(Ended::Read { .. })) {
                 handles.iter().for_each(InterruptHandle::interrupt);
+            }
+            for thread in reader_threads.into_iter().chain([totals_thread]) {
+                join_thread(thread);
             }
             ended
         })
@@ -302,7 +312,7 @@ impl Job<'_> {
                 }
                 loop {
                     match read.try_recv() {
-                        Ok((k, r)) => drop(hand.early.insert(k, r)),
+                        Ok((k, r)) => hand.keep(k, r)?,
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => return Err(ended_early()),
                     }
@@ -315,7 +325,7 @@ impl Job<'_> {
                 break;
             }
             let (k, r) = read.recv().map_err(|_| ended_early())?;
-            hand.early.insert(k, r);
+            hand.keep(k, r)?;
             if !hand.give(sorted, totals, sorter, emit)? {
                 return Ok(Ended::Stopped);
             }
@@ -336,8 +346,17 @@ impl Job<'_> {
             Ok(GridTotals { links, hidden: hidden_count(conn, self.scope, self.values, self.query)? })
         };
         let result = begin_at(conn, self.state).and_then(|()| read());
-        end(conn);
-        result
+        match end(conn) {
+            Ok(()) => result,
+            // The read's own error is the one reported when there is one; the end's error is logged then.
+            Err(ended) => match result {
+                Ok(_) => Err(ended),
+                Err(error) => {
+                    tracing::warn!(error = %ended, "catalog.list_pool.end_failed");
+                    Err(error)
+                }
+            },
+        }
     }
 
     /// A reader's loop: it takes the next piece and reads it, until there is none, the list stops, or the one that hands them
@@ -368,7 +387,10 @@ impl Job<'_> {
                 break;
             }
         }
-        end(conn);
+        // Nothing waits on this thread's end: a failure is logged, and the next `begin_at` on the connection fails on it.
+        if let Err(e) = end(conn) {
+            tracing::warn!(error = %e, "catalog.list_pool.end_failed");
+        }
     }
 
     /// The entries of a piece, with their keys when the list is sorted.
@@ -402,6 +424,14 @@ struct Hand {
 }
 
 impl Hand {
+    /// Keeps a read that came before its turn. Each piece is read once, so its key is not yet in `early`.
+    fn keep(&mut self, k: usize, r: Result<Read>) -> Result<()> {
+        match self.early.insert(k, r) {
+            None => Ok(()),
+            Some(_) => Err(Error::bare(std::io::Error::other("a piece was read twice"))),
+        }
+    }
+
     /// Hands on the pieces whose turn has come. False when `emit` asks to stop; the error of a piece that failed, in its turn.
     fn give(
         &mut self,
@@ -446,22 +476,36 @@ impl Hand {
 
 /// Begins `conn`'s read at `state`. A read left open by an earlier list that was cut short is ended first.
 fn begin_at(conn: &Connection, state: &Snapshot) -> Result<()> {
-    end(conn);
+    end(conn)?;
     conn.execute_batch("BEGIN")?;
-    state.open_on(conn).inspect_err(|_| end(conn))?;
+    if let Err(open) = state.open_on(conn) {
+        // The read that could not open is ended, so the connection is clean; the error to report is the open's.
+        if let Err(ended) = end(conn) {
+            tracing::warn!(error = %ended, "catalog.list_pool.end_failed");
+        }
+        return Err(open.into());
+    }
     Ok(())
 }
 
-/// Ends `conn`'s read, if one is open. It only read, so nothing is lost; a failure leaves it to the next [`begin_at`].
-fn end(conn: &Connection) {
+/// Ends `conn`'s read, if one is open. It only read, so nothing is lost.
+fn end(conn: &Connection) -> Result<()> {
     if !conn.is_autocommit() {
-        let _ = conn.execute_batch("ROLLBACK");
+        conn.execute_batch("ROLLBACK")?;
     }
+    Ok(())
 }
 
 /// An error that said the same as `e`, for each piece a reader that could not begin answers.
 fn copy(e: &Error) -> std::io::Error {
     std::io::Error::other(format!("{e:#}"))
+}
+
+/// Joins a thread of the scope, and passes on the panic it ended with, as the scope itself would.
+fn join_thread(thread: ScopedJoinHandle<'_, ()>) {
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// The error of a read whose threads ended before it did: one panicked.

@@ -302,7 +302,9 @@ impl qobject::Startup {
             Err(Unopened::Failed { why, folder }) => {
                 tracing::error!("{why}");
                 // Printed too, for a run that has a console. One that can't take the line has the window.
-                let _ = writeln!(std::io::stderr(), "{why}");
+                if let Err(e) = writeln!(std::io::stderr(), "{why}") {
+                    tracing::debug!("the console took no error line: {e}");
+                }
                 // A screenshot of the app has nobody to read the screen: it fails at once, unless the screen is its subject.
                 if closing || (command_line::path("screenshot").is_some() && !self.posed()) {
                     return self.finish(1);

@@ -50,9 +50,6 @@ impl Default for ShellRust {
     /// The controller's start, mirrored: the listing the window starts with, and the size's defaults (the window sets
     /// the size and the scale when it is made).
     fn default() -> ShellRust {
-        // A window made again (live reload) starts with its viewer closed. The window that had it open is gone without
-        // saying so, and the controller's flag would keep the grid's keys off.
-        controller::update(Event::Panel(panels::Event::SetViewerOpen(false)));
         let listing = controller::listing();
         let size = controller::with(|c| *c.grid_size());
         let panels = controller::with(|c| c.panels().clone());
@@ -71,6 +68,15 @@ impl Default for ShellRust {
             revealing: false,
             reveal_error: QString::default(),
         }
+    }
+}
+
+impl cxx_qt::Initialize for qobject::Shell {
+    /// Runs as the window is made. A window made again (live reload) starts with its viewer closed: the window that had it
+    /// open is gone without saying so, and the controller's flag would keep the grid's keys off. The controller's commands
+    /// for that are carried out like any event's (`dispatch`), not dropped.
+    fn initialize(self: Pin<&mut Self>) {
+        self.dispatch(Event::Panel(panels::Event::SetViewerOpen(false)));
     }
 }
 
@@ -173,18 +179,22 @@ pub(crate) fn persist<'a>(command: &Command, app: &'a pg_app::App) -> Option<Box
 /// value holds for this run either way.
 fn prefs_write<'a>(app: &'a pg_app::App, change: impl FnOnce(&mut pg_app::Prefs)) -> Box<dyn FnOnce() + Send + 'a> {
     let save = app.prefs().change(change);
-    Box::new(move || {
-        let _ = save.write();
-    })
+    Box::new(move || write_prefs(save))
+}
+
+/// Writes a preference's change on the worker. A failure is posted to the inbox by the write itself (`PrefSave::write`, as
+/// `Notice::PrefsNotSaved`); the error is logged here as well, so the log has the cause.
+fn write_prefs(save: pg_app::PrefSave) {
+    if let Err(e) = save.write() {
+        tracing::warn!("the preferences were not saved: {e}");
+    }
 }
 
 /// Remembers `stamp` as the file the next start restores (`None`: none). The change holds for this run at once, and the write
 /// is carried out on the worker, in the order asked.
 fn remember(stamp: Option<FileStamp>) {
     let save = app::get().prefs().change(move |p| p.last_file = stamp);
-    worker::run(move || {
-        let _ = save.write();
-    });
+    worker::run(move || write_prefs(save));
 }
 
 /// Remembers the file the window shows (`SaveLastFile`). Its stamp names it in a later run, and is read on the point lane:
@@ -212,7 +222,10 @@ fn select_file(model: &mut Pin<&mut GalleryModel>, shell: &cxx_qt::CxxQtThread<q
 
 /// A session save's outcome in `inbox`: a failure is said, and a success clears what a failure kept (`observe_in`).
 fn save_and_say(inbox: &pg_app::Inbox, save: impl FnOnce() -> pg_app::Result<()>) {
-    app::observe_in(inbox, Op::Session, save(), |e| Notice::SessionNotSaved { error: pg_model::notice::error_text(e) });
+    let outcome = app::observe_in(inbox, Op::Session, save(), |e| Notice::SessionNotSaved {
+        error: pg_model::notice::error_text(e),
+    });
+    tracing::debug!(saved = outcome.is_some(), "the session save finished");
 }
 
 /// The outcome of the change `op` to the saved views: a failure is posted, and a success clears what its failure kept.
@@ -517,7 +530,9 @@ impl qobject::Shell {
         match step {
             Hook::Select(item) => self.as_mut().select(item),
             Hook::GridKey(key) => {
-                self.as_mut().key_pressed(key, 0, false);
+                if !self.as_mut().key_pressed(key, 0, false) {
+                    tracing::trace!(key, "test hook: the grid did not take the key");
+                }
             }
             Hook::FindSimilar => self.as_mut().find_similar_from_command_line(),
             Hook::Window { kind, index, value, text } => {
@@ -606,7 +621,8 @@ impl qobject::Shell {
         let shell = self.qt_thread();
         let ticket = SAVED_VIEWS.with(|views| views.borrow_mut().issue());
         worker::run(move || {
-            views_outcome(op, change(app::get().views()));
+            let outcome = views_outcome(op, change(app::get().views()));
+            tracing::debug!(?op, saved = outcome.is_some(), "a change to the saved views finished");
             if let Some(names) = view_name_texts() {
                 pg_desktop_core::pump::deliver(&shell, move |shell| shell.apply_saved_views(ticket, names));
             }
@@ -676,7 +692,7 @@ impl qobject::Shell {
 
     /// Takes the Reveal message away (a new Reveal or a folder's reveal starts).
     fn clear_reveal_error(self: Pin<&mut Self>) {
-        REVEAL_NOTICE.with(|kept| kept.borrow_mut().take());
+        REVEAL_NOTICE.with(|kept| *kept.borrow_mut() = None);
         self.set_reveal_error(QString::default());
     }
 
@@ -881,7 +897,9 @@ impl qobject::Shell {
             Command::RevealInPart(file) => {
                 let shell = self.qt_thread();
                 gallery::post(move |mut model| {
-                    select_file(&mut model, &shell, file);
+                    if !select_file(&mut model, &shell, file) {
+                        tracing::trace!("reveal in a part: the file is not in the list yet");
+                    }
                 });
             }
             // The session's last file, selected if it is in the photos shown, and the window scrolls to it. The selection is set
@@ -890,8 +908,8 @@ impl qobject::Shell {
             Command::RestoreSelection(file) => {
                 let shell = self.qt_thread();
                 gallery::post(move |mut model| {
-                    if model.current < 0 {
-                        select_file(&mut model, &shell, file);
+                    if model.current < 0 && !select_file(&mut model, &shell, file) {
+                        tracing::trace!("restore selection: the file is not in the photos shown");
                     }
                 });
             }
@@ -1125,15 +1143,20 @@ mod tests {
         };
         let mut c = Controller::new(start);
         assert!(c.panels().show_borders() && c.panels().dev_mode() && c.panels().filters_open());
-        run(&mut c, Event::Size(size::Event::Scale(pg_model::size::Scale::new(1.0).expect("a scale"))));
+        let scaled = run(&mut c, Event::Size(size::Event::Scale(pg_model::size::Scale::new(1.0).expect("a scale"))));
+        assert!(
+            !scaled.iter().any(|c| matches!(c, Command::Size(size::Change::SaveRowHeight(_)))),
+            "a start saves no row height: {scaled:?}"
+        );
         assert_eq!(std::fs::read(&prefs_path).unwrap(), before, "a start saves nothing");
-        run(&mut c, Event::Panel(panels::Event::ToggleBorders));
+        let toggled = run(&mut c, Event::Panel(panels::Event::ToggleBorders));
+        assert!(toggled.contains(&Command::SaveShowBorders(false)), "the border toggle is named to save: {toggled:?}");
         assert!(!app.prefs().get().show_borders, "the user's border toggle is saved");
         assert_ne!(std::fs::read(&prefs_path).unwrap(), before);
         let dev = run(&mut c, Event::Global(Global::DevMode));
         assert!(dev.contains(&Command::SaveDevMode(false)), "the user's dev switch is saved: {dev:?}");
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&home);
+        pg_testkit::remove_app_folder(&home).unwrap();
     }
 
     /// A start with every start option set saves nothing: the preferences file and the session are as they were when the
@@ -1199,7 +1222,7 @@ mod tests {
         }
         assert!(!app.prefs().get().show_borders, "the user's border toggle is saved");
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&home);
+        pg_testkit::remove_app_folder(&home).unwrap();
     }
 
     /// A row height the user settles on is saved by `persist` (the controller's `SaveRowHeight`, after its pause), and
@@ -1212,7 +1235,11 @@ mod tests {
         let saved = RowHeight::new(220).expect("a row height in range");
         let size = RowHeight::new(120).expect("a row height in range");
         let mut c = Controller::new(Start::new(Listing::default(), size, saved));
-        c.update(0, Event::Size(size::Event::Scale(pg_model::size::Scale::new(1.0).expect("a scale"))));
+        let started = c.update(0, Event::Size(size::Event::Scale(pg_model::size::Scale::new(1.0).expect("a scale"))));
+        assert!(
+            !started.iter().any(|c| matches!(c, Command::Size(size::Change::SaveRowHeight(_)))),
+            "a start size is not named to save: {started:?}"
+        );
         let mut saves = Vec::new();
         for command in c.update(1, Event::Timeout).into_iter().chain(c.update(2, Event::Flush)) {
             if let Some(job) = persist(&command, &app) {
@@ -1232,7 +1259,7 @@ mod tests {
         }
         assert_eq!(app.prefs().get().row_height, RowHeight::new(300).expect("a row height in range"));
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&home);
+        pg_testkit::remove_app_folder(&home).unwrap();
     }
 
     /// A session save that fails is said in the app's own inbox (`save_and_say`, which a session's job runs), as the window
@@ -1254,7 +1281,7 @@ mod tests {
             },
         );
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&home);
+        pg_testkit::remove_app_folder(&home).unwrap();
     }
 
     /// A folder on `D:` (volume 1) as the catalog holds it.
@@ -1278,7 +1305,8 @@ mod tests {
         let event = row_event(folders::row_kind_of(tree, row));
         let folder = Merged::from(vec![pg_model::name::Name::from("q")]);
         let mut shown = Listing { folder, recursive: true, sort: Sort::default(), query: Query::default() };
-        listing::update(&mut shown, event.clone());
+        let commands = listing::update(&mut shown, event.clone());
+        assert!(commands.contains(&listing::Command::OpenList), "a click lists what it opens: {commands:?}");
         (event, shown)
     }
 
@@ -1344,14 +1372,15 @@ mod tests {
         use pg_platform::mounts::{MountTable, Mounts};
         let rules = PathRules::Windows;
         let (mounts, writer) = Mounts::with_writer(MountTable::empty(rules));
-        let places = pg_wording::Places::new(mounts.clone());
+        let places = pg_wording::Places::new(mounts);
         let folder = Location::new(81, vec![pg_model::name::Name::from("photos")]);
         let notice = Notice::RevealRefusedRoot { folder };
         let before = reveal_words(&notice, &places);
         assert!(!before.contains("Photos"), "no name yet: {before}");
         let named =
             MountTable::empty(rules).with_overlay(&BTreeSet::new(), &BTreeMap::from([(81, "Photos".to_string())]));
-        writer.set(named);
+        let replaced = writer.set(named);
+        assert!(replaced.differs, "a name added to the table is a change");
         let after = reveal_words(&notice, &places);
         assert!(after.contains("Photos") && after != before, "the drive is named now: {after}");
     }

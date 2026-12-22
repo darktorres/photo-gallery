@@ -150,8 +150,7 @@ where
     if let Some(error) = parse_error {
         let mut record =
             Record::new(Kind::Event, Level::Warn, "pg_log::filter", "PG_LOG is not valid: the floor is in force");
-        let _ = record.fields.insert("error".to_string(), json!(error));
-        let _ = record.fields.insert("directives".to_string(), json!(directives));
+        record.fields.extend([("error".to_string(), json!(error)), ("directives".to_string(), json!(directives))]);
         submit(record);
     }
 
@@ -163,13 +162,38 @@ where
     let file = <FileLayer as Layer<Stack<L>>>::with_filter(FileLayer, union);
     let subscriber = tracing_subscriber::registry().with(stderr).with(file);
     // Another default already set (a test harness): this process keeps it, and the log stays unattached.
-    let _ = tracing::subscriber::set_global_default(subscriber);
-    let _ = tracing_log::LogTracer::init();
+    if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
+        let mut record = Record::new(
+            Kind::Event,
+            Level::Warn,
+            "pg_log::install",
+            "a tracing subscriber was already set: the log gets no tracing events",
+        );
+        record.fields.extend([("error".to_string(), json!(error.to_string()))]);
+        submit(record);
+    }
+    if let Err(error) = tracing_log::LogTracer::init() {
+        let mut record = Record::new(
+            Kind::Event,
+            Level::Warn,
+            "pg_log::install",
+            "a log crate logger was already set: its records are not routed",
+        );
+        record.fields.extend([("error".to_string(), json!(error.to_string()))]);
+        submit(record);
+    }
     pg_span::set_exit_hook(exit_hook);
     panic::install_hook();
     // The thread CPU clock calibrates itself on its first call (about 10 ms on Windows): done here, once, rather than in
-    // the first span's enter.
-    let _ = pg_platform::process::current_thread_cpu_ns();
+    // the first span's enter. A clock that does not read leaves the spans' CPU time out, so that is recorded.
+    if pg_platform::process::current_thread_cpu_ns().is_none() {
+        submit(Record::new(
+            Kind::Event,
+            Level::Debug,
+            "pg_log::install",
+            "the thread CPU clock is not read here: the spans' CPU time is left out",
+        ));
+    }
 }
 
 /// Attaches the log to `home`: creates the run file under `home/logs` (the home must exist), writes the session record as its
@@ -182,7 +206,7 @@ where
 /// The file is made with the state free: a data folder on a drive that is slow to answer holds up the attach, and no thread
 /// that logs meanwhile. Two attaches at once go one after the other.
 pub(super) fn attach(home: &Path) -> io::Result<()> {
-    let _attaching = lock(&ATTACHING);
+    let attaching = lock(&ATTACHING);
     match lock(&STATE).as_ref() {
         None => return Err(io::Error::other("the log is not installed")),
         Some(state) if matches!(state.phase, Phase::Attached) => return Ok(()),
@@ -208,11 +232,12 @@ pub(super) fn attach(home: &Path) -> io::Result<()> {
     }
     if dropped > 0 {
         let mut record = Record::new(Kind::Event, Level::Warn, "pg_log::session", "log records dropped before attach");
-        let _ = record.fields.insert("dropped".to_string(), json!(dropped));
+        record.fields.extend([("dropped".to_string(), json!(dropped))]);
         file::write_record(record);
     }
     ATTACHED.store(true, Ordering::SeqCst);
     drop(guard);
+    drop(attaching);
     Ok(())
 }
 
@@ -220,14 +245,15 @@ pub(super) fn attach(home: &Path) -> io::Result<()> {
 /// the record schema ([`super::record::SCHEMA`]).
 fn session_record(about: &str, home: &Path, pid: u32, process_start_ms: u64) -> Record {
     let mut record = Record::new(Kind::Session, Level::Info, "pg_log::session", "session");
-    let _ = record.fields.insert("schema".to_string(), json!(super::record::SCHEMA));
-    let _ = record.fields.insert("build".to_string(), json!(about));
-    let _ = record.fields.insert("data_folder".to_string(), json!(home.display().to_string()));
-    let _ = record.fields.insert("pid".to_string(), json!(pid));
-    let _ = record.fields.insert("process_created_ms".to_string(), json!(process_start_ms));
-    let _ = record.fields.insert("start_ms".to_string(), json!(pg_platform::clock::unix_now_ms()));
-    let _ =
-        record.fields.insert("utc_offset_min".to_string(), json!(i64::from(pg_platform::clock::utc_offset_minutes())));
+    record.fields.extend([
+        ("schema".to_string(), json!(super::record::SCHEMA)),
+        ("build".to_string(), json!(about)),
+        ("data_folder".to_string(), json!(home.display().to_string())),
+        ("pid".to_string(), json!(pid)),
+        ("process_created_ms".to_string(), json!(process_start_ms)),
+        ("start_ms".to_string(), json!(pg_platform::clock::unix_now_ms())),
+        ("utc_offset_min".to_string(), json!(i64::from(pg_platform::clock::utc_offset_minutes()))),
+    ]);
     record
 }
 
@@ -252,8 +278,8 @@ pub(super) fn shutdown() {
             false
         }
     };
-    if attached {
-        let _ = file::flush(Duration::from_millis(FLUSH_WAIT_MS));
+    if attached && !file::flush(Duration::from_millis(FLUSH_WAIT_MS)) {
+        file::post_failure("the run file's last writes did not finish within the exit wait".to_string());
     }
 }
 
@@ -267,7 +293,7 @@ pub(super) fn flush(bound: Duration) -> bool {
 /// wins the run's sidecar claim appends it, and only if the run has no session end yet; a live run is never claimed. Returns
 /// `true` when this call appended the mark. A run whose last line is torn gets a newline first.
 pub fn session_end_died(run_file: &Path) -> io::Result<bool> {
-    let Some(_claim) = live::claim_dead(&run_file.with_extension("live"))? else {
+    let Some(claim) = live::claim_dead(&run_file.with_extension("live"))? else {
         return Ok(false);
     };
     if file::has_session_end(run_file)? {
@@ -278,9 +304,11 @@ pub fn session_end_died(run_file: &Path) -> io::Result<bool> {
         line.push(b'\n');
     }
     let mut record = Record::new(Kind::SessionEnd, Level::Info, "pg_log::session", "session end (died)");
-    let _ = record.fields.insert("died".to_string(), json!(true));
+    record.fields.extend([("died".to_string(), json!(true))]);
     line.extend_from_slice(&record.to_line());
     append::open(run_file)?.write_line(&line)?;
+    // The claim is held until the mark is written: releasing it is the effect.
+    drop(claim);
     Ok(true)
 }
 
@@ -332,18 +360,22 @@ pub(crate) fn submit_within(record: Record, bound: Duration) {
         submit(record);
         return;
     }
-    if let Err(record) = file::write_record_within(record, bound) {
-        let _ = file::write_fallback(&(*record).into_line());
+    if let Err(record) = file::write_record_within(record, bound)
+        && let Err(error) = file::write_fallback(&(*record).into_line())
+    {
+        file::post_failure(format!("fallback file: {error}"));
     }
 }
 
-/// Writes the records the state decided on. A fallback write that fails is dropped: there is nowhere else to put it.
+/// Writes the records the state decided on. A fallback write that fails is reported through the write-failure queue.
 fn write_outs(outs: Vec<Out>) {
     for out in outs {
         match out {
             Out::Main(record) => file::write_record(*record),
             Out::Fallback(line) => {
-                let _ = file::write_fallback(&line);
+                if let Err(error) = file::write_fallback(&line) {
+                    file::post_failure(format!("fallback file: {error}"));
+                }
             }
         }
     }

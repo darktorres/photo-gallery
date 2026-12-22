@@ -188,7 +188,8 @@ impl TreeBuilder {
                     break;
                 }
                 node.end = end;
-                open.pop();
+                let popped = open.pop();
+                debug_assert_eq!(popped, Some(top), "the open stack's last node is the one closed");
             }
             // The row's parts, with where each ends in its path and its key.
             let path = tree.paths.get(num::index(row.path.0)..num::index(row.path.1)).unwrap_or(&[]);

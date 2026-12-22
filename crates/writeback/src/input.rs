@@ -50,7 +50,14 @@ impl Inputs {
         let size = from.metadata().map_err(reading)?.len();
         let input = self.made(original, size)?;
         let mut to = std::fs::File::create_new(&input.path).map_err(|e| input.writing(e))?;
-        io::copy(&mut from, &mut to).map_err(|e| input.writing(e))?;
+        // The folder was claimed for `size` bytes: a copy of another length means the original changed while copied.
+        let copied = io::copy(&mut from, &mut to).map_err(|e| input.writing(e))?;
+        if copied != size {
+            return Err(Error::invalid(format!(
+                "{} changed while its copy was made: it is read again at the next try",
+                shown(original)
+            )));
+        }
         Ok(input)
     }
 
@@ -72,8 +79,12 @@ impl Inputs {
             None => {
                 let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let folder = pg_platform::dirs::temp_folder().join(format!("pg-tool-input-{}-{n}", std::process::id()));
-                // A folder an earlier process left under this name is removed first.
-                let _ = std::fs::remove_dir_all(&folder);
+                // A folder an earlier process left under this name is removed first; none is the usual case.
+                if let Err(e) = std::fs::remove_dir_all(&folder)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(Error::io(format!("clearing {}", shown(&folder)), e));
+                }
                 SpillDir::create(&folder).map_err(|e| Error::io(format!("making {}", shown(&folder)), io_of(e)))?
             }
         };
@@ -134,7 +145,7 @@ mod tests {
         assert_eq!(std::fs::read(&original).unwrap(), b"tiff bytes");
         let missing = inputs.copy_of(&dir.join("missing.jpg")).unwrap_err();
         assert!(missing.to_string().contains("missing.jpg"), "{missing}");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // A catalog in memory has no scratch root: its copies go to the system's temporary folder, and go the same way.

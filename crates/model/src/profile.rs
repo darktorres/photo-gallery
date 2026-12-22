@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_a_missing_field_reads_as_empty() {
         let mut profiles = DriveProfiles::default();
-        profiles.entries.insert(DriveProfiles::key(1, "thumbs"), entry());
+        assert!(profiles.entries.insert(DriveProfiles::key(1, "thumbs"), entry()).is_none());
         let text = serde_json::to_string(&profiles).unwrap();
         assert_eq!(serde_json::from_str::<DriveProfiles>(&text).unwrap(), profiles);
         assert_eq!(serde_json::from_str::<DriveProfiles>("{}").unwrap(), DriveProfiles::default());

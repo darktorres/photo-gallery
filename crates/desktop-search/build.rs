@@ -24,5 +24,5 @@ fn main() {
         "src/bridges/yandex_bridge.rs",
     ])
     .cpp_file("cpp/providers.cpp");
-    builder.build();
+    builder.build().export();
 }

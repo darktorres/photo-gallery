@@ -101,6 +101,9 @@ macro_use_extern_crate = "warn"
 meta_variable_misuse = "warn"
 unused_macro_rules = "warn"
 non_ascii_idents = "warn"
+# Phase 6 of docs/plans/CLIPPY_LEDGER.md: every value an expression statement produces is used. Enabled with zero sites
+# (checked with the fixture feature on, since the catalog probes need it).
+unused_results = "deny"
 
 [workspace.lints.clippy]
 # Every unsafe block says why it is sound.
@@ -310,6 +313,22 @@ self_only_used_in_recursion = "deny"
 manual_string_new = "deny"
 useless_let_if_seq = "deny"
 suspicious_xor_used_as_pow = "deny"
+
+# Phase 6 of docs/plans/CLIPPY_LEDGER.md, stage A: correctness lints whose sites are fixed in the tree (test targets
+# included). Float compares that are exact by construction are `#[expect]` at the site, or compare bits.
+case_sensitive_file_extension_comparisons = "deny"
+unchecked_time_subtraction = "deny"
+use_debug = "deny"
+unreachable = "deny"
+non_send_fields_in_send_ty = "deny"
+significant_drop_in_scrutinee = "deny"
+redundant_clone = "deny"
+or_fun_call = "deny"
+float_cmp = "deny"
+# Phase 6, zero hits on every target: a float literal is written at full precision.
+lossy_float_literal = "deny"
+# Phase 6: a function that returns `Result` does not panic. Its sites are fixed on every target (tests included).
+panic_in_result_fn = "deny"
 
 # Debug builds (and `cargo test`) with the dependencies optimized: decoding, resizing and hashing are all in
 # them (libjpeg-turbo too: its CMake build follows the opt-level), and unoptimized they are many times slower.

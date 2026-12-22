@@ -1,6 +1,6 @@
 //! A still GIF: its one image decoded from LZW, turned or cropped, and encoded again, its other blocks kept.
 
-use crate::codecs::limits::decoded_size;
+use crate::codecs::limits::{check_decoded_size, decoded_size};
 use crate::{Error, Result};
 use pg_container::{GifBlock, GifImage, gif_blocks, gif_header_len, gif_sub_block_data, gif_sub_blocks};
 
@@ -70,7 +70,7 @@ pub fn rewrite(bytes: &[u8], op: Op) -> Result<Option<Vec<u8>>> {
     };
     let (sw, sh) = (u16_at(6)?, u16_at(8)?);
     // The logical screen, as the app's decoder reserves it (RGBA): a GIF it can't show isn't rewritten.
-    decoded_size("the GIF's screen", &[sw, sh, 4])?;
+    check_decoded_size("the GIF's screen", &[sw, sh, 4])?;
     // A cut must lie on the logical screen, which its new screen is made of: a cut past the screen's edge is an error, not
     // a screen that the frame's part fills with blank space.
     if let Op::Crop(rect) = op {

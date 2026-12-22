@@ -92,7 +92,8 @@ pub(crate) fn one_file_at(rules: PathRules, path: &Path) -> (Catalog, i64) {
 pub(crate) fn turn_kept(c: &Catalog, id: FileId, turns: i64) {
     let turns = Turns::new(u8::try_from(turns).unwrap());
     let job = queue::Job { file_id: id, write: pg_model::write::Write::Rotation(turns), temp: None, attempts: 0 };
-    c.write_done(&job, queue::WriteEffect::KeptInCatalog(turns)).unwrap();
+    // Kept in the catalog, no rewrite: no content generations to report.
+    assert!(c.write_done(&job, queue::WriteEffect::KeptInCatalog(turns)).unwrap().is_none());
 }
 
 /// Every root the catalog holds: the roots a test's work lists read (D18: the lists take roots, not volumes). A test that
@@ -132,8 +133,7 @@ pub(crate) fn begin_settling(c: &mut Catalog, root: &Location, settling: Settlin
     crate::roots::ensure_seen(&c.conn).unwrap();
     // As `begin_scan` does: a walk starts with no rows seen (the previous walk's set went with its lease), and settles
     // its new rows by its rule.
-    c.conn.execute("DELETE FROM temp.scan_seen", []).unwrap();
-    c.conn.execute("DELETE FROM temp.scan_seen_links", []).unwrap();
+    c.conn.execute_batch("DELETE FROM temp.scan_seen; DELETE FROM temp.scan_seen_links").unwrap();
     c.seen.reset();
     c.seen.begin_settling(settling);
     crate::roots::open_walk(&c.conn, rules, root, "a test").unwrap()
@@ -191,11 +191,20 @@ pub(crate) fn a_jpeg() -> Media {
     Media::Image(ImageFacts { format: Format::Jpeg, file_rating: None })
 }
 
-/// The import storing what it made of `item` (a failure: it counts as made, and needs no Analysis).
+/// The import storing what it made of `item` (a failure: it counts as made, and needs no Analysis). The store must
+/// happen: the file is as it was listed.
 pub(crate) fn analyzed(c: &mut Catalog, item: &WorkItem) {
+    assert!(stored_failure(c, item), "the file is as it was listed: the failure is stored");
+}
+
+/// The import's failure store of `item`, whether it was stored: `false` for a file that changed since it was listed, so
+/// nothing is written.
+pub(crate) fn stored_failure(c: &mut Catalog, item: &WorkItem) -> bool {
     let tx = c.tx().unwrap();
-    tx.analysis_writer(versions().import).unwrap().store_failure(item, "a stand-in for an analysis").unwrap();
+    let stored =
+        tx.analysis_writer(versions().import).unwrap().store_failure(item, "a stand-in for an analysis").unwrap();
     tx.commit().unwrap();
+    stored
 }
 
 pub(crate) fn next_work(c: &Catalog) -> WorkItem {
@@ -217,7 +226,8 @@ pub(crate) fn store_taken(c: &mut Catalog, item: &WorkItem, taken: Option<Taken>
         media: a_jpeg(),
     };
     let tx = c.tx().unwrap();
-    tx.analysis_writer(versions().import).unwrap().store_analysis(item, &analysis).unwrap();
+    let stored = tx.analysis_writer(versions().import).unwrap().store_analysis(item, &analysis);
+    assert!(stored.unwrap(), "the file is as it was listed: the analysis is stored");
     tx.commit().unwrap();
 }
 

@@ -90,11 +90,16 @@ enum Abort {
 }
 
 fn abort_in(seconds: u64) {
-    std::thread::spawn(move || {
+    // The watchdog is detached: dropping its handle is the point, as the process is ended by its abort, not joined.
+    drop(std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(seconds));
-        let _ = writeln!(std::io::stdout(), "ABORT now");
+        // The marker is for the run's parent, which reads stdout. If stdout cannot take it, the parent has gone, and the
+        // abort is the probe's end either way.
+        match writeln!(std::io::stdout(), "ABORT now") {
+            Ok(()) | Err(_) => {}
+        }
         std::process::abort();
-    });
+    }));
 }
 
 fn main() -> Result<()> {
@@ -174,25 +179,32 @@ fn add(files: u64, dir: &Path, sql: &str) -> Result<()> {
     let (mut tree, _, names) = generate(&root, files, VOLUME + 1, 0)?;
     // Opened before the statements: its open checks the schema.
     let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
-    catalog.add_root(&location)?;
+    if !catalog.add_root(&location)? {
+        return Err("the root was already in the library".into());
+    }
     let raw = pg_catalog::fixture::open_raw(&path, RULES)?;
     let last = || -> Result<i64> { Ok(raw.query_row("SELECT coalesce(max(id), 0) FROM links", [], |r| r.get(0))?) };
+    let checkpoint = || -> Result<()> {
+        raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    };
     let fold = || -> Result<f64> {
         let t = Instant::now();
-        raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        checkpoint()?;
         Ok(t.elapsed().as_secs_f64())
     };
     let before = last()?;
     let run = |line: &str| -> Result<()> {
         let t = Instant::now();
         let passed = line.strip_prefix("@pass ");
+        let mut rows = 0;
         if let Some(statement) = passed {
             let mut stmt = raw.prepare(statement)?;
             let (mut from, to) = (before + 1, last()? + 1);
             while from < to {
                 let until = (from + 10_000).min(to);
                 raw.execute_batch("BEGIN IMMEDIATE")?;
-                stmt.execute([from, until])?;
+                rows += stmt.execute([from, until])?;
                 raw.execute_batch("COMMIT")?;
                 from = until;
             }
@@ -203,7 +215,7 @@ fn add(files: u64, dir: &Path, sql: &str) -> Result<()> {
         let folded = fold()?;
         let text: String = line.chars().take(90).collect();
         let each = if passed.is_some() {
-            format!(" ({:.1} us a photo)", (took + folded) * 1e6 / size(u64::try_from(last()? - before)?))
+            format!(" ({:.1} us a photo, {rows} rows)", (took + folded) * 1e6 / size(u64::try_from(last()? - before)?))
         } else {
             String::new()
         };
@@ -216,7 +228,7 @@ fn add(files: u64, dir: &Path, sql: &str) -> Result<()> {
     for line in first.lines().filter(|l| !l.trim().is_empty()) {
         run(line)?;
     }
-    fold()?;
+    checkpoint()?;
     let t = Instant::now();
     let stats = pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut tree)?;
     let walk = t.elapsed().as_secs_f64();
@@ -345,7 +357,9 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     let location = Location::new(VOLUME, root.parts.clone());
     {
         let catalog = Catalog::prepare(&path, Versions::current(), RULES)?;
-        catalog.add_root(&location)?;
+        if !catalog.add_root(&location)? {
+            return Err("the root was already in the library".into());
+        }
         // Asked for as the app asks for it: kept until a complete walk ends (`resume` ends it).
         catalog.request_scan(&location)?;
     }
@@ -422,11 +436,15 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     if let Some(seconds) = opts.stop_walk {
         // The app's close: a stop through the walk's control, which ends the walk at its next checkpoint.
         let stopping = ctl.clone();
-        std::thread::spawn(move || {
+        // The stop is detached, as the watchdog is: the walk ends at its checkpoint, and nothing waits for this thread.
+        std::mem::drop(std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(seconds));
-            let _ = writeln!(std::io::stdout(), "STOP now");
+            // The marker is for the run's parent, which reads stdout. The stop happens whether or not it reached them.
+            match writeln!(std::io::stdout(), "STOP now") {
+                Ok(()) | Err(_) => {}
+            }
             stopping.request_stop();
-        });
+        }));
     }
     // The WAL's peak during the walk, sampled from its file's size.
     let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -498,9 +516,11 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
     let owed: i64 = raw.query_row("SELECT count(*) FROM deferred_ddl", [], |r| r.get(0))?;
     say(format!("after the walk: catalog {} MB; {owed} indexes owed", mb(file_len(&path))))?;
+    let mut held_total = 0.0;
     for (name, sql) in &held {
-        build(&exec, &path, name, sql)?;
+        held_total += build(&exec, &path, name, sql)?;
     }
+    say(format!("BUILT the {} held indexes: {held_total:.1} s", held.len()))?;
     if opts.stop_walk.is_some() && !stats.complete {
         // Stopped as the app's close stops it: what it left is `resume`'s to continue.
         say("STOPPED: `first_import_probe resume` continues this first import".to_string())?;
@@ -534,7 +554,9 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         if let Some(cache) = cache {
             catalog.set_cache_size(cache)?;
         }
-        catalog.add_root(&location2)?;
+        if !catalog.add_root(&location2)? {
+            return Err("the second root was already in the library".into());
+        }
         let t = Instant::now();
         let stats = pg_scan::scan_with(&mut catalog, &location2, &root2, &Control::new(), &mut tree2)?;
         say(format!(
@@ -811,7 +833,9 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> Res
     }
     let mut map: BTreeMap<Vec<Unit>, Vec<TreeEntry>> = BTreeMap::new();
     for (f, list) in folders.iter().zip(entries) {
-        map.insert(units_of(&RULES.join(&f.path)), list);
+        if map.insert(units_of(&RULES.join(&f.path)), list).is_some() {
+            return Err("a folder is listed twice".into());
+        }
     }
     Ok((TreeListing::new(RULES, volume, map), folders.len(), names))
 }

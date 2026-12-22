@@ -19,5 +19,7 @@ pg-platform = { path = "../platform" }
 thiserror.workspace = true
 
 [dev-dependencies]
-pg-testkit = { path = "../testkit" }
+# The test folders, from pg-platform's `testing` module. Not pg-testkit: the test kit depends on this crate (its run-folder
+# cleanup keeps the live scratch roots), so this crate's dev-dependencies may not reach it (`tools/boundaries.py`, rule 2).
+pg-platform = { path = "../platform", features = ["testing"] }
 proptest.workspace = true

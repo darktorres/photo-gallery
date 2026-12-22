@@ -253,13 +253,16 @@ mod prepare_tests {
         drop(Catalog::prepare(&path, versions(), PathRules::Windows).unwrap());
         assert_eq!(meta(&path, "written_by"), env!("CARGO_PKG_VERSION"));
         // Opened again with nothing to change: the stamp of the build that made it is kept, and the file is not written.
-        Connection::open(&path)
-            .unwrap()
-            .execute("UPDATE meta SET value = 'an-older-build' WHERE key = 'written_by'", [])
-            .unwrap();
+        assert_eq!(
+            Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE meta SET value = 'an-older-build' WHERE key = 'written_by'", [])
+                .unwrap(),
+            1
+        );
         drop(Catalog::prepare(&path, versions(), PathRules::Windows).unwrap());
         assert_eq!(meta(&path, "written_by"), "an-older-build");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A schema after this build's is refused by the build that made it, named, and nothing in the file is changed.
@@ -270,7 +273,7 @@ mod prepare_tests {
         drop(Catalog::prepare(&path, versions(), PathRules::Windows).unwrap());
         let later = crate::schema::current_version().unwrap() + 1;
         let conn = Connection::open(&path).unwrap();
-        conn.execute("UPDATE meta SET value = 'a-later-build' WHERE key = 'written_by'", []).unwrap();
+        assert_eq!(conn.execute("UPDATE meta SET value = 'a-later-build' WHERE key = 'written_by'", []).unwrap(), 1);
         conn.pragma_update(None, "user_version", later).unwrap();
         drop(conn);
         let err = format!("{:#}", Catalog::prepare(&path, versions(), PathRules::Windows).err().expect("refused"));
@@ -280,7 +283,7 @@ mod prepare_tests {
         assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), later);
         drop(conn);
         assert_eq!(meta(&path, "written_by"), "a-later-build");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A catalog that needs a change and is read-only is refused by name, and the file is left as it was.
@@ -291,7 +294,10 @@ mod prepare_tests {
         drop(Catalog::prepare(&path, versions(), PathRules::Windows).unwrap());
         // A `key_version` another build wrote: a change that `prepare` makes, so the read-only file is refused.
         let conn = Connection::open(&path).unwrap();
-        conn.execute("UPDATE meta SET value = 'another-key-algo' WHERE key = 'key_version'", []).unwrap();
+        assert_eq!(
+            conn.execute("UPDATE meta SET value = 'another-key-algo' WHERE key = 'key_version'", []).unwrap(),
+            1
+        );
         drop(conn);
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
@@ -308,7 +314,7 @@ mod prepare_tests {
         )]
         permissions.set_readonly(false);
         std::fs::set_permissions(&path, permissions).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A path too long for the files made beside it is refused by name before anything is made: no lock file, no folder.
@@ -323,6 +329,6 @@ mod prepare_tests {
         assert_eq!(reason, &Refusal::PathTooLong);
         assert_eq!(refused_path, path.display().to_string());
         assert!(!folder.exists(), "nothing is made under a path too long for its files");
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

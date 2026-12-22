@@ -62,7 +62,9 @@ struct Linked<L> {
     handle: L,
 }
 
-/// Everything the helper and the callbacks share, under one lock.
+/// Everything the helper and the callbacks share, under one lock. Every map here is keyed by a volume link, so each holds
+/// at most the volumes the system lists (a handful): the removals by key below are `retain`s over those, which cost what a
+/// keyed `remove` would for so few entries, and which need no result to be dropped.
 struct State<L> {
     /// Set by [`Watch::stop`]: no registration is made after it.
     stopped: bool,
@@ -187,9 +189,9 @@ fn reconcile<R: Registrar>(shared: &Shared<R::Link>, reg: &R, sink: &Sink, hit: 
     for key in unregister {
         let gone = {
             let mut st = lock(shared);
-            st.pending.remove(&key);
-            st.keyless.remove(&key);
-            st.failures.remove(&key);
+            st.pending.retain(|kept, _| kept != &key);
+            st.keyless.retain(|kept, _| kept != &key);
+            st.failures.retain(|kept, _| kept != &key);
             st.links.remove(&key)
         };
         if let Some(linked) = gone {
@@ -209,7 +211,7 @@ fn reconcile<R: Registrar>(shared: &Shared<R::Link>, reg: &R, sink: &Sink, hit: 
             if st.denied.contains(&key) {
                 continue;
             }
-            st.pending.insert(key.clone(), 0);
+            st.pending.extend([(key.clone(), 0)]);
         }
         match reg.register(&link, Arc::clone(hit)) {
             Ok(handle) => {
@@ -220,19 +222,24 @@ fn reconcile<R: Registrar>(shared: &Shared<R::Link>, reg: &R, sink: &Sink, hit: 
                     reg.unregister(handle);
                     return;
                 }
-                st.failures.remove(&key);
+                st.failures.retain(|kept, _| kept != &key);
                 if known.is_none() {
-                    st.keyless.insert(key.clone(), 0);
+                    st.keyless.extend([(key.clone(), 0)]);
                 }
-                st.links.insert(key, Linked { link, handle });
+                let displaced = st.links.insert(key, Linked { link, handle });
                 drop(st);
+                // The key was not registered when this one was made, so nothing is displaced. If a registration was
+                // there after all, it is undone here rather than leaked when its entry is replaced.
+                if let Some(old) = displaced {
+                    reg.unregister(old.handle);
+                }
                 sink(Event { kind: EventKind::Arrival, key: known });
             }
             Err(error) => {
                 let mut st = lock(shared);
-                st.pending.remove(&key);
+                st.pending.retain(|kept, _| kept != &key);
                 if facts::is_terminal(error.raw_os_error()) {
-                    st.denied.insert(key);
+                    st.denied.extend([key]);
                 } else {
                     let failures = st.failures.entry(key).or_insert(0);
                     *failures += 1;
@@ -248,19 +255,19 @@ fn reconcile<R: Registrar>(shared: &Shared<R::Link>, reg: &R, sink: &Sink, hit: 
     for (key, looks) in keyless {
         let link = lock(shared).links.get(&key).map(|linked| linked.link.clone());
         let Some(link) = link else {
-            lock(shared).keyless.remove(&key);
+            lock(shared).keyless.retain(|kept, _| kept != &key);
             continue;
         };
         if let Some(known) = reg.key_of(&link) {
-            lock(shared).keyless.remove(&key);
+            lock(shared).keyless.retain(|kept, _| kept != &key);
             sink(Event { kind: EventKind::Arrival, key: Some(known) });
         } else if facts::keyless_retry_due(looks) {
             let mut st = lock(shared);
-            st.keyless.insert(key, looks + 1);
+            st.keyless.extend([(key, looks + 1)]);
             let delay = backoff.delay(looks + 1);
             st.schedule(now + delay);
         } else {
-            lock(shared).keyless.remove(&key);
+            lock(shared).keyless.retain(|kept, _| kept != &key);
         }
     }
 }
@@ -349,16 +356,20 @@ pub(super) fn start<R: Registrar>(registrar: R, sink: Sink, backoff: Backoff) ->
     }
 }
 
-impl<R: Registrar> Watching for Watch<R> {
-    fn stop(&mut self) -> bool {
-        let links = {
-            let mut st = lock(&self.shared);
-            if st.stopped {
-                return false;
-            }
-            st.stopped = true;
-            mem::take(&mut st.links)
-        };
+impl<R: Registrar> Watch<R> {
+    /// Marks the watch stopped and takes its registrations, or `None` when it was stopped already. The lock is taken
+    /// and released here, so the registrations are undone outside it (see [`Watch::end`]).
+    fn begin_stop(&mut self) -> Option<BTreeMap<String, Linked<R::Link>>> {
+        let mut st = lock(&self.shared);
+        if st.stopped {
+            return None;
+        }
+        st.stopped = true;
+        Some(mem::take(&mut st.links))
+    }
+
+    /// Undoes the registrations [`Watch::begin_stop`] took, and ends the arrivals and the helper.
+    fn end(&mut self, links: BTreeMap<String, Linked<R::Link>>) {
         self.shared.wake.notify_all();
         // Undone here, on this thread, and not by the helper: the helper may be stuck in a registration.
         for (_, linked) in links {
@@ -369,7 +380,17 @@ impl<R: Registrar> Watching for Watch<R> {
         }
         // The helper is detached: it sees `stopped` and returns, when it is next free.
         drop(self.helper.take());
-        true
+    }
+}
+
+impl<R: Registrar> Watching for Watch<R> {
+    fn stop(&mut self) -> io::Result<()> {
+        // A stop after the watch has ended does nothing. Nothing here can fail: the registrations are undone on this
+        // thread, and the helper is detached rather than joined, so there is no thread whose panic a stop would report.
+        if let Some(links) = self.begin_stop() {
+            self.end(links);
+        }
+        Ok(())
     }
 
     fn degraded(&self) -> bool {
@@ -380,16 +401,19 @@ impl<R: Registrar> Watching for Watch<R> {
 
 impl<R: Registrar> Drop for Watch<R> {
     fn drop(&mut self) {
-        self.stop();
+        // Nothing is left to tell when a drop finds the watch stopped already, so the stop is made only when it is not.
+        if let Some(links) = self.begin_stop() {
+            self.end(links);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::*;
+    use crate::testing::Calls;
 
     /// What the fake system holds.
     #[derive(Default)]
@@ -491,8 +515,8 @@ mod tests {
         wait_for(|| out.lock().unwrap().len() == 2);
         assert_eq!(world.lock().unwrap().registered.len(), 2);
         assert!(out.lock().unwrap().iter().all(|e| e.kind == EventKind::Arrival));
-        assert!(watch.stop());
-        assert!(!watch.stop(), "stopping twice is not a second stop");
+        watch.stop().expect("the watch stops");
+        watch.stop().expect("stopping twice is not a second stop, and not an error");
     }
 
     #[test]
@@ -513,14 +537,14 @@ mod tests {
             "the spelling it was registered under"
         );
         assert!(out.lock().unwrap().iter().any(|e| e.kind == EventKind::Removal));
-        watch.stop();
+        watch.stop().expect("the watch stops");
     }
 
     #[test]
     fn a_hit_reports_its_kinds_under_the_links_volume() {
         let world = world(|w| {
             w.listed = vec![r"\\?\Vol#1".into()];
-            w.keys.insert(r"\\?\Vol#1".into(), ReadKey::volume_guid(r"\\?\Volume{1}\"));
+            w.keys.extend([(r"\\?\Vol#1".into(), ReadKey::volume_guid(r"\\?\Volume{1}\"))]);
         });
         let (sink, out) = events();
         let mut watch = start(Fake(Arc::clone(&world)), sink, quick()).unwrap();
@@ -532,7 +556,7 @@ mod tests {
         assert_eq!(got[1].kind, EventKind::Mount);
         assert_eq!(got[2].kind, EventKind::NameChange);
         assert_eq!(got[1].key, Some(ReadKey::volume_guid(r"\\?\Volume{1}\")));
-        watch.stop();
+        watch.stop().expect("the watch stops");
     }
 
     #[test]
@@ -545,21 +569,21 @@ mod tests {
         hit("\\\\?\\vol#9", MOUNT);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(out.lock().unwrap().len(), 1, "no key is pending for it");
-        watch.stop();
+        watch.stop().expect("the watch stops");
     }
 
     #[test]
     fn a_failed_registration_is_retried_and_a_good_one_clears_the_degradation() {
         let world = world(|w| {
             w.listed = vec![r"\\?\Vol#1".into()];
-            w.fail_once.insert(r"\\?\Vol#1".into(), 2);
+            w.fail_once.extend([(r"\\?\Vol#1".into(), 2)]);
         });
         let (sink, out) = events();
         let mut watch = start(Fake(Arc::clone(&world)), sink, quick()).unwrap();
         wait_for(|| out.lock().unwrap().len() == 1);
         assert_eq!(world.lock().unwrap().register_calls[r"\\?\Vol#1"], 2, "the first try failed, the retry registered");
         assert!(!watch.degraded(), "the failure is cleared by the retry");
-        watch.stop();
+        watch.stop().expect("the watch stops");
     }
 
     #[test]
@@ -576,7 +600,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(world.lock().unwrap().register_calls[r"\\?\Vol#1"], 1, "denied: never tried again");
         assert!(watch.degraded());
-        watch.stop();
+        watch.stop().expect("the watch stops");
     }
 
     #[test]
@@ -588,7 +612,7 @@ mod tests {
         assert!(watch.degraded());
         world.lock().unwrap().listing_fails = false;
         wait_for(|| !watch.degraded());
-        watch.stop();
+        watch.stop().expect("the watch stops");
     }
 
     #[test]
@@ -602,7 +626,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(world.lock().unwrap().present_calls, looks, "the looks stop after the sixth");
         assert_eq!(out.lock().unwrap().len(), 1, "no key came, so no later arrival");
-        watch.stop();
+        watch.stop().expect("the watch stops");
     }
 
     #[test]
@@ -611,10 +635,10 @@ mod tests {
         let (sink, out) = events();
         let mut watch = start(Fake(Arc::clone(&world)), sink, quick()).unwrap();
         wait_for(|| out.lock().unwrap().len() == 1);
-        world.lock().unwrap().keys.insert(r"\\?\Vol#1".into(), ReadKey::volume_guid(r"\\?\Volume{7}\"));
+        world.lock().unwrap().keys.extend([(r"\\?\Vol#1".into(), ReadKey::volume_guid(r"\\?\Volume{7}\"))]);
         wait_for(|| out.lock().unwrap().len() == 2);
         assert_eq!(out.lock().unwrap()[1].key, Some(ReadKey::volume_guid(r"\\?\Volume{7}\")));
-        watch.stop();
+        watch.stop().expect("the watch stops");
     }
 
     #[test]
@@ -623,7 +647,7 @@ mod tests {
         let (sink, out) = events();
         let mut watch = start(Fake(Arc::clone(&world)), sink, quick()).unwrap();
         wait_for(|| out.lock().unwrap().len() == 2);
-        assert!(watch.stop());
+        watch.stop().expect("the watch stops");
         assert_eq!(world.lock().unwrap().unregistered.len(), 2, "every link is undone by the stop");
         wake_it(&world);
         std::thread::sleep(Duration::from_millis(20));
@@ -632,7 +656,7 @@ mod tests {
 
     #[test]
     fn a_failing_arrivals_start_is_an_error_and_starts_nothing() {
-        struct NoArrivals(Arc<AtomicUsize>);
+        struct NoArrivals(Arc<Calls>);
         impl Registrar for NoArrivals {
             type Link = ();
             type Arrivals = ();
@@ -641,7 +665,7 @@ mod tests {
             }
             fn end_arrivals(&self, _: ()) {}
             fn present(&self) -> io::Result<Vec<String>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.0.bump();
                 Ok(Vec::new())
             }
             fn register(&self, _: &str, _: Hit) -> io::Result<()> {
@@ -652,11 +676,11 @@ mod tests {
                 None
             }
         }
-        let calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Calls::default());
         let (sink, _out) = events();
         let result = start(NoArrivals(Arc::clone(&calls)), sink, quick());
         assert_eq!(result.err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
         std::thread::sleep(Duration::from_millis(10));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "no helper ran");
+        assert_eq!(calls.get(), 0, "no helper ran");
     }
 }

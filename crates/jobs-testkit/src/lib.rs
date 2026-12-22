@@ -7,8 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pg_jobs::NoticeSink;
 use pg_jobs::events::{Bus, Subscription};
@@ -28,8 +27,14 @@ pub enum Call {
 /// A notice sink that keeps every call, for a test to look at ([`RecordingSink::take`]), and counts the pokes.
 #[derive(Default)]
 pub struct RecordingSink {
-    calls: Mutex<Vec<Call>>,
-    pokes: AtomicUsize,
+    log: Mutex<Log>,
+}
+
+/// What a [`RecordingSink`] has kept: the calls since its last take, and the pokes so far.
+#[derive(Default)]
+struct Log {
+    calls: Vec<Call>,
+    pokes: usize,
 }
 
 impl RecordingSink {
@@ -38,14 +43,18 @@ impl RecordingSink {
         Arc::new(RecordingSink::default())
     }
 
+    fn log(&self) -> MutexGuard<'_, Log> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The calls since the last take, in order.
     pub fn take(&self) -> Vec<Call> {
-        std::mem::take(&mut *self.calls.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut self.log().calls)
     }
 
     /// The calls since the last take, left in place.
     pub fn calls(&self) -> Vec<Call> {
-        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.log().calls.clone()
     }
 
     /// The notices posted since the last take, in order (the replaces and clears left out).
@@ -61,11 +70,11 @@ impl RecordingSink {
 
     /// The pokes so far.
     pub fn pokes(&self) -> usize {
-        self.pokes.load(Ordering::SeqCst)
+        self.log().pokes
     }
 
     fn push(&self, call: Call) {
-        self.calls.lock().unwrap_or_else(PoisonError::into_inner).push(call);
+        self.log().calls.push(call);
     }
 }
 
@@ -83,7 +92,7 @@ impl NoticeSink for RecordingSink {
     }
 
     fn poke(&self) {
-        self.pokes.fetch_add(1, Ordering::SeqCst);
+        self.log().pokes += 1;
     }
 }
 

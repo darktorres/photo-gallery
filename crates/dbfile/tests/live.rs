@@ -60,7 +60,6 @@ fn a_shared_hold_waits_for_an_exclusive_one_in_another_process() {
     assert!(Live::exclusive(&db).unwrap().is_none(), "another process holds it exclusively");
     // The other process lets go a second after the wait starts.
     let releaser = std::thread::spawn({
-        let release = release.clone();
         move || {
             std::thread::sleep(Duration::from_secs(1));
             std::fs::write(release, b"").unwrap();

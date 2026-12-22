@@ -142,6 +142,8 @@ struct Summary {
     start_ms: f64,
     end_ms: f64,
     ends: u64,
+    /// The `begin` records whose span number was already open: a span's number is unique in a run, so these are corrupt.
+    repeated_begins: u64,
 }
 
 impl Summary {
@@ -172,9 +174,12 @@ impl Summary {
         let Some(sid) = v.get("sid").and_then(Value::as_u64) else { return };
         let parent = v.get("parent_sid").and_then(Value::as_u64);
         if let Some(parent) = parent {
-            let _ = self.open_children.entry(parent).or_default().insert((int(v, "mono_ms"), sid));
+            self.open_children.entry(parent).or_default().extend([(int(v, "mono_ms"), sid)]);
         }
-        let _ = self.open.insert(sid, Open { name: name_of(v).to_string(), parent });
+        // The later begin replaces the earlier one; the count shows the file is corrupt.
+        if self.open.insert(sid, Open { name: name_of(v).to_string(), parent }).is_some() {
+            self.repeated_begins += 1;
+        }
     }
 
     /// Whether an ancestor of the closing span (through the open spans) has its name. The walk is cut after as many steps
@@ -201,9 +206,11 @@ impl Summary {
             Some(coverage) => coverage.covered(opened, closed),
             None => 0.0,
         };
+        // A span whose begin was not read is normal (a partial file), so a missing entry is not an anomaly. The removals
+        // are the effect: the open spans and their children stay bounded by the spans open now.
         if let Some(sid) = sid {
-            let _ = self.open.remove(&sid);
-            let _ = self.open_children.remove(&sid);
+            drop(self.open.remove(&sid));
+            drop(self.open_children.remove(&sid));
         }
         if let Some(parent) = parent {
             // The earliest begin of the parent's children still open: no interval still to come starts before it.
@@ -263,6 +270,12 @@ impl Summary {
 
         let pid = self.pid.unwrap_or(0);
         let mut out = format!("run (pid {pid}): {} records, wall {:.1} s\n", self.records, top_ms / 1e3);
+        if self.repeated_begins > 0 {
+            out.push_str(&format!(
+                "{} repeated begin records (a span number seen twice: a corrupt run file)\n",
+                self.repeated_begins
+            ));
+        }
         out.push_str(&format!(
             "{:<28} {:>6} {:>12} {:>12} {:>7} {:>10} {:>10} {:>12} {:>8}\n",
             "step", "count", "total s", "self s", "share", "items", "items/s", "bytes/s", "failed"

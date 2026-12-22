@@ -3,7 +3,7 @@
 //! spans exist, and the tallies find them). Its level is `info` unless the directives in force say otherwise, and a session's
 //! `set_filter` changes it with the file layer's directives.
 
-use std::fmt::{Debug, Write as _};
+use std::fmt::{self, Debug};
 use std::io::{self, Write as _};
 use std::sync::OnceLock;
 
@@ -26,7 +26,9 @@ pub(super) fn layer() -> impl Layer<Registry> + Send + Sync + 'static {
     // An invalid directive leaves the console at `info`: the file layer reports the error at attach.
     let env = build(&directives).unwrap_or_else(|_| build("").unwrap_or_default());
     let (filter, handle) = reload::Layer::new(env);
-    let _ = HANDLE.set(handle);
+    if HANDLE.set(handle).is_err() {
+        tracing::debug!("the console's directives are already set; this layer's handle is not kept");
+    }
     <ConsoleLayer as Layer<Registry>>::with_filter(ConsoleLayer, EventsOnly { env: filter })
 }
 
@@ -48,18 +50,21 @@ fn build(directives: &str) -> Result<EnvFilter, String> {
         .map_err(|error| error.to_string())
 }
 
-/// The console's filter: events the directives admit, and no span at all.
+/// The console's filter: events the directives admit, and no span at all. The counter events `pg_span::Counts` emits are
+/// not console lines: the file layer reads them.
 struct EventsOnly {
     env: reload::Layer<EnvFilter, Registry>,
 }
 
 impl Filter<Registry> for EventsOnly {
     fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, Registry>) -> bool {
-        meta.is_event() && <reload::Layer<EnvFilter, Registry> as Filter<Registry>>::enabled(&self.env, meta, cx)
+        meta.is_event()
+            && meta.target() != pg_span::COUNT_TARGET
+            && <reload::Layer<EnvFilter, Registry> as Filter<Registry>>::enabled(&self.env, meta, cx)
     }
 
     fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
-        if meta.is_event() {
+        if meta.is_event() && meta.target() != pg_span::COUNT_TARGET {
             <reload::Layer<EnvFilter, Registry> as Filter<Registry>>::callsite_enabled(&self.env, meta)
         } else {
             Interest::never()
@@ -80,8 +85,19 @@ impl<S: Subscriber> Layer<S> for ConsoleLayer {
         event.record(&mut fields);
         let meta = event.metadata();
         let line = format!("{:>5} {}: {}{}", meta.level(), meta.target(), fields.message, fields.rest);
-        // A console that cannot be written to is no reason to fail the command: the record is in the run file.
-        let _ = writeln!(io::stderr().lock(), "{line}");
+        // A console that cannot be written to is no reason to fail the command: the record is in the run file, so a failed
+        // write is left out here on purpose.
+        writeln!(io::stderr().lock(), "{line}").unwrap_or_default();
+    }
+}
+
+/// A value's Debug text, as the console shows a tracing field: quoted and escaped. Written through the `Debug` trait, so
+/// the text is the value's own `Debug` form.
+struct DebugText<'a>(&'a dyn Debug);
+
+impl fmt::Display for DebugText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Debug::fmt(self.0, f)
     }
 }
 
@@ -97,15 +113,15 @@ impl Visit for Line {
         if field.name() == "message" {
             self.message.push_str(value);
         } else {
-            let _ = write!(self.rest, " {}={value:?}", field.name());
+            self.rest.push_str(&format!(" {}={}", field.name(), DebugText(&value)));
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         if field.name() == "message" {
-            let _ = write!(self.message, "{value:?}");
+            self.message.push_str(&DebugText(value).to_string());
         } else {
-            let _ = write!(self.rest, " {}={value:?}", field.name());
+            self.rest.push_str(&format!(" {}={}", field.name(), DebugText(value)));
         }
     }
 }

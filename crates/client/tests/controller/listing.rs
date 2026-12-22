@@ -36,7 +36,7 @@ fn every_change_that_applies_opens_the_list_and_saves_the_session() {
 #[test]
 fn a_folder_is_the_one_shown() {
     let mut listing = start();
-    update(&mut listing, Event::OpenFolder(Merged::default()));
+    assert_eq!(update(&mut listing, Event::OpenFolder(Merged::default())), OPEN);
     assert!(listing.folder.is_empty());
 }
 
@@ -49,25 +49,25 @@ fn all_folders_and_the_drive_roots_set_the_folder_and_the_subfolders() {
     assert!(listing.folder.is_empty() && listing.recursive);
     assert_eq!(update(&mut listing, Event::OpenRoots), OPEN);
     assert!(listing.folder.is_empty() && !listing.recursive);
-    update(&mut listing, Event::OpenAll);
+    assert_eq!(update(&mut listing, Event::OpenAll), OPEN);
     assert!(listing.folder.is_empty() && listing.recursive);
 }
 
 #[test]
 fn subfolders_are_as_chosen() {
     let mut listing = start();
-    update(&mut listing, Event::Recursive(true));
+    assert_eq!(update(&mut listing, Event::Recursive(true)), OPEN);
     assert!(listing.recursive);
-    update(&mut listing, Event::Recursive(false));
+    assert_eq!(update(&mut listing, Event::Recursive(false)), OPEN);
     assert!(!listing.recursive);
 }
 
 #[test]
 fn the_sort_box_sets_key_and_way() {
     let mut listing = start();
-    update(&mut listing, Event::SortChoice(0));
+    assert_eq!(update(&mut listing, Event::SortChoice(0)), OPEN);
     assert_eq!(listing.sort, Sort { key: SortKey::Name, descending: false });
-    update(&mut listing, Event::SortChoice(3));
+    assert_eq!(update(&mut listing, Event::SortChoice(3)), OPEN);
     assert_eq!(listing.sort, Sort { key: SortKey::Modified, descending: true });
 }
 
@@ -82,9 +82,9 @@ fn an_index_that_is_no_choice_changes_nothing_and_opens_nothing() {
 #[test]
 fn toggling_the_way_flips_it_and_keeps_the_key() {
     let mut listing = start();
-    update(&mut listing, Event::DescendingToggled);
+    assert_eq!(update(&mut listing, Event::DescendingToggled), OPEN);
     assert_eq!(listing.sort, Sort { key: SortKey::Name, descending: true });
-    update(&mut listing, Event::DescendingToggled);
+    assert_eq!(update(&mut listing, Event::DescendingToggled), OPEN);
     assert_eq!(listing.sort, Sort { key: SortKey::Name, descending: false });
 }
 
@@ -157,8 +157,9 @@ fn every_open_list_has_a_newer_generation() {
     generations.extend(generation_of(&c.update(0, Report::Listing(Box::new(Event::OpenFolder(folder("beta")))))));
     let view = SavedView { name: "v".into(), listing: start() };
     generations.extend(generation_of(&c.apply_view(view)));
-    c.update(0, Report::Listing(Box::new(Event::QueryChanged(Query { name: "x".into(), ..Query::default() }))));
-    c.update(0, Report::QueryEdited);
+    let typed = Query { name: "x".into(), ..Query::default() };
+    assert!(c.update(0, Report::Listing(Box::new(Event::QueryChanged(typed)))).is_empty(), "applied after its pause");
+    assert!(c.update(0, Report::QueryEdited).is_empty());
     let at = c.next_deadline().expect("the query's pause");
     generations.extend(generation_of(&c.update(at, Report::Timeout)));
     // A refresh asked for while that list loads is made at its end.

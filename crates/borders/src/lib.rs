@@ -328,13 +328,7 @@ pub fn find_while(
     // The pass's work in the run's log: `borders.find`, inside the caller's `pass.borders` (one span per pass name). It
     // owns the pass's tallies: its steps, its flows, and the write transactions made inside it (`pg_catalog` credits the
     // nearest scope).
-    let find = pg_span::pg_span!(
-        tracing::Level::INFO,
-        "borders.find",
-        pass = "borders",
-        tally_scope = true,
-        jpeg_fallbacks = tracing::field::Empty
-    );
+    let find = pg_span::pg_span!(tracing::Level::INFO, "borders.find", pass = "borders", tally_scope = true);
     let _find = find.enter();
     let tallies = Tallies::new(&find);
     let setup = pg_span::tally_handle(&find, SETUP);
@@ -403,6 +397,9 @@ pub fn find_while(
         let mut done = *stats;
         let mut outcomes = Outcomes::default();
         let mut batch_classes: BTreeMap<&'static str, usize> = BTreeMap::new();
+        // The files this batch settles (stored, or marked for this run), each with its volume and whether it failed: what a
+        // resumed pass carries, counted once the transaction is in.
+        let mut settled_files: Vec<(u64, bool)> = Vec::with_capacity(batch.len());
         let changed = {
             let mut store_step = tallies.store.timer();
             let mut writer = tx.borders_writer()?;
@@ -446,12 +443,19 @@ pub fn find_while(
                     // changed. A panic in the read is the detector's own (below).
                     // Marked unreadable for this run, in the borders' own mark (D15): the list skips it until the next run (D11).
                     Err(e) if e.is_read() => {
-                        writer.store_unreadable(&item)?;
-                        done.failed += 1;
-                        done.unreadable += 1;
-                        outcomes.unreadable += 1;
-                        *batch_classes.entry(failure_class(e.class())).or_default() += 1;
-                        tracing::trace!(file = item.id.get(), outcome = "unreadable", "borders.file");
+                        if writer.store_unreadable(&item)? {
+                            done.failed += 1;
+                            done.unreadable += 1;
+                            settled_files.push((item.folder_volume, true));
+                            outcomes.unreadable += 1;
+                            *batch_classes.entry(failure_class(e.class())).or_default() += 1;
+                            tracing::trace!(file = item.id.get(), outcome = "unreadable", "borders.file");
+                        } else {
+                            // Changed since it was listed: nothing is marked, and it stays due (as below).
+                            done.changed += 1;
+                            outcomes.changed += 1;
+                            tracing::trace!(file = item.id.get(), outcome = "changed", "borders.file");
+                        }
                         continue;
                     }
                     // It doesn't decode, or the detector panicked on it: no borders, for the file as it is, so a file
@@ -475,6 +479,7 @@ pub fn find_while(
                 let undecodable = size.is_none();
                 if writer.store_borders(&item, size, found.as_ref())? {
                     done.stored += 1;
+                    settled_files.push((item.folder_volume, undecodable));
                     if undecodable {
                         outcomes.undecodable += 1;
                     } else if found.is_some() {
@@ -504,6 +509,9 @@ pub fn find_while(
         };
         tx.commit()?;
         // Counted once the batch is in: a batch that failed stored nothing.
+        for (volume, failed) in settled_files {
+            ctl.carry(&PassPhase::Borders, volume, failed);
+        }
         let stored = done.stored.saturating_sub(stats.stored);
         *stats = done;
         outcomes.add_to(&tallies);
@@ -585,7 +593,6 @@ pub fn find_while(
     );
     find.items(count_u64(stats.stored));
     find.failed(count_u64(stats.failed));
-    find.record("jpeg_fallbacks", count_u64(stats.jpeg_fallbacks));
     for (class, count) in &failed_by_class {
         tracing::warn!(class = *class, count = count_u64(*count), "borders.failed");
     }

@@ -117,7 +117,7 @@ unsafe extern "C" fn trace_callback<F: FnMut(&str, Finished)>(
 ) -> c_int {
     let hook = context.cast::<Hook<F>>();
     // A panic must not cross the C frame; a sink that panics loses its statement, as rusqlite's own callback does.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `context` is the `Hook<F>` this module put in the connection's client data, alive until the
         // connection closes; SQLite calls back on the thread running the connection's statement, so no other reference
         // to it exists. For a start, `x` is the statement's text, NUL-terminated; for an end, `p` is the statement and `x`
@@ -139,6 +139,9 @@ unsafe extern "C" fn trace_callback<F: FnMut(&str, Finished)>(
             }
         }
     }));
+    if outcome.is_err() {
+        tracing::warn!("a statement profile's sink panicked: the statement it was given is lost");
+    }
     ffi::SQLITE_OK
 }
 
@@ -160,8 +163,14 @@ where
     // one; SQLite frees the new one when the connection closes.
     let rc = unsafe {
         let db = conn.handle();
-        let _ = ffi::sqlite3_trace_v2(db, mask, Some(trace_callback::<F>), hook.cast::<c_void>());
-        ffi::sqlite3_set_clientdata(db, CLIENT_DATA.as_ptr(), hook.cast::<c_void>(), Some(drop_hook::<F>))
+        let traced = ffi::sqlite3_trace_v2(db, mask, Some(trace_callback::<F>), hook.cast::<c_void>());
+        if traced == ffi::SQLITE_OK {
+            ffi::sqlite3_set_clientdata(db, CLIENT_DATA.as_ptr(), hook.cast::<c_void>(), Some(drop_hook::<F>))
+        } else {
+            // The callback was not pointed at the new hook, so SQLite never reaches it: it is freed here.
+            drop(Box::from_raw(hook));
+            traced
+        }
     };
     if rc == ffi::SQLITE_OK { Ok(()) } else { Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None)) }
 }
@@ -185,10 +194,12 @@ impl Runs {
         Runs { open: Vec::with_capacity(MAX_OPEN) }
     }
 
-    /// The run of the statement whose text is at `key` starts at `now`. At the bound, the oldest open run is dropped.
+    /// The run of the statement whose text is at `key` starts at `now`. At the bound, the oldest open run is dropped:
+    /// its end was missed, and its time and rows are not reported.
     fn start(&mut self, key: usize, now: Instant) {
         if self.open.len() >= MAX_OPEN {
-            self.open.remove(0);
+            let oldest = self.open.remove(0);
+            tracing::debug!(rows = oldest.rows, "a statement run was dropped at the open-run bound");
         }
         self.open.push(Run { key, start: now, rows: 0 });
     }
@@ -244,12 +255,13 @@ impl Recompiles {
                 if self.seen.len() >= RECOMPILE_KEPT
                     && let Some(oldest) = self.seen.iter().min_by_key(|(_, (_, run))| *run).map(|(key, _)| *key)
                 {
-                    let _ = self.seen.remove(&oldest);
+                    // `RECOMPILE_KEPT` bounds the map, so a pass over it is cheap; the key is one it holds.
+                    self.seen.retain(|held, _| *held != oldest);
                 }
                 0
             }
         };
-        let _ = self.seen.insert(key, (count, self.runs));
+        *self.seen.entry(key).or_default() = (count, self.runs);
         u64::try_from(count.saturating_sub(before)).unwrap_or(0)
     }
 }
@@ -299,12 +311,12 @@ mod tests {
         let ends = |seen: &SeenRuns| {
             seen.lock().unwrap().iter().filter(|(s, _)| s == sql).map(|(_, run)| *run).collect::<Vec<_>>()
         };
-        read(&conn);
+        assert_eq!(read(&conn), 1);
         let before = ends(&seen);
         conn.execute_batch("CREATE TABLE other (y INTEGER)").unwrap();
-        read(&conn);
+        assert_eq!(read(&conn), 1);
         let changed = ends(&seen);
-        read(&conn);
+        assert_eq!(read(&conn), 1);
         let after = ends(&seen);
         assert_eq!(before.iter().map(|run| run.recompiles).sum::<u64>(), 0, "{before:?}");
         let recompiles: u64 = changed.iter().skip(before.len()).map(|run| run.recompiles).sum();
@@ -335,7 +347,7 @@ mod tests {
             }
         }
         for key in 0..RECOMPILE_KEPT {
-            let _ = table.since(0x100_0000 + key * 8, 0);
+            assert_eq!(table.since(0x100_0000 + key * 8, 0), 0, "a statement first seen with no recompiles");
         }
         assert_eq!(table.seen.len(), RECOMPILE_KEPT, "bounded");
         assert!(!table.seen.contains_key(&0x1000), "the statement seen longest ago made room");
@@ -347,7 +359,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1), (2), (3);").unwrap();
         let seen = recording(&mut conn);
-        conn.execute("INSERT INTO t VALUES (4)", []).unwrap();
+        assert_eq!(conn.execute("INSERT INTO t VALUES (4)", []).unwrap(), 1);
         let mut select = conn.prepare("SELECT x FROM t ORDER BY x").unwrap();
         let read: Vec<i64> = select.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
         drop(select);
@@ -372,7 +384,7 @@ mod tests {
             let mut rows = outer.query([]).unwrap();
             while let Some(row) = rows.next().unwrap() {
                 let x: i64 = row.get(0).unwrap();
-                conn.execute("INSERT INTO u VALUES (?1)", [x]).unwrap();
+                assert_eq!(conn.execute("INSERT INTO u VALUES (?1)", [x]).unwrap(), 1);
                 let back: i64 = conn.query_row("SELECT count(*) FROM u", [], |r| r.get(0)).unwrap();
                 assert_eq!(back, x);
                 std::thread::sleep(Duration::from_millis(2));
@@ -396,7 +408,7 @@ mod tests {
         )
         .unwrap();
         let seen = recording(&mut conn);
-        conn.execute("INSERT INTO t VALUES (7)", []).unwrap();
+        assert_eq!(conn.execute("INSERT INTO t VALUES (7)", []).unwrap(), 1);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen.first().map(|(s, _, rows)| (s.as_str(), *rows)), Some(("INSERT INTO t VALUES (7)", 0)));
@@ -434,7 +446,7 @@ mod tests {
     /// the scope after it ran, with the rows it returned as its items.
     #[test]
     fn a_statement_is_tallied_in_the_scope_it_ran_under() {
-        pg_testkit::capture(|| {
+        let ((), records) = pg_testkit::capture(|| {
             let mut conn = Connection::open_in_memory().unwrap();
             crate::install_progress(&mut conn, None).unwrap();
             conn.execute_batch(
@@ -464,5 +476,10 @@ mod tests {
             assert_eq!(totals.count, 1, "{name}: one run");
             assert_eq!(totals.items, 3, "{name}: its rows are its items");
         });
+        // The scope span closed inside the capture, so its tally went out with its close record.
+        assert!(
+            records.iter().any(|r| r.kind == pg_testkit::Kind::Close && r.name == "dbfile.profile-test"),
+            "the scope span's close is captured: {records:?}"
+        );
     }
 }

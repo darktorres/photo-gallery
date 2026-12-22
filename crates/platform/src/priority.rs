@@ -23,7 +23,10 @@ pub fn set_current_thread(priority: Priority) {
         Priority::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
     };
     // SAFETY: GetCurrentThread's pseudo-handle is always valid for the calling thread.
-    unsafe { SetThreadPriority(GetCurrentThread(), value) };
+    if unsafe { SetThreadPriority(GetCurrentThread(), value) } == 0 {
+        // The thread keeps its priority, as it does on Linux when a nice value can't be set.
+        tracing::trace!(error = %std::io::Error::last_os_error(), "the thread keeps its priority: it could not be set");
+    }
 }
 
 /// On Linux a thread's nice value is its own (setpriority with a thread id names that thread). Below normal is nice 5.
@@ -36,7 +39,10 @@ pub fn set_current_thread(priority: Priority) {
         Priority::BelowNormal => 5,
     };
     // SAFETY: setpriority takes a thread id and a nice value; a failure is a thread that keeps its priority.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, current_thread_id(), nice) };
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, current_thread_id(), nice) } != 0 {
+        // The thread keeps its priority, as it does on Windows when its priority can't be set.
+        tracing::trace!(error = %std::io::Error::last_os_error(), "the thread keeps its priority: it could not be set");
+    }
 }
 
 /// The calling thread's id, as setpriority and getpriority take it on Linux.
@@ -74,15 +80,13 @@ mod tests {
     }
 
     #[test]
-    fn below_normal_is_nice_5() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(nice_after(Priority::BelowNormal)?, 5);
-        Ok(())
+    fn below_normal_is_nice_5() {
+        assert_eq!(nice_after(Priority::BelowNormal).expect("the thread ran"), 5);
     }
 
     #[test]
-    fn normal_leaves_the_thread_as_it_was() -> Result<(), Box<dyn std::error::Error>> {
-        let before = std::thread::spawn(nice_of_current_thread).join().map_err(|_| "the thread panicked")?;
-        assert_eq!(nice_after(Priority::Normal)?, before);
-        Ok(())
+    fn normal_leaves_the_thread_as_it_was() {
+        let before = std::thread::spawn(nice_of_current_thread).join().expect("the thread ran");
+        assert_eq!(nice_after(Priority::Normal).expect("the thread ran"), before);
     }
 }

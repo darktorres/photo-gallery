@@ -378,12 +378,15 @@ mod parallel_tests {
 
     fn decode_full(decoder: &mut Decoder, bytes: &[u8]) -> Result<Rgb> {
         let mut out = Rgb::default();
-        decoder.decode_into(
+        let info = decoder.decode_into(
             bytes,
             Request { format: Format::Jpeg, exif: Orientation::UPRIGHT, min: MinSize::Full, turns: Turns::NONE },
             &mut out,
             &mut Vec::new(),
         )?;
+        if (info.format, info.orientation) != (Format::Jpeg, Orientation::UPRIGHT) {
+            return Err(Error::invalid(format!("not an upright JPEG: {info:?}")));
+        }
         Ok(out)
     }
 
@@ -441,7 +444,7 @@ mod parallel_tests {
         // scaled one, which only libjpeg-turbo gives.
         let jpeg = jpeg_of(640, 480, Chroma::Half);
         let mut out = Rgb::default();
-        Decoder::with_full_threads(6)
+        let info = Decoder::with_full_threads(6)
             .unwrap()
             .decode_into(
                 &jpeg,
@@ -456,6 +459,7 @@ mod parallel_tests {
             )
             .unwrap();
         assert_eq!((out.width, out.height), (160, 120));
+        assert!(!info.jpeg_fallback, "libjpeg-turbo decodes a plain JPEG at a thumbnail's scale");
     }
 
     /// A CMYK JPEG, which libjpeg-turbo can't decode to RGB.
@@ -544,7 +548,7 @@ mod tests {
         img.write_to(&mut file, image::ImageFormat::Png).unwrap();
         // A PNG without EXIF is shown as stored: orientation 1.
         let mut decoded = Rgb::default();
-        Decoder::new()
+        let info = Decoder::new()
             .unwrap()
             .decode_into(
                 file.get_ref(),
@@ -556,6 +560,8 @@ mod tests {
         let want = crate::codecs::test_support::flatten_rgba(&rgba);
         assert_eq!((decoded.width, decoded.height), (w, h));
         assert_eq!(decoded.pixels, want);
+        assert_eq!((info.format, info.orientation), (Format::Png, Orientation::UPRIGHT));
+        assert_eq!((info.full_width, info.full_height), (u32::try_from(w).unwrap(), u32::try_from(h).unwrap()));
     }
 
     #[test]

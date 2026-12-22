@@ -300,6 +300,7 @@ impl Inner {
         // The round's span in the log: the passes it runs are its children, and the catalog's open is timed apart. While the
         // lane's rounds keep failing it is at debug (`Streak::demoted`). It owns the tallies of what its thread does outside
         // a pass (`tally_scope`), so the open's and the checkpoint's transactions are not dropped.
+        // The round's event (its step) goes at the round span's level, so a demoted round's is at debug with its span.
         let round = if streak.demoted {
             pg_span::pg_span!(
                 tracing::Level::DEBUG,
@@ -312,7 +313,6 @@ impl Inner {
                 mask = ?mask,
                 volumes = ?volumes,
                 failures = streak.failures,
-                step = tracing::field::Empty,
                 tally_scope = true
             )
         } else {
@@ -327,7 +327,6 @@ impl Inner {
                 mask = ?mask,
                 volumes = ?volumes,
                 failures = streak.failures,
-                step = tracing::field::Empty,
                 tally_scope = true
             )
         };
@@ -375,14 +374,16 @@ impl Inner {
             }
             schedule::round(&mut list, &mut cx, |cx| cx.inner.ctl.stop_requested())
         };
-        round.record(
-            "step",
-            match &step {
-                Ok(Step::Done) => "done",
-                Ok(Step::Preempted) => "preempted",
-                Err(_) => "failed",
-            },
-        );
+        let step_name = match &step {
+            Ok(Step::Done) => "done",
+            Ok(Step::Preempted) => "preempted",
+            Err(_) => "failed",
+        };
+        if streak.demoted {
+            tracing::debug!(step = step_name, "round: the step ends");
+        } else {
+            tracing::info!(step = step_name, "round: the step ends");
+        }
         // The round's writes are in the WAL: this thread moves them into the file at the end of its work, so no writer's
         // commit pays for the checkpoint. A round that failed is checkpointed too. The checkpoint is one statement the SQLite
         // handler cannot see into, so it is named as a statement, and its span is always on (a stall in it must show). Its

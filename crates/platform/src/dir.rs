@@ -115,11 +115,16 @@ fn file_ids_in(folder: &std::path::Path) -> io::Result<std::collections::BTreeMa
     let mut lister = Lister::new();
     let dir = lister.open(&crate::names::units_of(&crate::names::canonical_of(folder)))?;
     let mut ids = std::collections::BTreeMap::new();
-    // The callback never breaks, so the listing is never cut short and its result is always `Continue`.
-    let _ = lister.each(&dir, |e| {
-        ids.insert(crate::names::os_name(&crate::names::name_from_native(e.name)), e.file_id);
-        std::ops::ControlFlow::Continue(())
-    })?;
+    // The callback never breaks, so a listing that breaks is a bug: it is an error, not a partial list.
+    if lister
+        .each(&dir, |e| {
+            ids.extend([(crate::names::os_name(&crate::names::name_from_native(e.name)), e.file_id)]);
+            std::ops::ControlFlow::Continue(())
+        })?
+        .is_break()
+    {
+        return Err(io::Error::other("a listing that never breaks was cut short"));
+    }
     Ok(ids)
 }
 
@@ -559,7 +564,9 @@ mod windows {
         fn drop(&mut self) {
             // SAFETY: the handle came from a successful open (`Lister::open`), was released to this folder, and is
             // closed only here.
-            unsafe { CloseHandle(self.0) };
+            if unsafe { CloseHandle(self.0) } == 0 {
+                crate::diag::failure("close_folder", &io::Error::last_os_error().to_string());
+            }
         }
     }
 
@@ -619,14 +626,12 @@ mod windows {
         }
 
         /// The device a folder is on, as a listing numbers it: none here, where each entry is on the folder's volume.
-        pub fn device(&self, dir: &Dir) -> Option<u64> {
-            let _ = dir;
+        pub fn device(&self, _dir: &Dir) -> Option<u64> {
             None
         }
 
         /// The identity of device `device`, from a path on it. Never called: no entry here carries a device.
-        pub fn map_device(&mut self, device: u64, probe: &[Unit]) -> Option<u64> {
-            let _ = probe;
+        pub fn map_device(&mut self, device: u64, _probe: &[Unit]) -> Option<u64> {
             Some(device)
         }
 
@@ -780,7 +785,7 @@ mod unix {
             }
             let id = match volume_id(dev, probe) {
                 Some(id) if !self.claimed.contains_key(&id) => {
-                    self.claimed.insert(id, dev);
+                    self.claimed.extend([(id, dev)]);
                     Some(id)
                 }
                 Some(id) => {
@@ -792,7 +797,7 @@ mod unix {
                     None
                 }
             };
-            self.volumes.insert(dev, id);
+            self.volumes.extend([(dev, id)]);
             id
         }
 
@@ -876,7 +881,9 @@ mod unix {
                 None => {
                     let error = io::Error::last_os_error();
                     // SAFETY: fdopendir failed, so the descriptor is still this function's to close.
-                    unsafe { libc::close(fd) };
+                    if unsafe { libc::close(fd) } != 0 {
+                        crate::diag::failure("listing_fd_not_closed", &io::Error::last_os_error().to_string());
+                    }
                     Err(error)
                 }
             }
@@ -907,7 +914,9 @@ mod unix {
     impl Drop for Listing {
         fn drop(&mut self) {
             // SAFETY: the stream came from fdopendir and is closed only here (which closes its descriptor).
-            unsafe { libc::closedir(self.0.as_ptr()) };
+            if unsafe { libc::closedir(self.0.as_ptr()) } != 0 {
+                crate::diag::failure("closedir_failed", &io::Error::last_os_error().to_string());
+            }
         }
     }
 
@@ -946,8 +955,7 @@ mod unix {
 
     /// Elsewhere there is no UUID to read, so no volume has an identity (and every folder is refused).
     #[cfg(not(target_os = "linux"))]
-    fn volume_id(dev: u64, probe: &Path) -> Option<u64> {
-        let _ = (dev, probe);
+    fn volume_id(_dev: u64, _probe: &Path) -> Option<u64> {
         None
     }
 
@@ -1088,7 +1096,7 @@ mod folders_tests {
         let mut want = vec![tree.join("Beta"), tree.join("alpha"), odd];
         want.sort();
         assert_eq!(folders_in(&tree).unwrap(), want, "folders only, each by its exact path");
-        let _ = std::fs::remove_dir_all(&tree);
+        crate::testing::remove_tree(&tree);
     }
 
     #[test]
@@ -1172,9 +1180,8 @@ mod listing_tests {
         let accessed = || std::fs::metadata(&folder).unwrap().accessed().unwrap();
         set_access_back(&folder);
         let before = accessed();
-        for entry in std::fs::read_dir(&folder).unwrap() {
-            entry.unwrap();
-        }
+        let entries: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap()).collect();
+        assert_eq!(entries.len(), 1, "the folder's one file");
         if accessed() == before {
             eprintln!("skipped: a plain listing doesn't update last-access times on {} here", base.display());
             return;
@@ -1185,7 +1192,7 @@ mod listing_tests {
         let dir = lister.open(&units_of(folder.to_str().unwrap().as_bytes())).unwrap();
         let mut names = Vec::new();
         // The callback never breaks, so the listing is never cut short.
-        let _ = lister
+        let outcome = lister
             .each(&dir, |e| {
                 // Windows gives the folder's `.` and `..` too, which its callers skip.
                 if e.name != units_of(b".").as_slice() && e.name != units_of(b"..").as_slice() {
@@ -1194,10 +1201,11 @@ mod listing_tests {
                 std::ops::ControlFlow::Continue(())
             })
             .unwrap();
+        assert!(outcome.is_continue(), "the callback never breaks, so the listing is not cut short");
         drop(dir);
         assert_eq!(names, vec![units_of(b"a.jpg")], "the folder is listed");
         assert_eq!(accessed(), before, "and its last-access time is as it was");
-        let _ = std::fs::remove_dir_all(&base);
+        crate::testing::remove_tree(&base);
     }
 
     #[test]
@@ -1212,7 +1220,7 @@ mod listing_tests {
         let wanted = units_of(b"Cargo.toml");
         let mut found = None;
         // The callback never breaks, so the listing is never cut short.
-        let _ = lister
+        let outcome = lister
             .each(&dir, |e| {
                 if e.name == wanted.as_slice() {
                     found = Some((e.folder, e.file_id, e.device, e.created));
@@ -1220,6 +1228,7 @@ mod listing_tests {
                 std::ops::ControlFlow::Continue(())
             })
             .unwrap();
+        assert!(outcome.is_continue(), "the callback never breaks, so the listing is not cut short");
         let (folder, file_id, device, created) = found.expect("Cargo.toml is in the crate's folder");
         assert!(!folder);
         assert_ne!(file_id, 0, "a file has an identity");
@@ -1228,11 +1237,10 @@ mod listing_tests {
         assert_eq!(device, None);
         #[cfg(not(windows))]
         assert!(device.is_some(), "Unix gives each entry its device");
-        let _ = device;
         #[cfg(windows)]
         assert!(created.is_some(), "NTFS gives the creation time");
         #[cfg(not(windows))]
-        let _ = created;
+        assert!(created.is_none_or(|ticks| ticks > 0), "a creation time, where there is one, is positive: {created:?}");
     }
 
     // A link is listed as a reparse point, not followed, and as a folder when it leads to one (as Windows lists a
@@ -1252,12 +1260,13 @@ mod listing_tests {
         let dir = lister.open(&units_of(listed.to_str().unwrap().as_bytes())).unwrap();
         let mut found = std::collections::BTreeMap::new();
         // The callback never breaks, so the listing is never cut short.
-        let _ = lister
+        let outcome = lister
             .each(&dir, |e| {
-                found.insert(e.name.to_vec(), (e.folder, e.reparse));
+                found.extend([(e.name.to_vec(), (e.folder, e.reparse))]);
                 std::ops::ControlFlow::Continue(())
             })
             .unwrap();
+        assert!(outcome.is_continue(), "the callback never breaks, so the listing is not cut short");
         let expected = std::collections::BTreeMap::from([
             (units_of(b"sub"), (true, false)),
             (units_of(b"to-file.jpg"), (false, true)),
@@ -1265,7 +1274,7 @@ mod listing_tests {
             (units_of(b"to-nothing"), (false, true)),
         ]);
         assert_eq!(found, expected, "(folder, reparse) of each entry");
-        let _ = std::fs::remove_dir_all(&base);
+        crate::testing::remove_tree(&base);
     }
 
     #[cfg(target_os = "linux")]

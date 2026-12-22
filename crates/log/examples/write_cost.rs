@@ -9,8 +9,7 @@
 //! depends on pg-log and pg-catalog's tests on pg-testkit. A record no longer touches the run file on the calling thread,
 //! so a writer holding the database does not change its cost.)
 
-#![expect(clippy::print_stdout, reason = "a benchmark reports its numbers on stdout")]
-
+use std::io::{self, Write as _};
 use std::time::Instant;
 
 use pg_log::pipeline::{Attach, attach, install, shutdown};
@@ -23,16 +22,14 @@ const SAMPLES: u64 = 50_000;
 const MEAN_LIMIT_NS: u64 = 50_000;
 const P99_LIMIT_NS: u64 = 1_000_000;
 
-fn main() {
+fn main() -> io::Result<()> {
     let home = pg_platform::dirs::temp_folder().join(format!("pg-write-cost-{}", std::process::id()));
     if let Err(error) = std::fs::create_dir_all(&home) {
-        println!("write_cost: can't make the scratch folder {}: {error}", home.display());
-        return;
+        return say(&format!("write_cost: can't make the scratch folder {}: {error}", home.display()));
     }
     install("write_cost", Attach::Now);
     if let Err(error) = attach(&home) {
-        println!("write_cost: can't attach the run file under {}: {error}", home.display());
-        return;
+        return say(&format!("write_cost: can't attach the run file under {}: {error}", home.display()));
     }
 
     for n in 0..WARM_UP {
@@ -52,10 +49,15 @@ fn main() {
     let mean = times.iter().sum::<u64>() / SAMPLES.max(1);
     let p99_index = usize::try_from(SAMPLES * 99 / 100).unwrap_or(0);
     let p99 = times.get(p99_index).copied().unwrap_or(0);
-    println!("write_cost: {SAMPLES} records to {}", home.display());
-    println!("  mean {mean} ns (limit {MEAN_LIMIT_NS} ns): {}", verdict(mean <= MEAN_LIMIT_NS));
-    println!("  p99  {p99} ns (limit {P99_LIMIT_NS} ns): {}", verdict(p99 <= P99_LIMIT_NS));
-    println!("  waits for room in the writer's queue: {waits}");
+    say(&format!("write_cost: {SAMPLES} records to {}", home.display()))?;
+    say(&format!("  mean {mean} ns (limit {MEAN_LIMIT_NS} ns): {}", verdict(mean <= MEAN_LIMIT_NS)))?;
+    say(&format!("  p99  {p99} ns (limit {P99_LIMIT_NS} ns): {}", verdict(p99 <= P99_LIMIT_NS)))?;
+    say(&format!("  waits for room in the writer's queue: {waits}"))
+}
+
+/// Writes one line of the report to stdout. The benchmark's output is its report, so a failed write is the error `main` returns.
+fn say(line: &str) -> io::Result<()> {
+    writeln!(io::stdout().lock(), "{line}")
 }
 
 /// PASS or FAIL for a limit.

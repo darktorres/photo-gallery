@@ -69,18 +69,26 @@ fn in_child(ask: fn() -> bool, limit: Duration) -> io::Result<bool> {
     let failed = (child < 0).then(io::Error::last_os_error);
     // SAFETY: this process's copy of the write end, used by nobody here. The child's own copy is then the last one, and the
     // read end reports the hang-up when the child ends, however it ends.
-    unsafe { libc::close(write) };
+    if unsafe { libc::close(write) } != 0 {
+        crate::diag::failure("pipe_close_write", &io::Error::last_os_error().to_string());
+    }
     if let Some(e) = failed {
         // SAFETY: the read end, used by nobody after this.
-        unsafe { libc::close(read) };
+        if unsafe { libc::close(read) } != 0 {
+            crate::diag::failure("pipe_close_read_after_failed_fork", &io::Error::last_os_error().to_string());
+        }
         return Err(e);
     }
     let ended = ends_within(read, limit);
     // SAFETY: as above.
-    unsafe { libc::close(read) };
+    if unsafe { libc::close(read) } != 0 {
+        crate::diag::failure("pipe_close_read", &io::Error::last_os_error().to_string());
+    }
     if !ended {
         // SAFETY: a signal to the child, which has not been waited for, so its number is still its own.
-        unsafe { libc::kill(child, libc::SIGKILL) };
+        if unsafe { libc::kill(child, libc::SIGKILL) } != 0 {
+            crate::diag::failure("pipe_probe_kill", &io::Error::last_os_error().to_string());
+        }
     }
     let mut status: c_int = 0;
     // A killed child ends at once, unless the kernel holds it: then it is left as it is, rather than waited for.
@@ -199,8 +207,8 @@ mod tests {
     #[test]
     fn the_check_does_not_panic_here() {
         // The answer depends on the machine (a PipeWire install with its configuration gives false); the check itself must
-        // return either way.
-        let _ = pipewire_context_fails();
+        // return either way, and its answer is the run's record of this machine.
+        println!("PipeWire context check on this machine: fails = {}", pipewire_context_fails());
     }
 
     // The child's answer comes back, and a child that hangs, or dies, is one whose PipeWire can't be used. The limit holds.

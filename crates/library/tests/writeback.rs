@@ -85,10 +85,16 @@ fn imported(prefix: &str) -> Result<Imported> {
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES)?;
     let ctl = Control::new();
     let root = common::location(&dir.join("images"))?;
-    c.add_root(&root)?;
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl)?;
+    if !c.add_root(&root)? {
+        return Err("the images folder is already a root".into());
+    }
+    if !pg_scan::scan(&mut c, &root, &common::mounts(), &ctl)?.complete {
+        return Err("the scan was stopped".into());
+    }
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
+    if !pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl)?.complete {
+        return Err("the import was stopped".into());
+    }
     Ok((dir, files, catalog_path, c))
 }
 
@@ -150,13 +156,15 @@ fn ratings_and_turns_reach_the_files() {
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
     let root = common::location(&dir.join("images")).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(c.add_root(&root).unwrap(), "the images folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     let opts = opts();
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    let imported = pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    assert!(imported.complete, "the import completes");
     // The placeholders the grid shows, made from the originals (no cache): their turns are what the turns below check.
-    pg_thumbs::placeholders::run_while(
+    // The placeholders' turns are checked below, which is what the pass has to get right; here, that none failed to be made.
+    let placed = pg_thumbs::placeholders::run_while(
         &mut c,
         &common::mounts(),
         &ThumbCache::disabled(),
@@ -168,18 +176,13 @@ fn ratings_and_turns_reach_the_files() {
         pg_thumbs::PassLevel::Info,
     )
     .unwrap();
+    assert_eq!(placed.failed, 0, "every original's placeholder is made");
     let before = ids(&c).unwrap();
     assert_eq!(before.len(), files.len());
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
 
     // Ratings: every format but BMP gets it in the file; nothing needs re-importing afterwards.
     for (n, (id, _)) in before.iter().enumerate() {
@@ -199,15 +202,15 @@ fn ratings_and_turns_reach_the_files() {
     }
     assert_eq!(c.status().unwrap().pending, 0, "a metadata write must not trigger a re-import");
     // Same files, same identities (written in place).
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(!c.add_root(&root).unwrap(), "the root is a root already");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     assert_eq!(ids(&c).unwrap(), before);
     assert_eq!(c.status().unwrap().missing, 0);
 
     // A turn: the files show turned; the analysis is redone with the new size.
     let originals: Vec<Rgb> = files.iter().map(|(p, _)| shown(p).unwrap()).collect();
     for (id, _) in &before {
-        c.queue_rotation(FileId::new(*id), Turns::new(1)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(*id), Turns::new(1)).unwrap().0, Turns::new(1));
     }
     writer.wake();
     wait_for_queue(&c);
@@ -240,14 +243,15 @@ fn ratings_and_turns_reach_the_files() {
         before.iter().map(|(id, _)| c.placeholder(FileId::new(*id)).unwrap().unwrap().shown_turns.get()).collect()
     };
     assert!(placeholder_turns(&c).iter().all(|&t| t == 1), "placeholders after the turn: {:?}", placeholder_turns(&c));
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(!c.add_root(&root).unwrap(), "the root is a root already");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     assert_eq!(ids(&c).unwrap(), before);
-    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    let reimported = pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    assert!(reimported.complete, "the re-import completes");
     assert!(dims(&c).iter().all(|&d| d == (48, 64)), "re-imported upright sizes: {:?}", dims(&c));
     // Until the Placeholders pass makes them again, the placeholders show the pixels they were made from, turned.
     assert!(placeholder_turns(&c).iter().all(|&t| t == 1), "before the pass: {:?}", placeholder_turns(&c));
-    pg_thumbs::placeholders::run_while(
+    let placed = pg_thumbs::placeholders::run_while(
         &mut c,
         &common::mounts(),
         &ThumbCache::disabled(),
@@ -259,6 +263,7 @@ fn ratings_and_turns_reach_the_files() {
         pg_thumbs::PassLevel::Info,
     )
     .unwrap();
+    assert_eq!(placed.failed, 0, "every original's placeholder is made again");
     assert!(placeholder_turns(&c).iter().all(|&t| t == 0), "re-made placeholders: {:?}", placeholder_turns(&c));
 
     // Another program rates the JPEG: the next scan and import adopt it.
@@ -268,14 +273,15 @@ fn ratings_and_turns_reach_the_files() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
-    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    assert!(!c.add_root(&root).unwrap(), "the root is a root already");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
+    let reimported = pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    assert!(reimported.complete, "the import completes");
     assert_eq!(state::rating_of(&c, FileId::new(before[0].0)).unwrap(), Some(2));
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -302,22 +308,17 @@ fn a_rating_reaches_a_jpeg_that_holds_a_stale_percent() {
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
     let root = common::location(&dir.join("images")).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(c.add_root(&root).unwrap(), "the images folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     let opts = opts();
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    let stats = pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    assert!(stats.complete, "the import completes");
     let (id, _) = ids(&c).unwrap().into_iter().next().unwrap();
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     c.set_rating(FileId::new(id), Rating::new(2), true).unwrap();
     writer.wake();
     wait_for_queue(&c);
@@ -327,7 +328,7 @@ fn a_rating_reaches_a_jpeg_that_holds_a_stale_percent() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -359,14 +360,19 @@ fn a_file_whose_name_is_not_utf8_is_imported_and_rated_in_place() {
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
     let root = common::location(&images).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(c.add_root(&root).unwrap(), "the images folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     let opts = opts();
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    let stats = pg_import::import(&mut c, &common::mounts(), &opts, &roots, &ctl).unwrap();
+    assert!(stats.complete, "the import completes");
     let before = ids(&c).unwrap();
     assert_eq!(before.len(), 2, "both imported: {before:?}");
-    let jpeg_id = before.iter().find(|(_, name)| name.ends_with(".jpg")).expect("the JPEG").0;
+    let jpeg_id = before
+        .iter()
+        .find(|(_, name)| name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jpg")))
+        .expect("the JPEG")
+        .0;
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     // The thumbnail pass makes both: the JPEG's, and the clip's (read by the video reader from its own bytes).
@@ -376,14 +382,8 @@ fn a_file_whose_name_is_not_utf8_is_imported_and_rated_in_place() {
         pg_thumbs::run(&thumbs, &catalog_path, &mounts, sixty_four, &opts, &roots, &ctl, pg_thumbs::PassLevel::Info)
             .unwrap();
     assert_eq!((made.made, made.failed), (2, 0), "thumbnails of both files");
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     c.set_rating(FileId::new(jpeg_id), Rating::new(4), true).unwrap();
     writer.wake();
     wait_for_queue(&c);
@@ -393,14 +393,14 @@ fn a_file_whose_name_is_not_utf8_is_imported_and_rated_in_place() {
         Some(4)
     );
     // Written in place: the same identities, and no other file beside them.
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(!c.add_root(&root).unwrap(), "the root is a root already");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     assert_eq!(ids(&c).unwrap(), before);
     assert_eq!(std::fs::read_dir(&images).unwrap().count(), 2);
 
     // A turn of the JPEG is written in place: its pixels are turned, and it keeps its rating. The clip's bytes are
     // left as they were (a video's turn stays in the catalog).
-    c.queue_rotation(FileId::new(jpeg_id), Turns::new(1)).unwrap();
+    assert_eq!(c.queue_rotation(FileId::new(jpeg_id), Turns::new(1)).unwrap().0, Turns::new(1));
     writer.wake();
     wait_for_queue(&c);
     assert_eq!(writer.status().error, None);
@@ -417,7 +417,7 @@ fn a_file_whose_name_is_not_utf8_is_imported_and_rated_in_place() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(&images);
+    std::fs::remove_dir_all(&images).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -432,7 +432,7 @@ fn a_finishing_copy_that_keeps_failing_keeps_its_temp_and_is_finished_later() {
     // The file as the database has it, and the temp a write would have left beside it (writeback's temp_of).
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
-    std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &temp, &common::mounts()).unwrap();
 
     // Held against writes: the copy into the original can't open it. Where the permissions don't stop this process
@@ -481,28 +481,23 @@ fn a_finishing_copy_that_keeps_failing_keeps_its_temp_and_is_finished_later() {
     // The file is free, and the writer starts again: it tries the copy again, and finishes it.
     drop(held);
     drop(writer);
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     pg_testkit::wait_until(
         Duration::from_secs(60),
         || "the copy is still queued",
         || state::writes_queued(&c, id).unwrap() == 0 && writer.status().error.is_none(),
     );
-    assert!(!on_disk(&c, &temp).exists(), "the temp is still on disk");
     assert_eq!(state::file_rating_of(&c, id).unwrap(), Some(3), "the file holds the rating once the copy is done");
     assert!(!c.file_state(id).unwrap().unwrap().writing);
     assert_eq!(writer.status().error, None);
 
     drop(writer);
+    // The writer removes the temp after the write is recorded, so it is looked for once the writer has ended.
+    assert!(!on_disk(&c, &temp).exists(), "the temp is still on disk");
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -517,19 +512,13 @@ fn a_rating_set_after_a_temp_was_recorded_is_written_after_the_copy() {
     let (dir, files, catalog_path, c) = imported("later").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
-    std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &temp, &common::mounts()).unwrap();
     c.set_rating(id, Rating::new(5), true).unwrap();
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     wait_for_queue(&c);
     assert_eq!(writer.status().error, None);
@@ -543,7 +532,7 @@ fn a_rating_set_after_a_temp_was_recorded_is_written_after_the_copy() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -557,23 +546,17 @@ fn a_turn_leaves_the_temp_of_a_stuck_rating_alone() {
     let rating_temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
     let turns_temp = pg_writeback::temp_of(&db_path, WriteKind::Rotation);
     assert_ne!(rating_temp, turns_temp);
-    std::fs::copy(&files[1].0, on_disk(&c, &rating_temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &rating_temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &rating_temp, &common::mounts()).unwrap();
-    c.queue_rotation(id, Turns::new(1)).unwrap();
+    assert_eq!(c.queue_rotation(id, Turns::new(1)).unwrap().0, Turns::new(1));
     let Some(held) = hold(Path::new(&files[1].0), Access::Write).unwrap() else {
         pg_platform::testing::skip("the permissions don't stop this process from writing (root)");
         return;
     };
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     let attempts = |kind: &str| state::write_row_of(&c, id, kind).unwrap().attempts;
     pg_testkit::wait_until(
@@ -584,12 +567,13 @@ fn a_turn_leaves_the_temp_of_a_stuck_rating_alone() {
     assert_eq!(state::write_row_of(&c, id, "rating").unwrap().temp, Some(rating_temp.clone()));
     assert!(on_disk(&c, &rating_temp).exists(), "the rating's temp was deleted");
     assert_eq!(state::file_rating_of(&c, id).unwrap(), None, "the rating was recorded though it isn't in the file");
-    assert!(!on_disk(&c, &turns_temp).exists(), "the turn's failed attempt left its temp");
 
     drop(held);
     drop(writer);
+    // Looked at once the writer has ended: it removes a temp after the step the waits above see.
+    assert!(!on_disk(&c, &turns_temp).exists(), "the turn's failed attempt left its temp");
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -600,34 +584,28 @@ fn a_fresh_write_whose_open_fails_leaves_no_temp_and_no_record() {
     let (dir, files, catalog_path, c) = imported("refused").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rotation);
-    c.queue_rotation(id, Turns::new(1)).unwrap();
+    assert_eq!(c.queue_rotation(id, Turns::new(1)).unwrap().0, Turns::new(1));
     let Some(held) = hold(Path::new(&files[1].0), Access::Write).unwrap() else {
         pg_platform::testing::skip("the permissions don't stop this process from writing (root)");
         return;
     };
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     let attempts = || state::write_row(&c, id).unwrap().attempts;
     pg_testkit::wait_until(Duration::from_secs(60), || format!("{} attempts", attempts()), || attempts() >= 1);
     let row = state::write_row(&c, id).unwrap();
     assert_eq!(row.temp, None, "a temp was recorded though the copy never started");
-    assert!(!on_disk(&c, &temp).exists(), "the temp is left on disk");
     assert!(!c.file_state(id).unwrap().unwrap().writing);
     assert!(matches!(writer.status().error, Some(WriteError::Failed(_))), "{:?}", writer.status().error);
 
     drop(held);
     drop(writer);
+    assert!(!on_disk(&c, &temp).exists(), "the temp is left on disk");
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -648,8 +626,8 @@ fn a_write_into_a_folder_ending_in_a_dot_reaches_that_folder_and_no_other() {
     let catalog_path = dir.join("catalog.sqlite");
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let root = common::location(&dir.join("images")).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &Control::new()).unwrap();
+    assert!(c.add_root(&root).unwrap(), "the folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &Control::new()).unwrap().complete, "the scan completes");
     // The scan lists both folders, each by its own name.
     let files = state::present_files(&c).unwrap();
     assert_eq!(files.len(), 2, "{files:?}");
@@ -661,14 +639,8 @@ fn a_write_into_a_folder_ending_in_a_dot_reaches_that_folder_and_no_other() {
     c.set_rating(id, Rating::new(4), true).unwrap();
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     wait_for_queue(&c);
     assert_eq!(writer.status().error, None);
@@ -679,13 +651,13 @@ fn a_write_into_a_folder_ending_in_a_dot_reaches_that_folder_and_no_other() {
         "the dotted file"
     );
     assert_eq!(std::fs::read(sibling.join("a.jpg")).unwrap(), jpeg, "the other folder's file changed");
-    for folder in [verbatim(&dotted), sibling.clone()] {
+    for folder in [verbatim(&dotted), sibling] {
         assert!(!folder.join(".a.jpg.rating.pg-write").exists(), "a temp in {}", folder.display());
     }
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(verbatim(&dir.join("images")));
+    std::fs::remove_dir_all(verbatim(&dir.join("images"))).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -698,12 +670,12 @@ fn a_file_saved_between_the_read_and_the_copy_is_read_again() {
     let id = state::file_id(&c, "b.png").unwrap();
     // The other program's save: a smaller image, so its size differs whatever the clock's resolution.
     let saved: &'static [u8] = Box::leak(pattern(32, 16, Encoding::Png).unwrap().into_boxed_slice());
-    c.queue_rotation(id, Turns::new(1)).unwrap();
+    assert_eq!(c.queue_rotation(id, Turns::new(1)).unwrap().0, Turns::new(1));
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let fault = Fault::SaveBeforeCopy { file: id, with: saved };
     let writer = Writer::start_with_fault(
-        catalog_path.clone(),
+        catalog_path,
         thumbs,
         Arc::new(Bus::new(16)),
         fault,
@@ -722,7 +694,7 @@ fn a_file_saved_between_the_read_and_the_copy_is_read_again() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -737,14 +709,8 @@ fn a_finishing_copy_whose_temp_is_gone_completes() {
     assert!(!on_disk(&c, &temp).exists());
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     pg_testkit::wait_until(
         Duration::from_secs(60),
@@ -757,7 +723,7 @@ fn a_finishing_copy_whose_temp_is_gone_completes() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -768,15 +734,13 @@ fn a_torn_temp_over_an_untouched_original_is_made_again() {
     let (dir, files, catalog_path, c) = imported("tornTemp").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
-    std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &temp, &common::mounts()).unwrap();
     std::fs::write(on_disk(&c, &temp), b"torn").unwrap();
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let sink = RecordingSink::new();
-    let writer =
-        Writer::start(catalog_path.clone(), thumbs.clone(), Arc::new(Bus::new(16)), sink.clone(), system_mounts())
-            .unwrap();
+    let writer = Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), sink.clone(), system_mounts()).unwrap();
     writer.wake();
     pg_testkit::wait_until(
         Duration::from_secs(60),
@@ -784,13 +748,13 @@ fn a_torn_temp_over_an_untouched_original_is_made_again() {
         || state::writes_queued(&c, id).unwrap() == 0 && writer.status().error.is_none(),
     );
     assert_eq!(state::file_rating_of(&c, id).unwrap(), Some(3), "the file holds the rating, made from the file");
-    assert!(!on_disk(&c, &temp).exists(), "the torn temp is gone");
     drop(writer);
+    assert!(!on_disk(&c, &temp).exists(), "the torn temp is gone");
     let told = sink.take();
     assert!(!told.iter().any(|call| matches!(call, Call::Post(Notice::WriteCopyLost { .. }))), "{told:?}");
 
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -801,7 +765,7 @@ fn a_copy_whose_temp_and_content_are_both_gone_is_reported_and_dropped() {
     let (dir, files, catalog_path, c) = imported("copyLost").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
-    std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &temp, &common::mounts()).unwrap();
     // The copy was under way when the app stopped: the temp is gone, and the original holds part of a write.
     std::fs::remove_file(on_disk(&c, &temp)).unwrap();
@@ -809,9 +773,7 @@ fn a_copy_whose_temp_and_content_are_both_gone_is_reported_and_dropped() {
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let sink = RecordingSink::new();
-    let writer =
-        Writer::start(catalog_path.clone(), thumbs.clone(), Arc::new(Bus::new(16)), sink.clone(), system_mounts())
-            .unwrap();
+    let writer = Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), sink.clone(), system_mounts()).unwrap();
     writer.wake();
     pg_testkit::wait_until(
         Duration::from_secs(60),
@@ -828,7 +790,7 @@ fn a_copy_whose_temp_and_content_are_both_gone_is_reported_and_dropped() {
     );
 
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -840,7 +802,7 @@ fn a_recovered_rating_whose_copy_completed_records_the_file_as_it_is() {
     let (dir, files, catalog_path, c) = imported("copyDone").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
-    std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &temp, &common::mounts()).unwrap();
     let content = std::fs::read(on_disk(&c, &temp)).unwrap();
     std::fs::remove_file(on_disk(&c, &temp)).unwrap();
@@ -851,9 +813,7 @@ fn a_recovered_rating_whose_copy_completed_records_the_file_as_it_is() {
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let sink = RecordingSink::new();
-    let writer =
-        Writer::start(catalog_path.clone(), thumbs.clone(), Arc::new(Bus::new(16)), sink.clone(), system_mounts())
-            .unwrap();
+    let writer = Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), sink.clone(), system_mounts()).unwrap();
     writer.wake();
     pg_testkit::wait_until(
         Duration::from_secs(60),
@@ -869,7 +829,7 @@ fn a_recovered_rating_whose_copy_completed_records_the_file_as_it_is() {
     assert!(!sink.take().iter().any(|call| matches!(call, Call::Post(Notice::WriteCopyLost { .. }))));
 
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -889,17 +849,11 @@ fn a_read_only_original_is_counted_up_to_the_cap() {
         pg_platform::testing::skip("the permissions don't stop this process from writing (root)");
         return;
     }
-    c.queue_rotation(id, Turns::new(1)).unwrap();
+    assert_eq!(c.queue_rotation(id, Turns::new(1)).unwrap().0, Turns::new(1));
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     let attempts = || state::write_row(&c, id).unwrap().attempts;
     let cap = pg_catalog::queue::MAX_ATTEMPTS;
@@ -911,7 +865,7 @@ fn a_read_only_original_is_counted_up_to_the_cap() {
     drop(writer);
     std::fs::set_permissions(path, before).unwrap();
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -929,24 +883,19 @@ fn a_rating_for_a_file_that_cant_hold_one_leaves_the_queue() {
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
     let root = common::location(&dir.join("images")).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(c.add_root(&root).unwrap(), "the images folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    let stats = pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    assert!(stats.complete, "the import completes");
     let (bmp, jpg) = (state::file_id(&c, "f.bmp").unwrap(), state::file_id(&c, "g.jpg").unwrap());
     for id in [bmp, jpg] {
         state::queue_write(&c, id, "rating", 3).unwrap();
     }
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     let left = || state::writes_queued(&c, bmp).unwrap() + state::writes_queued(&c, jpg).unwrap();
     pg_testkit::wait_until(Duration::from_secs(60), || format!("{} still queued", left()), || left() == 0);
@@ -957,7 +906,7 @@ fn a_rating_for_a_file_that_cant_hold_one_leaves_the_queue() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -979,8 +928,7 @@ fn a_write_for_a_file_that_is_gone_is_dropped_and_a_deleted_one_is_counted() {
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let sink = RecordingSink::new();
-    let writer =
-        Writer::start(catalog_path.clone(), thumbs, Arc::new(Bus::new(16)), sink.clone(), system_mounts()).unwrap();
+    let writer = Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), sink.clone(), system_mounts()).unwrap();
     writer.wake();
     let queued = || state::writes_queued(&c, marked).unwrap();
     let attempts = || state::write_row(&c, deleted).unwrap().attempts;
@@ -1046,19 +994,13 @@ fn a_copy_that_may_have_started_is_kept_while_its_file_is_missing() {
     let (dir, files, catalog_path, c) = imported("missingcopy").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
-    std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &temp, &common::mounts()).unwrap();
     state::mark_missing(&c, id).unwrap();
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     // The status is set after the job's failure is recorded in the queue.
     pg_testkit::wait_until(
@@ -1075,7 +1017,7 @@ fn a_copy_that_may_have_started_is_kept_while_its_file_is_missing() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -1088,12 +1030,12 @@ fn a_copy_failing_after_its_temp_is_recorded_is_incomplete_at_the_cap() {
     let (dir, _files, catalog_path, c) = imported("failcopy").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rotation);
-    c.queue_rotation(id, Turns::new(1)).unwrap();
+    assert_eq!(c.queue_rotation(id, Turns::new(1)).unwrap().0, Turns::new(1));
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let fault = Fault::FailCopy(id);
     let writer = Writer::start_with_fault(
-        catalog_path.clone(),
+        catalog_path,
         thumbs,
         Arc::new(Bus::new(16)),
         fault,
@@ -1126,7 +1068,7 @@ fn a_copy_failing_after_its_temp_is_recorded_is_incomplete_at_the_cap() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -1138,12 +1080,12 @@ fn a_job_cancelled_before_its_temp_is_recorded_leaves_the_original_as_it_was() {
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rotation);
     let before = std::fs::read(&files[1].0).unwrap();
-    c.queue_rotation(id, Turns::new(1)).unwrap();
+    assert_eq!(c.queue_rotation(id, Turns::new(1)).unwrap().0, Turns::new(1));
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let fault = Fault::ForgetBeforeRecord(id);
     let writer = Writer::start_with_fault(
-        catalog_path.clone(),
+        catalog_path,
         thumbs,
         Arc::new(Bus::new(16)),
         fault,
@@ -1164,7 +1106,7 @@ fn a_job_cancelled_before_its_temp_is_recorded_leaves_the_original_as_it_was() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -1178,28 +1120,23 @@ fn a_finished_rotation_copy_turns_the_analysis_back_as_a_normal_write_does() {
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
     let root = common::location(&dir.join("images")).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(c.add_root(&root).unwrap(), "the images folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    let stats = pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    assert!(stats.complete, "the import completes");
 
     // A turn of b.png whose copy was complete when the app stopped: its temp is beside it, and the analysis still
     // shows the turn pending (rotation 1).
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rotation);
-    std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::set_analysis_rotation(&c, id, Turns::new(1)).unwrap();
     state::queue_finished_copy(&c, id, "rotation", 1, &temp, &common::mounts()).unwrap();
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
 
     pg_testkit::wait_until(
@@ -1218,20 +1155,20 @@ fn a_finished_rotation_copy_turns_the_analysis_back_as_a_normal_write_does() {
 fn rapid_turns_of_one_file_are_all_made_once() {
     let (dir, files, catalog_path, c) = imported("rapid-turns").unwrap();
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     let (path, _) = &files[1];
     let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
     let id = state::file_id(&c, &name).unwrap();
     let original = shown(path).unwrap();
+    let mut counted_before: Option<u64> = None;
     for n in 0..42 {
-        c.queue_rotation(id, Turns::new(1)).unwrap();
+        // The file's counter of queued quarter turns rises by one per press, and no write lowers it.
+        let (_, counted) = c.queue_rotation(id, Turns::new(1)).unwrap();
+        if let Some(before) = counted_before {
+            assert_eq!(counted, before + 1, "press {n} counted once");
+        }
+        counted_before = Some(counted);
         if n % 5 == 0 {
             writer.wake();
         }
@@ -1258,24 +1195,25 @@ fn a_job_that_panics_fails_alone_and_the_writer_goes_on() {
     // Its own folder, as the other tests here: each run_folder call gets a folder of its own.
     let dir = pg_testkit::run_folder("scratch_library", "poisoned").unwrap();
     std::fs::create_dir_all(dir.join("images")).unwrap();
-    make_files(&dir).unwrap();
+    assert_eq!(make_files(&dir).unwrap().len(), 6, "one file per format");
     let catalog_path = dir.join("catalog.sqlite");
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
     let root = common::location(&dir.join("images")).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
+    assert!(c.add_root(&root).unwrap(), "the images folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    let stats = pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap();
+    assert!(stats.complete, "the import completes");
     // Turns: a PNG's is rewritten without ExifTool; the poisoned JPEG is queued beside it.
     let (poisoned, healthy) = (state::file_id(&c, "a.jpg").unwrap(), state::file_id(&c, "b.png").unwrap());
     for id in [poisoned, healthy] {
-        c.queue_rotation(id, Turns::new(1)).unwrap();
+        assert_eq!(c.queue_rotation(id, Turns::new(1)).unwrap().0, Turns::new(1));
     }
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let writer = Writer::start_with_fault(
-        catalog_path.clone(),
+        catalog_path,
         thumbs,
         Arc::new(Bus::new(16)),
         Fault::PanicInProcess(poisoned),
@@ -1301,7 +1239,7 @@ fn a_job_that_panics_fails_alone_and_the_writer_goes_on() {
     assert!(writer.is_running(), "the panic ended the writer");
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -1312,18 +1250,19 @@ fn a_job_that_panics_fails_alone_and_the_writer_goes_on() {
 fn a_panic_outside_a_job_ends_the_writer_and_says_so() {
     let dir = pg_testkit::run_folder("scratch_library", "drainpanic").unwrap();
     std::fs::create_dir_all(dir.join("images")).unwrap();
-    make_files(&dir).unwrap();
+    assert_eq!(make_files(&dir).unwrap().len(), 6, "one file per format");
     let catalog_path = dir.join("catalog.sqlite");
     let mut c = Catalog::prepare(&catalog_path, pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
     let root = common::location(&dir.join("images")).unwrap();
-    c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
-    c.queue_rotation(state::file_id(&c, "b.png").unwrap(), Turns::new(1)).unwrap();
+    assert!(c.add_root(&root).unwrap(), "the images folder is added to a new catalog");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap().complete, "the scan completes");
+    let png = state::file_id(&c, "b.png").unwrap();
+    assert_eq!(c.queue_rotation(png, Turns::new(1)).unwrap().0, Turns::new(1));
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let writer = Writer::start_with_fault(
-        catalog_path.clone(),
+        catalog_path,
         thumbs,
         Arc::new(Bus::new(16)),
         Fault::PanicInDrain,
@@ -1335,7 +1274,7 @@ fn a_panic_outside_a_job_ends_the_writer_and_says_so() {
     assert_eq!(c.left_to_write().unwrap(), 1, "the write is still queued");
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }
 
@@ -1394,7 +1333,7 @@ fn a_removal_kept_for_a_write_still_refuses_an_add() {
     let (dir, _files, _catalog_path, c) = imported("addkept").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
-    std::fs::copy(on_disk(&c, &db_path), on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(on_disk(&c, &db_path), on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &temp, &common::mounts()).unwrap();
     let images = dir.join("images");
     let root = c.roots().unwrap().remove(0);
@@ -1435,14 +1374,8 @@ fn a_removal_keeps_a_change_whose_folder_is_gone_until_it_is_discarded() {
     assert_eq!(driven.deferred, 1, "the file with a change is kept");
     assert_eq!(c.status().unwrap().missing, 1, "the rest of the folder went, and that one stayed (hidden)");
 
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     // Long enough for the writer to look at the change once (its folder is not there, so it waits).
     std::thread::sleep(Duration::from_secs(3));
@@ -1480,7 +1413,7 @@ fn a_removal_finishes_a_change_whose_folder_is_still_there() {
     let (dir, _files, catalog_path, c) = imported("removalrecover").unwrap();
     let (id, db_path) = state::file_and_location(&c, "b.png").unwrap();
     let temp = pg_writeback::temp_of(&db_path, WriteKind::Rating);
-    std::fs::copy(on_disk(&c, &db_path), on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(on_disk(&c, &db_path), on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, id, "rating", 3, &temp, &common::mounts()).unwrap();
 
     let root = c.roots().unwrap().remove(0);
@@ -1490,22 +1423,17 @@ fn a_removal_finishes_a_change_whose_folder_is_still_there() {
     assert_eq!(kept.deferred, 1, "the file with a change waits for the writer");
     assert_eq!(c.status().unwrap().missing, 1, "the rest of the folder went, and that one stayed (hidden)");
 
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs.clone(), Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts())
+            .unwrap();
     writer.wake();
     pg_testkit::wait_until(
         Duration::from_secs(60),
         || "the change is still queued",
         || state::writes_queued(&c, id).unwrap() == 0 && writer.status().error.is_none(),
     );
-    assert!(!on_disk(&c, &temp).exists(), "the writer finished the copy and took its temp");
     drop(writer);
+    assert!(!on_disk(&c, &temp).exists(), "the writer finished the copy and took its temp");
 
     let done = pg_library::removals::finish(&c, &thumbs, &mut |_| true).unwrap();
     assert_eq!((done.files, done.deferred), (1, 0));
@@ -1539,7 +1467,7 @@ fn a_copy_in_progress_when_its_folder_is_removed_is_finished_and_the_removal_fol
     c.set_rating(id, Rating::new(3), true).unwrap();
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     let writer = Writer::start_with_fault(
-        catalog_path.clone(),
+        catalog_path,
         thumbs.clone(),
         Arc::new(Bus::new(16)),
         Fault::PauseCopy { file: id, gate: &HELD_COPY },
@@ -1584,14 +1512,9 @@ fn a_removed_folder_added_again_gets_its_analyses_and_its_ratings_back() {
     assert!(analysed > 0, "the folder's pictures are analysed before the removal");
     c.set_rating(id, Rating::new(3), true).unwrap();
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs.clone(), Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts())
+            .unwrap();
     writer.wake();
     pg_testkit::wait_until(
         Duration::from_secs(60),
@@ -1608,10 +1531,10 @@ fn a_removed_folder_added_again_gets_its_analyses_and_its_ratings_back() {
     assert_eq!(c.status().unwrap().files, 0, "the folder's files are gone");
 
     // Added again: scanned and imported, as the app does a folder it is given.
-    assert!(c.add_root(&root.location).unwrap());
-    pg_scan::scan(&mut c, &root.location, &common::mounts(), &Control::new()).unwrap();
+    assert!(c.add_root(&root.location).unwrap(), "the folder is added again");
+    assert!(pg_scan::scan(&mut c, &root.location, &common::mounts(), &Control::new()).unwrap().complete);
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &Control::new()).unwrap();
+    assert!(pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &Control::new()).unwrap().complete);
     let (again, _) = state::file_and_location(&c, "b.png").unwrap();
     assert_eq!(state::analysis_sizes(&c).unwrap().len(), analysed, "the analyses are back");
     assert_eq!(state::rating_of(&c, again).unwrap(), Some(3), "the rating comes back with the file");
@@ -1627,20 +1550,14 @@ fn a_waiting_copy_does_not_hold_back_the_other_writes() {
     let (b, b_path) = state::file_and_location(&c, "b.png").unwrap();
     let (a, _) = state::file_and_location(&c, "a.jpg").unwrap();
     let temp = pg_writeback::temp_of(&b_path, WriteKind::Rating);
-    std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap();
+    assert!(std::fs::copy(&files[1].0, on_disk(&c, &temp)).unwrap() > 0, "the copy has bytes");
     state::queue_finished_copy(&c, b, "rating", 3, &temp, &common::mounts()).unwrap();
     state::queue_write(&c, a, "rating", 4).unwrap();
     state::mark_missing(&c, b).unwrap();
 
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
-    let writer = Writer::start(
-        catalog_path.clone(),
-        thumbs.clone(),
-        Arc::new(Bus::new(16)),
-        RecordingSink::new(),
-        system_mounts(),
-    )
-    .unwrap();
+    let writer =
+        Writer::start(catalog_path, thumbs, Arc::new(Bus::new(16)), RecordingSink::new(), system_mounts()).unwrap();
     writer.wake();
     pg_testkit::wait_until(
         Duration::from_secs(60),
@@ -1653,6 +1570,6 @@ fn a_waiting_copy_does_not_hold_back_the_other_writes() {
 
     drop(writer);
     drop(c);
-    let _ = std::fs::remove_dir_all(dir.join("images"));
+    std::fs::remove_dir_all(dir.join("images")).expect("the test's images are removed");
     quiet.check();
 }

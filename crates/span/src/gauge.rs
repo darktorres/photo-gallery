@@ -14,18 +14,23 @@ static GAUGES: Mutex<BTreeMap<&'static str, Reader>> = Mutex::new(BTreeMap::new(
 /// Registers the gauge `name`, read by `read`. Idempotent: the first registration of a name stays, so a runner that
 /// starts twice registers once.
 pub fn gauge(name: &'static str, read: impl Fn() -> u64 + Send + Sync + 'static) {
-    lock(&GAUGES).entry(name).or_insert_with(|| Arc::new(read));
+    let mut gauges = lock(&GAUGES);
+    if !gauges.contains_key(name) {
+        // Stored as `insert` would store it, since the name is absent; `extend` returns `()`.
+        let reader: Reader = Arc::new(read);
+        gauges.extend([(name, reader)]);
+    }
 }
 
 /// Every gauge's value now, by name. The readers run after the registry's lock is released.
 pub fn read_all() -> Vec<(&'static str, u64)> {
-    // The collect ends the registry's borrow: the readers run after the lock is released (a gauge may take its own locks).
-    #[expect(
-        clippy::needless_collect,
-        reason = "the collect releases the registry's lock before any reader runs; iterating the map directly would hold it"
-    )]
-    let readers: Vec<(&'static str, Reader)> = lock(&GAUGES).iter().map(|(n, r)| (*n, Arc::clone(r))).collect();
-    readers.into_iter().map(|(name, read)| (name, read())).collect()
+    readers().into_iter().map(|(name, read)| (name, read())).collect()
+}
+
+/// The registered readers, copied out under the registry's lock: the lock is released when this returns, so a reader
+/// runs without it (a gauge may take its own locks).
+fn readers() -> Vec<(&'static str, Reader)> {
+    lock(&GAUGES).iter().map(|(n, r)| (*n, Arc::clone(r))).collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -20,8 +20,10 @@ pub(crate) fn begin() -> LogRun {
 impl Drop for LogRun {
     fn drop(&mut self) {
         // A log with no file yet gets one more try, and not for long: without it the warnings go to the fallback file.
-        if let Some(attached) = attach_meanwhile() {
-            let _ = attached.recv_timeout(LOG_WAIT);
+        if let Some(attached) = attach_meanwhile()
+            && attached.recv_timeout(LOG_WAIT).is_err()
+        {
+            tracing::warn!("the log's file was not made within {LOG_WAIT:?}; it goes to the fallback");
         }
         pg_log::pipeline::shutdown();
     }
@@ -35,19 +37,23 @@ const LOG_WAIT: Duration = Duration::from_secs(2);
 /// calls it once the app is open (or is not), and [`attach_meanwhile`] at the start and the end.
 pub(crate) fn attach() {
     if let Some(home) = pg_desktop_core::log_place::home() {
-        // A folder that is still missing is tried again by the next call; nothing is logged about it.
-        let _ = pg_log::pipeline::attach(home);
+        // A folder that is still missing is tried again by the next call: that is routine, so it is logged at debug only.
+        if let Err(e) = pg_log::pipeline::attach(home) {
+            tracing::debug!("the log is not attached yet: {e}");
+        }
     }
 }
 
 /// [`attach`] on a thread of its own: the receiver hears when it is over. `None` when the data folder isn't known, or no
 /// thread can be started. What is logged meanwhile waits in memory.
 pub(crate) fn attach_meanwhile() -> Option<mpsc::Receiver<()>> {
-    pg_desktop_core::log_place::home()?;
+    pg_desktop_core::log_place::home().map(|_| ())?;
     let (done, attached) = mpsc::channel();
     let started = std::thread::Builder::new().name("log-attach".into()).spawn(move || {
         attach();
-        let _ = done.send(());
+        if done.send(()).is_err() {
+            tracing::debug!("nobody waited for the log's attach");
+        }
     });
     started.ok().map(|_| attached)
 }

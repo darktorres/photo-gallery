@@ -293,7 +293,7 @@ impl qobject::YandexSearch {
             return;
         }
         let picked: Vec<u64> = self.results.picked().map(|hit| hit.id).collect();
-        self.as_mut().rust_mut().picks.insert(photo, picked);
+        *self.as_mut().rust_mut().picks.entry(photo).or_default() = picked;
     }
 
     /// The picks kept for the photo the panel shows are put back on its results, the ones with the same ids.
@@ -329,7 +329,11 @@ impl qobject::YandexSearch {
             self.qt_thread(),
             move || {
                 changes.recv().map(|()| {
-                    changes.take();
+                    // The poll reads the whole state: what is taken is only the count of changes the bus dropped.
+                    let taken = changes.take();
+                    if taken.lagged > 0 {
+                        tracing::debug!(lagged = taken.lagged, "yandex.changes_lagged");
+                    }
                 })
             },
             |_: &mut (), ()| {},
@@ -379,7 +383,7 @@ impl qobject::YandexSearch {
 
     /// The panel's width changed: the results are laid out in it again.
     pub fn set_layout_width(mut self: Pin<&mut Self>, value: f64) {
-        if self.layout_width == value {
+        if self.layout_width.to_bits() == value.to_bits() {
             return;
         }
         self.as_mut().rust_mut().layout_width = value;
@@ -404,7 +408,8 @@ impl qobject::YandexSearch {
             let mut state = self.as_mut().rust_mut();
             state.results.remove_range(run.clone());
             let end = run.end.min(state.frames.len());
-            state.frames.drain(run.start.min(end)..end);
+            // The rows are removed when the `Drain` is dropped: dropping it is the removal.
+            drop(state.frames.drain(run.start.min(end)..end));
             self.as_mut().end_remove_rows();
         }
         // Before the groups' counts and the layout are set: the preview's item is then one the results have.

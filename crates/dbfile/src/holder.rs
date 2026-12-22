@@ -3,8 +3,6 @@
 //! owner that writes a database file of its own (the thumbnail cache's writer), so a thread that waits on the lock is
 //! shown what it waits for.
 
-use std::fmt::Write as _;
-
 use rusqlite::Connection;
 
 /// The holder mark of one write transaction ([`WriteHolder::begin`]): the file's entry in the holder registry while the
@@ -40,15 +38,14 @@ impl Drop for WriteHolder {
 /// The holder text of the thread whose pulse is `pulse`, whose hold began at `since` (`pg_span::mono_ms`).
 fn holder_text(pulse: &pg_span::Pulse, since: u64) -> String {
     let mut text = format!("held by pulse {} since {since} ms", pulse.serial());
-    // Writing to a `String` cannot fail.
     if let Some(name) = pulse.name() {
-        let _ = write!(text, ", thread {name}");
+        text.push_str(&format!(", thread {name}"));
     }
     if let Some(meta) = tracing::Span::current().metadata() {
-        let _ = write!(text, ", span {}", meta.name());
+        text.push_str(&format!(", span {}", meta.name()));
     }
     if let Some(step) = pulse.open_steps().last() {
-        let _ = write!(text, ", step {}", step.name);
+        text.push_str(&format!(", step {}", step.name));
     }
     text
 }
@@ -61,7 +58,7 @@ mod tests {
     /// database is never named.
     #[test]
     fn a_holder_is_named_while_its_mark_lives() {
-        pg_testkit::capture(|| {
+        let ((), records) = pg_testkit::capture(|| {
             let dir = pg_testkit::run_folder("scratch_dbfile", "holder").unwrap();
             let conn = Connection::open(dir.join("held.sqlite")).unwrap();
             let key = conn.path().unwrap().to_string();
@@ -88,5 +85,10 @@ mod tests {
             assert!(!pg_span::write_lock_holders().iter().any(|(db, _)| db.is_empty()));
             drop(unnamed);
         });
+        // The span the mark was taken in closed inside the capture, so its close record is there.
+        assert!(
+            records.iter().any(|r| r.kind == pg_testkit::Kind::Close && r.name == "dbfile.holder-test"),
+            "the span's close is captured: {records:?}"
+        );
     }
 }

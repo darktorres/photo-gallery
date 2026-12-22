@@ -71,9 +71,12 @@ fn copy_layout(layout: &str) -> PathBuf {
     or_stop(std::fs::create_dir_all(&run), run.display());
     for name in ["catalog.sqlite", "thumbs.sqlite"] {
         for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(run.join(format!("{name}{suffix}")));
+            let stale = run.join(format!("{name}{suffix}"));
+            if stale.exists() {
+                or_stop(std::fs::remove_file(&stale), stale.display());
+            }
         }
-        or_stop(std::fs::copy(from.join(name), run.join(name)), from.join(name).display());
+        or_stop_unit(std::fs::copy(from.join(name), run.join(name)), from.join(name).display());
         // The copy is opened in WAL, as the measured code runs; the connection's job ends here.
         drop(or_stop(pg_dbfile::open_copy_wal(&run.join(name)), "the copied database"));
     }
@@ -93,7 +96,7 @@ fn open_layout(layout: &str) -> Catalog {
         catalog.rebuilt().is_none(),
         "the {layout} data doesn't match this build's schema: regenerate it with tools/profiling/bench_data.py"
     );
-    or_stop(catalog.status(), "the catalog's status"); // reads the schema and the counts: the connection is warm before the measured code
+    or_stop_unit(catalog.status(), "the catalog's status"); // reads the schema and the counts: the connection is warm before the measured code
     catalog
 }
 
@@ -197,7 +200,7 @@ fn for_import_flush() -> (Catalog, Vec<WorkItem>, Analysis) {
     let root = or_stop(roots.first().ok_or("no library folder"), format!("the {BENCH_LARGE_LAYOUT} catalog"));
     let mut ids = or_stop(catalog.files_under(&root.location), "the library's files");
     ids.truncate(IMPORT_BATCH);
-    or_stop(catalog.mark_pending(&ids), "the files made due");
+    or_stop_unit(catalog.mark_pending(&ids), "the files made due");
     let mut items = import_list(&catalog);
     items.truncate(IMPORT_BATCH);
     let mut analyzer = or_stop(Analyzer::new(), "the analyzer");
@@ -219,7 +222,7 @@ fn import_flush((mut catalog, items, analyzed): (Catalog, Vec<WorkItem>, Analysi
             } else {
                 writer.store_analysis(item, &analyzed)
             };
-            black_box(or_stop(stored, "a stored analysis"));
+            or_stop_unit(stored, "a stored analysis");
         }
     }
     or_stop(tx.commit(), "the batch's commit");
@@ -273,10 +276,10 @@ fn synthetic_tree(root: &RulePath) -> TreeListing {
 fn for_scan_walk(again: bool) -> (Catalog, RulePath, TreeListing, Control) {
     let mut catalog = or_stop(Catalog::prepare(Path::new(":memory:"), Versions::current(), RULES), "a catalog in memory");
     let root = scan_root();
-    or_stop(catalog.add_root(&scan_location(&root)), "the library folder");
+    or_stop_unit(catalog.add_root(&scan_location(&root)), "the library folder");
     if again {
         let walk = pg_scan::scan_with(&mut catalog, &scan_location(&root), &root, &Control::new(), &mut synthetic_tree(&root));
-        or_stop(walk, "the first walk");
+        or_stop_unit(walk, "the first walk");
     }
     let tree = synthetic_tree(&root);
     (catalog, root, tree, Control::new())
@@ -300,8 +303,8 @@ fn for_removal() -> (Catalog, Location) {
     let mut catalog = or_stop(Catalog::prepare(Path::new(":memory:"), Versions::current(), RULES), "a catalog in memory");
     let root = scan_root();
     let location = scan_location(&root);
-    or_stop(catalog.add_root(&location), "the library folder");
-    or_stop(pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut synthetic_tree(&root)), "the walk");
+    or_stop_unit(catalog.add_root(&location), "the library folder");
+    or_stop_unit(pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut synthetic_tree(&root)), "the walk");
     let added = or_stop(catalog.root_id(&location), "the library folder's id");
     let id = or_stop(added.ok_or("the walk did not add it"), "the library folder");
     let begun = or_stop(catalog.begin_removal(id, &location), "the removal's start");
@@ -312,7 +315,7 @@ fn for_removal() -> (Catalog, Location) {
 #[library_benchmark]
 #[bench::ten_thousand(setup = for_removal)]
 fn folder_removal((catalog, location): (Catalog, Location)) -> (Catalog, Driven) {
-    or_stop(catalog.hide_pages(&location), "the hide");
+    or_stop_unit(catalog.hide_pages(&location), "the hide");
     let driven = or_stop(catalog.drive_removals(&mut |_| true), "the delete");
     (catalog, black_box(driven))
 }
@@ -329,7 +332,7 @@ fn folder_hide((catalog, location): (Catalog, Location)) -> (Catalog, u64) {
 // The delete alone (`drive_removals`), after the hide: the setup hides the folder, so the measured function is the delete.
 fn for_hidden_removal() -> Catalog {
     let (catalog, location) = for_removal();
-    or_stop(catalog.hide_pages(&location), "the hide");
+    or_stop_unit(catalog.hide_pages(&location), "the hide");
     catalog
 }
 

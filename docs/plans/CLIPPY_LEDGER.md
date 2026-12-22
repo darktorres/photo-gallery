@@ -152,22 +152,30 @@ once the sites are fixed.
 
 | Lint                                        | Level | Hits | Work                                                                                                                                                                  | Status      |
 |---------------------------------------------|-------|------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
-| `let_underscore_must_use`                   | warn  | 62   | Each `let _ = fallible()` propagates with `?`, is handled, or is taken with `.ok()` and a comment that says why the error is ignored                                  | not started |
-| `panic_in_result_fn`                        | warn  | 10   | Return `Err` where the function already returns `Result`; keep a panic only where the bound holds by construction, with an `expect` that says so                      | not started |
-| `unreachable`                               | warn  | 5    | Return an error or restructure the match so the branch is not needed; an `expect` only where the branch is provably unreachable                                       | not started |
-| `float_cmp`                                 | warn  | 10   | Review each exact `==` or `!=` on floats: keep it where the value is exact by construction (with an `expect` and a reason), compare with a tolerance, or compare bits | not started |
-| `significant_drop_tightening`               | warn  | 10   | Drop the guard or lock before the work that does not need it                                                                                                          | not started |
-| `significant_drop_in_scrutinee`             | warn  | 2    | Bind the value and release the guard before the `match` or `if let` body runs                                                                                         | not started |
-| `map_err_ignore`                            | warn  | 17   | Keep the source error in the message or the error chain instead of discarding it with `\|_\|`                                                                         | not started |
-| `redundant_clone`                           | warn  | 8    | Remove the clone where the original is not used afterwards                                                                                                            | not started |
-| `or_fun_call`                               | warn  | 2    | `unwrap_or_else` or `ok_or_else` where the fallback does work                                                                                                         | not started |
-| `unchecked_time_subtraction`                | warn  | 1    | `checked_sub` or `saturating_duration_since`                                                                                                                          | not started |
-| `case_sensitive_file_extension_comparisons` | warn  | 1    | Compare the extension without case, as the media lookup does                                                                                                          | not started |
-| `use_debug`                                 | warn  | 1    | `{:?}` only for debugging output, not user-facing text                                                                                                                | not started |
-| `non_send_fields_in_send_ty`                | warn  | 2    | Confirm the `Send` impl, or drop it                                                                                                                                   | not started |
-| `error_impl_error`                          | warn  | 2    | Rename the error type so it does not end in `Error` twice, or keep and allow with a reason                                                                            | not started |
-| `lossy_float_literal`                       | warn  | 3    | Write the literal at full precision                                                                                                                                   | not started |
-| `unused_results`                            | warn  | 291  | Bind or handle each non-`()` result; overlaps with `let_underscore_must_use` in this phase                                                                            | not started |
+| `let_underscore_must_use`                   | warn  | 137  | Each `let _ = fallible()` propagates with `?`, is handled, or is taken with `.ok()` and a comment that says why the error is ignored                                  | not started |
+| `panic_in_result_fn`                        | deny  | 0    | Return `Err` where the function already returns `Result`; keep a panic only where the bound holds by construction, with an `expect` that says so                      | enabled     |
+| `unreachable`                               | deny  | 3    | Return an error or restructure the match so the branch is not needed; an `expect` only where the branch is provably unreachable                                       | enabled     |
+| `float_cmp`                                 | deny  | 12   | Review each exact `==` or `!=` on floats: keep it where the value is exact by construction (with an `expect` and a reason), compare with a tolerance, or compare bits | enabled     |
+| `significant_drop_tightening`               | warn  | 68   | Drop the guard or lock before the work that does not need it                                                                                                          | not started |
+| `significant_drop_in_scrutinee`             | deny  | 6    | Bind the value and release the guard before the `match` or `if let` body runs                                                                                         | enabled     |
+| `map_err_ignore`                            | warn  | 56   | Keep the source error in the message or the error chain instead of discarding it with `\|_\|`                                                                         | not started |
+| `redundant_clone`                           | deny  | 5    | Remove the clone where the original is not used afterwards                                                                                                            | enabled     |
+| `or_fun_call`                               | deny  | 14   | `unwrap_or_else` or `ok_or_else` where the fallback does work                                                                                                         | enabled     |
+| `unchecked_time_subtraction`                | deny  | 1    | `checked_sub` or `saturating_duration_since`                                                                                                                          | enabled     |
+| `case_sensitive_file_extension_comparisons` | deny  | 2    | Compare the extension without case, as the media lookup does                                                                                                          | enabled     |
+| `use_debug`                                 | deny  | 8    | `{:?}` only for debugging output, not user-facing text                                                                                                                | enabled     |
+| `non_send_fields_in_send_ty`                | deny  | 3    | Confirm the `Send` impl, or drop it                                                                                                                                   | enabled     |
+| `error_impl_error`                          | warn  | 21   | Rename the error type so it does not end in `Error` twice, or keep and allow with a reason                                                                            | not started |
+| `lossy_float_literal`                       | deny  | 0    | Write the literal at full precision                                                                                                                                   | enabled     |
+| `unused_results`                            | deny  | 814  | Bind or handle each non-`()` result; overlaps with `let_underscore_must_use` in this phase                                                                            | enabled     |
+
+Status on 2026-12-22: the twelve `enabled` lints are in `Cargo.toml` at `deny`, and their sites are fixed in the tree,
+test targets included, with no `expect` or `allow` for `panic_in_result_fn`, `lossy_float_literal` or `unused_results`.
+`just lint` and the Linux container gate (`just check-linux`) both pass. The four `not started` lints are not in
+`Cargo.toml`. The hit counts in this table are lib and bin targets, deduplicated, from
+`cargo clippy --workspace --lib --bins --message-format=json` with each candidate lint passed as `-W`; test-target sites
+are extra and were fixed in the same pass. The enabled lints went straight to `deny`, as Phase 5 did: `just lint` runs
+with `-D warnings`, so a `warn` level would fail the gate the same way.
 
 ## Phase 7: unsafe code (decided)
 

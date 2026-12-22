@@ -10,7 +10,9 @@ pub fn error_box(caption: &str, text: &str) {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (text, caption) = (wide(text), wide(caption));
     // SAFETY: both strings are NUL-terminated and outlive the call; no owner window.
-    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_ICONERROR) };
+    if unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_ICONERROR) } == 0 {
+        crate::diag::failure("message_box_failed", &std::io::Error::last_os_error().to_string());
+    }
 }
 
 /// Elsewhere, see above.

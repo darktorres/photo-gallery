@@ -5,8 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_int;
-#[cfg(feature = "instrumented")]
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -41,7 +39,11 @@ const CALLS_PER_TICK: u32 = 100;
 /// it gives up are those that read a bound value: STAT4 statistics (none), a `LIKE ?` prefix (no statement has one), and
 /// a partial index matched through a bound value (the statements write those conditions as literals).
 pub fn install_progress(conn: &mut Connection, cancel: Option<Arc<AtomicBool>>) -> rusqlite::Result<()> {
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+    // SQLite answers with the setting it now has. Off means the guarantee above is not in place: that costs re-planning
+    // and nothing else, so it is logged (as `config` logs its own refused setting) and the install goes on.
+    if !conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)? {
+        tracing::debug!("SQLite refused the query planner stability guarantee: statements may be planned again");
+    }
     install_wal_hook(conn)?;
     install_profile(conn)?;
     let mut calls: u32 = 0;
@@ -49,8 +51,6 @@ pub fn install_progress(conn: &mut Connection, cancel: Option<Arc<AtomicBool>>) 
         STEPS_PER_CALL,
         Some(move || {
             calls = calls.wrapping_add(1);
-            #[cfg(feature = "instrumented")]
-            PROGRESS_CALLS.fetch_add(1, Ordering::Relaxed);
             if calls.is_multiple_of(CALLS_PER_TICK) {
                 pg_span::sql_tick();
             }
@@ -157,7 +157,11 @@ fn install_wal_hook(conn: &mut Connection) -> rusqlite::Result<()> {
     let marks = marks_of(&path);
     conn.wal_hook(Some(move |wal: &mut rusqlite::hooks::Wal, pages: c_int| {
         let pages = u32::try_from(pages).unwrap_or(0);
-        marks.high.fetch_max(pages, Ordering::Relaxed);
+        // The hook runs inside the commit, under SQLite's write lock: no other writer moves the mark between this read
+        // and its store, so this is `fetch_max`'s effect (which has no unit-returning form).
+        if pages > marks.high.load(Ordering::Relaxed) {
+            marks.high.store(pages, Ordering::Relaxed);
+        }
         if marks.log.swap(pages, Ordering::Relaxed) >= pages {
             marks.backfilled.store(0, Ordering::Relaxed);
         }
@@ -172,17 +176,6 @@ fn install_wal_hook(conn: &mut Connection) -> rusqlite::Result<()> {
         }
         Ok(())
     }))
-}
-
-/// The progress calls every connection's handler has made since the process started: the step counter of the `instrumented`
-/// build (plan §1.2). A test reads it to see a statement move.
-#[cfg(feature = "instrumented")]
-static PROGRESS_CALLS: AtomicU64 = AtomicU64::new(0);
-
-/// The progress calls made so far (the `instrumented` build's step counter).
-#[cfg(feature = "instrumented")]
-pub fn progress_calls() -> u64 {
-    PROGRESS_CALLS.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -224,7 +217,7 @@ mod tests {
             conn.execute_batch("CREATE TABLE t(x INTEGER PRIMARY KEY, v TEXT)").unwrap();
             // Each commit writes at least one frame: past the default threshold.
             for i in 0..(DEFAULT_WAL_AUTOCHECKPOINT + 200) {
-                conn.execute("INSERT OR REPLACE INTO t VALUES (1, ?1)", [i.to_string()]).unwrap();
+                assert_eq!(conn.execute("INSERT OR REPLACE INTO t VALUES (1, ?1)", [i.to_string()]).unwrap(), 1);
             }
             let path = path.to_str().unwrap().to_owned();
             (wal_high_water(&path), wal_lag_frames(&path), conn)
@@ -358,12 +351,13 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         install_progress(&mut conn, Some(cancel.clone())).unwrap();
         let tripped = Arc::new(AtomicBool::new(false));
-        let after = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (flag, seen, counted) = (cancel.clone(), tripped.clone(), after.clone());
+        // Each row the statement ran after the cancel is an entry: the count of entries is the rows.
+        let after = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let (flag, seen, counted) = (cancel, tripped, after.clone());
         conn.create_scalar_function("trip", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
             let x: i64 = ctx.get(0)?;
             if seen.load(Ordering::SeqCst) {
-                counted.fetch_add(1, Ordering::SeqCst);
+                counted.lock().unwrap_or_else(PoisonError::into_inner).push(x);
             }
             if x == 1_000 {
                 seen.store(true, Ordering::SeqCst);
@@ -377,7 +371,7 @@ mod tests {
             "SELECT count(trip(x)) FROM c"
         );
         assert!(conn.query_row(long, [], |r| r.get::<_, i64>(0)).is_err(), "the cancel stops the statement");
-        let rows_after = after.load(Ordering::SeqCst);
+        let rows_after = after.lock().unwrap_or_else(PoisonError::into_inner).len();
         assert!(rows_after <= 1_000, "{rows_after} rows ran after the cancel: more than one check interval");
     }
 }

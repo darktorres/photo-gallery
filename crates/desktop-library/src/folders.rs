@@ -95,7 +95,7 @@ pub fn listing_kind_of(tree: &Tree, folder: &Merged, recursive: bool) -> i32 {
 /// step: the folder is kept as the tree has it). `None` when the folder isn't shown or is spelled the same.
 pub fn spelling_of(folder: &Merged, recursive: bool) -> Option<Merged> {
     with(|tree| {
-        tree.row_of(folder, recursive)?;
+        tree.row_of(folder, recursive).map(|_| ())?;
         let n = tree.find(folder)?;
         let spelled = tree.folders().merged(n);
         (spelled != *folder).then_some(spelled)
@@ -408,10 +408,8 @@ fn row_of_index(row: i32) -> Option<usize> {
 
 /// A row's key as text, for QML to hold (`keyOfRow`): the key's bytes in hex, so any folder's name survives.
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
     bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, b| {
-        // Writing to a String cannot fail.
-        let _ = write!(text, "{b:02x}");
+        text.push_str(&format!("{b:02x}"));
         text
     })
 }

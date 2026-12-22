@@ -23,7 +23,13 @@ use pg_span::Counts;
 use tracing::span::EnteredSpan;
 
 use crate::events::Watch;
+use crate::failure::Failed;
 use crate::governor::{CpuGate, Permit};
+
+/// The error of a setter called a second time: the value set first stays.
+fn already_set(what: &str) -> Failed {
+    Failed::other(format!("{what} is already set for this run"))
+}
 
 /// The rate and the time left are taken over this much of the phase's latest progress: a sliding window.
 const RATE_WINDOW: Duration = Duration::from_secs(30);
@@ -106,7 +112,8 @@ impl Running {
             self.marks.push_back((active, counted));
         }
         while self.marks.get(1).is_some_and(|&(at, _)| at + RATE_WINDOW <= active) {
-            self.marks.pop_front();
+            // The drain removes the stale mark when it drops: that removal is what this loop is for.
+            drop(self.marks.drain(..1));
         }
     }
 
@@ -240,6 +247,7 @@ impl Family {
     fn clear(&self, phase: &PassPhase, volumes: &[u64]) {
         let mut carried = self.carried();
         let key = discriminant(phase);
+        // Scanned whole: the vector has one entry per (volume, pass), so its size is the volumes times the passes.
         carried.retain(|((volume, pass), _)| !(*pass == key && volumes.contains(volume)));
     }
 }
@@ -349,10 +357,10 @@ impl Control {
         }
     }
 
-    /// Shares `permits` CPU permits among every lane's workers, for as long as the run lasts (set once: a second call is
-    /// ignored). Without it, a worker takes no permit.
-    pub fn share_cpu(&self, permits: usize) {
-        let _ = self.family.cpu.set(Arc::new(CpuGate::new(permits)));
+    /// Shares `permits` CPU permits among every lane's workers, for as long as the run lasts. Set once: a second call is an
+    /// error, and the first gate stays. Without it, a worker takes no permit.
+    pub fn share_cpu(&self, permits: usize) -> Result<(), Failed> {
+        self.family.cpu.set(Arc::new(CpuGate::new(permits))).map_err(|_| already_set("the run's CPU permits"))
     }
 
     /// A worker's CPU permit for the file it processes, when the run shares its CPU ([`Control::share_cpu`]).
@@ -395,6 +403,7 @@ impl Control {
     /// The lanes of the run that are still held, in the order they were made.
     fn members(&self) -> Vec<Arc<Control>> {
         let mut lanes = self.family.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        // A few lanes per run (one per volume and phase family), so the scan is bounded by them, not by the library.
         lanes.retain(|lane| lane.strong_count() > 0);
         lanes.iter().filter_map(Weak::upgrade).collect()
     }
@@ -470,9 +479,10 @@ impl Control {
         self.stamp_clock(&own, now);
     }
 
-    /// The hook `changed` calls from now on (set once: a second one is ignored). Shared by the run's lanes.
-    pub fn on_change(&self, hook: impl Fn() + Send + Sync + 'static) {
-        let _ = self.family.hook.set(Box::new(hook));
+    /// The hook `changed` calls from now on. Shared by the run's lanes. Set once: a second one is an error, and the first
+    /// stays (two hooks for one run would each miss the changes the other sees).
+    pub fn on_change(&self, hook: impl Fn() + Send + Sync + 'static) -> Result<(), Failed> {
+        self.family.hook.set(Box::new(hook)).map_err(|_| already_set("the change hook"))
     }
 
     fn changed(&self) {
@@ -531,9 +541,10 @@ impl Control {
         }
     }
 
-    /// The hook [`Control::ledger_changed`] calls from now on (set once: a second one is ignored). Shared by the run's lanes.
-    pub fn on_ledger_change(&self, hook: impl Fn() + Send + Sync + 'static) {
-        let _ = self.family.on_ledger.set(Box::new(hook));
+    /// The hook [`Control::ledger_changed`] calls from now on. Shared by the run's lanes. Set once: a second one is an error,
+    /// and the first stays.
+    pub fn on_ledger_change(&self, hook: impl Fn() + Send + Sync + 'static) -> Result<(), Failed> {
+        self.family.on_ledger.set(Box::new(hook)).map_err(|_| already_set("the ledger hook"))
     }
 
     /// The pass changed the failure ledger (wrote or cleared rows, or committed a batch whose triggers may have): whoever
@@ -655,7 +666,7 @@ impl Control {
             } else {
                 break;
             };
-            let first = *waited.get_or_insert((Instant::now(), reason, own.holds));
+            let first = *waited.get_or_insert_with(|| (Instant::now(), reason, own.holds));
             let _parked = pg_span::parked_for(first.1.name());
             own = self.resumed.wait(own).unwrap_or_else(PoisonError::into_inner);
         }
@@ -739,22 +750,22 @@ impl Control {
         PhaseGuard { ctl: self, span, _entered: entered }
     }
 
-    /// One file done, with no volume of its own (the pass's progress only).
+    /// One file done: the phase's progress. What a resumed phase carries is what was stored, which is told apart
+    /// ([`Control::carry`]).
     pub fn add(&self, bytes: usize, failed: bool) {
-        self.add_on(None, bytes, failed);
-    }
-
-    /// One file done, on `volume` (`None` when the file's volume is not known): the phase counts it, and so does the volume's
-    /// entry for the pass, which a resumed phase on that volume carries (D13).
-    pub fn add_on(&self, volume: Option<u64>, bytes: usize, failed: bool) {
         self.update(|p| {
             p.done += 1;
             p.failed += u64::from(failed);
             p.bytes += count_u64(bytes);
-            if let Some(volume) = volume {
-                self.family.credit(volume, &p.phase, failed);
-            }
         });
+    }
+
+    /// One file of `phase` on `volume` settled in the catalog, so the pass's list no longer holds it: the volume's entry
+    /// counts it, and a resumed phase on that volume carries it (D13). A pass calls it once the transaction that settled
+    /// the file has committed: a result that was run and not stored (a batch that failed or was discarded, a file changed
+    /// since it was listed) stays in the list, and the resumed phase counts it there.
+    pub fn carry(&self, phase: &PassPhase, volume: u64, failed: bool) {
+        self.family.credit(volume, phase, failed);
     }
 
     /// Set the count directly (the scanner counts images found).
@@ -939,8 +950,6 @@ impl Drop for PhaseGuard<'_> {
 mod tests {
     use std::sync::mpsc;
 
-    use pg_testkit::Kind;
-
     use super::*;
 
     /// The second a ten-minute pause ends at, in the clock tests that take their times from `at`: it starts at the tenth
@@ -1056,10 +1065,11 @@ mod tests {
         ctl.set_paused(true);
         let (tx, rx) = mpsc::channel();
         let waiting = ctl.clone();
-        std::thread::spawn(move || tx.send(waiting.checkpoint()).unwrap());
+        let worker = std::thread::spawn(move || tx.send(waiting.checkpoint()).unwrap());
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
         ctl.set_paused(false);
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1070,12 +1080,13 @@ mod tests {
         assert!(!lane.is_paused(), "a hold is not the user's pause");
         let (sent, got) = std::sync::mpsc::channel();
         let waiter = Arc::clone(&lane);
-        std::thread::spawn(move || {
-            sent.send(waiter.checkpoint()).ok();
+        let worker = std::thread::spawn(move || {
+            sent.send(waiter.checkpoint()).unwrap();
         });
         assert!(got.recv_timeout(Duration::from_millis(100)).is_err(), "a held checkpoint waits");
         drop(hold);
         assert_eq!(got.recv_timeout(Duration::from_secs(5)), Ok(true), "the release lets it go on");
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1098,14 +1109,15 @@ mod tests {
         let blocked = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel();
         let (waiting, flag) = (lane.clone(), blocked.clone());
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let admitted = waiting.begin_round(&|| flag.load(Ordering::SeqCst), &|| false).is_some();
-            tx.send(admitted).ok();
+            tx.send(admitted).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "a blocked round waits");
         blocked.store(false, Ordering::SeqCst);
         lane.wake();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "the wake after the release admits it");
+        worker.join().unwrap();
     }
 
     /// A hold and a stop issued while a round is being admitted. The admission runs `blocked` under the lane's pause
@@ -1117,16 +1129,19 @@ mod tests {
         let root = Control::new();
         let lane = root.lane();
         let (report_tx, report_rx) = mpsc::channel::<(bool, Hold)>();
-        let (holder, reporter) = (lane.clone(), report_tx.clone());
+        let (holder, reporter) = (lane.clone(), report_tx);
+        // The holder's thread is started inside the predicate, and kept until the test joins it.
+        let started: std::cell::Cell<Option<std::thread::JoinHandle<()>>> = std::cell::Cell::new(None);
         let round = lane.begin_round(
             &|| {
                 let (holder, reporter) = (holder.clone(), reporter.clone());
-                std::thread::spawn(move || {
+                let worker = std::thread::spawn(move || {
                     let hold = holder.hold();
                     holder.request_stop();
                     let idle = holder.wait_idle(&Control::new());
-                    reporter.send((idle, hold)).ok();
+                    reporter.send((idle, hold)).unwrap();
                 });
+                started.set(Some(worker));
                 false
             },
             &|| false,
@@ -1139,13 +1154,15 @@ mod tests {
         assert!(!lane.in_round(), "the round ended");
         let (tx, rx) = mpsc::channel();
         let waiting = lane.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let admitted = waiting.begin_round(&|| false, &|| false).is_some();
-            tx.send(admitted).ok();
+            tx.send(admitted).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "no round starts under the hold");
         drop(hold);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "the release admits the round");
+        worker.join().unwrap();
+        started.into_inner().expect("the holder's thread was started").join().unwrap();
     }
 
     /// A stop requested before a round is admitted is that round's own work: admission clears it. A stop after the
@@ -1168,10 +1185,11 @@ mod tests {
         ctl.set_paused(true);
         let (tx, rx) = mpsc::channel();
         let waiting = ctl.clone();
-        std::thread::spawn(move || tx.send(waiting.checkpoint()).unwrap());
+        let worker = std::thread::spawn(move || tx.send(waiting.checkpoint()).unwrap());
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
         ctl.request_stop();
         assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1182,9 +1200,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (own, other) = (tx.clone(), tx);
         let (waiting, flag) = (ctl.clone(), stop.clone());
-        std::thread::spawn(move || own.send(("own", waiting.checkpoint_until(&flag))).unwrap());
+        let own_worker = std::thread::spawn(move || own.send(("own", waiting.checkpoint_until(&flag))).unwrap());
         let waiting = ctl.clone();
-        std::thread::spawn(move || other.send(("other", waiting.checkpoint())).unwrap());
+        let other_worker = std::thread::spawn(move || other.send(("other", waiting.checkpoint())).unwrap());
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
         stop.store(true, Ordering::SeqCst);
         ctl.wake();
@@ -1193,6 +1211,8 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
         ctl.set_paused(false);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), ("other", true));
+        own_worker.join().unwrap();
+        other_worker.join().unwrap();
     }
 
     #[test]
@@ -1211,33 +1231,30 @@ mod tests {
     fn a_ledger_change_calls_its_hook_and_nothing_without_one() {
         let ctl = Control::new();
         ctl.ledger_changed();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // One entry per call of the hook: the hook may run on any thread that announces a change.
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let counted = calls.clone();
-        ctl.on_ledger_change(move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-        });
+        ctl.on_ledger_change(move || counted.lock().unwrap().push(())).unwrap();
         ctl.ledger_changed();
         ctl.ledger_changed();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 
     #[test]
     fn a_burst_of_file_changes_reaches_the_hook_a_few_times_and_the_phase_edges_always_do() {
         let ctl = Control::new();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let counted = calls.clone();
-        ctl.on_change(move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-        });
+        ctl.on_change(move || counted.lock().unwrap().push(())).unwrap();
         let phase = ctl.begin(PassPhase::Import, 1000);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "the phase's begin always reaches the hook");
+        assert_eq!(calls.lock().unwrap().len(), 1, "the phase's begin always reaches the hook");
         for _ in 0..1000 {
             ctl.add(1, false);
         }
-        let during = calls.load(Ordering::SeqCst);
+        let during = calls.lock().unwrap().len();
         assert!(during <= 3, "a burst within the notice interval is a notice or two, not {during}");
         drop(phase);
-        assert_eq!(calls.load(Ordering::SeqCst), during + 1, "the phase's end always reaches the hook");
+        assert_eq!(calls.lock().unwrap().len(), during + 1, "the phase's end always reaches the hook");
     }
 
     /// The progress is read from `snapshot` while the phase runs; the phase's span carries the progress it ended with, and
@@ -1247,7 +1264,9 @@ mod tests {
     #[test]
     fn a_dropped_phase_guard_ends_its_span_with_the_progress_and_goes_idle() {
         let ctl = Control::new();
-        let (_, records) = pg_testkit::capture(|| {
+        // The records capture: the phase's counters (items, failed, bytes, total) are events the file layer reads into the
+        // span's end record, so the end record is where they are checked.
+        let (_, records) = pg_testkit::capture_records(|| {
             let phase = ctl.begin(PassPhase::Import, 25);
             ctl.add(5, false);
             ctl.add(7, true);
@@ -1256,18 +1275,13 @@ mod tests {
             drop(phase);
         });
         assert_eq!(ctl.snapshot().phase, PassPhase::Idle);
-        let span = records
+        let end = records
             .iter()
-            .find(|r| {
-                r.kind == Kind::Close
-                    && r.target == "pg_jobs::control"
-                    && r.name == "phase.import"
-                    && r.field("total") == Some("25")
-            })
-            .expect("the phase's span is recorded");
-        assert_eq!(span.field("items"), Some("2"));
-        assert_eq!(span.field("failed"), Some("1"));
-        assert_eq!(span.field("bytes"), Some("12"));
+            .find(|r| r["kind"] == "end" && r["msg"] == "phase.import" && r["fields"]["total"] == 25)
+            .expect("the phase's span end is recorded");
+        assert_eq!(end["items"], 2);
+        assert_eq!(end["failed"], 1);
+        assert_eq!(end["bytes"], 12);
     }
 
     #[test]
@@ -1327,11 +1341,12 @@ mod tests {
         assert!(!b.is_paused(), "a sibling is not paused");
         let (tx, rx) = mpsc::channel();
         let waiting = a.clone();
-        std::thread::spawn(move || tx.send(waiting.checkpoint()).unwrap());
+        let worker = std::thread::spawn(move || tx.send(waiting.checkpoint()).unwrap());
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "the paused lane waits");
         assert!(b.checkpoint(), "the sibling goes on");
         a.set_paused(false);
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1366,7 +1381,7 @@ mod tests {
     fn a_lanes_phase_is_its_own_and_its_span_names_the_phase() {
         let root = Control::new();
         let lane = root.lane();
-        let (_, records) = pg_testkit::capture(|| {
+        let (_, records) = pg_testkit::capture_records(|| {
             let phase = lane.begin(PassPhase::Import, 7);
             // One file done (`add` counts a file, whatever its bytes).
             lane.add(3, false);
@@ -1376,7 +1391,7 @@ mod tests {
         });
         let spans = records
             .iter()
-            .filter(|r| r.kind == Kind::Close && r.name == "phase.import" && r.field("total") == Some("7"))
+            .filter(|r| r["kind"] == "end" && r["msg"] == "phase.import" && r["fields"]["total"] == 7)
             .count();
         assert_eq!(spans, 1, "one phase, one span");
     }
@@ -1385,11 +1400,9 @@ mod tests {
     #[test]
     fn a_held_change_reaches_the_hook_without_a_later_change() {
         let ctl = Control::new();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let counted = calls.clone();
-        ctl.on_change(move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-        });
+        ctl.on_change(move || counted.lock().unwrap().push(())).unwrap();
         let _phase = ctl.begin(PassPhase::Import, 1000);
         // The phase's begin reaches the hook (1). The first change of the count does at once (2). The second falls within
         // the notice interval, is held back, and no change follows it: its trailing call is the third (3).
@@ -1399,7 +1412,7 @@ mod tests {
         pg_testkit::wait_until(
             Duration::from_secs(5),
             || "the held change reaches the hook",
-            || calls.load(Ordering::SeqCst) >= 3,
+            || calls.lock().unwrap().len() >= 3,
         );
     }
 
@@ -1414,14 +1427,34 @@ mod tests {
         assert_eq!(root.snapshots().len(), 2, "a lane nothing holds is forgotten");
     }
 
+    /// One import file on `volume` run and then stored: it is in the phase's progress and in the volume's carry.
+    fn stored(ctl: &Control, volume: u64, failed: bool) {
+        ctl.add(0, failed);
+        ctl.carry(&PassPhase::Import, volume, failed);
+    }
+
+    #[test]
+    fn a_file_run_and_not_stored_is_not_carried() {
+        let ctl = Control::new();
+        stopped_pass(&ctl);
+        let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
+        ctl.add(0, false);
+        assert_eq!(ctl.snapshot().done, 4, "the progress counts it");
+        ctl.phase_ends(&PassPhase::Import, &[1], false);
+        drop(guard);
+        let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
+        assert_eq!((ctl.snapshot().done, ctl.snapshot().total), (3, 10), "it is still among the seven left");
+        drop(guard);
+    }
+
     /// A pass that settled three files on volume 1 and two on volume 2, then stopped not complete on volume 1 (D13).
     fn stopped_pass(ctl: &Control) {
         let guard = ctl.begin(PassPhase::Import, 10);
         for _ in 0..3 {
-            ctl.add_on(Some(1), 0, false);
+            stored(ctl, 1, false);
         }
         for _ in 0..2 {
-            ctl.add_on(Some(2), 0, false);
+            stored(ctl, 2, false);
         }
         ctl.phase_ends(&PassPhase::Import, &[1], false);
         drop(guard);
@@ -1444,8 +1477,8 @@ mod tests {
         let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
         let start = ctl.snapshot();
         assert_eq!(start.since.done, start.done, "the window starts at the carried count");
-        ctl.add_on(Some(1), 0, false);
-        ctl.add_on(Some(1), 0, false);
+        stored(&ctl, 1, false);
+        stored(&ctl, 1, false);
         let later = ctl.snapshot();
         assert_eq!(later.done - later.since.done, 2, "two new files are the window's work, not the carried five");
         drop(guard);
@@ -1456,7 +1489,7 @@ mod tests {
         let ctl = Control::new();
         stopped_pass(&ctl);
         let guard = ctl.begin_resumed(PassPhase::Import, 7, &[1]);
-        ctl.add_on(Some(1), 0, false);
+        stored(&ctl, 1, false);
         ctl.phase_ends(&PassPhase::Import, &[1], false);
         drop(guard);
         let guard = ctl.begin_resumed(PassPhase::Import, 6, &[1]);
@@ -1498,7 +1531,7 @@ mod tests {
             let lane = root.lane();
             let guard = lane.begin_resumed(PassPhase::Import, 10, &[volume]);
             for file in 0..files {
-                lane.add_on(Some(volume), 0, file == 0);
+                stored(&lane, volume, file == 0);
             }
             lane.phase_ends(&PassPhase::Import, &[volume], false);
             drop(guard);

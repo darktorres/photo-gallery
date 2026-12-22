@@ -217,10 +217,11 @@ mod tests {
         let (store, _) = JsonStore::<Sample>::open(path.clone());
         let first = store.change(|s| s.count = 1);
         let second = store.change(|s| s.count = 2);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(second.write().is_err(), "the later save cannot write into a missing folder");
+        // A directory where the save's temp file goes makes the later save fail; the folder stays, so the run folder can be removed.
+        std::fs::create_dir_all(beside(&path, ".tmp")).unwrap();
+        assert!(second.write().is_err(), "the later save cannot write its temp file");
         assert!(first.write().is_err(), "the earlier save is overtaken by the failed later one");
-        assert!(!path.exists() && !dir.exists(), "neither change reached the file");
+        assert!(!path.exists(), "neither change reached the file");
     }
 
     #[test]

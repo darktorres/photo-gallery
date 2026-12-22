@@ -1,8 +1,6 @@
 //! A panic inside a layer's callback is recorded once: the hook writes its record without emitting a `tracing` event, so the
 //! callback's unwinding does not write it again. One scenario per test binary, since the pipeline's install is process-wide.
 
-#![expect(clippy::panic, reason = "the scenario is a panic inside a layer callback: the panic is the test's subject")]
-
 use pg_log::pipeline::{Attach, attach, install_with_stderr, path, read, shutdown};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
@@ -12,9 +10,8 @@ struct Bomb;
 
 impl<S: tracing::Subscriber> Layer<S> for Bomb {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        if event.metadata().target() == "pg_bomb_test" {
-            std::panic::panic_any("a layer panicked");
-        }
+        // The scenario's panic: the assertion fails for the one target the test sends, so the panic happens in this callback.
+        assert!(event.metadata().target() != "pg_bomb_test", "a layer panicked");
     }
 }
 

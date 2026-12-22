@@ -117,7 +117,9 @@ pub(crate) fn stop(bound: Duration) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let _ = handle.join();
+    if handle.join().is_err() {
+        file::post_failure("trace file: the drain thread panicked".to_string());
+    }
 }
 
 /// The drain thread's loop: waits for a ring to ask (or a quarter of a second), drains every ring, writes the blocks and
@@ -126,7 +128,7 @@ fn drain_loop(mut writer: TraceWriter<BufWriter<File>>) {
     loop {
         let stopping = STOP.load(Ordering::SeqCst);
         if !stopping {
-            let _ = pg_span::wait_traces(DRAIN_EVERY);
+            pg_span::wait_traces(DRAIN_EVERY);
         }
         if let Err(e) = writer.drain_once() {
             pg_span::set_trace_enabled(false);
@@ -322,18 +324,30 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     bytes.get(at..at.saturating_add(8)).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes)
 }
 
-/// The names of a names block, into `names`.
-fn read_names(raw: &[u8], names: &mut BTreeMap<u32, String>) {
+/// The names of a names block, into `names`. A code is named once in a trace (the table only grows), so a block that names
+/// a code differently is a foreign or damaged file, and is refused.
+fn read_names(raw: &[u8], names: &mut BTreeMap<u32, String>) -> io::Result<()> {
     let mut at = 0usize;
     while at.saturating_add(6) <= raw.len() {
         let code = u32_at(raw, at);
         let len = raw.get(at + 4..at + 6).and_then(|b| b.try_into().ok()).map_or(0, u16::from_le_bytes);
         let start = at + 6;
         let end = start.saturating_add(usize::from(len));
-        let Some(bytes) = raw.get(start..end) else { return };
-        let _ = names.insert(code, String::from_utf8_lossy(bytes).into_owned());
+        let Some(bytes) = raw.get(start..end) else { return Ok(()) };
+        let name = String::from_utf8_lossy(bytes).into_owned();
+        match names.get(&code) {
+            Some(named) if *named != name => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("trace name code {code} is named twice, as {named:?} and {name:?}"),
+                ));
+            }
+            Some(_) => {}
+            None => names.extend([(code, name)]),
+        }
         at = end;
     }
+    Ok(())
 }
 
 /// Calls `each` with every record of a records block, in the order written.
@@ -369,7 +383,7 @@ pub fn read_trace_names(path: &Path) -> io::Result<BTreeMap<u32, String>> {
     let mut names = BTreeMap::new();
     while let Some((kind, raw)) = blocks.next_block()? {
         if kind == NAMES {
-            read_names(&raw, &mut names);
+            read_names(&raw, &mut names)?;
         }
     }
     Ok(names)
@@ -399,15 +413,14 @@ pub fn linked_units(path: &Path, unit: Unit) -> io::Result<Vec<Unit>> {
         for_each_trace(path, &mut |line| match line.record.op {
             TraceOp::LinkFrom => {
                 if let Some(u) = line.record.unit {
-                    let _ = from.insert(line.thread, u);
+                    from.extend([(line.thread, u)]);
                 }
             }
             TraceOp::LinkTo => {
                 if let (Some(a), Some(b)) = (from.remove(&line.thread), line.record.unit)
                     && (set.contains(&UnitKey(a)) || set.contains(&UnitKey(b)))
                 {
-                    let _ = set.insert(UnitKey(a));
-                    let _ = set.insert(UnitKey(b));
+                    set.extend([UnitKey(a), UnitKey(b)]);
                 }
             }
             _ => {}
@@ -643,7 +656,8 @@ struct LookAhead {
     drops: u64,
     flights: BTreeMap<u64, Flight>,
     needs: [NeedTally; 7],
-    awaiting: BTreeMap<u64, usize>,
+    /// Per thread, the class of its last need whose wait step is still to come (none for a folder never offered).
+    awaiting: BTreeMap<u64, Option<usize>>,
 }
 
 impl LookAhead {
@@ -658,7 +672,7 @@ impl LookAhead {
         let [offer, dropped, need, wait] = self.codes;
         let is = |code: Option<u32>| code == Some(r.name);
         if r.op == TraceOp::Step && is(wait) {
-            if let Some(class) = self.awaiting.remove(&tid)
+            if let Some(Some(class)) = self.awaiting.remove(&tid)
                 && let Some(tally) = self.needs.get_mut(class)
             {
                 tally.waits += 1;
@@ -684,12 +698,8 @@ impl LookAhead {
                     tally.age_us = tally.age_us.saturating_add(r.mono_us.saturating_sub(offered));
                 }
             }
-            // A folder never offered has no wait; any other's wait step closes next on this thread.
-            if r.value == 0 {
-                let _ = self.awaiting.remove(&tid);
-            } else {
-                let _ = self.awaiting.insert(tid, class);
-            }
+            // A folder never offered has no wait; another's wait step closes next on this thread, and takes its class.
+            self.awaiting.extend([(tid, (r.value != 0).then_some(class))]);
         }
     }
 
@@ -751,9 +761,8 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
     let mut per_thread: BTreeMap<(u64, u32), (u64, u64)> = BTreeMap::new();
     let mut ahead = LookAhead::new(&names);
     let mut all_threads: BTreeSet<u64> = BTreeSet::new();
-    // The slowest units: (time, unit, name code), the smallest first, at most `top`.
-    type Slowest = std::collections::BinaryHeap<std::cmp::Reverse<(u64, (u8, u64, u64), u32)>>;
-    let mut slowest: Slowest = std::collections::BinaryHeap::new();
+    // The slowest units: (time, unit, name code), the slowest first, at most `top`.
+    let mut slowest: Vec<(u64, (u8, u64, u64), u32)> = Vec::new();
     let (mut records, mut first, mut last) = (0u64, u64::MAX, 0u64);
     for_each_trace(&path, &mut |line| {
         if let Some(set) = &wanted
@@ -767,7 +776,7 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
         last = last.max(r.mono_us);
         tallies.entry((r.op.as_str(), r.name)).or_insert_with(Tally::new).add(timed(r.op), r.value);
         ahead.add(line.tid, r);
-        let _ = all_threads.insert(line.tid);
+        all_threads.extend([line.tid]);
         if r.op == TraceOp::Step {
             let slot = per_thread.entry((line.tid, r.name)).or_insert((0, 0));
             slot.0 += 1;
@@ -777,10 +786,10 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
             && top > 0
             && let Some(u) = r.unit
         {
-            slowest.push(std::cmp::Reverse((r.value, u.parts(), r.name)));
-            if slowest.len() > top {
-                let _ = slowest.pop();
-            }
+            let entry = (r.value, u.parts(), r.name);
+            let at = slowest.partition_point(|kept| *kept > entry);
+            slowest.insert(at, entry);
+            slowest.truncate(top);
         }
     })?;
     let name_of = |code: u32| match code {
@@ -837,9 +846,7 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
     if !slowest.is_empty() {
         writeln!(out)?;
         writeln!(out, "the {} slowest units:", slowest.len())?;
-        let mut units: Vec<_> = slowest.into_iter().map(|std::cmp::Reverse(u)| u).collect();
-        units.sort_by_key(|u| std::cmp::Reverse(u.0));
-        for (us, (kind, a, b), code) in units {
+        for (us, (kind, a, b), code) in slowest {
             let text = Unit::from_parts(kind, a, b).map(|u| unit_text(&u)).unwrap_or_default();
             writeln!(out, "  {:>10.1} ms  {:<20} {}", pg_model::num::size(us) / 1000.0, name_of(code), text)?;
         }

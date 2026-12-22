@@ -1,30 +1,33 @@
 //! Live span counters (F5): `items`, `bytes`, `failed` and `total` a span's workers add to while it runs, which the
-//! watchdog reads in every snapshot. [`Counts`](crate::Counts) sets a span's counters through `span.record`, which goes
-//! through the subscriber's table and is too costly to call often, so emitters used to set them only at close and the
-//! live rates showed 0; a [`Live`] add is one relaxed atomic add.
+//! watchdog reads in every snapshot. [`Counts`](crate::Counts) sets a span's counters at the end of a step, as events
+//! the subscriber reads at close; a [`Live`] add is visible while the span runs, which is why the rates show during it.
 //!
 //! The counters live in the span's extensions as an `Arc` of [`LiveCounts`]. The subscriber inserts one at each span's
 //! creation and keeps a clone, so its watchdog reads them by span number with [`LiveCounts::snapshot`]; [`live`] finds
 //! that one (or, under a subscriber that inserts none, inserts one itself). At close the subscriber takes, for each
 //! counter, the larger of the live value and the one set through `Counts`.
 //!
-//! Each add is an atomic add on a cache line the span's threads share: right for per-folder and per-batch adds. A
-//! per-entry loop sums locally and adds once per batch.
+//! The threads of a span add to its counters under one lock: an add is per folder or per batch, not per entry, and a
+//! per-entry loop sums locally and adds once per batch, so the lock is taken rarely and held for an add of a few words.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tracing_subscriber::registry::{LookupSpan, Registry};
 
 /// A span's live counters, shared by the span's extensions, the subscriber's table and every [`Live`] handle.
 #[derive(Debug, Default)]
 pub struct LiveCounts {
-    items: AtomicU64,
-    bytes: AtomicU64,
-    failed: AtomicU64,
-    total: AtomicU64,
-    /// Whether any `total` was added (a total of 0 is a real total).
-    has_total: AtomicBool,
+    totals: Mutex<LiveTotals>,
+}
+
+/// The values behind a [`LiveCounts`]' lock.
+#[derive(Debug, Default)]
+struct LiveTotals {
+    items: u64,
+    bytes: u64,
+    failed: u64,
+    /// `None` until a total is added (a total of 0 is a real total).
+    total: Option<u64>,
 }
 
 /// A reading of a span's live counters.
@@ -43,12 +46,17 @@ pub struct LiveSnapshot {
 impl LiveCounts {
     /// The counters now.
     pub fn snapshot(&self) -> LiveSnapshot {
-        LiveSnapshot {
-            items: self.items.load(Ordering::Relaxed),
-            bytes: self.bytes.load(Ordering::Relaxed),
-            failed: self.failed.load(Ordering::Relaxed),
-            total: self.has_total.load(Ordering::Relaxed).then(|| self.total.load(Ordering::Relaxed)),
-        }
+        let totals = self.lock();
+        LiveSnapshot { items: totals.items, bytes: totals.bytes, failed: totals.failed, total: totals.total }
+    }
+
+    /// Runs `add` on the counters under the lock.
+    fn update(&self, add: impl FnOnce(&mut LiveTotals)) {
+        add(&mut self.lock());
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LiveTotals> {
+        self.totals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -80,21 +88,21 @@ impl Live {
     /// Adds `n` items processed.
     pub fn items(&self, n: u64) {
         if let Some(counts) = &self.counts {
-            counts.items.fetch_add(n, Ordering::Relaxed);
+            counts.update(|totals| totals.items = totals.items.saturating_add(n));
         }
     }
 
     /// Adds `n` bytes processed.
     pub fn bytes(&self, n: u64) {
         if let Some(counts) = &self.counts {
-            counts.bytes.fetch_add(n, Ordering::Relaxed);
+            counts.update(|totals| totals.bytes = totals.bytes.saturating_add(n));
         }
     }
 
     /// Adds `n` items failed.
     pub fn failed(&self, n: u64) {
         if let Some(counts) = &self.counts {
-            counts.failed.fetch_add(n, Ordering::Relaxed);
+            counts.update(|totals| totals.failed = totals.failed.saturating_add(n));
         }
     }
 
@@ -102,8 +110,7 @@ impl Live {
     /// each part.
     pub fn total(&self, n: u64) {
         if let Some(counts) = &self.counts {
-            counts.total.fetch_add(n, Ordering::Relaxed);
-            counts.has_total.store(true, Ordering::Relaxed);
+            counts.update(|totals| totals.total = Some(totals.total.unwrap_or(0).saturating_add(n)));
         }
     }
 

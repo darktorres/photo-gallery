@@ -799,7 +799,8 @@ mod tests {
         ]
         .concat();
         let mut scratch = MetaScratch::default();
-        Container::walk(&jpeg, Format::Jpeg, &mut scratch);
+        let container = Container::walk(&jpeg, Format::Jpeg, &mut scratch);
+        assert!(container.exif.is_none(), "the JPEG has no EXIF block, only XMP");
         assert!(matches!(scratch.packets[..], [Packet::InFile(_), Packet::Assembled(_)]));
         assert_eq!(rating(&jpeg, Format::Jpeg), Some(2));
     }

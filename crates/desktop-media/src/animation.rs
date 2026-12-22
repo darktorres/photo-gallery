@@ -32,7 +32,7 @@ impl qobject::AnimationPlayer {
 
     /// The file to play, as QML's `real` (0 for none, see `rows::file_real`).
     pub fn set_file_id_and_play(mut self: Pin<&mut Self>, file_id: f64) {
-        if file_id == self.file_id {
+        if file_id.to_bits() == self.file_id.to_bits() {
             return;
         }
         self.as_mut().rust_mut().file_id = file_id;
@@ -84,7 +84,7 @@ impl qobject::AnimationPlayer {
 
     /// The player reported a failure for `file_id` (`Watched::failed`): what it says is the player's error.
     fn animation_failed(mut self: Pin<&mut Self>, file_id: f64, text: &str) {
-        if file_id == self.file_id {
+        if file_id.to_bits() == self.file_id.to_bits() {
             self.as_mut().set_player_error_text(text);
         }
     }

@@ -324,13 +324,15 @@ impl GalleryRust {
     pub fn mark_done(&mut self, file: FileId) {
         let empty = match self.mark_writes.get_mut(&file) {
             Some(queue) => {
-                queue.pop_front();
+                let waited = queue.pop_front();
+                debug_assert!(waited.is_some(), "a kept queue of border marks is never empty");
                 queue.is_empty()
             }
             None => false,
         };
         if empty {
-            self.mark_writes.remove(&file);
+            let removed = self.mark_writes.remove(&file);
+            debug_assert!(removed.is_some_and(|queue| queue.is_empty()), "the emptied queue is the one removed");
         }
     }
 
@@ -349,13 +351,15 @@ impl GalleryRust {
     pub fn fix_done(&mut self, file: FileId) {
         let empty = match self.fix_writes.get_mut(&file) {
             Some(queue) => {
-                queue.pop_front();
+                let waited = queue.pop_front();
+                debug_assert!(waited.is_some(), "a kept queue of fix marks is never empty");
                 queue.is_empty()
             }
             None => false,
         };
         if empty {
-            self.fix_writes.remove(&file);
+            let removed = self.fix_writes.remove(&file);
+            debug_assert!(removed.is_some_and(|queue| queue.is_empty()), "the emptied queue is the one removed");
         }
     }
 

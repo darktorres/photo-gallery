@@ -222,7 +222,7 @@ pub fn real_path_lenient(folder: &Path) -> Result<RulePath, NormalizeError> {
         existing = parent;
     }
     if !exists_or_unreadable(existing)? {
-        return typed_path(folder).ok_or(NormalizeError::NotAPath { path: folder.to_path_buf() });
+        return typed_path(folder).ok_or_else(|| NormalizeError::NotAPath { path: folder.to_path_buf() });
     }
     let mut real = normalize_path(existing)?;
     if !missing.is_empty() {
@@ -371,7 +371,7 @@ mod tests {
         let gone = base.join("gone");
         let Err(NormalizeError::Unreadable { path, error }) = normalize_path(&gone) else { panic!("not unreadable") };
         assert_eq!((path, error.kind()), (gone, io::ErrorKind::NotFound));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::testing::remove_tree(&base);
     }
     #[test]
     fn a_name_with_a_surrogate_keeps_it_through_the_units() {
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(std::fs::read(disk_path_of(&stored)).unwrap(), b"dotted");
         let rule = rule_path_of(&dotted.join("a.jpg")).unwrap();
         assert_eq!(std::fs::read(disk_path(crate::native::PATH_RULES, &rule)).unwrap(), b"dotted");
-        let _ = std::fs::remove_dir_all(verbatim(&dir));
+        crate::testing::remove_tree(&verbatim(&dir));
     }
 
     #[test]
@@ -454,7 +454,7 @@ mod tests {
         // A NUL is a name the OS refuses: its stat fails (not NotFound), which is an error and not an absent folder.
         let folder = dir.join("missing\0folder");
         assert!(matches!(real_path_lenient(&folder), Err(NormalizeError::Unreadable { .. })));
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::testing::remove_tree(&dir);
     }
 }
 
@@ -468,33 +468,34 @@ mod stored_case_tests {
     }
 
     #[test]
-    fn a_folder_typed_as_it_is_stored_is_spelled_so() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let base = fresh("plain")?;
-        std::fs::create_dir_all(base.join("Photos"))?;
-        let real = real_path(&base.join("Photos"))?;
+    fn a_folder_typed_as_it_is_stored_is_spelled_so() {
+        let base = fresh("plain").unwrap();
+        std::fs::create_dir_all(base.join("Photos")).unwrap();
+        let real = real_path(&base.join("Photos")).unwrap();
         assert_eq!(real.file_name(), Some(std::ffi::OsStr::new("Photos")));
-        let _ = std::fs::remove_dir_all(&base);
-        Ok(())
+        crate::testing::remove_tree(&base);
     }
 
     #[test]
-    fn two_names_that_differ_only_in_case_are_told_apart_by_identity()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn two_names_that_differ_only_in_case_are_told_apart_by_identity() {
         // Where the file system keeps both (a case-sensitive one), each typed name is stored under its own spelling.
-        let base = fresh("both")?;
-        std::fs::create_dir_all(base.join("Pics"))?;
+        let base = fresh("both").unwrap();
+        std::fs::create_dir_all(base.join("Pics")).unwrap();
         // On a case-insensitive file system the second name is the first folder, and the create fails.
         #[expect(clippy::create_dir, reason = "the failure is the case the check reads: the two names are one folder")]
-        let _ = std::fs::create_dir(base.join("pics"));
-        if std::fs::read_dir(&base)?.count() != 2 {
+        let made = std::fs::create_dir(base.join("pics"));
+        assert!(
+            made.as_ref().err().is_none_or(|err| err.kind() == io::ErrorKind::AlreadyExists),
+            "the second name is made, or is the first folder (a case-insensitive file system): {made:?}"
+        );
+        if std::fs::read_dir(&base).unwrap().count() != 2 {
             crate::testing::skip("this test folder's file system is case-insensitive: the two names are one folder");
-            let _ = std::fs::remove_dir_all(&base);
-            return Ok(());
+            crate::testing::remove_tree(&base);
+            return;
         }
-        assert_eq!(real_path(&base.join("pics"))?.file_name(), Some(std::ffi::OsStr::new("pics")));
-        assert_eq!(real_path(&base.join("Pics"))?.file_name(), Some(std::ffi::OsStr::new("Pics")));
-        let _ = std::fs::remove_dir_all(&base);
-        Ok(())
+        assert_eq!(real_path(&base.join("pics")).unwrap().file_name(), Some(std::ffi::OsStr::new("pics")));
+        assert_eq!(real_path(&base.join("Pics")).unwrap().file_name(), Some(std::ffi::OsStr::new("Pics")));
+        crate::testing::remove_tree(&base);
     }
 
     /// A folder's entries for `pick_stored`: each name with its (device, inode), and a count of the identity lookups made.

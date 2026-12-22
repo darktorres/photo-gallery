@@ -103,7 +103,8 @@ mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            std::fs::remove_dir_all(&self.0)
+                .unwrap_or_else(|e| eprintln!("the scratch folder {} stays: {e}", self.0.display()));
         }
     }
 

@@ -12,18 +12,32 @@ mod read_bench;
 
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use pg_container::JpegHeader;
 use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
 use pg_model::media::Ext;
 use pg_platform::file::ReadHint;
-use read_bench::counted::{Counted, open, whole};
+use read_bench::counted::{Reads, open, whole};
 use read_bench::report::report;
 use read_bench::run::run;
 
-static WHOLE: AtomicU64 = AtomicU64::new(0);
+/// What one thread's files came to: the reads, the files read on to their end, and the bytes those reads gave.
+#[derive(Default)]
+struct Counts {
+    reads: Reads,
+    whole_files: u64,
+    whole_bytes: u64,
+}
+
+impl Counts {
+    /// Adds `other` to these counts.
+    fn merge(&mut self, other: &Counts) {
+        self.reads.merge(&other.reads);
+        self.whole_files += other.whole_files;
+        self.whole_bytes += other.whole_bytes;
+    }
+}
 
 /// The format a file's name says it is, by its last extension (`Ext`: JPEG's three names, in any case).
 fn format_of(path: &Path) -> Option<Format> {
@@ -31,27 +45,27 @@ fn format_of(path: &Path) -> Option<Format> {
 }
 
 /// One file by `strategy`; `prefix` reads the first `prefix_kb` KiB of it.
-fn one(strategy: &str, hint: Option<ReadHint>, prefix_kb: u64, path: &Path) -> io::Result<()> {
-    let mut file: Counted = open(path, hint)?;
+fn one(strategy: &str, hint: Option<ReadHint>, prefix_kb: u64, path: &Path, counts: &mut Counts) -> io::Result<()> {
+    let mut file = open(path, hint, &mut counts.reads)?;
+    let mut bytes = Vec::new();
     match strategy {
         "whole" => {
-            whole(&mut file)?;
+            counts.whole_bytes += whole(&mut file, &mut bytes)?;
         }
         "prefix" => {
             let prefix = prefix_kb * u64::KIB;
-            let mut bytes = Vec::new();
-            (&mut file).take(prefix).read_to_end(&mut bytes)?;
+            let read = (&mut file).take(prefix).read_to_end(&mut bytes)?;
             // The file goes on past the prefix: read on when the header is not complete in it.
-            let cut = u64::try_from(bytes.len()).unwrap_or(0) == prefix;
+            let cut = u64::try_from(read).unwrap_or(0) == prefix;
             if cut && !matches!(pg_container::jpeg_header_end(&bytes), JpegHeader::Ends(_)) {
-                WHOLE.fetch_add(1, Relaxed);
-                file.read_to_end(&mut bytes)?;
+                counts.whole_files += 1;
+                counts.whole_bytes += u64::try_from(file.read_to_end(&mut bytes)?).unwrap_or(0);
             }
         }
         "gather" => {
             if pg_container::jpeg_import_bytes(&mut file)?.is_none() {
-                WHOLE.fetch_add(1, Relaxed);
-                whole(&mut file)?;
+                counts.whole_files += 1;
+                counts.whole_bytes += whole(&mut file, &mut bytes)?;
             }
         }
         other => return Err(io::Error::other(format!("no strategy {other}"))),
@@ -70,7 +84,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hint = read_bench::counted::hint_from_flags()?;
     let jpeg = |path: &Path| format_of(path) == Some(Format::Jpeg);
     let files = read_bench::walk::files(Path::new(root), &jpeg, every)?;
-    let (failed, secs) = run(&files, threads, |path| one(strategy, hint, prefix_kb, path));
-    report(strategy, threads, files.len(), secs, &format!("read whole {}, failed {failed}", WHOLE.load(Relaxed)));
+    let (failed, states, secs) = run(&files, threads, |path, counts| one(strategy, hint, prefix_kb, path, counts));
+    let mut total = Counts::default();
+    for counts in &states {
+        total.merge(counts);
+    }
+    let counts = format!("read whole {} files, {} bytes, failed {failed}", total.whole_files, total.whole_bytes);
+    report(strategy, threads, files.len(), secs, &total.reads, &counts);
     Ok(())
 }

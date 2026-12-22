@@ -103,21 +103,7 @@ pub fn hash_at(
     level: PassLevel,
 ) -> Result<Stats> {
     // The pass's span: the owed set's build and sort, and its phase. Its transactions' time is rolled up into it.
-    let pass = run_span!(
-        level,
-        "hashes.run",
-        pass = "hashes",
-        tally_scope = true,
-        pending = tracing::field::Empty,
-        stored = tracing::field::Empty,
-        unreadable = tracing::field::Empty,
-        changed = tracing::field::Empty,
-        guard_rejected = tracing::field::Empty,
-        stopped_in_hash = tracing::field::Empty,
-        stopped = tracing::field::Empty,
-        jpeg_fallbacks = tracing::field::Empty,
-        complete = tracing::field::Empty
-    );
+    let pass = run_span!(level, "hashes.run", pass = "hashes", tally_scope = true);
     let _pass = pass.enter();
     let scratch = sort_root(catalog);
     at_level!(
@@ -143,7 +129,6 @@ pub fn hash_at(
         return Ok(Stats { complete: false, ..Stats::default() });
     };
     pass.total(owed);
-    pass.record("pending", owed);
     pg_span::live(&pass).total(owed);
     if owed > 0 {
         at_level!(level, count = owed, "pending.hashes");
@@ -215,14 +200,19 @@ pub fn hash_at(
     pg_span::balance(&pass, SUNK.name, OUTCOMES);
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
-    pass.record("stored", count_u64(stats.stored));
-    pass.record("unreadable", count_u64(stats.unreadable));
-    pass.record("changed", count_u64(stats.changed));
-    pass.record("guard_rejected", count_u64(stats.guard_rejected));
-    pass.record("stopped_in_hash", count_u64(stats.stopped_in_hash));
-    pass.record("stopped", count_u64(stats.stopped));
-    pass.record("jpeg_fallbacks", count_u64(stats.jpeg_fallbacks));
-    pass.record("complete", complete);
+    // The totals are known only now, so they are events in the pass's span (a span's fields are set when it is made).
+    at_level!(
+        level,
+        stored = count_u64(stats.stored),
+        unreadable = count_u64(stats.unreadable),
+        changed = count_u64(stats.changed),
+        guard_rejected = count_u64(stats.guard_rejected),
+        stopped_in_hash = count_u64(stats.stopped_in_hash),
+        stopped = count_u64(stats.stopped),
+        jpeg_fallbacks = count_u64(stats.jpeg_fallbacks),
+        complete = complete,
+        "hashes.totals"
+    );
     Ok(stats)
 }
 
@@ -284,19 +274,29 @@ fn flush(
                 }
                 // Changed while it was read: nothing is stored, and it stays owed, as the import leaves such a file pending. It is
                 // marked unreadable for this run as well (D21, D23), so the list skips it until the next run (D11).
+                // Not marked when the file changed since it was listed (the writer's guard): a guard rejection.
                 Err(e) if e.is_changed() => {
-                    writer.store_hashes_unreadable(&item)?;
-                    done.changed += 1;
+                    if writer.store_hashes_unreadable(&item)? {
+                        done.changed += 1;
+                    } else {
+                        done.guard_rejected += 1;
+                    }
                 }
                 // A read that failed: its own mark (`hashes_unreadable_run`, D21), for this run.
                 Err(e) if e.is_read() => {
-                    writer.store_hashes_unreadable(&item)?;
-                    done.failed += 1;
-                    done.unreadable += 1;
+                    if writer.store_hashes_unreadable(&item)? {
+                        done.failed += 1;
+                        done.unreadable += 1;
+                    } else {
+                        done.guard_rejected += 1;
+                    }
                 }
                 Err(e) => {
-                    done.failed += 1;
-                    writer.store_failure(&item, e.text())?;
+                    if writer.store_failure(&item, e.text())? {
+                        done.failed += 1;
+                    } else {
+                        done.guard_rejected += 1;
+                    }
                 }
             }
         }

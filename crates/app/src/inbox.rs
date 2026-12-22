@@ -42,7 +42,8 @@
 //! whenever a pass changes a ledger (`Inbox::check_now`). The window never reads the catalog for the inbox's listing.
 //!
 //! **Failures.** The writer's connection waits `BUSY_TIMEOUT` (100 ms, set by `Catalog::set_busy_timeout`; every other
-//! connection waits 5 s) for a lock another connection holds, so it checks its stop at least that often. A write that is
+//! connection waits 5 s) for a lock another process holds. Behind this process's own writes it waits its turn at the
+//! catalog's write gate, and gives that wait up at the close's deadline (`pg_catalog::give_up_writes_at`). A write that is
 //! still busy (`pg_catalog::Error::is_busy`, which walks the error's chain) is tried again, in order, until it goes
 //! through: a scan's batch or an import's flush only delays it. Any other failure, `SQLITE_LOCKED` included (a conflict
 //! inside the connection, which trying again on the same connection could loop on), is not tried again: a lost event, post or
@@ -55,7 +56,8 @@
 //! `SQLITE_BUSY` and `SQLITE_LOCKED`.
 //!
 //! **Shutdown.** `Inbox::close` sets the stop under the `Work` lock and wakes the writer, which goes on writing (and trying
-//! a busy catalog again) what is queued until it is empty or `SHUTDOWN_DRAIN` (5 s) has passed, then logs what is left.
+//! a busy catalog again) what is queued until it is empty or `SHUTDOWN_DRAIN` (5 s) has passed since the call, then logs
+//! what is left.
 //!
 //! **The user's writes are journaled.** A user's write (a mark, a dismissal, "Clear all", a Retry) is appended to the
 //! journal (`journal`, a file in the app's home, not the catalog) by the caller, before the write is acknowledged: the
@@ -89,7 +91,7 @@ use crate::retry_wake::RetryWake;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -246,9 +248,12 @@ impl Mutation {
     }
 }
 
-/// A thumbnail the window asked for: it couldn't be made, or it was.
+/// A thumbnail the window asked for: it couldn't be made, or it was. The default is only the placeholder that
+/// `Work::thumb` stores for a new entry before it assigns the report.
+#[derive(Default)]
 enum Thumb {
     Failed(Failure),
+    #[default]
     Made,
 }
 
@@ -345,14 +350,20 @@ impl Work {
 
     /// Queue a user's write, journaled as `journal`; its sequence.
     fn mutation(&mut self, journal: u64, mutation: Mutation) -> u64 {
+        self.queue_mutation(journal, mutation);
+        // `queue_mutation` gave the write the last sequence number.
+        self.next
+    }
+
+    /// [`Work::mutation`] for a write whose sequence no one reads.
+    fn queue_mutation(&mut self, journal: u64, mutation: Mutation) {
         let seq = self.seq();
         self.mutations.push((seq, journal, mutation));
-        seq
     }
 
     fn thumb(&mut self, file: FileId, thumb: Thumb) {
         let seq = self.seq();
-        self.thumbs.insert(file, (seq, thumb));
+        *self.thumbs.entry(file).or_default() = (seq, thumb);
     }
 
     fn has_work(&self) -> bool {
@@ -395,11 +406,18 @@ struct Shared {
     /// Set when the writer replays a queued Retry at the start (`Writer::replay`); the library's start takes it and
     /// wakes the job, which makes the Retry's files.
     retry_replayed: Arc<RetryWake>,
+    /// When the writer gives up what it can't write: given at the close, and read by a write already waiting.
+    close_by: Arc<OnceLock<Instant>>,
 }
 
 impl Shared {
     fn work(&self) -> MutexGuard<'_, Work> {
         self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The close's deadline, [`SHUTDOWN_DRAIN`] after the first call.
+    fn close_by(&self) -> Instant {
+        *self.close_by.get_or_init(|| Instant::now() + SHUTDOWN_DRAIN)
     }
 }
 
@@ -491,6 +509,18 @@ impl Inbox {
         Some(result)
     }
 
+    /// [`Inbox::push`] for work with no result to read: once the inbox is closed, the work is dropped as `push` drops it.
+    fn queue(&self, f: impl FnOnce(&mut Work)) {
+        let mut work = self.shared.work();
+        if work.stop {
+            return;
+        }
+        f(&mut work);
+        // Unlocked before the wake, so the woken writer does not block on it.
+        drop(work);
+        self.shared.wake.notify_one();
+    }
+
     /// Tell the user `notice`: it is logged now, and kept as its lifecycle says (a transient one is only toasted).
     pub fn post_notice(&self, notice: Notice) {
         self.log(&notice);
@@ -506,7 +536,7 @@ impl Inbox {
             Keeping::Toast => self.events.publish(InboxEvent::Toast(notice)),
             Keeping::Nothing => {}
             Keeping::State(key) => {
-                self.push(|w| w.state(StateOp::Post { key, notice, repeats: 1, at }));
+                self.queue(|w| w.state(StateOp::Post { key, notice, repeats: 1, at }));
             }
             Keeping::Event => {
                 if self.push(|w| w.event(notice, at)) == Some(1) {
@@ -526,25 +556,25 @@ impl Inbox {
             self.log(notice);
         }
         let at = unix_now();
-        self.push(|w| w.state(StateOp::Replace { scope, notices, at }));
+        self.queue(|w| w.state(StateOp::Replace { scope, notices, at }));
     }
 
     /// The kept notices `key` names no longer hold (a key with no part names every part). Whether any is stored is
     /// the writer's to find (one indexed read): a clear of what isn't there takes no write lock.
     pub fn clear(&self, key: KeyBuf) {
-        self.push(|w| w.state(StateOp::Clear { scope: key }));
+        self.queue(|w| w.state(StateOp::Clear { scope: key }));
     }
 
     /// The kept notices that `trigger` clears no longer hold (every kind whose resolver it matches, in every folder).
     /// Queued like any state op, so it is applied in order with the posts around it.
     pub fn clear_resolved_by(&self, trigger: Trigger) {
-        self.push(|w| w.state(StateOp::Resolve(trigger)));
+        self.queue(|w| w.state(StateOp::Resolve(trigger)));
     }
 
     /// Mark the entries `ids` read, as they were displayed (a row at its revision, a ledger up to its serial).
     pub fn mark_read(&self, ids: Vec<EntryId>) {
         if !ids.is_empty() {
-            self.submit(Mutation::MarkRead(ids));
+            self.queue_write(Mutation::MarkRead(ids));
         }
     }
 
@@ -575,6 +605,12 @@ impl Inbox {
         self.push(|w| w.mutation(journal, mutation)).unwrap_or(0)
     }
 
+    /// [`Inbox::submit`] for a write whose sequence no caller needs: journaled and queued the same way.
+    fn queue_write(&self, mutation: Mutation) {
+        let journal = self.journal_write(mutation.queued(), mutation.action());
+        self.queue(|w| w.queue_mutation(journal, mutation));
+    }
+
     /// Append `write` to the journal and flush it: its journal id. The append runs on the caller's thread, under the
     /// journal's own lock, not on the writer's: the writer can be held for as long as another connection keeps the
     /// catalog locked, and an acknowledgement must not wait on that. A failed append keeps the write in memory (the
@@ -595,33 +631,33 @@ impl Inbox {
     /// job is woken to make them). When it fails the inbox is read again, so the entry is shown
     /// as it is.
     pub fn retry(&self, pass: FilePass, then: Box<dyn FnOnce() + Send>) {
-        self.submit(Mutation::Retry(pass, then));
+        self.queue_write(Mutation::Retry(pass, then));
     }
 
     /// A thumbnail the window asked for couldn't be made: the thumbnails' ledger records it.
     pub fn thumb_failed(&self, failure: Failure) {
         self.thumb_failures.store(true, Ordering::Relaxed);
-        self.push(|w| w.thumb(failure.file_id, Thumb::Failed(failure)));
+        self.queue(|w| w.thumb(failure.file_id, Thumb::Failed(failure)));
     }
 
     /// A thumbnail the window asked for was made: the file leaves the thumbnails' ledger, if it is there. Nothing is sent
     /// while the ledger is empty.
     pub fn thumb_made(&self, file_id: FileId) {
         if self.thumb_failures.load(Ordering::Relaxed) {
-            self.push(|w| w.thumb(file_id, Thumb::Made));
+            self.queue(|w| w.thumb(file_id, Thumb::Made));
         }
     }
 
     /// The window shows the inbox now, or no longer: the ledgers' counts are read only while it does (the latest call
     /// wins). A change reads the inbox again.
     pub fn set_viewing(&self, viewing: bool) {
-        self.push(|w| w.viewing = Some(viewing));
+        self.queue(|w| w.viewing = Some(viewing));
     }
 
     /// Look for what another process changed now, not at the next `POLL` (the window was activated, a pass wrote its
     /// ledger). Pokes coalesce.
     pub fn check_now(&self) {
-        self.push(|w| w.poke = true);
+        self.queue(|w| w.poke = true);
     }
 
     /// What the inbox lists now (empty until the writer has read it).
@@ -638,6 +674,9 @@ impl Inbox {
     /// Write what is queued (trying a busy catalog for at most [`SHUTDOWN_DRAIN`]) and stop the writer; later posts are
     /// only logged. Called at shutdown, before the catalog's connections close. Idempotent.
     pub(crate) fn close(&self) {
+        // Given before the stop, so the writer that sees the stop sees the deadline counted from this call.
+        let by = self.shared.close_by();
+        tracing::debug!(left = ?by.saturating_duration_since(Instant::now()), "the inbox closes");
         self.shared.work().stop = true;
         self.shared.wake.notify_one();
         if let Some(writer) = self.writer.lock().unwrap_or_else(PoisonError::into_inner).take()
@@ -686,7 +725,7 @@ impl Inbox {
             }
             // A key not logged within LOG_AGAIN would be logged anyway: it goes, so the map holds the recent keys only.
             logged.retain(|_, at| now.duration_since(*at) < LOG_AGAIN);
-            logged.insert(key, now);
+            *logged.entry(key).or_insert(now) = now;
         }
         write_log(notice);
     }
@@ -993,6 +1032,7 @@ impl Writer {
         if let Err(e) = catalog.set_busy_timeout(BUSY_TIMEOUT) {
             tracing::warn!("the inbox's busy timeout couldn't be set: {e:#}");
         }
+        let _give_up = pg_catalog::give_up_writes_at(self.shared.close_by.clone());
         self.serve(&catalog);
     }
 
@@ -1049,7 +1089,7 @@ impl Writer {
             )
         };
         let _batch = span.enter();
-        let mut deadline = batch.stop.then(|| Instant::now() + SHUTDOWN_DRAIN);
+        let mut deadline = batch.stop.then(|| self.shared.close_by());
         self.lost = self.lost.saturating_add(batch.overflow);
         let drained = self.drain(store, batch.ops, &mut deadline);
         let reported = self.report_lost(store, drained.committed);
@@ -1220,7 +1260,7 @@ impl Writer {
     fn pause(&self, deadline: &mut Option<Instant>) -> bool {
         let work = self.shared.work();
         if work.stop && deadline.is_none() {
-            *deadline = Some(Instant::now() + SHUTDOWN_DRAIN);
+            *deadline = Some(self.shared.close_by());
         }
         let wait = match *deadline {
             Some(at) => match at.checked_duration_since(Instant::now()) {
@@ -1263,12 +1303,12 @@ impl Writer {
     /// `toast`, each entry that is news is toasted (the toast rule, in the module's header). False when the read failed:
     /// nothing is published then.
     fn refresh(&mut self, store: &impl Store, toast: bool, through: u64) -> bool {
-        // Each read of the inbox is a span (`inbox.refresh`, debug) with the entries it read.
-        let span = pg_span::pg_span!(tracing::Level::DEBUG, "inbox.refresh", toast, entries = tracing::field::Empty);
+        // Each read of the inbox is a span (`inbox.refresh`, debug); the entries it read are said inside it.
+        let span = pg_span::pg_span!(tracing::Level::DEBUG, "inbox.refresh", toast);
         let _refresh = span.enter();
         let read = store.marks().and_then(|marks| Ok((marks, store.entries(self.viewing)?)));
         if let Ok((_, entries)) = &read {
-            span.record("entries", u64::try_from(entries.len()).unwrap_or(u64::MAX));
+            tracing::debug!(entries = entries.len(), "inbox.refresh: the inbox was read");
         }
         let (marks, entries) = match read {
             Ok(read) => read,
@@ -1297,7 +1337,7 @@ impl Writer {
                 Some(before) => revised(before.id, mark.id) && !self.toasted.contains_key(&entry),
             };
             if is_news {
-                news.insert(entry);
+                news.extend([entry]);
             }
         }
         // The bell counts what the window can list and mark (the first `LISTED`, as the entries are); the rest are unlisted.
@@ -1313,7 +1353,7 @@ impl Writer {
             // The listing is newest first, and the window shows the last toast of a batch: the toasts go oldest first, so the
             // newest of a batch is the one shown.
             for entry in listing.entries.iter().rev().filter(|e| news.contains(&e.id.entry())) {
-                self.toasted.insert(entry.id.entry(), now);
+                *self.toasted.entry(entry.id.entry()).or_insert(now) = now;
                 // A ledger's entry is never posted: it is logged when it is news.
                 if let EntryId::Ledger { .. } = entry.id {
                     let text = log_line(&entry.notice);
@@ -1343,7 +1383,6 @@ mod tests {
     use pg_model::ids::FolderId;
     use pg_model::notice::{EditOp, LedgerKind, Part};
     use pg_model::turns::Turns;
-    use std::sync::atomic::AtomicUsize;
 
     /// A prepared catalog in a test folder, and its path.
     fn catalog_in(name: &str) -> (PathBuf, PathBuf) {
@@ -1447,16 +1486,16 @@ mod tests {
     struct Faulty {
         catalog: Catalog,
         faults: Mutex<VecDeque<Injected>>,
-        writes: AtomicUsize,
+        writes: Mutex<usize>,
     }
 
     impl Faulty {
         fn new(catalog: Catalog, faults: impl IntoIterator<Item = Injected>) -> Faulty {
-            Faulty { catalog, faults: Mutex::new(faults.into_iter().collect()), writes: AtomicUsize::new(0) }
+            Faulty { catalog, faults: Mutex::new(faults.into_iter().collect()), writes: Mutex::new(0) }
         }
 
         fn write<T>(&self, f: impl FnOnce(&Catalog) -> pg_catalog::Result<T>) -> pg_catalog::Result<T> {
-            self.writes.fetch_add(1, Ordering::Relaxed);
+            *self.writes.lock().unwrap_or_else(PoisonError::into_inner) += 1;
             // The lock is taken for the pop alone: a write runs without it held.
             let next = self
                 .faults
@@ -1535,8 +1574,8 @@ mod tests {
         let x =
             Failure { file_id: FileId::new(7), mtime: 0, size: 1, turns: Turns::NONE, error: "x".into(), retry: false };
         work.thumb(x.file_id, Thumb::Failed(x));
-        work.mutation(0, Mutation::Retry(FilePass::Thumbs, Box::new(|| {})));
-        work.event(event(1), 0);
+        assert_eq!(work.mutation(0, Mutation::Retry(FilePass::Thumbs, Box::new(|| {}))), 2);
+        assert_eq!(work.event(event(1), 0), 0);
         work.state(post_op(failed("a")));
         let kinds: Vec<&str> = work
             .take()
@@ -1611,7 +1650,8 @@ mod tests {
         assert_eq!(work.event(event(9999), 0), 1);
         assert_eq!(work.event(event(9999), 0), 2);
         work.state(post_op(failed("a")));
-        work.mutation(0, Mutation::MarkRead(vec![EntryId::Row { id: 1, uid: 1, rev: 0 }]));
+        let seq = work.mutation(0, Mutation::MarkRead(vec![EntryId::Row { id: 1, uid: 1, rev: 0 }]));
+        assert_eq!(seq, count_u64(EVENTS) + 2, "after the full queue's events and the state");
         work.thumb(FileId::new(1), Thumb::Made);
         work.stop = true;
         let batch = work.take();
@@ -1671,16 +1711,17 @@ mod tests {
         let mut work = Work::default();
         work.thumb(x.file_id, Thumb::Failed(x.clone()));
         let then = woken.clone();
-        work.mutation(0, Mutation::Retry(FilePass::Thumbs, Box::new(move || then.store(true, Ordering::Relaxed))));
+        let retry = Mutation::Retry(FilePass::Thumbs, Box::new(move || then.store(true, Ordering::Relaxed)));
+        assert_eq!(work.mutation(0, retry), 2, "the failure is 1, the retry 2");
         assert!(writer.handle(&catalog, work.take()));
         assert!(catalog.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
         assert!(woken.load(Ordering::Relaxed), "the job is woken once the Retry is written");
-        work.mutation(0, Mutation::Retry(FilePass::Thumbs, Box::new(|| {})));
-        work.thumb(x.file_id, Thumb::Failed(x.clone()));
-        writer.handle(&catalog, work.take());
+        assert_ne!(work.mutation(0, Mutation::Retry(FilePass::Thumbs, Box::new(|| {}))), 0, "queued");
+        work.thumb(x.file_id, Thumb::Failed(x));
+        assert!(writer.handle(&catalog, work.take()));
         assert_eq!(catalog.recorded_failures(FilePass::Thumbs).unwrap().len(), 1);
         drop(catalog);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A post folds into the waiting post of its key only when nothing clears the key after it: a resolve between two
@@ -1729,7 +1770,7 @@ mod tests {
     fn a_mark_between_two_posts_does_not_stop_the_fold() {
         let mut work = Work::default();
         work.state(post_op(failed("a")));
-        work.mutation(0, Mutation::MarkRead(Vec::new()));
+        assert_ne!(work.mutation(0, Mutation::MarkRead(Vec::new())), 0, "queued");
         work.state(post_op(failed("b")));
         let ops = work.take().ops;
         let [Op::Mutation(..), Op::State(StateOp::Post { notice, repeats: 2, .. })] = &ops[..] else {
@@ -1759,12 +1800,12 @@ mod tests {
         for error in ["a", "b", "c"] {
             work.state(post_op(failed(error)));
         }
-        writer.handle(&catalog, work.take());
+        assert!(writer.handle(&catalog, work.take()));
         let entries = catalog.inbox_entries(10, false).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!((entries[0].notice.clone(), total(&entries[0])), (failed("c"), Some(3)));
         drop(catalog);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // SQLITE_LOCKED (and any failure but busy) is not tried again: a lost notice is counted, and said once after the
@@ -1775,19 +1816,19 @@ mod tests {
         let store = Faulty::new(open(&path), [Injected::Locked, Injected::Locked]);
         let (mut writer, _sub) = writer();
         let lost = Batch { overflow: 3, ..batch(vec![Op::Event { notice: event(1), at: 1 }]) };
-        writer.handle(&store, lost);
-        assert_eq!(store.writes.load(Ordering::Relaxed), 1, "not tried again");
+        assert!(writer.handle(&store, lost));
+        assert_eq!(*store.writes.lock().unwrap(), 1, "not tried again");
         assert_eq!(writer.lost, 4, "the overflow and the failed event");
-        writer.handle(&store, batch(vec![Op::Event { notice: event(2), at: 2 }]));
+        assert!(writer.handle(&store, batch(vec![Op::Event { notice: event(2), at: 2 }])));
         assert_eq!(writer.lost, 5);
         assert!(store.catalog.inbox_entries(10, false).unwrap().is_empty(), "nothing went through: nothing said");
-        writer.handle(&store, batch(vec![Op::Event { notice: event(3), at: 3 }]));
+        assert!(writer.handle(&store, batch(vec![Op::Event { notice: event(3), at: 3 }])));
         assert_eq!(writer.lost, 0);
         let kept = notices(&writer.listing.lock().unwrap());
         assert_eq!(kept.iter().filter(|n| matches!(n, Notice::NoticesLost { count: 5 })).count(), 1, "{kept:?}");
         assert!(kept.contains(&event(3)));
         drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A busy write is tried again, in order, until it goes through.
@@ -1797,12 +1838,12 @@ mod tests {
         let store = Faulty::new(open(&path), [Injected::Busy, Injected::Busy]);
         let (mut writer, _sub) = writer();
         let ops = vec![Op::Event { notice: event(1), at: 1 }, Op::Event { notice: event(2), at: 1 }];
-        writer.handle(&store, batch(ops));
-        assert_eq!(store.writes.load(Ordering::Relaxed), 4);
+        assert!(writer.handle(&store, batch(ops)));
+        assert_eq!(*store.writes.lock().unwrap(), 4);
         assert_eq!(writer.lost, 0);
         assert_eq!(notices(&writer.listing.lock().unwrap()), [event(2), event(1)]);
         drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A dismissal that fails is logged, not counted as lost, and the inbox is read again (the window's optimistic
@@ -1812,11 +1853,11 @@ mod tests {
         let (path, dir) = catalog_in("inbox-mutation");
         let store = Faulty::new(open(&path), []);
         let (mut writer, sub) = writer();
-        writer.handle(&store, batch(vec![Op::State(post_op(failed("a")))]));
+        assert!(writer.handle(&store, batch(vec![Op::State(post_op(failed("a")))])));
         let id = writer.listing.lock().unwrap().entries[0].id;
-        sub.take();
+        assert!(sub.take().items.iter().any(|e| matches!(e, InboxEvent::Changed(_))), "the post was published");
         store.faults.lock().unwrap().push_back(Injected::Locked);
-        writer.handle(&store, batch(vec![Op::Mutation(0, Mutation::Dismiss(vec![id], InboxAction::Dismiss))]));
+        assert!(writer.handle(&store, batch(vec![Op::Mutation(0, Mutation::Dismiss(vec![id], InboxAction::Dismiss))])));
         assert_eq!(writer.lost, 0);
         let published: Vec<Arc<InboxListing>> = sub
             .take()
@@ -1830,7 +1871,7 @@ mod tests {
         assert_eq!(published.len(), 1, "read again");
         assert_eq!(notices(&published[0]), [failed("a")]);
         drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A failed Retry doesn't wake the job, and the inbox is read again.
@@ -1842,11 +1883,11 @@ mod tests {
         let woken = Arc::new(AtomicBool::new(false));
         let then = woken.clone();
         let retry = Mutation::Retry(FilePass::Thumbs, Box::new(move || then.store(true, Ordering::Relaxed)));
-        writer.handle(&store, batch(vec![Op::Mutation(0, retry)]));
+        assert!(writer.handle(&store, batch(vec![Op::Mutation(0, retry)])));
         assert!(!woken.load(Ordering::Relaxed));
         assert!(sub.take().items.iter().any(|e| matches!(e, InboxEvent::Changed(_))));
         drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A state toasts when it is new; its next revision while unread is news once per LOG_AGAIN (the first toast
@@ -1856,28 +1897,28 @@ mod tests {
         let (path, dir) = catalog_in("inbox-rev");
         let catalog = open(&path);
         let (mut writer, sub) = writer();
-        writer.refresh(&catalog, false, 0);
+        assert!(writer.refresh(&catalog, false, 0));
         let post = |w: &mut Writer, error: &str| w.handle(&catalog, batch(vec![Op::State(post_op(failed(error)))]));
-        post(&mut writer, "a");
+        assert!(post(&mut writer, "a"));
         assert_eq!(toasts(&sub), [failed("a")]);
-        post(&mut writer, "b");
+        assert!(post(&mut writer, "b"));
         assert!(toasts(&sub).is_empty(), "throttled: toasted within LOG_AGAIN");
         // As if LOG_AGAIN had passed.
         for at in writer.toasted.values_mut() {
             *at = Instant::now().checked_sub(LOG_AGAIN + Duration::from_secs(1)).unwrap();
         }
-        post(&mut writer, "c");
+        assert!(post(&mut writer, "c"));
         assert_eq!(toasts(&sub), [failed("c")]);
         // The same again: not news.
-        post(&mut writer, "c");
+        assert!(post(&mut writer, "c"));
         assert!(toasts(&sub).is_empty());
         // Read, then new data: unread again, which always toasts.
         let id = writer.listing.lock().unwrap().entries[0].id;
-        writer.handle(&catalog, batch(vec![Op::Mutation(0, Mutation::MarkRead(vec![id]))]));
-        post(&mut writer, "d");
+        assert!(writer.handle(&catalog, batch(vec![Op::Mutation(0, Mutation::MarkRead(vec![id]))])));
+        assert!(post(&mut writer, "d"));
         assert_eq!(toasts(&sub), [failed("d")]);
         drop(catalog);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A stored row of a kind this build knows that won't read is said once per kind, however often the inbox is read; a
@@ -1886,17 +1927,17 @@ mod tests {
     fn an_unreadable_row_is_said_once_per_kind() {
         let (path, dir) = catalog_in("inbox-undecodable");
         let catalog = open(&path);
-        catalog.post_notice(&Notice::ListingFailed { error: "x".into() }, 0).unwrap();
-        catalog.post_notice(&Notice::ReloadFailed { error: "x".into() }, 0).unwrap();
-        fixture::state::rewrite_notices(&catalog, "listing-failed", "listing-failed", "{}").unwrap();
-        fixture::state::rewrite_notices(&catalog, "reload-failed", "retired-kind", "{}").unwrap();
+        assert!(catalog.post_notice(&Notice::ListingFailed { error: "x".into() }, 0).unwrap());
+        assert!(catalog.post_notice(&Notice::ReloadFailed { error: "x".into() }, 0).unwrap());
+        assert_eq!(fixture::state::rewrite_notices(&catalog, "listing-failed", "listing-failed", "{}").unwrap(), 1);
+        assert_eq!(fixture::state::rewrite_notices(&catalog, "reload-failed", "retired-kind", "{}").unwrap(), 1);
         let (mut writer, _sub) = writer();
-        writer.refresh(&catalog, false, 0);
+        assert!(writer.refresh(&catalog, false, 0));
         assert_eq!(writer.undecodable, BTreeSet::from(["listing-failed".to_string()]));
-        writer.refresh(&catalog, false, 0);
+        assert!(writer.refresh(&catalog, false, 0));
         assert_eq!(writer.undecodable.len(), 1, "a second read says nothing new");
         drop(catalog);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // --- The inbox, with its thread.
@@ -1930,7 +1971,7 @@ mod tests {
         // After the close a post is only logged.
         inbox.post_notice(failed("b"));
         assert_eq!(inbox.listing().entries.len(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // What another connection writes is found by a poke, and toasted.
@@ -1938,16 +1979,16 @@ mod tests {
     fn another_connections_post_is_found_by_a_poke() {
         let (inbox, path, dir) = inbox("inbox-poke");
         let sub = inbox.subscribe();
-        next(&sub);
+        assert!(next(&sub).0.is_empty(), "nothing is news before the first post");
         let other = open(&path);
-        other.post_notice(&failed("elsewhere"), unix_now()).unwrap();
+        assert!(other.post_notice(&failed("elsewhere"), unix_now()).unwrap());
         inbox.check_now();
         let (toasts, listing) = next(&sub);
         assert_eq!(toasts, [failed("elsewhere")]);
         assert_eq!(listing.unread, 1);
         drop(other);
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // Another connection holding the write lock for a second (well past the writer's busy timeout): what was queued
@@ -1971,7 +2012,7 @@ mod tests {
         assert_eq!(notices(&listing), [event(2), failed("a"), event(1)]);
         drop(other);
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // The close wakes a writer trying a busy catalog again: once the lock is let go, what is queued is written and the
@@ -1984,9 +2025,8 @@ mod tests {
         let held = other.tx().unwrap();
         inbox.post_notice(failed("at the end"));
         std::thread::sleep(Duration::from_millis(300));
-        let closing = inbox.clone();
         let started = Instant::now();
-        let closer = std::thread::spawn(move || closing.close());
+        let closer = std::thread::spawn(move || inbox.close());
         std::thread::sleep(Duration::from_millis(300));
         drop(held);
         closer.join().unwrap();
@@ -1994,7 +2034,7 @@ mod tests {
         let kept = other.inbox_entries(10, false).unwrap();
         assert_eq!(kept.iter().map(|e| e.notice.clone()).collect::<Vec<_>>(), [failed("at the end")]);
         drop(other);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A catalog that stays busy past the shutdown's deadline: the close returns after it, and what is left is not
@@ -2006,6 +2046,10 @@ mod tests {
         let mut other = open(&path);
         let held = other.tx().unwrap();
         inbox.post_notice(event(1));
+        // Time for the writer to take the notice and wait for the write gate, which the held transaction has: the close
+        // then finds a write already waiting. A writer slower than this is closed before it waits, which the bound covers
+        // too.
+        std::thread::sleep(Duration::from_millis(500));
         let started = Instant::now();
         inbox.close();
         let took = started.elapsed();
@@ -2013,7 +2057,7 @@ mod tests {
         drop(held);
         assert!(other.inbox_entries(10, false).unwrap().is_empty());
         drop(other);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A notice is logged when it is posted, before anything is written (the catalog is locked meanwhile), and a state
@@ -2036,7 +2080,7 @@ mod tests {
         assert!(inbox.settle());
         drop(other);
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // The notices posted before anyone subscribed reach the first subscriber, toasted; a later subscriber gets only
@@ -2052,7 +2096,7 @@ mod tests {
         assert!(items.iter().any(|e| matches!(e, InboxEvent::Toast(n) if *n == event(1))));
         assert!(later.take().items.is_empty());
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A subscriber that doesn't keep up loses the oldest events (counted), and the listing is there to read.
@@ -2070,7 +2114,7 @@ mod tests {
         assert_eq!(listing.entries.first().map(|e| e.notice.clone()), Some(event(139)));
         assert!(matches!(taken.items.last(), Some(InboxEvent::Changed(l)) if **l == *listing));
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A clear of what isn't stored takes no write lock: another connection sees no change.
@@ -2090,7 +2134,7 @@ mod tests {
         assert_eq!(other.data_version().unwrap(), before);
         drop(other);
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A session save clears a failed read of the session, and a trigger clears only the kinds its resolver names:
@@ -2112,7 +2156,7 @@ mod tests {
         assert!(inbox.settle());
         assert!(notices(&inbox.listing()).is_empty());
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // The ledgers' counts are read only while the inbox is viewed.
@@ -2143,7 +2187,7 @@ mod tests {
         assert!(inbox.settle());
         assert!(inbox.listing().entries.is_empty());
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A dismissal made while another connection holds the catalog past the shutdown's drain is in the journal when it is
@@ -2157,17 +2201,17 @@ mod tests {
         let id = inbox.listing().entries[0].id;
         let mut other = open(&path);
         let held = other.tx().unwrap();
-        inbox.dismiss(id);
+        assert_ne!(inbox.dismiss(id), 0, "journaled and queued");
         let journal = std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap();
         assert_eq!(journal.lines().count(), 1, "{journal}");
         inbox.close();
         drop(held);
         drop(other);
-        let inbox = Inbox::start(path.clone(), dir.join(JOURNAL_FILE)).unwrap();
+        let inbox = Inbox::start(path, dir.join(JOURNAL_FILE)).unwrap();
         assert!(inbox.settle());
         assert!(inbox.listing().entries.is_empty(), "the dismissal is replayed");
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // UI-245: a Retry journaled and not written by the close is replayed at the next start, and the replay sets the flag
@@ -2182,10 +2226,10 @@ mod tests {
         inbox.close();
         drop(held);
         drop(other);
-        let inbox = Inbox::start(path.clone(), dir.join(JOURNAL_FILE)).unwrap();
+        let inbox = Inbox::start(path, dir.join(JOURNAL_FILE)).unwrap();
         assert!(inbox.settle());
         assert!(inbox.retries_replayed().owed(), "the replayed Retry is owed to the job until the library starts");
         inbox.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

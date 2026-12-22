@@ -6,8 +6,8 @@
 //! reader that parked holding a claimed index would hold every later item back. A parked reader wakes at least every
 //! [`PARK`], so it sees a stop, a pause's end or the items' end even without a notification.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The longest a parked reader waits before it looks at its pass again.
@@ -23,12 +23,18 @@ pub(crate) struct ReaderGate {
     target: AtomicUsize,
     /// The pass has ended, or its items ran out: no reader waits any more.
     closed: AtomicBool,
-    lock: Mutex<()>,
+    /// The waiting state: the condvar's lock, and the readers' waits, which every parked reader adds to under it.
+    lock: Mutex<Waits>,
     changed: Condvar,
-    /// The readers' time parked at the gate, summed over them, in nanoseconds: the pipeline's report and windows.
-    waited_ns: AtomicU64,
+}
+
+/// The readers' waits at the gate, summed over them: written by every reader that parks, so behind the gate's lock.
+#[derive(Default)]
+struct Waits {
+    /// The readers' time parked at the gate, in nanoseconds: the pipeline's report and windows.
+    waited_ns: u64,
     /// The times a reader parked (an entry that waited at least once).
-    parks: AtomicU64,
+    parks: u64,
 }
 
 impl ReaderGate {
@@ -37,21 +43,23 @@ impl ReaderGate {
         ReaderGate {
             target: AtomicUsize::new(target),
             closed: AtomicBool::new(false),
-            lock: Mutex::new(()),
+            lock: Mutex::new(Waits::default()),
             changed: Condvar::new(),
-            waited_ns: AtomicU64::new(0),
-            parks: AtomicU64::new(0),
         }
+    }
+
+    fn state(&self) -> MutexGuard<'_, Waits> {
+        self.lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The readers' time parked at the gate so far, summed over them, in nanoseconds.
     pub(crate) fn waited_ns(&self) -> u64 {
-        self.waited_ns.load(Ordering::Relaxed)
+        self.state().waited_ns
     }
 
     /// The times a reader parked at the gate so far.
     pub(crate) fn parks(&self) -> u64 {
-        self.parks.load(Ordering::Relaxed)
+        self.state().parks
     }
 
     /// The readers let through now.
@@ -61,14 +69,14 @@ impl ReaderGate {
 
     /// Lets `target` readers through from now on: a reader past it parks before its next claim, one under it wakes.
     pub(crate) fn set_target(&self, target: usize) {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.state();
         self.target.store(target, Ordering::SeqCst);
         self.changed.notify_all();
     }
 
     /// Ends every wait: the pass has ended (`halt`), or a reader found no item left.
     pub(crate) fn close(&self) {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.state();
         self.closed.store(true, Ordering::SeqCst);
         self.changed.notify_all();
     }
@@ -78,7 +86,7 @@ impl ReaderGate {
     /// A wait is timed (the gate's `waited_ns` and `parks`, and the reader's `pipeline.gate_wait` step) only once the
     /// reader actually parks: an entry under the target reads no clock.
     pub(crate) fn enter(&self, id: usize, leave: impl Fn() -> bool) -> bool {
-        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state();
         let mut parked: Option<(Instant, pg_span::Timer<'static>)> = None;
         let through = loop {
             if self.closed.load(Ordering::SeqCst) || leave() {
@@ -88,18 +96,17 @@ impl ReaderGate {
                 break true;
             }
             if parked.is_none() {
-                self.parks.fetch_add(1, Ordering::Relaxed);
+                guard.parks += 1;
                 parked = Some((Instant::now(), pg_span::tally_timer(GATE_WAIT)));
             }
             let _idle = pg_span::idle_for("reader gate");
             guard = self.changed.wait_timeout(guard, PARK).unwrap_or_else(PoisonError::into_inner).0;
         };
-        drop(guard);
         if let Some((since, step)) = parked {
-            let waited = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.waited_ns.fetch_add(waited, Ordering::Relaxed);
+            guard.waited_ns += u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
             drop(step);
         }
+        drop(guard);
         through
     }
 }
@@ -111,14 +118,19 @@ mod tests {
 
     use super::*;
 
-    /// `gate.enter(id, leave)` on a thread of its own, its answer sent back.
-    fn enter_on_thread(gate: &Arc<ReaderGate>, id: usize, leave: Arc<AtomicBool>) -> mpsc::Receiver<bool> {
+    /// `gate.enter(id, leave)` on a thread of its own, its answer sent back. The thread's handle comes with the answer's
+    /// receiver, for the test to join once the answer is read.
+    fn enter_on_thread(
+        gate: &Arc<ReaderGate>,
+        id: usize,
+        leave: Arc<AtomicBool>,
+    ) -> (mpsc::Receiver<bool>, std::thread::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel();
         let gate = Arc::clone(gate);
-        std::thread::spawn(move || {
-            let _ = tx.send(gate.enter(id, || leave.load(Ordering::SeqCst)));
+        let worker = std::thread::spawn(move || {
+            tx.send(gate.enter(id, || leave.load(Ordering::SeqCst))).expect("the test holds the answer's receiver");
         });
-        rx
+        (rx, worker)
     }
 
     #[test]
@@ -131,20 +143,22 @@ mod tests {
     #[test]
     fn a_reader_past_the_target_parks_until_the_target_grows() {
         let gate = Arc::new(ReaderGate::new(1));
-        let parked = enter_on_thread(&gate, 2, Arc::new(AtomicBool::new(false)));
+        let (parked, worker) = enter_on_thread(&gate, 2, Arc::new(AtomicBool::new(false)));
         assert!(parked.recv_timeout(PARK * 2).is_err(), "reader 2 parks while the target is 1");
         gate.set_target(3);
         assert_eq!(parked.recv_timeout(Duration::from_secs(5)), Ok(true), "a larger target lets it through");
+        worker.join().unwrap();
     }
 
     #[test]
     fn closing_the_gate_releases_a_parked_reader() {
         let gate = Arc::new(ReaderGate::new(1));
-        let parked = enter_on_thread(&gate, 1, Arc::new(AtomicBool::new(false)));
+        let (parked, worker) = enter_on_thread(&gate, 1, Arc::new(AtomicBool::new(false)));
         assert!(parked.recv_timeout(PARK * 2).is_err());
         gate.close();
         assert_eq!(parked.recv_timeout(Duration::from_secs(5)), Ok(false), "closed: the reader ends");
         assert!(!gate.enter(0, || false), "a closed gate lets no reader through");
+        worker.join().unwrap();
     }
 
     // A stop, or the items running out, reaches a parked reader within its park step, with no notification.
@@ -152,10 +166,11 @@ mod tests {
     fn a_parked_reader_leaves_when_its_pass_is_done_without_a_notification() {
         let gate = Arc::new(ReaderGate::new(0));
         let leave = Arc::new(AtomicBool::new(false));
-        let parked = enter_on_thread(&gate, 0, leave.clone());
+        let (parked, worker) = enter_on_thread(&gate, 0, leave.clone());
         assert!(parked.recv_timeout(PARK * 2).is_err());
         leave.store(true, Ordering::SeqCst);
         assert_eq!(parked.recv_timeout(PARK * 10), Ok(false));
+        worker.join().unwrap();
     }
 
     #[test]
@@ -165,9 +180,10 @@ mod tests {
         assert_eq!(gate.target(), 2);
         assert!(gate.enter(1, || false));
         let gate = Arc::new(gate);
-        let parked = enter_on_thread(&gate, 3, Arc::new(AtomicBool::new(false)));
+        let (parked, worker) = enter_on_thread(&gate, 3, Arc::new(AtomicBool::new(false)));
         assert!(parked.recv_timeout(PARK * 2).is_err(), "reader 3 is past the new target");
         gate.close();
         assert_eq!(parked.recv_timeout(Duration::from_secs(5)), Ok(false));
+        worker.join().unwrap();
     }
 }

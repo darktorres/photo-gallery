@@ -52,9 +52,9 @@ pub fn tail_records(path: &Path, max_records: usize, max_bytes: u64) -> io::Resu
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let start = len.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start))?;
+    seek_to(&mut file, start)?;
     let mut bytes = Vec::new();
-    (&mut file).take(len - start).read_to_end(&mut bytes)?;
+    read_measured(&mut file, len - start, &mut bytes)?;
     let from = if start > 0 { bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| i + 1) } else { 0 };
     let body = bytes.get(from..).unwrap_or_default();
     let mut records = parse_lines(body);
@@ -120,7 +120,8 @@ pub fn window_before(path: &Path, end: u64, max_records: usize, max_bytes: u64) 
         if let Some(value) = line_record(piece) {
             records.push_back(Entry { offset: at, value });
             if records.len() > max_records {
-                records.pop_front();
+                // The oldest record is dropped to keep the newest `max_records`: dropping it is the point.
+                drop(records.pop_front());
             }
         }
         at = at.saturating_add(u64::try_from(piece.len()).unwrap_or(0));
@@ -175,12 +176,34 @@ fn line_start(file: &mut File, len: u64, at: u64) -> io::Result<u64> {
     })
 }
 
+/// Seeks `file` to byte `at`. A seek lands where it was asked, so any other position is an error.
+fn seek_to(file: &mut File, at: u64) -> io::Result<()> {
+    let landed = file.seek(SeekFrom::Start(at))?;
+    if landed == at { Ok(()) } else { Err(io::Error::other(format!("seek to byte {at} landed at byte {landed}"))) }
+}
+
 /// The bytes of `file` from byte `from`: at most `max_bytes` of them, fewer at the file's end.
 fn bytes_from(file: &mut File, from: u64, max_bytes: u64) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(from))?;
+    seek_to(file, from)?;
+    let len = file.metadata()?.len();
     let mut bytes = Vec::new();
-    file.by_ref().take(max_bytes).read_to_end(&mut bytes)?;
+    read_measured(file, max_bytes.min(len.saturating_sub(from)), &mut bytes)?;
     Ok(bytes)
+}
+
+/// Reads `want` bytes from `file`'s position into `bytes`, where `want` is what the file's length said is there. A read
+/// that gets fewer means the file shrank while it was read: that is an error, not a shorter record set. (A file that grows
+/// is no error: the read stops at `want`.)
+fn read_measured(file: &mut File, want: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
+    let read = file.by_ref().take(want).read_to_end(bytes)?;
+    let read = u64::try_from(read).unwrap_or(u64::MAX);
+    if read == want {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "read {read} of the {want} bytes the file's length gave: the file shrank while it was read"
+        )))
+    }
 }
 
 /// The local UTC offset, in minutes, that a run's session record carries (`fields.utc_offset_min`), read from the first
@@ -215,7 +238,7 @@ pub fn last_snapshot(path: &Path, budget: u64) -> io::Result<Option<Value>> {
         let n = (pos - floor).min(CHUNK);
         let start = pos - n;
         let mut buf: Vec<u8> = vec![0; usize::try_from(n).unwrap_or(0)];
-        file.seek(SeekFrom::Start(start))?;
+        seek_to(&mut file, start)?;
         file.read_exact(&mut buf)?;
         pos = start;
         buf.extend_from_slice(&carry);
@@ -288,6 +311,10 @@ pub struct OpenReport {
     pub open_spans: usize,
     /// Whether a `session_end` record is present.
     pub session_end_present: bool,
+    /// `end` records for a span that was not open (no `begin` came before them): the file is torn or foreign there.
+    pub unmatched_ends: usize,
+    /// `begin` records for a span that was already open: the file is torn or foreign there.
+    pub repeated_begins: usize,
 }
 
 /// The verdict of a run file's records. `live` is the caller's sidecar oracle: `Some(true)` the lock is held,
@@ -321,6 +348,10 @@ struct OpenScan {
     last_t: Option<u64>,
     /// The spans begun and not yet ended.
     open: BTreeSet<u64>,
+    /// `end` records whose span was not open: an anomaly (a torn or foreign file), counted and reported.
+    unmatched_ends: usize,
+    /// `begin` records for a span already open: an anomaly, counted and reported.
+    repeated_begins: usize,
 }
 
 impl OpenScan {
@@ -339,13 +370,17 @@ impl OpenScan {
             }
             Some("snapshot") => self.last_snapshot = Some(record.clone()),
             Some("begin") => {
-                if let Some(sid) = record.get("sid").and_then(Value::as_u64) {
-                    self.open.insert(sid);
+                if let Some(sid) = record.get("sid").and_then(Value::as_u64)
+                    && !self.open.insert(sid)
+                {
+                    self.repeated_begins = self.repeated_begins.saturating_add(1);
                 }
             }
             Some("end") => {
-                if let Some(sid) = record.get("sid").and_then(Value::as_u64) {
-                    self.open.remove(&sid);
+                if let Some(sid) = record.get("sid").and_then(Value::as_u64)
+                    && !self.open.remove(&sid)
+                {
+                    self.unmatched_ends = self.unmatched_ends.saturating_add(1);
                 }
             }
             _ => {}
@@ -360,7 +395,7 @@ impl OpenScan {
             .last_snapshot
             .as_ref()
             .and_then(|s| s.get("fields")?.get("interval_ms")?.as_u64())
-            .unwrap_or(Config::default().snapshot_alive_ms);
+            .unwrap_or_else(|| Config::default().snapshot_alive_ms);
         let silent = last_record_age_ms.is_none_or(|age| age >= interval.saturating_mul(2));
         let verdict = match self.session_end {
             Some(true) => OpenVerdict::Died,
@@ -374,6 +409,8 @@ impl OpenScan {
             last_record_age_ms,
             open_spans: self.open.len(),
             session_end_present: self.session_end.is_some(),
+            unmatched_ends: self.unmatched_ends,
+            repeated_begins: self.repeated_begins,
             last_snapshot: self.last_snapshot,
         }
     }

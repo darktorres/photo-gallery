@@ -82,8 +82,11 @@ impl Sorter {
             let middle = part.len() / 2;
             let (below, _, above) = part.select_nth_unstable(middle);
             std::thread::scope(|scope| {
-                scope.spawn(|| sort_part(below, threads / 2));
+                let lower = scope.spawn(|| sort_part(below, threads / 2));
                 sort_part(above, threads - threads / 2);
+                if let Err(panic) = lower.join() {
+                    std::panic::resume_unwind(panic);
+                }
             });
         }
         sort_part(&mut self.order, THREADS);

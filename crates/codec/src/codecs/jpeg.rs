@@ -9,7 +9,7 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 use super::convert::{finish, target};
-use super::limits::reserve;
+use super::limits::check_reserve;
 use crate::pixels::Rgb;
 
 /// The options of both readers: lenient, and no size limit of zune-jpeg's own (the codec's limits are the reserve's).
@@ -82,7 +82,7 @@ pub(super) fn decode(
         ColorSpace::LumaA => (ColorSpace::LumaA, ColorType::La8),
         _ => (ColorSpace::RGB, ColorType::Rgb8),
     };
-    if let Err(e) = reserve(color, w, h) {
+    if let Err(e) = check_reserve(color, w, h) {
         *scratch = kept;
         return Err(e);
     }

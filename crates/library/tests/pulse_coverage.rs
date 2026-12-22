@@ -13,7 +13,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::Duration;
 
 use common::{Result, opts, scanned};
@@ -37,7 +37,7 @@ static EXITED: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// The gate: one test at a time.
 static GATE: Mutex<()> = Mutex::new(());
-static INSTALLED: OnceLock<()> = OnceLock::new();
+static INSTALLED: Once = Once::new();
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -69,7 +69,7 @@ impl Subscriber for Frames {
         } else {
             span.parent().map(|parent| parent.into_u64())
         };
-        lock(&NAMES).insert(id, (span.metadata(), parent));
+        assert!(lock(&NAMES).insert(id, (span.metadata(), parent)).is_none(), "a span id is never reused");
         Id::from_u64(id)
     }
 
@@ -81,24 +81,30 @@ impl Subscriber for Frames {
 
     fn enter(&self, span: &Id) {
         let id = span.into_u64();
-        let _ = STACK.try_with(|stack| stack.borrow_mut().push(id));
+        // Past the thread's teardown there is no stack to push on, and `current_span` then reports none: nothing to do.
+        STACK.try_with(|stack| stack.borrow_mut().push(id)).unwrap_or_default();
         let Some(pulse) = pg_span::current() else { return };
-        lock(&ENTERED).entry(pulse.serial()).or_default().insert(id);
+        lock(&ENTERED).entry(pulse.serial()).or_default().extend([id]);
         pulse.with_frames(|frames| frames.push(id));
     }
 
     fn exit(&self, span: &Id) {
         let id = span.into_u64();
-        let _ = STACK.try_with(|stack| {
-            let mut stack = stack.borrow_mut();
-            if let Some(at) = stack.iter().rposition(|entered| *entered == id) {
-                stack.remove(at);
-            }
-        });
+        // Past the thread's teardown there is no stack, so there is no entry to remove.
+        STACK
+            .try_with(|stack| {
+                let mut stack = stack.borrow_mut();
+                if let Some(at) = stack.iter().rposition(|entered| *entered == id) {
+                    // The removal is the effect: the entry leaves the stack, and its value is not needed.
+                    drop(stack.drain(at..=at));
+                }
+            })
+            .unwrap_or_default();
         let Some(pulse) = pg_span::current() else { return };
         pulse.with_frames(|frames| {
             if let Some(at) = frames.iter().rposition(|frame| *frame == id) {
-                frames.remove(at);
+                // The removal is the effect: the frame leaves the stack, and its value is not needed.
+                drop(frames.drain(at..=at));
             }
         });
     }
@@ -115,12 +121,12 @@ impl Subscriber for Frames {
 
 /// Called once for each thread's pulse as the thread ends: its final loop progress.
 fn exited(pulse: &Pulse) {
-    lock(&EXITED).insert(pulse.serial(), pulse.loop_progress());
+    *lock(&EXITED).entry(pulse.serial()).or_default() = pulse.loop_progress();
 }
 
 /// Installs the subscriber and the exit hook, once for this binary.
 fn install() {
-    INSTALLED.get_or_init(|| {
+    INSTALLED.call_once(|| {
         pg_span::set_exit_hook(exited);
         install_subscriber();
     });
@@ -225,7 +231,9 @@ fn unscanned(prefix: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<(C
     write(&images)?;
     let c = Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES)?;
     let root = common::location(&images)?;
-    c.add_root(&root)?;
+    if !c.add_root(&root)? {
+        return Err("the images folder is already a root".into());
+    }
     Ok((c, Control::new(), dir))
 }
 
@@ -245,8 +253,15 @@ fn hashed_pictures(prefix: &str) -> Result<(Catalog, Control, PathBuf)> {
         Ok(std::fs::write(images.join("c.png"), &other)?)
     })?;
     let roots = common::roots(&c);
-    pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
-    pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
+    // The passes complete: the tests that use these pictures check the rows the passes leave.
+    let imported = pg_import::import(&mut c, &common::mounts(), &opts(), &roots, &ctl)?;
+    if !imported.complete {
+        return Err("the import does not complete".into());
+    }
+    let hashed = pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl)?;
+    if !hashed.complete {
+        return Err("the hashes do not complete".into());
+    }
     Ok((c, ctl, dir))
 }
 
@@ -271,7 +286,7 @@ fn the_import_store_moves_the_writers_pulse_once_per_batch() {
     })
     .expect("the folder");
     let root = images_root(&dir).expect("the root");
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).expect("the scan");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).expect("the scan").complete, "the scan completes");
     let samples = Mutex::new(Vec::new());
     let sample = || {
         if let Some(pulse) = pg_span::current() {
@@ -320,7 +335,9 @@ fn the_import_pipeline_threads_resolve_to_the_import_pass() {
     .expect("the folder");
     let window = open();
     let roots = common::roots(&c);
-    pg_import::import_while(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl).expect("the import");
+    let imported =
+        pg_import::import_while(&mut c, &common::mounts(), &opts(), &roots, &|| true, &ctl).expect("the import");
+    assert!(imported.complete, "nothing asks the import to stop");
     assert!(!window.movers().is_empty(), "the pipeline's threads moved");
     let lost = window.unattributed("import.run");
     assert!(lost.is_empty(), "threads that moved outside import.run: (serial, progress) {lost:?}");
@@ -351,7 +368,8 @@ fn the_pairs_join_threads_resolve_to_the_pairing_pass() {
     let _gate = gate();
     let (mut c, ctl, _dir) = hashed_pictures("pulse-pairs-join").expect("the pictures");
     let window = open();
-    pg_import::pairs::pair(&mut c, &opts(), &ctl).expect("the pairing");
+    let paired = pg_import::pairs::pair(&mut c, &opts(), &ctl).expect("the pairing");
+    assert!(paired.complete, "nothing asks the pairing to stop");
     assert!(!window.movers().is_empty(), "the join's threads moved");
     let lost = window.unattributed("pairing.run");
     assert!(lost.is_empty(), "threads that moved outside pairing.run: (serial, progress) {lost:?}");
@@ -375,7 +393,7 @@ fn a_bump_on_a_scan_worker_resolves_to_the_scan_pass() {
     .expect("the folders");
     let root = images_root(&dir).expect("the root");
     let window = open();
-    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).expect("the scan");
+    assert!(pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).expect("the scan").complete, "the scan completes");
     assert!(!window.movers().is_empty(), "the walk's workers listed folders and moved");
     let lost = window.unattributed("scan.root");
     assert!(lost.is_empty(), "threads that moved outside scan.root: (serial, progress) {lost:?}");

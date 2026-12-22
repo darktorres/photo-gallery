@@ -301,19 +301,7 @@ pub fn import_at(
 ) -> Result<ImportStats> {
     // The pass's span: the pending query before its phase, the phase, and the store's share (the `import.store` tally it
     // owns). Its transactions' time is rolled up into it at each child's close.
-    let pass = run_span!(
-        level,
-        "import.run",
-        pass = "import",
-        tally_scope = true,
-        pending = tracing::field::Empty,
-        analysed = tracing::field::Empty,
-        changed = tracing::field::Empty,
-        guard_rejected = tracing::field::Empty,
-        unreadable = tracing::field::Empty,
-        stopped = tracing::field::Empty,
-        complete = tracing::field::Empty
-    );
+    let pass = run_span!(level, "import.run", pass = "import", tally_scope = true);
     let _pass = pass.enter();
     at_level!(
         level,
@@ -429,13 +417,18 @@ pub fn import_at(
     }
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
-    pass.record("pending", count_u64(stats.pending));
-    pass.record("analysed", count_u64(counts.analysed));
-    pass.record("changed", count_u64(stats.changed));
-    pass.record("guard_rejected", count_u64(stats.guard_rejected));
-    pass.record("unreadable", count_u64(stats.unreadable));
-    pass.record("stopped", count_u64(stats.stopped));
-    pass.record("complete", complete);
+    // The totals are known only now, so they are events in the pass's span (a span's fields are set when it is made).
+    at_level!(
+        level,
+        pending = count_u64(stats.pending),
+        analysed = count_u64(counts.analysed),
+        changed = count_u64(stats.changed),
+        guard_rejected = count_u64(stats.guard_rejected),
+        unreadable = count_u64(stats.unreadable),
+        stopped = count_u64(stats.stopped),
+        complete = complete,
+        "import.totals"
+    );
     Ok(stats)
 }
 
@@ -460,6 +453,9 @@ fn store(
     let _in_batch = batch_span.enter();
     let mut done = Counts { batches: counts.batches, ..Counts::default() };
     let sunk = batch.len();
+    // The files this batch settles (stored, or marked for this run), each with its volume and whether it failed: what a
+    // resumed pass carries, counted once the transaction is in.
+    let mut settled_files: Vec<(u64, bool)> = Vec::with_capacity(sunk);
     in_batch_tx(catalog, ctl, |tx| {
         let mut writer = tx.analysis_writer(pg_model::versions::IMPORT_VERSION)?;
         for (item, settled) in batch.drain(..) {
@@ -483,6 +479,7 @@ fn store(
                 Ok(a) => {
                     if writer.store_analysis(&item, &a)? {
                         done.analysed += 1;
+                        settled_files.push((item.folder_volume, false));
                     } else {
                         done.guard_rejected += 1;
                     }
@@ -491,19 +488,29 @@ fn store(
                 // and the file stays pending. It is marked unreadable for this run as well (D23): a change during the read is
                 // a read failure, so the list skips it until the next run (D11), and its next scan sees the change.
                 Err(e) if e.is_changed() => {
-                    writer.store_unreadable(&item)?;
-                    done.changed += 1;
+                    // Not marked when the file changed since it was listed (the writer's guard): a guard rejection.
+                    if writer.store_unreadable(&item)? {
+                        done.changed += 1;
+                        settled_files.push((item.folder_volume, true));
+                    } else {
+                        done.guard_rejected += 1;
+                    }
                 }
                 // A read that failed is not a result of the file: no analysis is stored, and the file stays pending, marked
                 // unreadable for this run (D11, D15's import mark), and due again at the next run (any media;
                 // BACKGROUND_JOB_AUDIT_FIXES D7).
                 Err(e) if e.is_read() => {
-                    writer.store_unreadable(&item)?;
-                    done.unreadable += 1;
+                    if writer.store_unreadable(&item)? {
+                        done.unreadable += 1;
+                        settled_files.push((item.folder_volume, true));
+                    } else {
+                        done.guard_rejected += 1;
+                    }
                 }
                 Err(e) => {
                     if writer.store_failure(&item, e.text())? {
                         done.failed += 1;
+                        settled_files.push((item.folder_volume, true));
                     } else {
                         done.guard_rejected += 1;
                     }
@@ -513,6 +520,9 @@ fn store(
         Ok(())
     })?;
     // Counted once the batch is in: a batch that failed stored nothing.
+    for (volume, failed) in settled_files {
+        ctl.carry(&PassPhase::Import, volume, failed);
+    }
     counts.batches += 1;
     counts.analysed += done.analysed;
     counts.failed += done.failed;

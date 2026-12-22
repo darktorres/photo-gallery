@@ -135,6 +135,8 @@ PG_LOG_CALLERS: dict[str, str] = {
 }
 PG_LOG_RUNTIME = re.compile(
     r"\bpg_log::(?:pipeline::)?(install_with_console|install_with_stderr|install|attach|shutdown|on_panic|set_filter|session_end_died)\b"
+    # A call: the name is followed by its argument list. A record's target is the same text in quotes, and is not a call.
+    r"(?=\s*\()"
 )
 # A standard stream written by a call (rule 8): `io::stderr()`, `std::io::stdout()`, or a `stdout()` brought in by `use`.
 STDIO_CALL = re.compile(r"\b(?:stderr|stdout)\(\)")

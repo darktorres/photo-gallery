@@ -147,8 +147,9 @@ impl Inner {
     }
 
     /// Binds the lane's tuners to `drive` (the coordinator's probe of its roots): a different drive starts them again.
-    pub(crate) fn bind_drive(&self, drive: Option<&Drive>) {
-        self.tuning().bind(drive.map(Binding::of));
+    /// Whether the drive changed.
+    pub(crate) fn bind_drive(&self, drive: Option<&Drive>) -> bool {
+        self.tuning().bind(drive.map(Binding::of))
     }
 
     /// The reads in flight the lane's last tuned pass let through, if one ran.
@@ -166,7 +167,8 @@ impl Inner {
         }
         if let Some(store) = &self.shared.profiles {
             let _span = pg_span::pg_span!(tracing::Level::DEBUG, "lane.profiles", lane = self.number).entered();
-            if let Err(error) = self.tuning().write(store.as_ref(), unix_now()) {
+            let written = self.tuning().write(store.as_ref(), unix_now());
+            if let Err(error) = written {
                 tracing::warn!(lane = self.number, error = %error, "lane.profiles: the drive profiles were not kept");
             }
         }

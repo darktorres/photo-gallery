@@ -346,18 +346,24 @@ const SNIFF_BYTES: u64 = 16;
 /// [`photo_bytes`].
 fn read_photo(path: &Path) -> Result<Vec<u8>, SearchError> {
     let file = pg_platform::file::open_path_keep_times(path, None, None).map_err(unreadable)?;
-    photo_bytes(file)
+    let len = file.metadata().map_err(unreadable)?.len();
+    photo_bytes(file, len)
 }
 
-/// The bytes to upload of the photo `file` holds, decided by its content, not its name. Its first bytes are read and
-/// sniffed, and anything but a still image (a video, an unknown file) is refused before the rest is read. JPEG, PNG,
-/// WebP, GIF and BMP are sent as they are: the set the search has always taken. A TIFF, which Yandex may refuse, is
-/// sent as a JPEG of the same size ([`pg_render::transcode::to_jpeg`]).
-fn photo_bytes(mut file: impl Read) -> Result<Vec<u8>, SearchError> {
+/// The bytes to upload of the photo `file` holds, `len` bytes long (its length as the file's metadata says), decided by its
+/// content, not its name. Its first bytes are read and sniffed, and anything but a still image (a video, an unknown file) is
+/// refused before the rest is read. JPEG, PNG, WebP, GIF and BMP are sent as they are: the set the search has always taken.
+/// A TIFF, which Yandex may refuse, is sent as a JPEG of the same size ([`pg_render::transcode::to_jpeg`]). What is read
+/// must be `len` bytes: a photo that changed length while it was read is unreadable.
+fn photo_bytes(mut file: impl Read, len: u64) -> Result<Vec<u8>, SearchError> {
     let mut bytes = Vec::new();
-    file.by_ref().take(SNIFF_BYTES).read_to_end(&mut bytes).map_err(unreadable)?;
+    let head = file.by_ref().take(SNIFF_BYTES).read_to_end(&mut bytes).map_err(unreadable)?;
     let format = Format::sniff(&bytes).ok_or(SearchError::NotStill)?;
-    file.read_to_end(&mut bytes).map_err(unreadable)?;
+    let rest = file.read_to_end(&mut bytes).map_err(unreadable)?;
+    let read = u64::try_from(head + rest).unwrap_or(u64::MAX);
+    if read != len {
+        return Err(SearchError::Unreadable(format!("the photo is {len} bytes, but {read} were read")));
+    }
     match format {
         Format::Jpeg | Format::Png | Format::Webp | Format::Gif | Format::Bmp => Ok(bytes),
         Format::Tiff => pg_render::transcode::to_jpeg(&bytes).map_err(|e| SearchError::Undecodable(format!("{e:#}"))),
@@ -495,7 +501,9 @@ fn save_all(
             Err(_) if lock(shared).closed => return (saved, left_after(i)),
             Err(failure) => {
                 saved.failed += 1;
-                saved.first_error.get_or_insert(failure);
+                if saved.first_error.is_none() {
+                    saved.first_error = Some(failure);
+                }
             }
         }
     }
@@ -725,8 +733,10 @@ impl Search {
         let changes = self.changes.clone();
         let pictures = self.pictures();
         self.spawn_worker("yandex-save", move || {
-            if let Some(folder_save) = folder_save {
-                let _ = folder_save.write();
+            if let Some(folder_save) = folder_save
+                && let Err(e) = folder_save.write()
+            {
+                tracing::warn!(error = %e, "the Yandex folder choice couldn't be saved");
             }
             // A panic here is logged (the hook), and the save ends with a status, so `busy` is always cleared.
             let outcome = pg_jobs::panics::catch(AssertUnwindSafe(|| match pictures {
@@ -790,7 +800,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let started = search.spawn_with(
             move || {
-                let _ = tx.send(());
+                tx.send(()).unwrap();
             },
             |work| thread::Builder::new().spawn(work).map(drop),
         );
@@ -810,7 +820,14 @@ mod tests {
     #[test]
     fn a_still_image_is_sent_as_it_is() {
         let png = pg_codec::fixtures::png_rgb(2, 2, &[10; 12]).unwrap();
-        assert_eq!(photo_bytes(png.as_slice()).unwrap(), png);
+        assert_eq!(photo_bytes(png.as_slice(), u64::try_from(png.len()).unwrap()).unwrap(), png);
+    }
+
+    #[test]
+    fn a_photo_that_changed_length_while_it_was_read_is_unreadable() {
+        let png = pg_codec::fixtures::png_rgb(2, 2, &[10; 12]).unwrap();
+        let longer = u64::try_from(png.len()).unwrap() + 1;
+        assert!(matches!(photo_bytes(png.as_slice(), longer), Err(SearchError::Unreadable(_))));
     }
 
     #[test]
@@ -818,15 +835,15 @@ mod tests {
         // An MP4's start (a `ftyp` box), and then a file that fails if it is read further.
         let head: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0";
         assert_eq!(head.len(), 16);
-        assert!(matches!(photo_bytes(head.chain(Refuses)), Err(SearchError::NotStill)));
-        assert!(matches!(photo_bytes(&b""[..]), Err(SearchError::NotStill)), "an empty file too");
+        assert!(matches!(photo_bytes(head.chain(Refuses), 16), Err(SearchError::NotStill)));
+        assert!(matches!(photo_bytes(&b""[..], 0), Err(SearchError::NotStill)), "an empty file too");
     }
 
     #[test]
     fn a_tiff_is_sent_as_a_jpeg_of_its_size() {
         let rgb: Vec<u8> = (0..6 * 4).flat_map(|_| [30u8, 120, 220]).collect();
         let tiff = pg_codec::fixtures::tiff_rgb(6, 4, &rgb).unwrap();
-        let sent = photo_bytes(tiff.as_slice()).unwrap();
+        let sent = photo_bytes(tiff.as_slice(), u64::try_from(tiff.len()).unwrap()).unwrap();
         assert_eq!(Format::sniff(&sent), Some(Format::Jpeg));
         let mut decoder = pg_codec::decode::Decoder::new().unwrap();
         let decoded = pg_render::display::decode(
@@ -843,14 +860,15 @@ mod tests {
     fn a_tiff_that_doesnt_decode_is_undecodable() {
         let mut broken = b"II\x2a\x00".to_vec();
         broken.extend_from_slice(&[0xFF; 32]);
-        assert!(matches!(photo_bytes(broken.as_slice()), Err(SearchError::Undecodable(_))));
+        let len = u64::try_from(broken.len()).unwrap();
+        assert!(matches!(photo_bytes(broken.as_slice(), len), Err(SearchError::Undecodable(_))));
     }
 
     #[test]
     fn a_missing_photo_is_unreadable() {
         let folder = pg_testkit::run_folder("scratch_app", "yandex-missing").unwrap();
         assert!(matches!(read_photo(&folder.join("gone.jpg")), Err(SearchError::Unreadable(_))));
-        let _ = std::fs::remove_dir_all(&folder);
+        pg_testkit::remove_app_folder(&folder).unwrap();
     }
 
     /// The searches of one service share one gate: every connection's result files take their slots from it.
@@ -865,6 +883,6 @@ mod tests {
         let second = make().unwrap();
         assert!(Arc::ptr_eq(first.fetch.gate(), &gate));
         assert!(Arc::ptr_eq(second.fetch.gate(), &gate));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

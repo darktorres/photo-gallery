@@ -108,11 +108,22 @@ pub fn skip(reason: &str) {
     say(&format!("skipped: {reason}"));
 }
 
+/// Removes the folder tree at `path`, a test's own folder. One that is already gone is fine; any other failure fails the
+/// test, since a folder left behind (a handle still open on Windows) is a leak that a passing test must not hide.
+pub fn remove_tree(path: &Path) {
+    let removed = fs::remove_dir_all(path);
+    let missing = matches!(&removed, Err(err) if err.kind() == io::ErrorKind::NotFound);
+    assert!(removed.is_ok() || missing, "the test folder {} could not be removed: {removed:?}", path.display());
+}
+
 /// One line to the process's stderr. Written to the stream itself: `eprintln!` goes through the test harness's capture,
 /// which hides the line from a test that passes.
-fn say(line: &str) {
+pub fn say(line: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{line}");
+    if let Err(err) = writeln!(std::io::stderr(), "{line}") {
+        // A stderr that cannot be written leaves the skip unsaid: the failure is counted, and the test goes on.
+        crate::diag::failure("test_stderr_unwritable", &err.to_string());
+    }
 }
 
 /// `path` spelled with the 8.3 short names its parts have on their volume (`GetShortPathNameW`): a spelling a path typed by
@@ -133,12 +144,30 @@ pub fn short_path(path: &Path) -> Option<PathBuf> {
     (!short.as_os_str().eq_ignore_ascii_case(path.as_os_str())).then_some(short)
 }
 
+/// How long a test's read of the system's mounts waits for the volumes. The app gives up on a slow volume after seconds
+/// and takes its answer later ([`crate::mounts::SystemReader`]); a test reads once and has no later, so it waits, on a
+/// machine whose drives are busy or asleep too.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The system's table, every volume waited for ([`PATIENCE`]).
+fn read_patiently() -> io::Result<crate::mounts::MountTable> {
+    let reader = crate::mounts::SystemReader::system().with_deadline(PATIENCE);
+    reader.read(&std::collections::BTreeSet::new(), true).map_err(io::Error::from)
+}
+
 /// The system's mounts for a test: a holder over the system's table, read once per process (a full read is not made per
 /// test), and the writer of that holder. A test that attaches or detaches a drive calls [`crate::mounts::MountsWriter::refresh`], which
-/// reads the table again. A table that can't be read is unknown (`crate::mounts::read_or_unknown`, which is private).
+/// reads the table again. A table that can't be read is unknown ([`crate::mounts::MountTable::unknown`]), and said.
 pub fn system_mounts() -> (std::sync::Arc<crate::mounts::Mounts>, crate::mounts::MountsWriter) {
     static TABLE: std::sync::OnceLock<crate::mounts::MountTable> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(crate::mounts::read_or_unknown).clone();
+    let table = TABLE
+        .get_or_init(|| {
+            read_patiently().unwrap_or_else(|e| {
+                crate::diag::failure("mounts_unreadable", &e.to_string());
+                crate::mounts::MountTable::unknown(crate::native::PATH_RULES)
+            })
+        })
+        .clone();
     crate::mounts::Mounts::with_writer(table)
 }
 
@@ -148,9 +177,19 @@ pub fn system_mounts() -> (std::sync::Arc<crate::mounts::Mounts>, crate::mounts:
 /// needs the drive to be found. An error when it can't be normalized or no mounted volume has it.
 pub fn located(path: &Path) -> io::Result<(std::sync::Arc<crate::mounts::MountTable>, pg_model::location::Location)> {
     let full = crate::names::normalize_path(path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
-    let mounts = std::sync::Arc::new(crate::mounts::read_or_unknown());
-    let location =
-        mounts.locate(&full).ok_or_else(|| io::Error::other(format!("{}: on no mounted volume", path.display())))?;
+    let mounts = read_patiently()
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: the mounts can't be read: {e}", path.display())))?;
+    let mounts = std::sync::Arc::new(mounts);
+    let location = mounts.locate(&full).ok_or_else(|| {
+        // What the table has in the volume's place says why: a mount not ready, or one refused.
+        io::Error::other(format!(
+            "{}: on no mounted volume (not ready: {:?}, refused: {:?}, volumes at: {:?})",
+            path.display(),
+            mounts.unready(),
+            mounts.refusals(),
+            mounts.mounts().iter().flat_map(|m| m.points.iter().map(|p| &p.at)).collect::<Vec<_>>(),
+        ))
+    })?;
     Ok((mounts, location))
 }
 
@@ -218,7 +257,10 @@ pub mod windows {
 
     impl Drop for Attached {
         fn drop(&mut self) {
-            let _ = diskpart(&self.dir, "detach", &detach_script(&self.vhd));
+            if let Err(err) = diskpart(&self.dir, "detach", &detach_script(&self.vhd)) {
+                // A disk that stays attached is seen by the tests that run after: the failure is counted.
+                crate::diag::failure("vhd_detach_failed", &format!("{}: {err}", self.vhd.display()));
+            }
         }
     }
 
@@ -367,10 +409,37 @@ fn folder_gone(check: io::Result<bool>) -> bool {
     matches!(check, Ok(false))
 }
 
+/// The value of a cleanup's step on `path`: `None` when another holds the lock, or it is gone (a cleanup that raced this one).
+/// Any other failure is reported (through the failure counts), and the path is left for the next cleanup.
+fn settled<T>(path: &Path, result: io::Result<Option<T>>) -> Option<T> {
+    match result {
+        Ok(value) => value,
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                crate::diag::failure("scratch_cleanup_skipped", &format!("{}: {err}", path.display()));
+            }
+            None
+        }
+    }
+}
+
+/// Reports a removal that failed. The path is left for the next cleanup, which removes it if it can.
+fn left_behind(path: &Path, result: io::Result<()>) {
+    if let Err(err) = result {
+        crate::diag::failure("scratch_left_behind", &format!("{}: {err}", path.display()));
+    }
+}
+
 /// The cleanup: removes the folders of `prefix` that no running process holds, with their locks, and the claims that
-/// were left. Errors are not reported: a folder that can't be removed is left for the next cleanup.
+/// were left. A folder that can't be removed is left for the next cleanup, and the failure is counted.
 fn sweep(base: &Path, prefix: &str) {
-    let Ok(entries) = fs::read_dir(base) else { return };
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(err) => {
+            crate::diag::failure("scratch_sweep_unreadable", &format!("{}: {err}", base.display()));
+            return;
+        }
+    };
     let (mut folders, mut locks, mut hidden) = (Vec::new(), Vec::new(), Vec::new());
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
@@ -387,7 +456,7 @@ fn sweep(base: &Path, prefix: &str) {
         let lock_path = base.join(format!("{name}{LOCK_SUFFIX}"));
         seam(Step::SweepBeforeAcquire(&lock_path));
         // A lock another process holds (or that a claim is making) is not ours: the folder is kept.
-        if let Ok(Some(lock)) = lock::acquire_for_delete(&lock_path) {
+        if let Some(lock) = settled(&lock_path, lock::acquire_for_delete(&lock_path)) {
             remove_folder(&folder, lock);
         }
     }
@@ -402,13 +471,15 @@ fn sweep(base: &Path, prefix: &str) {
         if !folder_gone(check) {
             continue;
         }
-        if let Ok(Some(lock)) = lock::take_for_delete(&base.join(name)) {
-            let _ = lock.delete();
+        let path = base.join(name);
+        if let Some(lock) = settled(&path, lock::take_for_delete(&path)) {
+            left_behind(&path, lock.delete());
         }
     }
     for name in &hidden {
-        if let Ok(Some(lock)) = lock::take_for_delete(&base.join(name)) {
-            let _ = lock.delete();
+        let path = base.join(name);
+        if let Some(lock) = settled(&path, lock::take_for_delete(&path)) {
+            left_behind(&path, lock.delete());
         }
     }
 }
@@ -420,30 +491,35 @@ fn remove_folder(folder: &Path, lock: HeldLock) {
     match lock::take_for_delete(&folder.join(OLD_OWNER)) {
         Ok(Some(owner)) => {
             clear_except(folder, OLD_OWNER);
-            let _ = owner.delete();
+            left_behind(folder, owner.delete());
             seam(Step::OldBeforeRemove(folder));
-            let _ = fs::remove_dir(folder);
+            left_behind(folder, fs::remove_dir(folder));
         }
         // Held by the earlier build's process: keep the folder.
         Ok(None) => {}
         // No owner file: a folder of this build, whose lock is the only guard.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let _ = fs::remove_dir_all(folder);
-        }
-        Err(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => left_behind(folder, fs::remove_dir_all(folder)),
+        Err(err) => crate::diag::failure("scratch_owner_unreadable", &format!("{}: {err}", folder.display())),
     }
-    let _ = lock.delete();
+    left_behind(folder, lock.delete());
 }
 
 /// Removes what is in `folder` but for the file named `keep`.
 fn clear_except(folder: &Path, keep: &str) {
-    let Ok(entries) = fs::read_dir(folder) else { return };
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) => {
+            crate::diag::failure("scratch_clear_unreadable", &format!("{}: {err}", folder.display()));
+            return;
+        }
+    };
     for entry in entries.flatten() {
         if entry.file_name().as_os_str() == OsStr::new(keep) {
             continue;
         }
+        let path = entry.path();
         let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        let _ = if is_dir { fs::remove_dir_all(entry.path()) } else { fs::remove_file(entry.path()) };
+        left_behind(&path, if is_dir { fs::remove_dir_all(&path) } else { fs::remove_file(&path) });
     }
 }
 
@@ -490,6 +566,43 @@ impl ChildGuard {
 #[cfg(test)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.kill();
+        if let Err(err) = self.kill() {
+            crate::diag::failure("test_child_not_killed", &err.to_string());
+        }
+    }
+}
+
+/// A count that a test's closures bump from any thread, and the test reads. It is a mutex around a struct, not an atomic:
+/// an atomic's add returns the count before it, which a bump that only counts has no use for, and a mutex over a bare
+/// integer is the shape `clippy::mutex_atomic` denies.
+#[cfg(test)]
+#[derive(Default)]
+pub struct Calls(Mutex<Tally>);
+
+/// The totals a [`Calls`] keeps.
+#[cfg(test)]
+#[derive(Default)]
+struct Tally {
+    /// The calls counted so far.
+    count: usize,
+}
+
+#[cfg(test)]
+impl Calls {
+    /// Counts one more call.
+    pub fn bump(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).count += 1;
+    }
+
+    /// Counts one more call, and returns the count now (1 for the first call).
+    pub fn bump_and_get(&self) -> usize {
+        let mut tally = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        tally.count += 1;
+        tally.count
+    }
+
+    /// The calls counted so far.
+    pub fn get(&self) -> usize {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).count
     }
 }

@@ -58,11 +58,14 @@ pub(crate) fn code(name: &'static str) -> u32 {
         return code;
     }
     let code = intern(name);
-    let _ = CACHE.try_with(|cache| {
-        if let Some(cell) = cache.get(slot) {
-            cell.set((addr, len, code));
-        }
-    });
+    // A thread at teardown keeps no cache: the code is then looked up again on its next use.
+    CACHE
+        .try_with(|cache| {
+            if let Some(cell) = cache.get(slot) {
+                cell.set((addr, len, code));
+            }
+        })
+        .unwrap_or_default();
     code
 }
 
@@ -75,9 +78,10 @@ fn intern(name: &'static str) -> u32 {
     let code = u32::try_from(table.names.len()).map_or(MAX_CODE, |n| n.saturating_add(1).min(MAX_CODE));
     if code < MAX_CODE {
         table.names.push(name);
-        table.codes.insert(name, code);
+        *table.codes.entry(name).or_insert(code)
+    } else {
+        code
     }
-    code
 }
 
 /// A `'static` copy of `text`, made once per distinct text (the SQL statement names).
@@ -87,8 +91,7 @@ pub(crate) fn leak(text: String) -> &'static str {
         return name;
     }
     let name: &'static str = Box::leak(text.clone().into_boxed_str());
-    owned.insert(text, name);
-    name
+    owned.entry(text).or_insert(name)
 }
 
 /// The name of `code`, if it is one the table gave.

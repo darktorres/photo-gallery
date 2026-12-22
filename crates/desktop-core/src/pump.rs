@@ -31,8 +31,8 @@ impl<P: Default> Pending<P> {
 }
 
 /// Queues `f` onto the Qt thread, to run on the object `thread` is for. The queue fails only when that object is gone (the
-/// window is closing), and then nothing is left to show the reply in, so the failure is ignored. This is the one place that
-/// rule is kept: every reply to the Qt thread goes through here.
+/// window is closing), and then nothing is left to show the reply in: the reply is dropped, and the drop is logged at debug.
+/// This is the one place that rule is kept: every reply to the Qt thread goes through here.
 ///
 /// So each handler that runs on the Qt thread is a span there (`ui.dispatch`, debug, owning its transactions' tallies): the
 /// object it is for, the call that queued it (`call`: the caller's file, line and column, which `#[track_caller]` gives,
@@ -53,7 +53,9 @@ pub fn deliver_from<T: Threading + 'static>(
     f: impl FnOnce(Pin<&mut T>) + Send + 'static,
 ) {
     let queued = Instant::now();
-    let _ = thread.queue(move |object: Pin<&mut T>| dispatched(queued, call, object, f));
+    if thread.queue(move |object: Pin<&mut T>| dispatched(queued, call, object, f)).is_err() {
+        tracing::debug!(call = %call, "a reply to the Qt thread found its window gone; it is dropped");
+    }
 }
 
 /// Runs `f` on the Qt thread's `object` as the `ui.dispatch` span says ([`deliver`]); `queued` is when it was queued, and
@@ -78,7 +80,11 @@ fn dispatched<T: 'static>(
     span.in_scope(|| f(object));
     let ran = began.elapsed();
     let ran_ms = millis(ran);
-    LONGEST_HELD_MS.fetch_max(ran_ms, Ordering::Relaxed);
+    // Only the Qt thread writes this mark (`dispatched` runs there alone), so no other write can come between this load
+    // and the store: the mark is raised exactly as `fetch_max` raises it.
+    if ran_ms > LONGEST_HELD_MS.load(Ordering::Relaxed) {
+        LONGEST_HELD_MS.store(ran_ms, Ordering::Relaxed);
+    }
     if ran >= SLOW_DISPATCH {
         tracing::info!(object = object_name, call = %call, queued_ms, ran_ms, "ui.dispatch_slow");
     }
@@ -227,7 +233,9 @@ mod tests {
         let call = Location::caller();
         let mut model = Model;
         tracing::subscriber::with_default(recorder, || {
-            let _ = take_longest_held_ms();
+            // The take starts this test's period; what held the thread before it is not this test's.
+            let before = take_longest_held_ms();
+            tracing::debug!(before_ms = before, "the period before this test's");
             dispatched(Instant::now(), call, Pin::new(&mut model), |_| {
                 std::thread::sleep(SLOW_DISPATCH + Duration::from_millis(20));
             });

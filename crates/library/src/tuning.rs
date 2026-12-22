@@ -142,8 +142,7 @@ impl LaneTuner {
             "tuner.prior"
         );
         let tuner = Arc::new(Mutex::new(Tuner::new(self.cfg, prior)));
-        self.tuners.insert(pass, tuner.clone());
-        tuner
+        Arc::clone(self.tuners.entry(pass).or_insert(tuner))
     }
 
     /// The entries this lane would write now: the pass kinds whose tuner is stable and was read-bound for
@@ -244,7 +243,7 @@ mod tests {
     #[test]
     fn a_tuner_starts_from_its_kinds_prior_and_is_kept_across_passes() {
         let mut lane = LaneTuner::new(TunerConfig::default());
-        lane.bind(Some(binding(Kind::Solid, Some(7))));
+        assert!(lane.bind(Some(binding(Kind::Solid, Some(7)))), "a lane with no drive is bound");
         let first = lane.tuner(TunedPass::Import, None, 0);
         assert_eq!(first.lock().unwrap().target().get(), 4, "the solid prior");
         let again = lane.tuner(TunedPass::Import, None, 0);
@@ -255,7 +254,7 @@ mod tests {
     #[test]
     fn a_new_drive_starts_the_tuners_again() {
         let mut lane = LaneTuner::new(TunerConfig::default());
-        lane.bind(Some(binding(Kind::Solid, Some(7))));
+        assert!(lane.bind(Some(binding(Kind::Solid, Some(7)))), "a lane with no drive is bound");
         let first = lane.tuner(TunedPass::Import, None, 0);
         assert!(!lane.bind(Some(binding(Kind::Solid, Some(7)))), "the same drive changes nothing");
         assert!(Arc::ptr_eq(&first, &lane.tuner(TunedPass::Import, None, 0)));
@@ -269,11 +268,13 @@ mod tests {
     fn a_stable_read_bound_tuner_is_written_and_seeds_the_next_lane() {
         let store = Memory::default();
         let mut lane = LaneTuner::new(TunerConfig::default());
-        lane.bind(Some(binding(Kind::Rotational, Some(7))));
+        assert!(lane.bind(Some(binding(Kind::Rotational, Some(7)))), "a lane with no drive is bound");
         let tuner = lane.tuner(TunedPass::Import, Some(&store), 1000);
         // Past the minimum read-bound time, until a window leaves it stable (not mid-probe).
         for window in 0..400 {
-            tuner.lock().unwrap().update(&flat());
+            // Each window's decision reports the target in force after it; the stability below is what the test waits for.
+            let decision = tuner.lock().unwrap().update(&flat());
+            assert_eq!(decision.target, tuner.lock().unwrap().target(), "a decision reports the target it leaves");
             if window >= 40 && tuner.lock().unwrap().learned().stable {
                 break;
             }
@@ -285,7 +286,7 @@ mod tests {
         assert_eq!(entry.kind, "rotational");
         // A lane on the same drive starts from it.
         let mut next = LaneTuner::new(TunerConfig::default());
-        next.bind(Some(binding(Kind::Rotational, Some(7))));
+        assert!(next.bind(Some(binding(Kind::Rotational, Some(7)))), "a lane with no drive is bound");
         let seeded = next.tuner(TunedPass::Import, Some(&store), 1000);
         assert_eq!(
             seeded.lock().unwrap().target(),
@@ -297,16 +298,20 @@ mod tests {
     fn nothing_is_written_for_a_drive_without_an_identity_or_a_short_pass() {
         let store = Memory::default();
         let mut lane = LaneTuner::new(TunerConfig::default());
-        lane.bind(Some(binding(Kind::Rotational, None)));
+        assert!(lane.bind(Some(binding(Kind::Rotational, None))), "a lane with no drive is bound");
         let tuner = lane.tuner(TunedPass::Import, Some(&store), 0);
         for _ in 0..60 {
-            tuner.lock().unwrap().update(&flat());
+            // The decisions are checked against the target in force; the test asserts what the store holds.
+            let decision = tuner.lock().unwrap().update(&flat());
+            assert_eq!(decision.target, tuner.lock().unwrap().target(), "a decision reports the target it leaves");
         }
         lane.write(&store, 0).unwrap();
         assert!(store.load().entries.is_empty(), "no identity, no profile");
         let mut short = LaneTuner::new(TunerConfig::default());
-        short.bind(Some(binding(Kind::Rotational, Some(7))));
-        short.tuner(TunedPass::Import, Some(&store), 0).lock().unwrap().update(&flat());
+        assert!(short.bind(Some(binding(Kind::Rotational, Some(7)))), "a lane with no drive is bound");
+        let short_tuner = short.tuner(TunedPass::Import, Some(&store), 0);
+        let decision = short_tuner.lock().unwrap().update(&flat());
+        assert_eq!(decision.target, short_tuner.lock().unwrap().target(), "a decision reports the target it leaves");
         short.write(&store, 0).unwrap();
         assert!(store.load().entries.is_empty(), "a pass too short teaches nothing");
     }
@@ -326,7 +331,7 @@ mod tests {
         };
         store.merge(BTreeMap::from([(DriveProfiles::key(7, "import"), old)])).unwrap();
         let mut lane = LaneTuner::new(TunerConfig::default());
-        lane.bind(Some(binding(Kind::Rotational, Some(7))));
+        assert!(lane.bind(Some(binding(Kind::Rotational, Some(7)))), "a lane with no drive is bound");
         let now = pg_model::profile::TRUSTED_FOR_SECS + 1;
         assert_eq!(
             lane.tuner(TunedPass::Import, Some(&store), now).lock().unwrap().target().get(),

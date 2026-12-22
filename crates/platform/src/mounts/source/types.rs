@@ -80,8 +80,9 @@ pub trait MountSource: Send {
 
 /// A running watch. [`Watching::stop`] ends it and is idempotent; dropping it stops it too.
 pub trait Watching: Send {
-    /// Ends the watch. `true` when it ended now, `false` when it had already ended.
-    fn stop(&mut self) -> bool;
+    /// Ends the watch. A stop after it has ended does nothing and is `Ok`. An error when the watch's thread panicked and so
+    /// cannot be joined (a source with no thread of its own has no such error).
+    fn stop(&mut self) -> io::Result<()>;
 
     /// Whether the watch is running with less than it was asked for (a registration failed and is not retried yet).
     fn degraded(&self) -> bool;

@@ -39,7 +39,7 @@ yandex: model platform
 dbfile: model platform span
 log: env model platform span
 # The tests' capture runs the real file layer (`capture_records`), so the test kit sits above the log.
-testkit: env log platform span
+testkit: env log platform span spill
 catalog: dbfile model platform query span spill sqlite
 edit: codec metadata model platform
 exiftool: env platform

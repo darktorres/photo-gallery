@@ -150,7 +150,8 @@ mod tests {
     #[test]
     fn a_list_of_nothing_is_all_read() {
         let mut list = Incoming::new(false);
-        list.take(Some(Ok(part(&[], 0, Some((0, 0))))));
+        // A part with nothing in it is not queued, so no part waits for a read or a show.
+        assert_eq!(list.take(Some(Ok(part(&[], 0, Some((0, 0)))))), Next::Wait);
         assert_eq!((list.progress(), list.total()), (Some(100), Some(0)));
     }
 

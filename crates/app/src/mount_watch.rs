@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use pg_catalog::VolumeRecord;
@@ -23,7 +23,7 @@ use pg_model::notice::{MountsFault, Notice, Op, Trigger};
 use pg_model::volume::VolumeState;
 use pg_platform::backoff::Backoff;
 use pg_platform::mounts::{
-    Event, MountSource, MountTable, Mounts, MountsWriter, ReadKey, Sink, Status, SystemReader, Watching,
+    Event, MountSource, MountTable, Mounts, MountsWriter, ReadError, ReadKey, Sink, Status, SystemReader, Watching,
 };
 
 use crate::catalogs::Catalogs;
@@ -66,7 +66,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub(crate) struct Hint {
     state: Mutex<HintState>,
-    svc: OnceLock<Weak<Service>>,
+    /// The worker's service, which a wake goes to; the attach replaces an earlier one.
+    svc: Mutex<Option<Weak<Service>>>,
 }
 
 #[derive(Default)]
@@ -84,9 +85,7 @@ impl Hint {
         tracing::debug!(kind = ?event.kind, keyed = event.key.is_some(), "mounts.event");
         {
             let mut state = lock(&self.state);
-            if let Some(key) = event.key {
-                state.identify.insert(key);
-            }
+            state.identify.extend(event.key);
             state.reasons |= RELIST;
         }
         self.wake("event");
@@ -156,15 +155,20 @@ impl Hint {
     }
 
     fn attach(&self, svc: &Arc<Service>) {
-        let _ = self.svc.set(Arc::downgrade(svc));
+        *lock(&self.svc) = Some(Arc::downgrade(svc));
     }
 
     /// Wakes the mounts worker; `by` names the cause.
     fn wake(&self, by: &'static str) {
-        if let Some(svc) = self.svc.get().and_then(Weak::upgrade) {
+        if let Some(svc) = upgraded(&self.svc) {
             svc.wake_by(by);
         }
     }
+}
+
+/// The service a slot holds, if it is still running.
+fn upgraded(slot: &Mutex<Option<Weak<Service>>>) -> Option<Arc<Service>> {
+    lock(slot).as_ref().and_then(Weak::upgrade)
 }
 
 /// The reasons of a read, as the log names them (`mounts.read`'s `reasons`).
@@ -181,28 +185,20 @@ fn reason_names(reasons: u8) -> String {
 }
 
 /// The span of one read of the drives (`mounts.read`, info): its `reasons`, the `keys` it identifies again, and the `ticket`
-/// it covers; [`record_table`] and the caller add what it found (`mounts`, `unready`, `refused`, `visible`, `read_failed`). Its
-/// time is the span's own. The `mounts.list` and `mounts.identify` records of the reader's threads say which part was slow.
+/// it covers. What the read found is said inside it as events ([`log_table`], and the read's outcome). Its time is the
+/// span's own. The `mounts.list` and `mounts.identify` records of the reader's threads say which part was slow.
 fn read_span(reasons: u8, keys: usize, ticket: u64) -> tracing::Span {
-    pg_span::pg_span!(
-        tracing::Level::INFO,
-        "mounts.read",
-        reasons = %reason_names(reasons),
-        keys,
-        ticket,
-        mounts = tracing::field::Empty,
-        unready = tracing::field::Empty,
-        refused = tracing::field::Empty,
-        visible = tracing::field::Empty,
-        read_failed = tracing::field::Empty
-    )
+    pg_span::pg_span!(tracing::Level::INFO, "mounts.read", reasons = %reason_names(reasons), keys, ticket)
 }
 
-/// Puts what a read found on its span (see [`read_span`]).
-fn record_table(span: &tracing::Span, table: &MountTable) {
-    span.record("mounts", table.mounts().len());
-    span.record("unready", table.unready().len());
-    span.record("refused", table.refusals().len());
+/// Says what a successful read of the drives found, inside its span (see [`read_span`]).
+fn log_table(table: &MountTable) {
+    tracing::debug!(
+        mounts = table.mounts().len(),
+        unready = table.unready().len(),
+        refused = table.refusals().len(),
+        "mounts.read: the drives were listed"
+    );
 }
 
 /// A ticket for a read: it completes when a read that began after the ticket was asked for has finished.
@@ -245,7 +241,9 @@ impl Tickets {
             done.completed = done.completed.max(upto);
             done.kept.push_back((upto, read));
             if done.kept.len() > KEPT {
-                done.kept.pop_front();
+                // The oldest result's removal is the effect: the drained item is dropped here, so only the last `KEPT`
+                // are kept.
+                drop(done.kept.drain(..1));
             }
         }
         self.changed.notify_all();
@@ -493,7 +491,7 @@ struct Shared {
     /// Notices kept until the inbox exists.
     pending: Mutex<Vec<Note>>,
     /// The records worker, woken when the table changes (a new volume may need its name written).
-    records_svc: OnceLock<Weak<Service>>,
+    records_svc: Mutex<Option<Weak<Service>>>,
 }
 
 impl Shared {
@@ -519,7 +517,7 @@ impl Shared {
         };
         let mut slot = lock(&self.watch);
         if self.stopping.load(Ordering::SeqCst) {
-            watching.stop();
+            watching.stop()?;
         } else {
             *slot = Some(watching);
         }
@@ -548,7 +546,7 @@ impl Shared {
         if let Some(bus) = bus {
             bus.publish(());
         }
-        if let Some(svc) = self.records_svc.get().and_then(Weak::upgrade) {
+        if let Some(svc) = upgraded(&self.records_svc) {
             svc.wake_by("published");
         }
     }
@@ -653,13 +651,15 @@ impl MountWorker {
         }
         let read = self.reader.read(&identify, relist);
         if let Ok(raw) = &read {
-            record_table(&span, raw);
+            log_table(raw);
         }
         match read {
             Ok(raw) => {
                 self.raw = raw;
-                // A volume's retry from the kept listing says nothing about a listing that failed.
-                if relist || rebuild {
+                // A volume's retry from the kept listing says nothing about a listing that failed. Nor does a rebuild from
+                // it while a later listing has failed or is still awaited (a late identity asks for one): only a listing
+                // that is current ends a failure.
+                if (relist || rebuild) && self.reader.listing_is_current() {
                     self.failures = 0;
                     // A registration still failing keeps its retry: this read does not cancel it.
                     if !self.shared.registration_failed.load(Ordering::SeqCst) {
@@ -671,20 +671,19 @@ impl MountWorker {
                     }
                 }
                 let visible = self.apply();
-                span.record("visible", visible);
+                tracing::debug!(visible, "mounts.read: the read was applied");
                 self.shared.tickets.complete(requested, true);
                 if visible {
                     self.shared.publish();
                 }
             }
             Err(e) => {
-                span.record("read_failed", true);
                 self.failures = self.failures.saturating_add(1);
                 // What the read was given is still owed. A listing that still runs wakes this worker when it answers, so
                 // nothing is tried before that: its own answer is the one this read asked for, and one that began before
                 // this read is followed by a listing of its own. Any other failure is tried again after the backoff.
-                let running = relist && self.reader.is_listing();
-                let own = running && e.kind() == io::ErrorKind::TimedOut;
+                let own = matches!(e, ReadError::Late);
+                let running = own || matches!(e, ReadError::Busy);
                 self.shared.hint.merge_back(identify, if own { 0 } else { RELIST });
                 if !running {
                     self.retry_at = Some(Instant::now() + self.backoff.delay(self.failures - 1));
@@ -822,7 +821,7 @@ fn records_pass(shared: &Shared, catalogs: &Catalogs) -> bool {
     let (wrote, owed) = name_pass(catalogs, &table, &fresh);
     if wrote {
         // The names changed the rows: they are loaded again at once, and the next pass finds nothing to change.
-        if let Some(svc) = shared.records_svc.get().and_then(Weak::upgrade) {
+        if let Some(svc) = upgraded(&shared.records_svc) {
             svc.wake_by("names_written");
         }
     }
@@ -937,7 +936,7 @@ impl MountWatch {
             catalogs: Mutex::new(None),
             inbox: Mutex::new(None),
             pending: Mutex::new(pending),
-            records_svc: OnceLock::new(),
+            records_svc: Mutex::new(None),
         });
         let worker = MountWorker {
             shared: Arc::clone(&shared),
@@ -994,7 +993,7 @@ impl MountWatch {
             catalogs: Mutex::new(None),
             inbox: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
-            records_svc: OnceLock::new(),
+            records_svc: Mutex::new(None),
         });
         shared.tickets.stop();
         MountWatch { shared, mounts_svc: Mutex::new(None), records_svc: Mutex::new(None), live: false }
@@ -1017,7 +1016,7 @@ impl MountWatch {
         match Service::start("mount-records", span, move |waker| records_run(&shared, waker)) {
             Ok(svc) => {
                 let svc = Arc::new(svc);
-                let _ = self.shared.records_svc.set(Arc::downgrade(&svc));
+                *lock(&self.shared.records_svc) = Some(Arc::downgrade(&svc));
                 svc.wake_by(pg_jobs::service::START);
                 *lock(&self.records_svc) = Some(svc);
             }
@@ -1078,9 +1077,15 @@ impl MountWatch {
     /// until `stopped` says to give up. An unknown table when no read has succeeded by then, and at once when none will (a
     /// fixed holder, or a watch that has stopped).
     pub fn known(&self, deadline: Option<Instant>, stopped: &dyn Fn() -> bool) -> Arc<MountTable> {
+        self.wait_known(deadline, stopped);
+        self.mounts().table()
+    }
+
+    /// [`MountWatch::known`] for a caller that reads the table afterwards itself: it waits the same way, and gives
+    /// nothing back.
+    pub fn wait_known(&self, deadline: Option<Instant>, stopped: &dyn Fn() -> bool) {
         let mounts = self.mounts();
         self.shared.tickets.wait_until(|| mounts.table().known(), deadline, || self.alive(), stopped);
-        mounts.table()
     }
 
     /// Whether the mounts worker is running.
@@ -1116,8 +1121,10 @@ impl MountWatch {
             *cut = true;
             self.shared.gap_signal.notify_all();
         }
-        if let Some(watch) = lock(&self.shared.watch).as_mut() {
-            watch.stop();
+        if let Some(watch) = lock(&self.shared.watch).as_mut()
+            && let Err(e) = watch.stop()
+        {
+            tracing::error!(error = %e, "the mounts source did not stop cleanly");
         }
         for slot in [&self.mounts_svc, &self.records_svc] {
             let svc = lock(slot).take();
@@ -1162,7 +1169,7 @@ impl MountSource for NoNotifications {
 mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
-    use pg_platform::mounts::{EventKind, Listed};
+    use pg_platform::mounts::{EventKind, Held, Holds, Listed};
 
     use super::*;
 
@@ -1345,8 +1352,8 @@ mod tests {
     struct FakeWatch;
 
     impl Watching for FakeWatch {
-        fn stop(&mut self) -> bool {
-            true
+        fn stop(&mut self) -> io::Result<()> {
+            Ok(())
         }
         fn degraded(&self) -> bool {
             false
@@ -1373,9 +1380,9 @@ mod tests {
     }
 
     /// A reader of volumes `1..=count`, counting its listings and failing while `fail` is set.
-    fn reader_of(count: u64, listings: Arc<AtomicUsize>, fail: Arc<AtomicBool>) -> SystemReader {
+    fn reader_of(count: u64, listings: Arc<Mutex<usize>>, fail: Arc<AtomicBool>) -> SystemReader {
         let listing: pg_platform::mounts::Listing = Arc::new(move || {
-            listings.fetch_add(1, Ordering::SeqCst);
+            *listings.lock().unwrap() += 1;
             if fail.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the drive list is unreadable"));
             }
@@ -1390,7 +1397,7 @@ mod tests {
                 label: Some(format!("v{volume}")),
             }))
         });
-        SystemReader::new(listing, identify).with_deadline(Duration::from_millis(300))
+        SystemReader::new(listing, identify).with_deadline(BACKSTOP)
     }
 
     fn report(sink: &Arc<Mutex<Option<Sink>>>, kind: EventKind) {
@@ -1415,37 +1422,87 @@ mod tests {
         pg_platform::mounts::Probe::Identified(pg_platform::mounts::Identity { volume, device: None, label: None })
     }
 
+    /// A read's deadline where no test means a read to expire by the clock.
+    const BACKSTOP: Duration = Duration::from_secs(60);
+
+    /// A reader whose reads expire once everything they wait for is held in `holds`.
+    fn held_reader(
+        listing: pg_platform::mounts::Listing,
+        identify: pg_platform::mounts::Identify,
+        holds: &Arc<Holds>,
+    ) -> SystemReader {
+        SystemReader::new(listing, identify).with_deadline(BACKSTOP).with_expiry(holds.expiry())
+    }
+
+    fn said_unreadable(watch: &MountWatch) -> bool {
+        lock(&watch.shared.pending)
+            .iter()
+            .any(|n| matches!(n, Note::Post(Notice::MountsUnreadable { fault: MountsFault::ReadFailed })))
+    }
+
+    fn cleared(watch: &MountWatch) -> bool {
+        lock(&watch.shared.pending).iter().any(|n| matches!(n, Note::Resolve(Trigger::Op(Op::Mounts))))
+    }
+
     // A listing that does not come in time holds up nothing: the watch starts, the table stays unknown past the read's
     // deadline, and the late listing brings its volume online by itself, with no event and no request.
     #[test]
     fn a_late_listing_brings_its_drives_online() {
-        let (release, hold) = std::sync::mpsc::channel::<()>();
-        let hold = Mutex::new(hold);
+        let holds = Arc::new(Holds::default());
+        let held = Arc::clone(&holds);
         let listing: pg_platform::mounts::Listing = Arc::new(move || {
-            let _ = lock(&hold).recv();
+            held.hold(Held::Listing);
             Ok(vec![listed_volume(1)])
         });
-        let reader = SystemReader::new(listing, Arc::new(|l: &Listed| Ok(identity_of(l))))
-            .with_deadline(Duration::from_millis(100));
-        let began = Instant::now();
+        let reader = held_reader(listing, Arc::new(|l: &Listed| Ok(identity_of(l))), &holds);
         let (watch, _) = MountWatch::start(Box::new(NoNotifications), reader);
-        assert!(began.elapsed() < Duration::from_secs(2), "the start waits for no drive");
-        assert!(!watch.known(Some(Instant::now() + Duration::from_millis(400)), &|| false).known(), "not read yet");
-        assert!(
-            lock(&watch.shared.pending)
-                .iter()
-                .any(|n| matches!(n, Note::Post(Notice::MountsUnreadable { fault: MountsFault::ReadFailed }))),
-            "the late read is said"
-        );
-        // The listings after this one answer at once: a closed channel does not block.
-        drop(release);
+        pg_testkit::wait_until(Duration::from_secs(60), || "the late read to be said", || said_unreadable(&watch));
+        assert!(!watch.mounts().table().known(), "not read yet");
+        holds.release(Held::Listing);
         let table = watch.known(Some(soon()), &|| false);
         assert_eq!(table.status_of(1), Status::Online);
+        pg_testkit::wait_until(Duration::from_secs(60), || "the notice to be cleared", || cleared(&watch));
+        watch.stop();
+    }
+
+    // A late identity rebuilds the table from the listing kept while a later listing hangs. That rebuild is not a
+    // recovery: the warning stays until a listing is read.
+    #[test]
+    fn a_rebuild_does_not_clear_the_warning_while_a_listing_hangs() {
+        let holds = Arc::new(Holds::default());
+        let held = Arc::clone(&holds);
+        let listings = AtomicUsize::new(0);
+        let listing: pg_platform::mounts::Listing = Arc::new(move || {
+            if listings.fetch_add(1, Ordering::SeqCst) == 1 {
+                held.hold(Held::Listing);
+                return Err(io::Error::other("the drive list is unreadable"));
+            }
+            Ok(vec![listed_volume(1)])
+        });
+        let held = Arc::clone(&holds);
+        let volume = Held::Identity(listed_volume(1).key);
+        let asked = volume.clone();
+        let identify: pg_platform::mounts::Identify = Arc::new(move |l: &Listed| {
+            held.hold(asked.clone());
+            Ok(identity_of(l))
+        });
+        let watch = started(Box::new(NoNotifications), held_reader(listing, identify, &holds));
+        assert_eq!(watch.wait_for(watch.request_read(), soon()), Wait::Failed);
+        assert!(said_unreadable(&watch));
+        holds.release(volume);
         pg_testkit::wait_until(
-            Duration::from_secs(10),
-            || "the notice to be cleared",
-            || lock(&watch.shared.pending).iter().any(|n| matches!(n, Note::Resolve(Trigger::Op(Op::Mounts)))),
+            Duration::from_secs(60),
+            || "the volume to come online",
+            || watch.mounts().table().status_of(1) == Status::Online,
         );
+        assert!(!cleared(&watch), "the drives are still not listed");
+        holds.release(Held::Listing);
+        pg_testkit::wait_until(
+            Duration::from_secs(60),
+            || "a listing to succeed",
+            || watch.wait_for(watch.request_read(), soon()) == Wait::Read,
+        );
+        assert!(cleared(&watch));
         watch.stop();
     }
 
@@ -1453,19 +1510,18 @@ mod tests {
     // comes.
     #[test]
     fn a_late_identity_brings_its_drive_online() {
-        let (release, hold) = std::sync::mpsc::channel::<()>();
-        let hold = Mutex::new(hold);
-        let reader = SystemReader::new(
-            Arc::new(|| Ok(vec![listed_volume(1)])),
-            Arc::new(move |l: &Listed| {
-                let _ = lock(&hold).recv();
-                Ok(identity_of(l))
-            }),
-        )
-        .with_deadline(Duration::from_millis(100));
+        let holds = Arc::new(Holds::default());
+        let held = Arc::clone(&holds);
+        let volume = Held::Identity(listed_volume(1).key);
+        let asked = volume.clone();
+        let identify: pg_platform::mounts::Identify = Arc::new(move |l: &Listed| {
+            held.hold(asked.clone());
+            Ok(identity_of(l))
+        });
+        let reader = held_reader(Arc::new(|| Ok(vec![listed_volume(1)])), identify, &holds);
         let watch = started(Box::new(NoNotifications), reader);
         assert_eq!(watch.mounts().table().unready().len(), 1);
-        drop(release);
+        holds.release(volume);
         pg_testkit::wait_until(
             Duration::from_secs(10),
             || "the volume to come online",
@@ -1477,14 +1533,13 @@ mod tests {
     // A wait for the drives ends when it is given up, and a watch that has stopped is not waited for.
     #[test]
     fn a_wait_for_the_drives_can_be_given_up() {
-        let (release, hold) = std::sync::mpsc::channel::<()>();
-        let hold = Mutex::new(hold);
+        let holds = Arc::new(Holds::default());
+        let held = Arc::clone(&holds);
         let listing: pg_platform::mounts::Listing = Arc::new(move || {
-            let _ = lock(&hold).recv();
+            held.hold(Held::Listing);
             Ok(Vec::new())
         });
-        let reader = SystemReader::new(listing, Arc::new(|l: &Listed| Ok(identity_of(l))))
-            .with_deadline(Duration::from_millis(100));
+        let reader = held_reader(listing, Arc::new(|l: &Listed| Ok(identity_of(l))), &holds);
         let (watch, _) = MountWatch::start(Box::new(NoNotifications), reader);
         let began = Instant::now();
         let asked = AtomicUsize::new(0);
@@ -1492,42 +1547,42 @@ mod tests {
         assert!(!table.known());
         watch.stop();
         assert!(!watch.known(None, &|| false).known());
-        assert!(began.elapsed() < Duration::from_secs(5), "neither waited for its deadline");
-        drop(release);
+        assert!(began.elapsed() < BACKSTOP, "neither waited for the read's deadline");
+        holds.release(Held::Listing);
     }
 
     #[test]
     fn a_started_watch_reads_once_and_a_ticket_is_answered_by_a_read_after_it() {
         let slot = Arc::new(Mutex::new(None));
-        let listings = Arc::new(AtomicUsize::new(0));
+        let listings = Arc::new(Mutex::new(0));
         let fail = Arc::new(AtomicBool::new(false));
         let reader = reader_of(2, Arc::clone(&listings), fail);
         let (watch, registration) = MountWatch::start(Box::new(Fake { sink: slot, registration: None }), reader);
         assert!(registration.is_none());
         assert_eq!(watch.known(Some(soon()), &|| false).mounts().len(), 2, "the worker's first read");
-        assert_eq!(listings.load(Ordering::SeqCst), 1, "the start's one read");
+        assert_eq!(*listings.lock().unwrap(), 1, "the start's one read");
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(listings.load(Ordering::SeqCst), 1, "nothing asks for a read, so none is made");
+        assert_eq!(*listings.lock().unwrap(), 1, "nothing asks for a read, so none is made");
         let ticket = watch.request_read();
         assert_eq!(watch.wait_for(ticket, soon()), Wait::Read);
-        assert_eq!(listings.load(Ordering::SeqCst), 2, "the ticket made one read");
+        assert_eq!(*listings.lock().unwrap(), 2, "the ticket made one read");
         watch.stop();
     }
 
     #[test]
     fn a_burst_of_events_is_one_or_two_reads_and_the_last_event_is_read() {
         let slot = Arc::new(Mutex::new(None));
-        let listings = Arc::new(AtomicUsize::new(0));
+        let listings = Arc::new(Mutex::new(0));
         let reader = reader_of(1, Arc::clone(&listings), Arc::new(AtomicBool::new(false)));
         let watch = started(Box::new(Fake { sink: Arc::clone(&slot), registration: None }), reader);
-        let before = listings.load(Ordering::SeqCst);
+        let before = *listings.lock().unwrap();
         for _ in 0..5 {
             report(&slot, EventKind::Arrival);
         }
         let ticket = watch.request_read();
         assert_eq!(watch.wait_for(ticket, soon()), Wait::Read);
         std::thread::sleep(Duration::from_millis(400));
-        let reads = listings.load(Ordering::SeqCst) - before;
+        let reads = *listings.lock().unwrap() - before;
         assert!((1..=3).contains(&reads), "a burst is read once or twice (the gap), not per event: {reads}");
         watch.stop();
     }
@@ -1535,7 +1590,7 @@ mod tests {
     #[test]
     fn a_failed_read_gives_the_ticket_failed_and_keeps_one_notice_until_a_read_succeeds() {
         let slot = Arc::new(Mutex::new(None));
-        let listings = Arc::new(AtomicUsize::new(0));
+        let listings = Arc::new(Mutex::new(0));
         let fail = Arc::new(AtomicBool::new(false));
         let reader = reader_of(1, Arc::clone(&listings), Arc::clone(&fail));
         let watch = started(Box::new(Fake { sink: slot, registration: None }), reader);
@@ -1612,14 +1667,14 @@ mod tests {
 
     #[test]
     fn an_unsupported_source_posts_nothing_and_a_failed_registration_is_said() {
-        let reader = reader_of(0, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let reader = reader_of(0, Arc::new(Mutex::new(0)), Arc::new(AtomicBool::new(false)));
         let (stub, registration) = MountWatch::start(Box::new(NoNotifications), reader);
         assert_eq!(registration.map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
         assert!(lock(&stub.shared.pending).is_empty(), "an unsupported source is not a failure to show");
         assert!(!stub.devices_notify());
         stub.stop();
 
-        let reader = reader_of(0, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let reader = reader_of(0, Arc::new(Mutex::new(0)), Arc::new(AtomicBool::new(false)));
         let failing = Fake { sink: Arc::new(Mutex::new(None)), registration: Some(io::ErrorKind::PermissionDenied) };
         let (watch, registration) = MountWatch::start(Box::new(failing), reader);
         assert_eq!(registration.map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
@@ -1637,7 +1692,7 @@ mod tests {
     #[test]
     fn stop_is_idempotent_ends_the_subscriptions_and_releases_a_waiting_ticket() {
         let slot = Arc::new(Mutex::new(None));
-        let reader = reader_of(1, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let reader = reader_of(1, Arc::new(Mutex::new(0)), Arc::new(AtomicBool::new(false)));
         let (watch, _) = MountWatch::start(Box::new(Fake { sink: slot, registration: None }), reader);
         assert!(watch.subscribe().is_some(), "a running watch has a bus");
         let started = Instant::now();
@@ -1651,13 +1706,18 @@ mod tests {
 
     #[test]
     fn a_hung_identity_read_does_not_hold_up_the_stop() {
+        use std::sync::mpsc::RecvTimeoutError;
         let slot = Arc::new(Mutex::new(None));
         let (release, hold) = std::sync::mpsc::channel::<()>();
         let hold = Mutex::new(hold);
         let listing: pg_platform::mounts::Listing = Arc::new(|| Ok(vec![listed_volume(1)]));
         let identify: pg_platform::mounts::Identify = Arc::new(move |_: &Listed| {
-            // The identity read blocks until the test releases it, which it never does before the stop.
-            let _ = lock(&hold).recv_timeout(Duration::from_secs(5));
+            // The identity read blocks until the test releases it, which it never does before the stop: five seconds at
+            // most, and the read goes on either way.
+            let held = lock(&hold);
+            match held.recv_timeout(Duration::from_secs(5)) {
+                Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+            }
             Ok(pg_platform::mounts::Probe::Identified(pg_platform::mounts::Identity {
                 volume: 1,
                 device: None,
@@ -1693,7 +1753,7 @@ mod tests {
         let sink = Arc::new(Mutex::new(None));
         let asked = Arc::new(AtomicUsize::new(0));
         let source = Retrying { sink: Arc::clone(&sink), asked: Arc::clone(&asked) };
-        let reader = reader_of(1, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let reader = reader_of(1, Arc::new(Mutex::new(0)), Arc::new(AtomicBool::new(false)));
         let (watch, registration) = MountWatch::start(Box::new(source), reader);
         assert_eq!(registration.map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
         assert!(!watch.devices_notify());
@@ -1730,7 +1790,7 @@ mod tests {
                 label: Some(format!("v{volume}")),
             }))
         });
-        SystemReader::new(listing, identify).with_deadline(Duration::from_millis(300))
+        SystemReader::new(listing, identify).with_deadline(BACKSTOP)
     }
 
     #[test]
@@ -1739,28 +1799,32 @@ mod tests {
         let watch = started(Box::new(NoNotifications), counting_reader(Arc::clone(&count)));
         // The listener holds the watch weakly, as the app's does, so it can call the watch's methods on the worker's thread.
         let watch = Arc::new(watch);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(0));
         let back = Arc::downgrade(&watch);
         let counted = Arc::clone(&calls);
+        // What each call of the listener answered: the legend, the serial, the ticket of its nested read, and whether it
+        // subscribed.
+        type Answer = (Legend, Option<u64>, Ticket, bool);
+        let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
+        let answered = Arc::clone(&answers);
         watch.add_listener(Arc::new(move || {
             if let Some(watch) = back.upgrade() {
                 let snapshot = watch.snapshot();
-                let _ = Legend::of(&snapshot);
-                let _ = watch.serial_of(1);
-                let _ = watch.request_read();
-                let _ = watch.subscribe();
+                let answer: Answer =
+                    (Legend::of(&snapshot), watch.serial_of(1), watch.request_read(), watch.subscribe().is_some());
+                answered.lock().unwrap().push(answer);
             }
-            counted.fetch_add(1, Ordering::SeqCst);
+            *counted.lock().unwrap() += 1;
         }));
         // A second volume: the table changes, so the listener is called on the worker's thread.
         count.store(2, Ordering::SeqCst);
         let ticket = watch.request_read();
         assert_eq!(watch.wait_for(ticket, soon()), Wait::Read);
-        pg_testkit::wait_until(
-            Duration::from_secs(10),
-            || "the listener to return",
-            || calls.load(Ordering::SeqCst) > 0,
-        );
+        pg_testkit::wait_until(Duration::from_secs(10), || "the listener to return", || *calls.lock().unwrap() > 0);
+        // The nested read the listener asked for is answered, and its subscription was made (the watch is not stopped).
+        let answer = answers.lock().unwrap()[0].clone();
+        assert!(answer.3, "a running watch subscribes");
+        assert_eq!(watch.wait_for(answer.2, soon()), Wait::Read);
         watch.stop();
     }
 }

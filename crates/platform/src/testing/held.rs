@@ -63,6 +63,9 @@ pub fn hold(path: &Path, access: Access) -> std::io::Result<Option<Held>> {
 #[cfg(unix)]
 impl Drop for Held {
     fn drop(&mut self) {
-        let _ = std::fs::set_permissions(&self.path, self.before.clone());
+        if let Err(err) = std::fs::set_permissions(&self.path, self.before.clone()) {
+            // The file stays unreadable or read-only for the tests after this one: the failure is counted.
+            crate::diag::failure("held_permissions_not_restored", &format!("{}: {err}", self.path.display()));
+        }
     }
 }

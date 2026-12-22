@@ -6,8 +6,8 @@ fn main() -> std::io::Result<()> {
     if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
         println!("cargo:rerun-if-changed=resources/app.ico");
         let mut res = winres::WindowsResource::new();
-        res.set_icon("resources/app.ico");
-        res.compile()
+        res.set_icon("resources/app.ico")
+            .compile()
             .map_err(|e| std::io::Error::new(e.kind(), format!("embedding resources/app.ico in gallery.exe: {e}")))?;
     }
     Ok(())

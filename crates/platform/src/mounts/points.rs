@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(udev_label(&folder, packed_device(b"8:18").unwrap()), None, "no database file: no label");
         std::fs::write(folder.join("b8:19"), "E:ID_FS_TYPE=vfat\n").unwrap();
         assert_eq!(udev_label(&folder, packed_device(b"8:19").unwrap()), None, "no label line: none");
-        let _ = std::fs::remove_dir_all(&folder);
+        crate::testing::remove_tree(&folder);
     }
 
     #[test]

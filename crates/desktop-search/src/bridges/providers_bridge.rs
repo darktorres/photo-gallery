@@ -93,6 +93,10 @@ pub mod ffi {
     }
 }
 
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the SAFETY comment below: the queue's mutex guards the job, and one holder has it at a time"
+)]
 // SAFETY: a job is a C++ object with no thread affinity: the queue's mutex guards it, and a waiter holds it only until it
 // is woken, from any thread, which hands it back to the queue. Only one holder has it at a time.
 unsafe impl Send for ffi::YandexJob {}

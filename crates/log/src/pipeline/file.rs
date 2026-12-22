@@ -102,11 +102,10 @@ pub(crate) struct Pipe<T> {
     done: Condvar,
     /// The most items the queue holds.
     cap: usize,
-    /// Pushes that had to wait for room.
-    waits: AtomicU64,
 }
 
-/// The queue's items and its counts.
+/// The queue's items and its counts. Every push and take holds the lock, so the counts are the pushers' and the
+/// consumer's own, summed under it.
 struct PipeState<T> {
     /// The items not yet taken, oldest first.
     items: VecDeque<T>,
@@ -114,18 +113,19 @@ struct PipeState<T> {
     pushed: u64,
     /// Items the consumer has taken and finished.
     finished: u64,
+    /// Pushes that had to wait for room.
+    waits: u64,
 }
 
 impl<T> Pipe<T> {
     /// An empty queue of at most `cap` items.
     pub(crate) const fn new(cap: usize) -> Pipe<T> {
         Pipe {
-            state: Mutex::new(PipeState { items: VecDeque::new(), pushed: 0, finished: 0 }),
+            state: Mutex::new(PipeState { items: VecDeque::new(), pushed: 0, finished: 0, waits: 0 }),
             space: Condvar::new(),
             work: Condvar::new(),
             done: Condvar::new(),
             cap,
-            waits: AtomicU64::new(0),
         }
     }
 
@@ -133,7 +133,7 @@ impl<T> Pipe<T> {
     pub(crate) fn push(&self, item: T) {
         let mut state = lock(&self.state);
         if state.items.len() >= self.cap {
-            self.waits.fetch_add(1, Ordering::Relaxed);
+            state.waits = state.waits.saturating_add(1);
             while state.items.len() >= self.cap {
                 state = self.space.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
@@ -149,7 +149,7 @@ impl<T> Pipe<T> {
         let deadline = Instant::now() + timeout;
         let mut state = lock(&self.state);
         if state.items.len() >= self.cap {
-            self.waits.fetch_add(1, Ordering::Relaxed);
+            state.waits = state.waits.saturating_add(1);
             while state.items.len() >= self.cap {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -217,7 +217,7 @@ impl<T> Pipe<T> {
 
     /// Pushes that had to wait for room, so far.
     pub(crate) fn waits(&self) -> u64 {
-        self.waits.load(Ordering::Relaxed)
+        lock(&self.state).waits
     }
 
     /// Items queued now (not yet taken).
@@ -248,11 +248,14 @@ thread_local! {
 /// The mono time (ms) the write in progress started, or 0 when no write is running. The watchdog reads it.
 static WRITE_STARTED: AtomicU64 = AtomicU64::new(0);
 
-/// The write failures not yet taken by the reporter (bounded by [`FAILURE_CAP`]).
-static FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The write failures: the texts not yet taken by the reporter (bounded by [`FAILURE_CAP`]), and how many there have been.
+#[derive(Debug)]
+struct Failures {
+    texts: Vec<String>,
+    count: u64,
+}
 
-/// Every write failure so far, including the ones past the cap.
-static FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
+static FAILURES: Mutex<Failures> = Mutex::new(Failures { texts: Vec::new(), count: 0 });
 
 /// The process's start (ms since 1970), read once: the name of its run file and its fallback file.
 static PROCESS_START: OnceLock<u64> = OnceLock::new();
@@ -357,7 +360,10 @@ pub(crate) fn create(home: &Path, start_ms: u64, pid: u32) -> io::Result<&'stati
     let path = logs.join(run_file_name(start_ms, pid));
     let live = LiveFile::hold(&path.with_extension(SIDECAR_EXT))?;
     let file = append::open(&path)?;
-    let _ = RUN.set(Run { path, start_ms, file, _live: live });
+    // Another caller may have created the run file since the check above: then its run stays, and this one is dropped.
+    if RUN.set(Run { path, start_ms, file, _live: live }).is_err() {
+        tracing::debug!("the run file was created by another caller; this one is not used");
+    }
     let run = RUN.get().ok_or_else(|| io::Error::other("the run file was not set"))?;
     start_writer(run);
     Ok(run)
@@ -369,7 +375,7 @@ fn start_writer(run: &'static Run) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("pg-log-writer".to_string()).spawn(move || {
-            let _ = ON_WRITER.try_with(|flag| flag.set(true));
+            ON_WRITER.try_with(|flag| flag.set(true)).unwrap_or_default();
             writer_loop(run, &QUEUE);
         });
         if spawned.is_ok() {
@@ -380,12 +386,9 @@ fn start_writer(run: &'static Run) {
 
 /// The writer thread's loop: takes what is queued, serialises each record once into a buffer, and writes the buffer in
 /// calls of up to [`BATCH_BYTES`], then marks the records done.
-#[expect(
-    clippy::infinite_loop,
-    reason = "the writer thread serves the queue until the process ends: `take_all` waits for the next record, and nothing \
-              tells it to stop (a shutdown waits on `finish`, not on the thread)"
-)]
-fn writer_loop(run: &Run, pipe: &Pipe<Record>) {
+/// The writer thread serves the queue until the process ends: `take_all` waits for the next record, and nothing tells it to
+/// stop (a shutdown waits on `finish`, not on the thread). Its return type says so: it never returns.
+fn writer_loop(run: &Run, pipe: &Pipe<Record>) -> ! {
     let mut buf: Vec<u8> = Vec::with_capacity(BATCH_BYTES);
     loop {
         let records = pipe.take_all();
@@ -537,22 +540,22 @@ pub(crate) fn write_started_ms() -> u64 {
 
 /// Queues a write failure for the reporter. The queue is bounded; later failures are only counted.
 pub(crate) fn post_failure(text: String) {
-    FAILURE_COUNT.fetch_add(1, Ordering::SeqCst);
     let mut failures = lock(&FAILURES);
-    if failures.len() < FAILURE_CAP {
-        failures.push(text);
+    failures.count = failures.count.saturating_add(1);
+    if failures.texts.len() < FAILURE_CAP {
+        failures.texts.push(text);
     }
 }
 
 /// The write failures queued since the last call, in the order they happened. The reporter (the driver's stderr, the
 /// window's notice) calls this; the queue is then empty.
 pub fn take_write_failures() -> Vec<String> {
-    std::mem::take(&mut *lock(&FAILURES))
+    std::mem::take(&mut lock(&FAILURES).texts)
 }
 
 /// Every write failure so far, including those past the queue's cap.
 pub(crate) fn failure_count() -> u64 {
-    FAILURE_COUNT.load(Ordering::SeqCst)
+    lock(&FAILURES).count
 }
 
 /// The fallback file of this process: `<temp>/pg-gallery-fallback/<start>-<pid>.log`.
@@ -616,7 +619,12 @@ pub(crate) fn sweep_runs(logs: &Path, now_ms: u64) -> io::Result<usize> {
             continue;
         }
         if fs::remove_file(log.as_path()).is_ok() {
-            let _ = fs::remove_file(sidecar.as_path());
+            // A sidecar that is already gone is no failure; any other failure is reported with the write failures.
+            if let Err(error) = fs::remove_file(sidecar.as_path())
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                post_failure(format!("removing {} failed: {error}", sidecar.display()));
+            }
             removed += 1;
         }
     }
@@ -810,7 +818,7 @@ mod tests {
         pipe.push(1);
         assert_eq!(pipe.push_within(2, Duration::from_millis(20)), Err(2), "the item comes back for the fallback");
         assert_eq!(pipe.waits(), 1);
-        let _ = pipe.take_all();
+        assert_eq!(pipe.take_all(), vec![1], "the queued item is still there, and it is taken here");
         assert_eq!(pipe.push_within(3, Duration::from_millis(20)), Ok(()));
     }
 
@@ -839,7 +847,11 @@ mod tests {
     fn the_writer_loop_writes_each_record_as_one_line_in_order() {
         let run: &'static Run = Box::leak(Box::new(scratch_run("writer-loop")));
         let pipe: &'static Pipe<Record> = Box::leak(Box::new(Pipe::new(8)));
-        let _writer = std::thread::spawn(move || writer_loop(run, pipe));
+        let writer = std::thread::spawn(move || {
+            writer_loop(run, pipe);
+        });
+        // The writer serves the queue for the rest of the test process: dropping its handle detaches it.
+        drop(writer);
         for i in 0..20 {
             pipe.push(Record::new(Kind::Event, Level::Info, "pg_test", &format!("n{i}")));
         }

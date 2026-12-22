@@ -105,11 +105,15 @@ fn main() -> Result<()> {
     let variants: Vec<&str> = chosen(&named, &VARIANTS)?.into_iter().copied().collect();
     let dir = pg_testkit::run_folder("scratch_catalog", "pairs-write-probe")?;
     let db = dir.join("catalog.sqlite");
-    std::fs::copy(source, &db).context("copy the catalog")?;
+    let size = std::fs::metadata(source).context("the catalog's size")?.len();
+    let copied = std::fs::copy(source, &db).context("copy the catalog")?;
+    ensure!(copied == size, "copied {copied} bytes of a {size}-byte catalog");
     // A WAL-mode catalog keeps its newest pages in its log until a checkpoint: the copy takes the log too.
     let log = wal_of(Path::new(source));
     if log.try_exists().context("check the catalog's log")? {
-        std::fs::copy(&log, wal_of(&db)).context("copy the catalog's log")?;
+        let size = std::fs::metadata(&log).context("the catalog's log's size")?.len();
+        let copied = std::fs::copy(&log, wal_of(&db)).context("copy the catalog's log")?;
+        ensure!(copied == size, "copied {copied} bytes of a {size}-byte log");
     }
 
     let mut times: BTreeMap<&str, Vec<(Duration, Duration, u64)>> = BTreeMap::new();
@@ -118,13 +122,14 @@ fn main() -> Result<()> {
         // Each run starts at another variant, so no variant always follows the same one.
         for k in 0..variants.len() {
             let Some(&variant) = variants.get((k + run) % variants.len()) else { continue };
-            reset(&db)?;
+            let owing = reset(&db)?;
             let conn = open(&db)?;
             if !plans_shown {
                 show_plans(&conn)?;
                 plans_shown = true;
             }
             let pictures = load(&conn, pairs)?;
+            ensure!(pictures.len() == owing, "{owing} pictures owe their pairs, and the load reads {}", pictures.len());
             let (stmts, commits) = timed(&conn, &pictures, variant)?;
             let wal = std::fs::metadata(wal_of(&db)).map_or(0, |m| m.len());
             check(&conn, variant, &pictures)?;
@@ -144,7 +149,7 @@ fn main() -> Result<()> {
         writeln!(out, "{variant}: {stmts:.1}, {commits:.1}, {total:.1}; WAL {wal:.1}")?;
     }
     drop(out);
-    std::fs::remove_dir_all(&dir)?;
+    pg_testkit::remove_app_folder(&dir)?;
     Ok(())
 }
 
@@ -157,11 +162,11 @@ fn open(db: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Every picture owes its pairs, none is stored, and the WAL is empty.
-fn reset(db: &Path) -> Result<()> {
+/// Every picture owes its pairs, none is stored, and the WAL is empty; returns how many pictures owe.
+fn reset(db: &Path) -> Result<usize> {
     let conn = open(db)?;
     conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM pdq_pairs; DELETE FROM pairs_owed;")?;
-    conn.execute(
+    let owing = conn.execute(
         "INSERT INTO pairs_owed(file_id) SELECT a.file_id FROM analysis a CROSS JOIN files f
          WHERE f.id = a.file_id AND f.volume IS NOT NULL AND a.pdq_dihedral IS NOT NULL AND a.pdq_quality >= ?1
          ORDER BY a.file_id",
@@ -174,7 +179,7 @@ fn reset(db: &Path) -> Result<()> {
         pg_dbfile::merge_wal(&conn)? == pg_dbfile::Merge::Complete,
         "the copy's WAL didn't merge: a reader holds it"
     );
-    Ok(())
+    Ok(owing)
 }
 
 /// The set statements' plans: each id of the array a seek by key.
@@ -218,6 +223,8 @@ fn timed(conn: &Connection, pictures: &[Picture], variant: &str) -> Result<(Dura
         conn.query_row("SELECT sum(length(pdq_dihedral)) FROM analysis", [], |_| Ok(()))?;
     }
     let (mut stmts, mut commits) = (Duration::ZERO, Duration::ZERO);
+    // The pairs stored and the pictures marked done, as the statements report them.
+    let (mut written, mut removed) = (0_usize, 0_usize);
     for batch in pictures.chunks(write_batch()?) {
         let writing = Instant::now();
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -229,17 +236,13 @@ fn timed(conn: &Connection, pictures: &[Picture], variant: &str) -> Result<(Dura
                 for p in batch {
                     for &(partner, distance) in &p.owns {
                         let a = pictures.get(partner).context("partner")?;
-                        if bare {
-                            pair.execute(params![a.id, p.id, distance])?;
+                        written += if bare {
+                            pair.execute(params![a.id, p.id, distance])?
                         } else {
-                            pair.execute(params![a.id, p.id, distance, a.blob, p.blob])?;
-                        }
+                            pair.execute(params![a.id, p.id, distance, a.blob, p.blob])?
+                        };
                     }
-                    if bare {
-                        done.execute([p.id])?;
-                    } else {
-                        done.execute(params![p.id, p.blob])?;
-                    }
+                    removed += if bare { done.execute([p.id])? } else { done.execute(params![p.id, p.blob])? };
                 }
             }
             "reads" | "reads-cached" => {
@@ -247,10 +250,13 @@ fn timed(conn: &Connection, pictures: &[Picture], variant: &str) -> Result<(Dura
                 for p in batch {
                     for &(partner, _) in &p.owns {
                         let a = pictures.get(partner).context("partner")?;
-                        read.query_row(params![a.id, a.blob], |r| r.get::<_, bool>(0))?;
-                        read.query_row(params![p.id, p.blob], |r| r.get::<_, bool>(0))?;
+                        let same = read.query_row(params![a.id, a.blob], |r| r.get::<_, bool>(0))?;
+                        ensure!(same, "picture {} no longer holds its hash", a.id);
+                        let same = read.query_row(params![p.id, p.blob], |r| r.get::<_, bool>(0))?;
+                        ensure!(same, "picture {} no longer holds its hash", p.id);
                     }
-                    read.query_row(params![p.id, p.blob], |r| r.get::<_, bool>(0))?;
+                    let same = read.query_row(params![p.id, p.blob], |r| r.get::<_, bool>(0))?;
+                    ensure!(same, "picture {} no longer holds its hash", p.id);
                 }
             }
             "noop" => {
@@ -265,10 +271,14 @@ fn timed(conn: &Connection, pictures: &[Picture], variant: &str) -> Result<(Dura
                 }
             }
             "empty" => {}
-            "set" | "set-read" => set_guard(conn, pictures, batch, variant == "set")?,
+            "set" | "set-read" => {
+                let (inserted, deleted) = set_guard(conn, pictures, batch, variant == "set")?;
+                written += inserted;
+                removed += deleted;
+            }
             "set-delete" => {
                 let owners = Rc::new(batch.iter().map(|p| Value::Integer(p.id)).collect::<Vec<_>>());
-                conn.prepare_cached(SET_DELETE)?.execute([owners])?;
+                removed += conn.prepare_cached(SET_DELETE)?.execute([owners])?;
             }
             other => bail!("no variant {other}"),
         }
@@ -277,13 +287,25 @@ fn timed(conn: &Connection, pictures: &[Picture], variant: &str) -> Result<(Dura
         commits += committing.elapsed();
         stmts += committing.duration_since(writing);
     }
+    // What the variant should have stored and marked done: the writing variants store every pair and mark every
+    // picture done; `set-delete` marks every picture done alone.
+    let (want_written, want_removed): (usize, usize) = match variant {
+        "today" | "bare" | "set" => (pictures.iter().map(|p| p.owns.len()).sum(), pictures.len()),
+        "set-delete" => (0, pictures.len()),
+        _ => (0, 0),
+    };
+    ensure!(
+        (written, removed) == (want_written, want_removed),
+        "{variant}: {written} pairs stored and {removed} pictures marked done, not {want_written} and {want_removed}"
+    );
     Ok((stmts, commits))
 }
 
 /// The set-based guard of one batch: its owners' and partners' analyses read at once; a picture passes when its stored
-/// hashes and quality are those it was paired from. With `write`, the pairs of two passing pictures are inserted and the
-/// passing owners deleted from `pairs_owed`, in one statement.
-fn set_guard(conn: &Connection, pictures: &[Picture], batch: &[Picture], write: bool) -> Result<()> {
+/// hashes and quality are those it was paired from. With `write`, the pairs of two passing pictures are inserted and
+/// the passing owners deleted from `pairs_owed`, in one statement each. Returns the pairs inserted and the owners
+/// deleted (both zero without `write`).
+fn set_guard(conn: &Connection, pictures: &[Picture], batch: &[Picture], write: bool) -> Result<(usize, usize)> {
     let mut ids: Vec<i64> = batch.iter().map(|p| p.id).collect();
     for p in batch {
         for &(partner, _) in &p.owns {
@@ -309,25 +331,26 @@ fn set_guard(conn: &Connection, pictures: &[Picture], batch: &[Picture], write: 
         }
     }
     if !write {
-        return Ok(());
+        return Ok((0, 0));
     }
     passing.sort_unstable();
     let passes = |id: i64| passing.binary_search(&id).is_ok();
     let mut pair = conn.prepare_cached(BARE_PAIR)?;
     let mut owners = Vec::with_capacity(batch.len());
+    let mut inserted = 0_usize;
     for p in batch {
         for &(partner, distance) in &p.owns {
             let a = pictures.get(partner).context("partner")?;
             if passes(a.id) && passes(p.id) {
-                pair.execute(params![a.id, p.id, distance])?;
+                inserted += pair.execute(params![a.id, p.id, distance])?;
             }
         }
         if passes(p.id) {
             owners.push(Value::Integer(p.id));
         }
     }
-    conn.prepare_cached(SET_DELETE)?.execute([Rc::new(owners)])?;
-    Ok(())
+    let deleted = conn.prepare_cached(SET_DELETE)?.execute([Rc::new(owners)])?;
+    Ok((inserted, deleted))
 }
 
 /// The writing variants leave every pair stored and nothing owed; the others leave every picture owed.

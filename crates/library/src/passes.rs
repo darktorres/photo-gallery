@@ -129,7 +129,7 @@ pub(crate) fn after_pairing(inner: &Inner, catalog: &Catalog, path: &Location, p
     // thumbnail). The ids of a pairing past one page are in the catalog's outbox, drained below.
     let stale: Vec<FileId> = pairing.replaced_ids.iter().chain(&pairing.deleted_ids).copied().collect();
     // This span is the owner of the thumbnails' forgetting, with the count up front, so a stall in them shows as this span's.
-    let span = pg_span::pg_span!(tracing::Level::INFO, "scan.forget", outbox_pages = tracing::field::Empty);
+    let span = pg_span::pg_span!(tracing::Level::INFO, "scan.forget");
     let _entered = span.enter();
     span.total(count_u64(stale.len()));
     {
@@ -158,7 +158,7 @@ pub(crate) fn after_pairing(inner: &Inner, catalog: &Catalog, path: &Location, p
         };
         catalog.drain_pair_outbox(&never, &mut forget)
     };
-    span.record("outbox_pages", pages);
+    tracing::info!(outbox_pages = pages, "scan.forget: the outbox is drained");
     if let Err(e) = drained {
         let error = tidy(&format!("the pairing's outbox was not drained: {e}"), ERROR_CAP);
         inner.notify(Notice::ScanFailed { root: path.clone(), error, walk: false });
@@ -328,7 +328,7 @@ impl Pass<Cx<'_>> for Scans {
                     if matches!(reason, RefusedReason::VolumeOffline) {
                         // Said, so the rescan (or adding the folder again) that asked for it is not silent: the walk waits for the drive.
                         cx.inner.notify(Notice::ScanWaits { root: path.clone() });
-                        cx.inner.hand(Handed::Refused { path: path.clone(), table: Arc::clone(&table) });
+                        cx.inner.hand(Handed::Refused { path, table: Arc::clone(&table) });
                     }
                 }
                 // Another walk of an overlapping folder holds its lease (in this process or another): nothing was

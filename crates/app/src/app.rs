@@ -78,6 +78,9 @@ pub struct App {
     /// [`App::stop`] left the library's job running past its wait: [`App::shutdown`] then closes the catalog connections
     /// without the merge that would wait on the job's own connections (IMPORT_FAILURES row B).
     job_left_running: AtomicBool,
+    /// [`App::stop`] has run (set when it ends, whether or not the job was left running). [`App::shutdown`] runs it first
+    /// when it has not: the lanes and services hold catalog connections until they stop.
+    stop_ran: AtomicBool,
 }
 
 /// The log line for a caution about the catalog's folder (`pg_platform::dir::folder_caution`).
@@ -270,6 +273,7 @@ impl App {
             yandex,
             shut: AtomicBool::new(false),
             job_left_running: AtomicBool::new(false),
+            stop_ran: AtomicBool::new(false),
         })
     }
 
@@ -360,6 +364,7 @@ impl App {
         pg_span::note("app.stop: the point lane");
         self.point.stop();
         pg_span::note("app.stop: stopped");
+        self.stop_ran.store(true, Ordering::Release);
         stopped
     }
 
@@ -372,7 +377,9 @@ impl App {
     /// The end, after [`App::stop`] and once nothing borrows the app's images (so the front end may keep it in a `static`):
     /// the thumbnail cache writes what it holds and merges its WAL; then the catalog connections close, the keeper last,
     /// so the last connection to the file deletes its WAL. Afterwards the app has no connections; it must not be used.
-    /// Idempotent: the first call does it, and dropping the app calls it too.
+    /// When [`App::stop`] has not run, this runs it first (its error is logged), so the background work and the lanes that
+    /// hold catalog connections end before those connections close. Idempotent: the first call does it, and dropping the app
+    /// calls it too.
     ///
     /// When [`App::stop`] left the library's job running (and it runs still), the catalog connections close without their
     /// merge: the job's own connections keep the log in use, so the merge could not finish and would only wait out the
@@ -383,6 +390,11 @@ impl App {
         if self.shut.swap(true, Ordering::AcqRel) {
             return;
         }
+        if !self.stop_ran.load(Ordering::Acquire)
+            && let Err(e) = self.stop()
+        {
+            tracing::warn!("{e}");
+        }
         let _parked = pg_span::parked_for("app.shutdown");
         // The drives stop first: their workers write the catalog's names and post notices, so they end before the inbox and
         // the catalog connections close.
@@ -392,7 +404,8 @@ impl App {
         self.thumbs.close();
         // The cache's last events are posted before the inbox writes what it has queued and stops. A cache still waiting for
         // its file's lock has given up (`ThumbCache::close`).
-        for thread in std::mem::take(&mut *self.cache_threads.lock().unwrap_or_else(PoisonError::into_inner)) {
+        let threads = std::mem::take(&mut *self.cache_threads.lock().unwrap_or_else(PoisonError::into_inner));
+        for thread in threads {
             if thread.join().is_err() {
                 tracing::error!("a thread of the thumbnail cache panicked");
             }
@@ -416,12 +429,6 @@ impl App {
 /// kept in a `static` is never dropped, and calls [`App::shutdown`] itself.)
 impl Drop for App {
     fn drop(&mut self) {
-        if self.shut.load(Ordering::Acquire) {
-            return;
-        }
-        if let Err(e) = self.stop() {
-            tracing::warn!("{e}");
-        }
         self.shutdown();
     }
 }
@@ -563,7 +570,7 @@ mod tests {
         assert!(matches!(replies.recv().unwrap(), Err(Error::UnknownFile(id)) if id == FileId::new(2)));
         app.shutdown();
         drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // The shutdown is idempotent, and the drop calls it: after either, nothing holds the app's files, so its folder can
@@ -626,7 +633,7 @@ mod tests {
         let drive: String = dir.to_string_lossy().chars().take(2).collect();
         let present = Arc::new(AtomicBool::new(false));
         let listing: Listing = {
-            let (present, drive) = (Arc::clone(&present), drive.clone());
+            let (present, drive) = (Arc::clone(&present), drive);
             Arc::new(move || {
                 if !present.load(Ordering::SeqCst) {
                     return Ok(Vec::new());
@@ -737,7 +744,7 @@ mod tests {
     }
 
     // Drives whose listing does not come hold up nothing: the app opens, its library starts, and the late listing makes the
-    // drives known by itself. The shutdown waits for a listing that never comes no more than the open did.
+    // drives known by itself. A shutdown while the listing never comes ends too.
     #[test]
     fn the_app_opens_while_the_drives_do_not_answer() {
         use std::time::{Duration, Instant};
@@ -746,23 +753,33 @@ mod tests {
 
         use crate::config::MountParts;
 
+        // A read's deadline here is far past `LIMIT`, so an open or a shutdown that waited for the listing is over the
+        // limit, and one that didn't is under it however busy the machine is.
+        const DEADLINE: Duration = Duration::from_secs(600);
+        const LIMIT: Duration = Duration::from_secs(60);
+
         for answers in [true, false] {
             let dir = pg_testkit::run_folder("scratch_app", "drives-late").unwrap();
             let (release, hold) = std::sync::mpsc::channel::<()>();
             let hold = Mutex::new(hold);
             let listing: Listing = Arc::new(move || {
-                let _ = hold.lock().unwrap().recv();
+                let held = hold.lock().unwrap();
+                match held.recv() {
+                    Ok(()) | Err(_) => {}
+                }
                 Ok(Vec::new())
             });
             let reader = SystemReader::new(
                 listing,
                 Arc::new(|_| Ok(Probe::Identified(Identity { volume: 77, device: None, label: None }))),
-            );
+            )
+            .with_deadline(DEADLINE);
             let parts = MountParts { source: Box::new(crate::mount_watch::NoNotifications), reader };
             let began = Instant::now();
             let app = App::open(Config { mounts: MountsSource::Injected(parts), ..Config::in_home(&dir) }).unwrap();
-            app.library().start().unwrap();
-            assert!(began.elapsed() < Duration::from_secs(5), "the open waited: {:?}", began.elapsed());
+            let started = app.library().start().unwrap();
+            assert!(std::ptr::eq(started, app.library().running().unwrap()), "start gives the running library");
+            assert!(began.elapsed() < LIMIT, "the open waited: {:?}", began.elapsed());
             assert!(!app.library().mounts().table().known(), "the drives are not read yet");
             if answers {
                 // The listings after this one answer at once: a closed channel does not block.
@@ -775,7 +792,7 @@ mod tests {
                 let began = Instant::now();
                 app.stop().unwrap();
                 app.shutdown();
-                assert!(began.elapsed() < Duration::from_secs(10), "the shutdown waited: {:?}", began.elapsed());
+                assert!(began.elapsed() < LIMIT, "the shutdown waited: {:?}", began.elapsed());
                 drop(release);
             }
             drop(app);
@@ -800,13 +817,20 @@ mod tests {
             .unwrap();
             lock.lock().unwrap();
             let app = App::open(config).unwrap();
-            app.library().start().unwrap();
+            let started = app.library().start().unwrap();
+            assert!(std::ptr::eq(started, app.library().running().unwrap()), "start gives the running library");
             assert!(app.thumbs().is_opening(), "the app is open before its cache");
             assert!(!app.library().quiescent(), "the thumbnail pass is still owed");
             if lets_go {
                 drop(lock);
                 app.thumbs().wait_opened();
                 assert!(app.thumbs().cap().unwrap() > 0, "the cache is open");
+                // The pass the open released runs out first, so the stop has no job in progress to wait for.
+                pg_testkit::wait_until(
+                    Duration::from_secs(60),
+                    || "the thumbnail pass to run",
+                    || app.library().quiescent(),
+                );
                 app.stop().unwrap();
                 app.shutdown();
             } else {

@@ -19,7 +19,6 @@
 //! or a regression.
 
 use std::cell::RefCell;
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use crate::names;
@@ -89,13 +88,16 @@ fn statement_name(sql: &str) -> &'static str {
         return name;
     }
     let name = names::leak(normalise(sql));
-    let _ = CACHE.try_with(|cache| {
-        if let Ok(mut cache) = cache.try_borrow_mut()
-            && let Some(entry) = cache.get_mut(slot_of(sql))
-        {
-            *entry = Some(Entry { addr: sql.as_ptr().addr(), raw: sql.into(), name, reprepare: None });
-        }
-    });
+    // A thread at teardown keeps no cache: the name is then made again on its next statement.
+    CACHE
+        .try_with(|cache| {
+            if let Ok(mut cache) = cache.try_borrow_mut()
+                && let Some(entry) = cache.get_mut(slot_of(sql))
+            {
+                *entry = Some(Entry { addr: sql.as_ptr().addr(), raw: sql.into(), name, reprepare: None });
+            }
+        })
+        .unwrap_or_default();
     name
 }
 
@@ -108,7 +110,8 @@ fn reprepare_name(sql: &str) -> &'static str {
         return name;
     }
     let name = named(statement_name(sql));
-    let _ = cached(sql, |entry| entry.reprepare = Some(name));
+    // Whether the entry is still cached is not needed: when it is not (it was evicted), the next recompile names it again.
+    cached(sql, |entry| entry.reprepare = Some(name)).unwrap_or_default();
     name
 }
 
@@ -134,28 +137,20 @@ pub(crate) fn normalise(sql: &str) -> String {
             '\'' => {
                 // A string literal, with '' as an escaped quote.
                 while let Some(inner) = chars.next() {
-                    if inner == '\'' {
-                        if chars.peek() == Some(&'\'') {
-                            chars.next();
-                        } else {
-                            break;
-                        }
+                    if inner == '\'' && chars.next_if_eq(&'\'').is_none() {
+                        break;
                     }
                 }
                 out.push('?');
                 after_word = false;
             }
             '?' => {
-                while chars.peek().is_some_and(char::is_ascii_digit) {
-                    chars.next();
-                }
+                while chars.next_if(char::is_ascii_digit).is_some() {}
                 out.push('?');
                 after_word = false;
             }
             c if c.is_ascii_digit() && !after_word => {
-                while chars.peek().is_some_and(|d| d.is_ascii_alphanumeric() || *d == '.') {
-                    chars.next();
-                }
+                while chars.next_if(|d| d.is_ascii_alphanumeric() || *d == '.').is_some() {}
                 out.push('?');
                 after_word = false;
             }
@@ -176,7 +171,7 @@ pub(crate) fn normalise(sql: &str) -> String {
         let cut = out.char_indices().nth(CUT_AT).map_or(out.len(), |(index, _)| index);
         let hash = fnv1a(out.as_bytes());
         out.truncate(cut);
-        let _ = write!(out, "…#{hash:016x}");
+        out.push_str(&format!("…#{hash:016x}"));
     }
     out
 }

@@ -634,11 +634,10 @@ impl Query {
     /// Choose a value of a list facet, or unchoose it if it is chosen.
     pub fn toggle(&mut self, choice: Choice) {
         fn flip<T: PartialEq>(list: &mut Vec<T>, value: T) {
-            match list.iter().position(|v| *v == value) {
-                Some(i) => {
-                    list.remove(i);
-                }
-                None => list.push(value),
+            if list.contains(&value) {
+                list.retain(|v| *v != value);
+            } else {
+                list.push(value);
             }
         }
         match choice {
@@ -761,7 +760,7 @@ mod tests {
             let q = only(facet);
             assert!(q.is_set(facet), "{facet:?} is set by its own value");
             assert_eq!(q.active(), 1, "{facet:?} is the only filter");
-            let mut cleared = q.clone();
+            let mut cleared = q;
             cleared.clear(facet);
             assert!(!cleared.is_set(facet), "{facet:?} is clear after its clear");
             assert!(cleared.is_empty(), "{facet:?}: clearing it gives the default query");

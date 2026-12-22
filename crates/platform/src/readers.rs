@@ -12,7 +12,7 @@ use std::path::Path;
 pub fn tail(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(max_bytes)))?;
+    seek_to(&mut file, len.saturating_sub(max_bytes))?;
     read_capped(&mut file, max_bytes)
 }
 
@@ -21,15 +21,26 @@ pub fn tail(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
 pub fn read_range(path: &Path, offset: u64, max_bytes: u64) -> io::Result<(Vec<u8>, u64)> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(offset))?;
+    seek_to(&mut file, offset)?;
     Ok((read_capped(&mut file, max_bytes)?, len))
 }
 
 /// Reads from `file`'s position to its end, or `max_bytes` bytes, whichever is first.
 fn read_capped(file: &mut File, max_bytes: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.by_ref().take(max_bytes).read_to_end(&mut bytes)?;
+    let read = file.by_ref().take(max_bytes).read_to_end(&mut bytes)?;
+    // The count is the number of bytes appended, which is `bytes.len()`: checked, and returned as the bytes.
+    debug_assert_eq!(read, bytes.len(), "read_to_end counts the bytes it appends");
     Ok(bytes)
+}
+
+/// Moves `file` to `at`. The position a seek returns is `at` for a file; any other is an error, since the read after it
+/// would start somewhere else.
+fn seek_to(file: &mut File, at: u64) -> io::Result<()> {
+    if file.seek(SeekFrom::Start(at))? != at {
+        return Err(io::Error::other("the file did not move to the offset asked for"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

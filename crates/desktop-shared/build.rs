@@ -157,7 +157,7 @@ fn main() -> Result<(), String> {
             .cpp_file("cpp/static_qt.cpp");
         static_qt_links()?;
     }
-    builder.build();
+    builder.build().export();
     Ok(())
 }
 

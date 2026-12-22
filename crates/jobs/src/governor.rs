@@ -103,17 +103,18 @@ mod tests {
     #[test]
     fn no_more_permits_are_held_than_the_gate_has() {
         let gate = Arc::new(CpuGate::new(2));
-        let (held, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let held = Arc::new(AtomicUsize::new(0));
         let workers: Vec<_> = (0..8)
             .map(|_| {
-                let (gate, held, most) = (gate.clone(), held.clone(), most.clone());
+                let (gate, held) = (gate.clone(), held.clone());
                 std::thread::spawn(move || {
                     for _ in 0..20 {
                         let _permit = gate.acquire();
                         let now = held.fetch_add(1, Ordering::SeqCst) + 1;
-                        most.fetch_max(now, Ordering::SeqCst);
+                        // Checked at each grant: no more than the gate's permits are held at once.
+                        assert!(now <= 2, "{now} permits held at once");
                         std::thread::sleep(Duration::from_millis(1));
-                        held.fetch_sub(1, Ordering::SeqCst);
+                        assert!(held.fetch_sub(1, Ordering::SeqCst) > 0, "a worker leaves only while it is counted");
                     }
                 })
             })
@@ -121,7 +122,6 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert!(most.load(Ordering::SeqCst) <= 2, "{} held at once", most.load(Ordering::SeqCst));
         assert_eq!(gate.free(), 2, "every permit is given back");
     }
 
@@ -130,9 +130,10 @@ mod tests {
         let gate = Arc::new(CpuGate::new(1));
         let first = gate.acquire();
         let (tx, rx) = mpsc::channel();
+        let mut arrivals = Vec::new();
         for name in ["a", "b"] {
             let (gate, tx) = (gate.clone(), tx.clone());
-            std::thread::spawn(move || tx.send((name, gate.acquire())).unwrap());
+            arrivals.push(std::thread::spawn(move || tx.send((name, gate.acquire())).unwrap()));
             // Let each arrive before the next.
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -141,5 +142,8 @@ mod tests {
         assert_eq!(name, "a", "the first to arrive is served first");
         drop(permit);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().0, "b");
+        for arrival in arrivals {
+            arrival.join().unwrap();
+        }
     }
 }

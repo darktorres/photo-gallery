@@ -16,7 +16,8 @@ pub fn parse_iso_date(s: &str) -> Option<i64> {
         }
         s.parse().ok()
     };
-    let (date, time) = s.trim().split_once('T').unwrap_or((s.trim(), ""));
+    let s = s.trim();
+    let (date, time) = s.split_once('T').unwrap_or((s, ""));
     let mut d = date.splitn(3, '-');
     let (y, m, day) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
     let (mut h, mut mi, mut sec) = (0, 0, 0);

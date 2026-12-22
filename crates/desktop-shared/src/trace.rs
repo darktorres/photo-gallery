@@ -56,7 +56,12 @@ fn beat(now: u64) {
         pg_span::gauge("ui.lag_ms", || lag_now(now_ms()));
         return;
     }
-    WORST_LAG_MS.fetch_max(lateness(last, now), Ordering::Relaxed);
+    // Only the Qt thread beats (`heartbeat`), so no other write can come between this load and the store: the mark is
+    // raised exactly as `fetch_max` raises it.
+    let late = lateness(last, now);
+    if late > WORST_LAG_MS.load(Ordering::Relaxed) {
+        WORST_LAG_MS.store(late, Ordering::Relaxed);
+    }
 }
 
 /// The gauge `ui.lag_ms` at `now`: the latest beat since the last read, or the beat overdue now when it is later (a GUI

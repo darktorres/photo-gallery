@@ -53,14 +53,16 @@ impl Chunk {
             "SELECT {columns} FROM {NAMED}{joins} WHERE l.missing = 0 AND {of}{upper}
              ORDER BY {order}path_name_key(l.name), l.id"
         ))?;
-        let mut rows = match &self.span {
-            Span::Folders { from, to } => stmt.query((from, to))?,
-            Span::Names { mid, from, to } => stmt.query((from, to, mid))?,
-        };
-        while let Some(r) = rows.next()? {
-            row(r)?;
+        {
+            // Scoped so that the rows, which borrow the statement, are finished before its status is read.
+            let mut rows = match &self.span {
+                Span::Folders { from, to } => stmt.query((from, to))?,
+                Span::Names { mid, from, to } => stmt.query((from, to, mid))?,
+            };
+            while let Some(r) = rows.next()? {
+                row(r)?;
+            }
         }
-        drop(rows);
         if stmt.get_status(StatementStatus::Sort) != 0 {
             return Err("the statement sorted: it is not the list's plan".into());
         }
@@ -226,7 +228,7 @@ impl Plan {
             chunks.len(),
             folders.len(),
             pages.as_secs_f64(),
-            (start.elapsed() - pages).as_secs_f64()
+            start.elapsed().saturating_sub(pages).as_secs_f64()
         );
         Ok(Plan { chunks, index, links, files, analysis, folders, rows })
     }
@@ -280,7 +282,8 @@ fn fetch(file: &std::fs::File, mut pages: Vec<u32>) -> Result<()> {
 
 /// Drops what Windows' file cache holds of `path`: opening it past the cache does, when no one else has it open.
 pub(super) fn drop_cache(path: &str) -> Result<()> {
-    std::fs::OpenOptions::new().read(true).custom_flags(NO_BUFFERING).open(path)?;
+    // The open is the effect: the handle is closed at once, and closing it is what lets the cache go.
+    drop(std::fs::OpenOptions::new().read(true).custom_flags(NO_BUFFERING).open(path)?);
     Ok(())
 }
 

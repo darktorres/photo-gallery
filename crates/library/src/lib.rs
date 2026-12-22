@@ -77,6 +77,12 @@ impl Error {
     }
 }
 
+/// The source of a step that found a state its own invariant rules out: a key that must be new was already there, or a
+/// value that is set once was set before. The step's words say what it was.
+#[derive(Debug, thiserror::Error)]
+#[error("an invariant of the library's state was broken")]
+pub(crate) struct Invariant;
+
 impl From<Error> for pg_jobs::failure::Failed {
     /// A failure of a pass: a pass's own failure keeps its class, anything else is an ordinary one.
     fn from(error: Error) -> pg_jobs::failure::Failed {

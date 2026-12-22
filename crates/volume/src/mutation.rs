@@ -41,30 +41,32 @@ fn file_record() -> Vec<u8> {
     )
 }
 
-/// Every parse the sweep makes of a record, run to its end; the result does not matter, only that it returns.
-fn walk_record(mut bytes: Vec<u8>) {
-    let Ok(header) = record::parse(&mut bytes) else { return };
+/// Every parse the sweep makes of a record, run to its end: the number of them that gave a value. A parse that returns
+/// is the point; the count is what a second walk of the same bytes must give again.
+fn walk_record(mut bytes: Vec<u8>) -> usize {
+    let Ok(header) = record::parse(&mut bytes) else { return 0 };
+    let mut parsed = 0;
     for attribute in record::attributes(&bytes, &header) {
         let Ok(a) = attribute else { break };
-        match (a.kind, a.body) {
-            (record::FILE_NAME, Body::Resident(v)) => {
-                let _ = FileName::parse(v).map(|n| n.units().count());
-            }
-            (record::STANDARD_INFORMATION, Body::Resident(v)) => {
-                let _ = record::security_id(v);
-            }
-            (record::REPARSE_POINT, Body::Resident(v)) => {
-                let _ = record::reparse_tag(v);
-            }
-            (record::ATTRIBUTE_LIST, Body::Resident(v)) => {
-                let _ = record::list_entries(v);
-            }
-            (_, Body::NonResident { pairs, start_vcn, .. }) => {
-                let _ = runs::decode(pairs, start_vcn);
-            }
-            _ => {}
-        }
+        parsed += match (a.kind, a.body) {
+            (record::FILE_NAME, Body::Resident(v)) => usize::from(FileName::parse(v).is_ok()),
+            (record::STANDARD_INFORMATION, Body::Resident(v)) => usize::from(record::security_id(v).is_some()),
+            (record::REPARSE_POINT, Body::Resident(v)) => usize::from(record::reparse_tag(v).is_ok()),
+            (record::ATTRIBUTE_LIST, Body::Resident(v)) => usize::from(record::list_entries(v).is_ok()),
+            (_, Body::NonResident { pairs, start_vcn, .. }) => usize::from(runs::decode(pairs, start_vcn).is_ok()),
+            _ => 0,
+        };
     }
+    parsed
+}
+
+/// The parsers that take bytes whole, and how many of them gave a value.
+fn parse_all(bytes: &[u8]) -> usize {
+    usize::from(runs::decode(bytes, 0).is_ok())
+        + usize::from(boot::parse(bytes).is_ok())
+        + usize::from(record::list_entries(bytes).is_ok())
+        + usize::from(FileName::parse(bytes).is_ok())
+        + usize::from(sds::block_entries(bytes, 0).is_ok())
 }
 
 proptest! {
@@ -76,7 +78,8 @@ proptest! {
         for (at, v) in changes {
             bytes[at] = v;
         }
-        walk_record(bytes);
+        let parsed = walk_record(bytes.clone());
+        prop_assert_eq!(walk_record(bytes), parsed, "the same bytes walk the same way");
     }
 
     #[test]
@@ -84,12 +87,9 @@ proptest! {
         let mut padded = bytes.clone();
         padded.resize(1024, 0);
         padded[..4].copy_from_slice(b"FILE");
-        walk_record(padded);
-        let _ = runs::decode(&bytes, 0);
-        let _ = boot::parse(&bytes);
-        let _ = record::list_entries(&bytes);
-        let _ = FileName::parse(&bytes);
-        let _ = sds::block_entries(&bytes, 0);
+        let parsed = walk_record(padded.clone());
+        prop_assert_eq!(walk_record(padded), parsed, "the same bytes walk the same way");
+        prop_assert_eq!(parse_all(&bytes), parse_all(&bytes), "the same bytes parse the same way");
     }
 }
 

@@ -16,10 +16,12 @@ pub fn set_write_lock_holder(db: &str, holder: Option<String>) {
     let mut holders = lock(&HOLDERS);
     match holder {
         Some(holder) => {
-            holders.insert(db.to_string(), holder);
+            // Replaces an existing entry as `insert` does; `extend` returns `()`.
+            holders.extend([(db.to_string(), holder)]);
         }
         None => {
-            holders.remove(db);
+            // A handful of databases are held at once, so the scan is cheap; `retain` returns `()`.
+            holders.retain(|name, _| name.as_str() != db);
         }
     }
 }

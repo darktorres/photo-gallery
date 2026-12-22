@@ -51,8 +51,8 @@ thread_local! {
 /// Runs the test hook at `step`. The hook is taken out while it runs, so what it does (a cleanup, a claim) passes through
 /// the same points without calling itself.
 pub(crate) fn seam(step: Step<'_>) {
-    // Read in every build, so a build without hooks uses the step's path too.
-    let _ = step.path();
+    // Traced in every build, so a build without hooks reads the step's path too.
+    tracing::trace!(path = %step.path().display(), "the protocol reached a seam");
     #[cfg(test)]
     {
         let hook = HOOK.with(|slot| slot.borrow_mut().take());
@@ -70,7 +70,8 @@ pub(crate) struct Hooked;
 #[cfg(test)]
 impl Drop for Hooked {
     fn drop(&mut self) {
-        let _ = HOOK.with(|slot| slot.borrow_mut().take());
+        // The hook is dropped here: removing it is the effect.
+        drop(HOOK.with(|slot| slot.borrow_mut().take()));
     }
 }
 

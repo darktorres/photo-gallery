@@ -112,7 +112,7 @@ pub(crate) fn release_lease(conn: &Connection, seen: &SeenCount, scan: ScanId) -
     // walk saw (empty after a complete walk, whose last transaction cleared it), named for the watchdog.
     {
         let _statement = pg_span::in_statement("DELETE FROM temp.scan_seen (release)");
-        conn.execute("DELETE FROM temp.scan_seen", [])?;
+        conn.execute_batch("DELETE FROM temp.scan_seen")?;
     }
     seen.reset();
     let _statement = pg_span::in_statement("DELETE FROM scan_leases (release)");
@@ -120,7 +120,8 @@ pub(crate) fn release_lease(conn: &Connection, seen: &SeenCount, scan: ScanId) -
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM scan_leases WHERE id = ?1)")?
         .query_row([scan.get()], |r| r.get(0))?;
     if held {
-        conn.prepare_cached("DELETE FROM scan_leases WHERE id = ?1")?.execute([scan.get()])?;
+        let released = conn.prepare_cached("DELETE FROM scan_leases WHERE id = ?1")?.execute([scan.get()])?;
+        crate::error::one_row(released, "the walk's lease")?;
     }
     Ok(())
 }

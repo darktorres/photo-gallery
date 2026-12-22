@@ -186,8 +186,11 @@ fn install() -> io::Result<c_int> {
     let mut action = unsafe { std::mem::MaybeUninit::<libc::sigaction>::zeroed().assume_init() };
     action.sa_sigaction = handler_address();
     action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-    // SAFETY: sigemptyset initialises the mask it is given.
-    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    // SAFETY: sigemptyset initialises the mask it is given; it fails only for an invalid mask pointer, which this is
+    // not.
+    if unsafe { libc::sigemptyset(&mut action.sa_mask) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: installs `on_signal`, which is async-signal-safe, for a signal nothing else handles (checked above).
     if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
         return Err(io::Error::last_os_error());
@@ -284,7 +287,8 @@ fn registers(context: *mut c_void) -> Option<(u64, u64, u64)> {
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = context;
+        // The handler always passes its context; this architecture's registers are not read, so there is no walk.
+        debug_assert!(!context.is_null(), "the handler passes its context");
         None
     }
 }
@@ -310,7 +314,10 @@ pub(super) fn located_modules() -> Vec<Located> {
     let mut found: Vec<Located> = Vec::new();
     // SAFETY: the callback receives each loaded object's header table, valid during the call, and `found`, which outlives
     // the call and is touched only by the callback while it runs.
-    unsafe { libc::dl_iterate_phdr(Some(each_object), (&raw mut found).cast()) };
+    let stopped = unsafe { libc::dl_iterate_phdr(Some(each_object), (&raw mut found).cast()) };
+    // The call returns the last non-zero value of the callback, or 0. The callback returns 0 for every object, so the
+    // result is 0 whenever the walk ran to its end.
+    debug_assert_eq!(stopped, 0, "the callback never stops the walk");
     if let Some(main) = found.iter_mut().find(|located| located.module.path.as_os_str().is_empty())
         && let Ok(exe) = std::fs::read_link("/proc/self/exe")
     {

@@ -295,7 +295,7 @@ impl qobject::Library {
             app::post(Notice::ChangesUnseen { error: pg_model::notice::error_text(&e) });
         }
         // The state as it is now, for what was announced before the pump.
-        self.as_mut().refresh_progress();
+        self.as_mut().refresh_progress_and_poke();
         self.as_mut().refresh_writes();
     }
 
@@ -315,12 +315,7 @@ impl qobject::Library {
             );
         }
         if taken.progress {
-            let failed = self.as_mut().refresh_progress();
-            // While a pass has failed files, the inbox's "N failed" link follows the pass: it is poked here, not left to
-            // the inbox's poll (30 s) or to the job's next round.
-            if failed > 0 {
-                app::get().inbox().check_now();
-            }
+            self.as_mut().refresh_progress_and_poke();
         }
         if taken.writes {
             self.as_mut().refresh_writes();
@@ -352,8 +347,16 @@ impl qobject::Library {
         }
     }
 
+    /// `refresh_progress`, and the inbox poked when a pass has failed files: the inbox's "N failed" link follows the pass, so
+    /// it is poked here, not left to the inbox's poll (30 s) or to the job's next round.
+    fn refresh_progress_and_poke(self: Pin<&mut Self>) {
+        if self.refresh_progress() > 0 {
+            app::get().inbox().check_now();
+        }
+    }
+
     /// The job's busy state, then the lane rows are told (`progressed`), which read the job's rows themselves. Returns the
-    /// pass's failed count (0 when no job runs), which `on_pass` pokes the inbox on.
+    /// pass's failed count (0 when no job runs), which `refresh_progress_and_poke` pokes the inbox on.
     fn refresh_progress(mut self: Pin<&mut Self>) -> u64 {
         let Some(library) = running() else { return 0 };
         // The first lane the window sees is a startup stage (`pg_stage_first_lane`): looked for until it is seen, then not.
@@ -415,7 +418,9 @@ impl qobject::Library {
     pub fn refresh_drives(self: Pin<&mut Self>) {
         let watch = app::get().mount_watch();
         if !watch.devices_notify() {
-            let _ = watch.request_read();
+            // The read's ticket is the watch's to log (`mounts.event`); the window waits for nothing, so it is not kept.
+            let ticket = watch.request_read();
+            tracing::debug!(?ticket, "the drives were asked to be read again");
         }
     }
 
@@ -541,9 +546,11 @@ impl qobject::Library {
     /// a row that has since changed sets the state the user asked for. The crop's -1 and a lane that has retired do nothing.
     pub fn set_lane_paused(mut self: Pin<&mut Self>, number: i32, paused: bool) {
         let Some(library) = running() else { return };
-        if let Ok(number) = usize::try_from(number) {
-            library.set_lane_paused(number, paused);
+        if let Ok(number) = usize::try_from(number)
+            && !library.set_lane_paused(number, paused)
+        {
+            tracing::trace!(number, "library: no lane of that number is running: nothing paused");
         }
-        self.as_mut().refresh_progress();
+        self.as_mut().refresh_progress_and_poke();
     }
 }

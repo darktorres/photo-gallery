@@ -222,7 +222,7 @@ mod tests {
 
         other.ensure_catalog_dir(true).unwrap();
         assert!(other.catalog_dir().is_dir(), "with create, it is made");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).expect("the test's folder is removed");
     }
 
     /// A catalog folder with no UTF-8 name is opened through an alias in the home, on Windows (a junction) and on Unix (a
@@ -246,6 +246,6 @@ mod tests {
         let catalog = crate::open_catalog(&sqlite, &mounts, &pg_model::progress::Unwatched).unwrap();
         drop(catalog);
         assert!(layout.catalog_path().exists(), "the catalog is in its own folder, through the alias");
-        let _ = std::fs::remove_dir_all(&home);
+        pg_testkit::remove_app_folder(&home).unwrap();
     }
 }

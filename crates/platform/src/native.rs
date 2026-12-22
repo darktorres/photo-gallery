@@ -143,7 +143,7 @@ impl std::fmt::Display for AlteredFolder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}: its folder {:?} ends in a dot or a space, which Windows drops from a path it normalizes",
+            "{}: its folder \"{}\" ends in a dot or a space, which Windows drops from a path it normalizes",
             self.path.display(),
             self.folder.to_string_lossy()
         )
@@ -455,7 +455,7 @@ mod tests {
         set_os_str(&mut native, dotted.join("a.jpg").as_os_str());
         let file = crate::file::open_read(&native).unwrap();
         assert_eq!(std::io::read_to_string(file).unwrap(), "dotted");
-        let _ = std::fs::remove_dir_all(verbatim(&dir));
+        crate::testing::remove_tree(&verbatim(&dir));
     }
 
     #[test]

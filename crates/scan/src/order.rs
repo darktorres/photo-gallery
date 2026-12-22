@@ -225,7 +225,11 @@ mod tests {
         let mut visited = Vec::new();
         lifo(PathRules::Posix, &root, &root, &sample(), &mut visited);
         let path = pg_testkit::run_folder("scratch_scan", "scan-order").expect("a run folder").join("sorted");
-        let _ = std::fs::remove_dir_all(&path);
+        // An earlier run's folder under this name is removed first; none is the usual case.
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "an earlier run's folder is removed"),
+        }
         let dir = SpillDir::create(&path).expect("a spill folder");
         let mut sink = SortedSink::new(dir, 4096);
         for (key, label) in visited.iter().rev() {

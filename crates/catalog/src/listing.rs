@@ -49,11 +49,11 @@ pub(crate) fn listing_values(rules: PathRules, listing: &Listing) -> Result<(Vec
 /// The session's row on `conn`.
 pub(crate) fn put_session(conn: &Connection, rules: PathRules, listing: &Listing) -> Result<()> {
     let (folder, recursive, query, sort) = listing_values(rules, listing)?;
-    conn.execute(
+    let written = conn.execute(
         "INSERT OR REPLACE INTO session(id, folder, recursive, query, sort) VALUES (1, ?1, ?2, ?3, ?4)",
         params![folder, recursive, query, sort],
     )?;
-    Ok(())
+    crate::error::one_row(written, "the session's row")
 }
 
 #[cfg(test)]
@@ -83,6 +83,7 @@ mod tests {
             "INSERT INTO session VALUES (1, ?1, 1, 'not json', '{\"key\":\"name\",\"descending\":false}')",
             params![folder],
         )
+        .map(|changed| assert_eq!(changed, 1))
         .unwrap();
         let read =
             conn.query_row("SELECT folder, recursive, query, sort FROM session", [], |r| listing_at(r, 0, rules));

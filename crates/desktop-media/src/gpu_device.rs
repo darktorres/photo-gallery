@@ -27,9 +27,13 @@ use std::time::{Duration, Instant};
 
 use crate::bridges::gpu_device_bridge::ffi;
 
+#[expect(unsafe_code, reason = "the SAFETY comment below: the device is handed between threads, one user at a time")]
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the SAFETY comment below: the device is handed between threads, one user at a time"
+)]
 // SAFETY: the device is free-threaded; its immediate context is used by one thread at a time (made on the
 // "gpu-device" thread, then handed to the GUI thread, which hands it to the render thread).
-#[expect(unsafe_code, reason = "the SAFETY comment above: the device is handed between threads, one user at a time")]
 unsafe impl Send for ffi::GpuDevice {}
 
 /// How long the window waits for the device once its QML is loaded. Making one takes about 0.3 s, most of it while the QML

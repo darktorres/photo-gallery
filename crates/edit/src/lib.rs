@@ -66,10 +66,15 @@ pub(crate) mod testing {
         let format = Format::sniff(bytes).unwrap();
         let mut image = Rgb::default();
         let exif = pg_metadata::orientation(bytes, format);
-        Decoder::new()
+        let info = Decoder::new()
             .unwrap()
             .decode_stored_into(bytes, Request { format, exif, min: MinSize::Full, turns: Turns::NONE }, &mut image)
             .unwrap();
+        // The stored size is the picture's: nothing is turned or cut.
+        assert_eq!(
+            (info.full_width, info.full_height),
+            (u32::try_from(image.width).unwrap(), u32::try_from(image.height).unwrap())
+        );
         (image.width, image.height, image.pixels)
     }
 }

@@ -364,10 +364,11 @@ impl Inner {
             }
         };
         if !*retried {
-            c.retry_write_copies()?;
+            let copies = c.retry_write_copies()?;
             // A job parked on a folder whose row a cascade removed is offered again (`release_orphan_parks`). The parked rows
             // below their offline mark are looked at again (`mark_parked_due`): a drive may be back, or a folder gone.
-            c.release_orphan_parks()?;
+            let orphans = c.release_orphan_parks()?;
+            tracing::debug!(copies, orphans, "writeback.retry");
             c.mark_parked_due()?;
             *retried = true;
         }
@@ -393,7 +394,8 @@ impl Inner {
         drained?;
         // The drain's writes are in the WAL: this thread moves them into the file at the end of its work (PASSIVE), so
         // no writer's commit pays for the checkpoint. After a failed drain the next one does it.
-        catalog.checkpoint_passive_by("writeback.drain")?;
+        let checkpoint = catalog.checkpoint_passive_by("writeback.drain")?;
+        tracing::debug!(busy = checkpoint.busy, frames_left = checkpoint.frames_left(), "writeback.checkpoint");
         Ok(())
     }
 
@@ -444,7 +446,10 @@ impl Inner {
             // A drive that is connected again releases the rows parked until it was (a level, not an edge: the release is
             // not gated on the generation, so a row parked from a stale table, or by another process, is released too).
             // Two index seeks when nothing is parked on a connected drive.
-            catalog.release_parked_on(&online)?;
+            let released = catalog.release_parked_on(&online)?;
+            if released > 0 {
+                tracing::debug!(rows = released, "writeback.released_parked");
+            }
             // The prober's pass: the answers it has are applied, and its due probes are started. It never waits for a
             // probe, so a probe that hangs holds nothing here.
             self.tick_prober(catalog, &drives, &notifier)?;
@@ -680,7 +685,10 @@ impl Inner {
         let checked = std::thread::Builder::new().name("write-folder-check".into()).spawn(move || {
             // Registers this thread's pulse, so a check stuck on a sleeping drive is listed by the watchdog.
             pg_span::tick();
-            let _ = answer.send(prober::is_there(&path));
+            // The wait ends at its timeout: a late answer has no receiver, and nothing waits for it.
+            if answer.send(prober::is_there(&path)).is_err() {
+                tracing::debug!("a folder check answered after its wait ended");
+            }
         });
         match checked {
             Ok(_) => match answered.recv_timeout(PROBE_WAIT) {
@@ -722,7 +730,7 @@ impl Inner {
             match job.write {
                 Write::Rotation(turns) => self.keep_turn_in_catalog(catalog, job, turns)?,
                 Write::Rating(_) => {
-                    catalog.write_done(job, WriteEffect::Nothing)?;
+                    Self::done_unrewritten(catalog, job, WriteEffect::Nothing)?;
                 }
             }
             return Ok(());
@@ -748,7 +756,7 @@ impl Inner {
 
         // A rating for a format that can't hold one (known from the analysis) is done: the catalog keeps it.
         if job.kind() == WriteKind::Rating && known.is_some_and(|f| !pg_model::format::can_hold_rating(f)) {
-            catalog.write_done(job, WriteEffect::Nothing)?;
+            Self::done_unrewritten(catalog, job, WriteEffect::Nothing)?;
             return Ok(());
         }
         // Taken before the read: a save by another program after it shows when the original is opened for the copy.
@@ -771,13 +779,13 @@ impl Inner {
             // Not a format the app reads (an analysis that failed, a file that isn't what its name says), or one that
             // can't hold a rating: a rating stays in the catalog, and the write is done. A turn can't be made.
             Some(f) if job.kind() == WriteKind::Rating && !pg_model::format::can_hold_rating(f) => {
-                catalog.write_done(job, WriteEffect::Nothing)?;
+                Self::done_unrewritten(catalog, job, WriteEffect::Nothing)?;
                 return Ok(());
             }
             Some(f) => f,
             None if job.kind() == WriteKind::Rating => {
                 tracing::trace!(file = job.file_id.get(), outcome = "unknown_format", "writeback.file");
-                catalog.write_done(job, WriteEffect::Nothing)?;
+                Self::done_unrewritten(catalog, job, WriteEffect::Nothing)?;
                 return Ok(());
             }
             None => return Err(Error::invalid(format!("{shown}: unknown image format"))),
@@ -1079,9 +1087,23 @@ impl Inner {
     /// A turn the file can't hold (`turns`, the job's) is kept in the catalog instead.
     fn keep_turn_in_catalog(&self, catalog: &Catalog, job: &Job, turns: Turns) -> Result<()> {
         tracing::trace!(file = job.file_id.get(), outcome = "kept_in_catalog", "writeback.file");
-        catalog.write_done(job, WriteEffect::KeptInCatalog(turns))?;
+        Self::done_unrewritten(catalog, job, WriteEffect::KeptInCatalog(turns))?;
         self.pixels_changed(job.file_id);
         Ok(())
+    }
+
+    /// The job is written by an effect that rewrote no file (a rating the format can't hold, a turn the catalog keeps).
+    /// The catalog gives file generations only for a rewrite, so for these it gives none: one that gave some is a bug,
+    /// and is an error here.
+    fn done_unrewritten(catalog: &Catalog, job: &Job, effect: WriteEffect) -> Result<()> {
+        match catalog.write_done(job, effect)? {
+            None => Ok(()),
+            Some(_) => Err(Error::invalid(format!(
+                "job {} of file {} came back with generations for an effect that rewrote no file",
+                job.kind().key(),
+                job.file_id.get()
+            ))),
+        }
     }
 
     fn pixels_changed(&self, file: FileId) {
@@ -1175,7 +1197,7 @@ mod tests {
     #[test]
     fn a_drain_checkpoints_the_wal_at_its_end() {
         let sink = RecordingSink::new();
-        let (inner, _quiet) = writer_state("writeback-checkpoint", sink.clone());
+        let (inner, _quiet) = writer_state("writeback-checkpoint", sink);
         drop(
             pg_catalog::Catalog::prepare(
                 &inner.catalog_path,
@@ -1345,7 +1367,7 @@ mod tests {
             asked.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
             "a root on an absent drive is not probed"
         );
-        rig.drives.set(drive_d());
+        assert!(rig.drives.set(drive_d()).differs, "the drive's arrival changes the table");
         rig.writer.mounts_changed();
         wait_until(
             Duration::from_secs(10),
@@ -1383,7 +1405,7 @@ mod tests {
         let rig = writer_rig("writeback-probe-wake", drive_d(), probe, |path| park_root(path, true));
         let check = Catalog::open(&rig.path, PATH_RULES, Role::Pool).unwrap();
         wait_until(
-            PROBE_WAIT - Duration::from_secs(2),
+            PROBE_WAIT.checked_sub(Duration::from_secs(2)).expect("the probe wait is longer than two seconds"),
             || "the probe's answer to be applied",
             || !check.parked_roots_present().unwrap().is_empty(),
         );

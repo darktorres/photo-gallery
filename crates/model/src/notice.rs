@@ -2054,7 +2054,7 @@ impl Notice {
             Notice::WriteCopyLost { file: r"D:\Photos\a.jpg".into() },
             Notice::PrefsNotRead { path: r"D:\Gallery\gallery.json".into(), error: "access is denied".into() },
             Notice::MountsUnreadable { fault: MountsFault::ReadFailed },
-            Notice::ScanWaits { root: root.clone() },
+            Notice::ScanWaits { root },
             Notice::TempWaits { path: sample_location(&["Photos", ".a.jpg.rating.pg-write"]) },
         ]
     }

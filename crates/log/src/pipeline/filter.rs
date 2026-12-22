@@ -147,7 +147,9 @@ pub(crate) fn install_control<S: 'static>(handle: reload::Handle<EnvFilter, S>) 
         apply_levels(hint);
         Ok(())
     });
-    let _ = CONTROL.set(control);
+    if CONTROL.set(control).is_err() {
+        tracing::warn!("the log's filter control is already installed: set_filter keeps driving the first stack");
+    }
 }
 
 /// Records the directives in force at install (the `PG_LOG` value, or empty).

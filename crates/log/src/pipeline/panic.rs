@@ -21,7 +21,9 @@ static CALLBACK: OnceLock<fn(&str, &str)> = OnceLock::new();
 /// Registers the callback the panic hook calls with each panic's message and backtrace. The first registration stays:
 /// the UI registers once, at its start.
 pub fn on_panic(callback: fn(&str, &str)) {
-    let _ = CALLBACK.set(callback);
+    if CALLBACK.set(callback).is_err() {
+        tracing::warn!("a panic callback is already registered: the first one stays");
+    }
 }
 
 /// Installs the panic hook, chained to the hook that was set before it. Called once, at install.
@@ -43,8 +45,9 @@ fn hook(info: &PanicHookInfo<'_>) {
     let line = panic_record(&message, &location, &backtrace, !attached).to_line();
     if attached {
         file::write_panic_line(&line);
-    } else {
-        let _ = file::write_fallback(&line);
+    } else if let Err(error) = file::write_fallback(&line) {
+        // Not an `eprintln!`: a failed stderr write would panic inside the hook and abort the process.
+        file::post_failure(format!("fallback file: {error}"));
     }
     if let Some(callback) = CALLBACK.get() {
         callback(&message, &backtrace);
@@ -65,11 +68,13 @@ fn payload_text(payload: &(dyn Any + Send)) -> String {
 /// The `panic` record: the message, the location, the backtrace, and `fallback` when it goes to the fallback file.
 pub(crate) fn panic_record(message: &str, location: &str, backtrace: &str, fallback: bool) -> Record {
     let mut record = Record::new(Kind::Event, Level::Error, "pg_log::panic", "panic");
-    let _ = record.fields.insert("message".to_string(), serde_json::json!(message));
-    let _ = record.fields.insert("location".to_string(), serde_json::json!(location));
-    let _ = record.fields.insert("backtrace".to_string(), serde_json::json!(backtrace));
+    record.fields.extend([
+        ("message".to_string(), serde_json::json!(message)),
+        ("location".to_string(), serde_json::json!(location)),
+        ("backtrace".to_string(), serde_json::json!(backtrace)),
+    ]);
     if fallback {
-        let _ = record.fields.insert("fallback".to_string(), serde_json::json!(true));
+        record.fields.extend([("fallback".to_string(), serde_json::json!(true))]);
     }
     record
 }

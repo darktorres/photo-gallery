@@ -183,6 +183,7 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         let e = judge_conn(&conn, &[], EXPECTED.schema().unwrap(), ID).unwrap_err();
         assert_eq!(Damage::of(&e), Some(Damage::NotADatabase));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

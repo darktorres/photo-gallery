@@ -174,23 +174,28 @@ impl Refresh {
             return;
         };
         if self.next.apply(&[at], |slot| *slot = *mine) {
-            self.next.relay_near(at, NEAR_ROWS);
+            // The changes are compared again after this (`compare_again`), which is what the rows' changes are told by.
+            if let Some(rows) = self.next.lay_near(at, NEAR_ROWS) {
+                self.next.put_near(&rows);
+            }
         }
     }
 
-    /// Puts entries read again in the places of their links. An item that changed its shape leaves the rows stale
-    /// (`Shown::is_stale`), and the list is then laid out again (`relay`). `compare_again` comes after either.
-    pub(crate) fn patch(&mut self, fresh: &[Entry]) {
+    /// Puts entries read again in the places of their links. An item that changed its shape leaves the rows stale, so the
+    /// list is laid out again at `size` here (`relay`). `compare_again` comes after.
+    pub(crate) fn patch(&mut self, fresh: &[Entry], size: Size) {
         if fresh.is_empty() {
             return;
         }
         let fresh: BTreeMap<LinkId, Entry> = fresh.iter().map(|e| (e.link, *e)).collect();
         let at = self.next.positions(|e| fresh.contains_key(&e.link));
-        self.next.apply(&at, |slot| {
+        if self.next.apply(&at, |slot| {
             if let Some(now) = fresh.get(&slot.link) {
                 *slot = *now;
             }
-        });
+        }) {
+            self.relay(size);
+        }
     }
 
     /// Takes items out: files rejected since a list that hides rejects was read. Returns how many. Their places change the
@@ -209,7 +214,8 @@ impl Refresh {
     pub(crate) fn relay(&mut self, size: Size) {
         if self.next.is_stale() || self.next.size() != size {
             let relaid = self.next.relay(size);
-            self.next.put_relaid(relaid);
+            // The rows it replaces are let go here, on the thread that made the layout (`put_relaid`).
+            drop(self.next.put_relaid(relaid));
         }
     }
 
@@ -264,7 +270,7 @@ fn changes(shown: &Shown, next: &Shown) -> Changes {
                 (Some(x), Some(y)) => !x.is_shared_with(&y) && x.value != y.value,
                 _ => true,
             });
-        let height = was.height != row.height;
+        let height = was.height.to_bits() != row.height.to_bits();
         if !(span || items || height) {
             continue;
         }
@@ -316,7 +322,7 @@ mod tests {
     use core::ops::Range;
 
     use super::*;
-    use crate::fixtures::{View, entry, see, shown_in_parts, shows, tell};
+    use crate::fixtures::{View, append_part, entry, relay_near, see, shown_in_parts, shows, tell};
     use pg_model::rating::Rating;
     use proptest::prelude::*;
 
@@ -352,13 +358,15 @@ mod tests {
             match change {
                 Change::Out(at, n) if !new.is_empty() => {
                     let at = at % new.len();
-                    new.drain(at..(at + n).min(new.len()));
+                    // The drain takes the photos out of the list when it is dropped here: that is the effect wanted.
+                    drop(new.drain(at..(at + n).min(new.len())));
                 }
                 Change::In(at, shapes) => {
                     let at = at % (new.len() + 1);
                     let more: Vec<Entry> = (link..).zip(shapes).map(|(id, &(w, h))| entry(id, w, h)).collect();
                     link += 100;
-                    new.splice(at..at, more);
+                    // The splice puts the new photos in the list when it is dropped here: that is the effect wanted.
+                    drop(new.splice(at..at, more));
                 }
                 Change::Rated(at, stars) if !new.is_empty() => {
                     let at = at % new.len();
@@ -423,12 +431,12 @@ mod tests {
                     }
                 };
                 if shown.apply(&[at], change) {
-                    shown.relay_near(at, 1000);
+                    prop_assert!(relay_near(&mut shown, at, 1000).is_some(), "the photo is in a row");
                     prop_assert!(!refresh.fits(&shown, current));
                 }
                 new.iter_mut().filter(|e| e.link == old[at].link).for_each(change);
                 let fresh: Vec<Entry> = new.iter().filter(|e| e.link == old[at].link).copied().collect();
-                refresh.patch(&fresh);
+                refresh.patch(&fresh, SIZE);
                 refresh.relay(SIZE);
                 refresh.compare_again(&shown, current);
             }
@@ -436,7 +444,7 @@ mod tests {
             let (next, changes) = refresh.into_parts();
             prop_assert_eq!(next.items().iter().copied().collect::<Vec<_>>(), new.clone());
             let mut whole = Shown::new(0, SIZE);
-            whole.append(new);
+            append_part(&mut whole, new);
             prop_assert_eq!(see(&next), see(&whole), "laid out as a new list is");
             prop_assert_eq!((next.bordered(), next.pending()), (whole.bordered(), whole.pending()));
             told(view, &changes, &next);
@@ -464,7 +472,8 @@ mod tests {
         for k in 0..300_usize {
             let at = k * 7919 % all.len();
             if k % 3 == 0 {
-                all.remove(at);
+                // The drain takes the photo out of the list when it is dropped here: that is the effect wanted.
+                drop(all.drain(at..at + 1));
             } else {
                 all.insert(at, entry(100_000 + i64::try_from(k).unwrap(), 900, 600));
             }
@@ -484,7 +493,7 @@ mod tests {
     fn files_rejected_since_are_taken_out() {
         let all = list(&[(900, 600); 30]);
         let mut shown = Shown::new(1, SIZE);
-        shown.append(all.clone());
+        append_part(&mut shown, all.clone());
         let mut refresh = Refresh::new(&shown, all.iter().copied().collect(), SIZE, Some(4));
         let gone = |e: &Entry| [5, 6, 20].contains(&e.link.get());
         assert_eq!(refresh.take_out(gone), 3);

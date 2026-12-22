@@ -264,16 +264,22 @@ pub(crate) fn bring_to(
         }
         if version == 0 {
             tx.execute_batch(set.baseline).map_err(|e| Error::step("creating the catalog", e))?;
-            tx.execute("INSERT INTO meta(key, value) VALUES ('path_rules', ?1)", [crate::types::rules_name(rules)])?;
+            let made = tx
+                .execute("INSERT INTO meta(key, value) VALUES ('path_rules', ?1)", [crate::types::rules_name(rules)])?;
+            crate::error::expect_one(made)?;
             // The keys this build makes are the ones the mark names (the baseline holds no keys, so none is stored yet).
-            tx.execute("INSERT INTO meta(key, value) VALUES ('key_version', ?1)", [crate::types::key_version_text()])?;
+            let made = tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('key_version', ?1)",
+                [crate::types::key_version_text()],
+            )?;
+            crate::error::expect_one(made)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", BASELINE_SCHEMA)?;
             // A file made without incremental auto-vacuum is compacted by a VACUUM that the next start runs (`vacuum_owed`):
             // its creator sets the pragma before the schema, and SQLite ignores it once a page exists.
             let mode: i64 = tx.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
             if mode != AUTO_VACUUM_INCREMENTAL {
-                tx.execute("UPDATE meta SET value = 1 WHERE key = 'vacuum_owed'", [])?;
+                tx.execute_batch("UPDATE meta SET value = 1 WHERE key = 'vacuum_owed'")?;
             }
             made_here = true;
         } else {
@@ -363,8 +369,8 @@ pub(crate) fn keeps_copy(set: &SchemaSet<'_>, version: i64) -> bool {
 /// build to open it with. Each change writes it in its own transaction: a stop between the two would leave the name of
 /// the build before.
 pub(crate) fn name_the_build(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")])?;
-    Ok(())
+    let named = conn.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")])?;
+    crate::error::expect_one(named)
 }
 
 /// Refuse a migration that needs foreign keys off when they are on (the guard did not take): nothing is changed.
@@ -436,7 +442,13 @@ impl std::fmt::Display for Mismatch {
 /// reads only. A file that is not a database is not a catalog, and neither is one whose application id is not the
 /// catalog's, once it has objects (`pg_dbfile::judge_conn`: a new file has none, and no id yet). An object a walk set
 /// aside (`deferred_ddl`) and the file lacks is not expected of it: it is owed, not drift (`crate::deferred`).
+///
+/// What is owed and what the file holds are read at one moment, in one transaction (the caller's, when it has one open):
+/// a walk drops and makes its indexes on another connection, and read apart an index made in between would be neither
+/// expected nor absent, a healthy catalog taken for a drifted one.
 pub(crate) fn mismatch(conn: &Connection, want: &Schema) -> Result<Option<Mismatch>> {
+    // Reads only, so it ends by its drop, which rolls back.
+    let _snapshot = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     let set_aside = crate::deferred_ddl::missing(conn)?;
     let without;
     let want = if set_aside.is_empty() {
@@ -635,8 +647,10 @@ mod tests {
 
     /// The conversion of [`CONVERT`]: it is given the database's own rows, as a migration is ([`Source::Main`]).
     fn a_conversion(tx: &Transaction<'_>, source: Source, _rules: PathRules) -> Result<()> {
-        assert_eq!(source, Source::Main);
-        tx.execute("INSERT INTO extra VALUES (0)", [])?;
+        if source != Source::Main {
+            return Err(Error::Invalid(format!("a conversion given {source:?}, not the database's rows")));
+        }
+        tx.execute_batch("INSERT INTO extra VALUES (0)")?;
         Ok(())
     }
 
@@ -741,19 +755,17 @@ mod tests {
     #[test]
     fn a_deleted_row_id_is_never_reissued() {
         let conn = fresh_with_two_files();
-        conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
-        conn.execute(
+        conn.execute_batch("DELETE FROM files WHERE id = 2").unwrap();
+        conn.execute_batch(
             "INSERT INTO files(volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
                  VALUES (1, 3, 0, 1, 1, 0, 1, 0, 0, 1)",
-            [],
         )
         .unwrap();
         let file: i64 = conn.query_row("SELECT max(id) FROM files", [], |r| r.get(0)).unwrap();
         assert_eq!(file, 3, "file 2 is not reissued");
-        conn.execute(
+        conn.execute_batch(
             "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
              VALUES (3, 1, 1, x'63', 0, 1, 1, 0, 0)",
-            [],
         )
         .unwrap();
         let link: i64 = conn.query_row("SELECT max(id) FROM links", [], |r| r.get(0)).unwrap();
@@ -765,15 +777,15 @@ mod tests {
                  (4, 1, x'04', x'04', 1, x'04', x'04', 1);",
         )
         .unwrap();
-        conn.execute("INSERT INTO roots(folder_id, added) VALUES (2, 0), (3, 0)", []).unwrap();
-        conn.execute("DELETE FROM roots WHERE id = 2", []).unwrap();
-        conn.execute("INSERT INTO roots(folder_id, added) VALUES (4, 0)", []).unwrap();
+        conn.execute_batch("INSERT INTO roots(folder_id, added) VALUES (2, 0), (3, 0)").unwrap();
+        conn.execute_batch("DELETE FROM roots WHERE id = 2").unwrap();
+        conn.execute_batch("INSERT INTO roots(folder_id, added) VALUES (4, 0)").unwrap();
         let root: i64 = conn.query_row("SELECT max(id) FROM roots", [], |r| r.get(0)).unwrap();
         assert_eq!(root, 3, "root 2 is not reissued");
 
-        conn.execute("INSERT INTO folders(parent_id, name, name_key, volume, path, path_key, mid) VALUES (1, x'05', x'05', 1, x'05', x'05', 1)", []).unwrap();
-        conn.execute("DELETE FROM folders WHERE id = 5", []).unwrap();
-        conn.execute("INSERT INTO folders(parent_id, name, name_key, volume, path, path_key, mid) VALUES (1, x'06', x'06', 1, x'06', x'06', 1)", []).unwrap();
+        conn.execute_batch("INSERT INTO folders(parent_id, name, name_key, volume, path, path_key, mid) VALUES (1, x'05', x'05', 1, x'05', x'05', 1)").unwrap();
+        conn.execute_batch("DELETE FROM folders WHERE id = 5").unwrap();
+        conn.execute_batch("INSERT INTO folders(parent_id, name, name_key, volume, path, path_key, mid) VALUES (1, x'06', x'06', 1, x'06', x'06', 1)").unwrap();
         let folder: i64 = conn.query_row("SELECT max(id) FROM folders", [], |r| r.get(0)).unwrap();
         assert_eq!(folder, 6, "folder 5 is not reissued");
     }
@@ -783,17 +795,20 @@ mod tests {
     fn a_queued_hash_goes_with_its_analysis() {
         let conn = fresh_with_two_files();
         for file in [1, 2] {
-            conn.execute(
-                "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
-                     VALUES (?1, 1, 1, 1, 0, 0, 0, 1)",
-                [file],
-            )
-            .unwrap();
-            conn.execute("INSERT INTO hashes_owed(file_id) VALUES (?1)", [file]).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
+                         VALUES (?1, 1, 1, 1, 0, 0, 0, 1)",
+                    [file],
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(conn.execute("INSERT INTO hashes_owed(file_id) VALUES (?1)", [file]).unwrap(), 1);
         }
-        conn.execute("DELETE FROM analysis WHERE file_id = 1", []).unwrap();
+        conn.execute_batch("DELETE FROM analysis WHERE file_id = 1").unwrap();
         assert_eq!(count(&conn, "hashes_owed"), 1, "the other file's row stays");
-        conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
+        conn.execute_batch("DELETE FROM files WHERE id = 2").unwrap();
         assert_eq!(count(&conn, "hashes_owed"), 0, "the file's analysis, and its row, went with the file");
     }
 
@@ -801,9 +816,9 @@ mod tests {
     #[test]
     fn a_pair_with_a_missing_file_is_not_present() {
         let conn = fresh_with_two_files();
-        conn.execute("INSERT INTO pdq_pairs(a, b, distance) VALUES (1, 2, 5)", []).unwrap();
+        conn.execute_batch("INSERT INTO pdq_pairs(a, b, distance) VALUES (1, 2, 5)").unwrap();
         assert_eq!(count(&conn, "present_pdq_pairs"), 1);
-        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
         assert_eq!(count(&conn, "present_pdq_pairs"), 0);
     }
 
@@ -813,16 +828,14 @@ mod tests {
     #[test]
     fn a_move_or_missing_flip_unparks_the_queued_writes() {
         let conn = fresh_with_two_files();
-        conn.execute(
+        conn.execute_batch(
             "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
              VALUES (2, 1, x'02', x'02', 1, x'02', x'02', 1)",
-            [],
         )
         .unwrap();
-        conn.execute(
+        conn.execute_batch(
             "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder) VALUES
                  (1, 'rating', 3, 0, 1), (1, 'rotation', 1, 0, 1), (2, 'rating', 4, 0, 1)",
-            [],
         )
         .unwrap();
         let parked = |file: i64| -> i64 {
@@ -833,19 +846,18 @@ mod tests {
             )
             .unwrap()
         };
-        conn.execute("UPDATE links SET size = 2 WHERE file_id = 1", []).unwrap();
+        conn.execute_batch("UPDATE links SET size = 2 WHERE file_id = 1").unwrap();
         assert_eq!(parked(1), 2, "a size change moves neither the folder nor the presence");
-        conn.execute("UPDATE links SET folder_id = 2 WHERE file_id = 1", []).unwrap();
+        conn.execute_batch("UPDATE links SET folder_id = 2 WHERE file_id = 1").unwrap();
         assert_eq!(parked(1), 0, "a move unparks the file's writes");
         assert_eq!(parked(2), 1, "another file's write stays parked");
-        conn.execute("UPDATE file_writes SET parked_folder = 1 WHERE file_id = 2", []).unwrap();
-        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
+        conn.execute_batch("UPDATE file_writes SET parked_folder = 1 WHERE file_id = 2").unwrap();
+        conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
         assert_eq!(parked(2), 0, "a missing flip unparks the file's writes");
-        conn.execute("UPDATE file_writes SET parked_folder = 1 WHERE file_id = 1", []).unwrap();
-        conn.execute(
+        conn.execute_batch("UPDATE file_writes SET parked_folder = 1 WHERE file_id = 1").unwrap();
+        conn.execute_batch(
             "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
              VALUES (1, 1, 1, x'7a', 0, 2, 1, 0, 0)",
-            [],
         )
         .unwrap();
         assert_eq!(parked(1), 0, "a new link of the file unparks its writes");
@@ -865,12 +877,15 @@ mod tests {
             .unwrap()
         };
         let link = |id: i64, size: i64, mtime: i64, missing: i64| {
-            conn.execute(
-                "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
-                 VALUES (?1, 1, 1, 1, CAST(?1 AS BLOB), 0, ?2, ?3, ?4, 0)",
-                [id, size, mtime, missing],
-            )
-            .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                     VALUES (?1, 1, 1, 1, CAST(?1 AS BLOB), 0, ?2, ?3, ?4, 0)",
+                    [id, size, mtime, missing],
+                )
+                .unwrap(),
+                1
+            );
         };
         assert_eq!(file(), (0, 1, 1));
         link(10, 5, 9, 0);
@@ -879,15 +894,15 @@ mod tests {
         assert_eq!(file(), (0, 5, 9), "an older one doesn't, though written last");
         link(12, 9, 99, 1);
         assert_eq!(file(), (0, 5, 9), "a missing link gives nothing");
-        conn.execute("UPDATE links SET mtime = 9, size = 6 WHERE id = 11", []).unwrap();
+        conn.execute_batch("UPDATE links SET mtime = 9, size = 6 WHERE id = 11").unwrap();
         assert_eq!(file(), (0, 6, 9), "at the same mtime, the greater size");
-        conn.execute("UPDATE links SET missing = 1 WHERE id IN (1, 10, 11)", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 1 WHERE id IN (1, 10, 11)").unwrap();
         assert_eq!(file(), (1, 6, 9), "no present link: missing, with the values it had");
-        conn.execute("UPDATE links SET missing = 0 WHERE id = 12", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 0 WHERE id = 12").unwrap();
         assert_eq!(file(), (0, 9, 99), "present again at the link that came back");
-        conn.execute("DELETE FROM links WHERE id = 12", []).unwrap();
+        conn.execute_batch("DELETE FROM links WHERE id = 12").unwrap();
         assert_eq!(file(), (1, 9, 99), "its last present link deleted: missing");
-        conn.execute("UPDATE links SET missing = 0 WHERE id = 1", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 0 WHERE id = 1").unwrap();
         assert_eq!(file(), (0, 1, 1), "present again, at its first link's values");
     }
 
@@ -949,12 +964,12 @@ mod tests {
                     0..=2 => {
                         let parent = pick(&mut rng, &folders).unwrap();
                         let name = next.to_be_bytes().to_vec();
-                        conn.execute(
+                        let made = conn.execute(
                             "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
                              VALUES (?1, ?2, ?3, ?3, 1, ?3, ?3, 1)",
                             rusqlite::params![next, parent, name],
-                        )
-                        .unwrap();
+                        );
+                        assert_eq!(made.unwrap(), 1, "a folder is made");
                         next += 1;
                         Some(0)
                     }
@@ -965,34 +980,46 @@ mod tests {
                                  SELECT id FROM sub) ORDER BY id"
                         ));
                         let parent = pick(&mut rng, &outside).unwrap();
-                        conn.execute("UPDATE folders SET parent_id = ?1 WHERE id = ?2", [parent, folder]).unwrap();
+                        assert_eq!(
+                            conn.execute("UPDATE folders SET parent_id = ?1 WHERE id = ?2", [parent, folder]).unwrap(),
+                            1
+                        );
                         1
                     }),
                     5 => pick(&mut rng, &free).map(|folder| {
-                        conn.execute("INSERT INTO roots(folder_id, added) VALUES (?1, 0)", [folder]).unwrap();
+                        assert_eq!(
+                            conn.execute("INSERT INTO roots(folder_id, added) VALUES (?1, 0)", [folder]).unwrap(),
+                            1
+                        );
                         2
                     }),
                     6 => pick(&mut rng, &roots).map(|root| {
-                        conn.execute("DELETE FROM roots WHERE id = ?1", [root]).unwrap();
+                        assert_eq!(conn.execute("DELETE FROM roots WHERE id = ?1", [root]).unwrap(), 1);
                         3
                     }),
                     7 => pick(&mut rng, &roots).zip(pick(&mut rng, &free)).map(|(root, folder)| {
-                        conn.execute("UPDATE roots SET folder_id = ?1 WHERE id = ?2", [folder, root]).unwrap();
+                        assert_eq!(
+                            conn.execute("UPDATE roots SET folder_id = ?1 WHERE id = ?2", [folder, root]).unwrap(),
+                            1
+                        );
                         4
                     }),
                     8 => pick(&mut rng, &bare).map(|folder| {
                         if rng.below(2) == 0 {
-                            conn.execute("DELETE FROM folders WHERE id = ?1", [folder]).unwrap();
+                            assert_eq!(conn.execute("DELETE FROM folders WHERE id = ?1", [folder]).unwrap(), 1);
                             5
                         } else {
-                            conn.execute("UPDATE folders SET id = ?1 WHERE id = ?2", [next, folder]).unwrap();
+                            assert_eq!(
+                                conn.execute("UPDATE folders SET id = ?1 WHERE id = ?2", [next, folder]).unwrap(),
+                                1
+                            );
                             next += 1;
                             6
                         }
                     }),
                     _ => pick(&mut rng, &roots).map(|root| {
                         let id = 1_000 + i64::from(step);
-                        conn.execute("UPDATE roots SET id = ?1 WHERE id = ?2", [id, root]).unwrap();
+                        assert_eq!(conn.execute("UPDATE roots SET id = ?1 WHERE id = ?2", [id, root]).unwrap(), 1);
                         7
                     }),
                 };
@@ -1109,11 +1136,13 @@ mod tests {
             assert_eq!(crate::root_sets::counted_below(&conn).unwrap(), 0, "{what}: every file is owed");
             assert!(rows(&conn).is_empty(), "{what}: the migration counts nothing itself");
             // The first batch: the files below 11 are counted, and the gate is moved past them.
-            crate::root_sets::fill(&conn, 0, 11).unwrap();
-            conn.execute("UPDATE meta SET value = 11 WHERE key = 'upgrade_root_sets'", []).unwrap();
+            let first = crate::root_sets::fill(&conn, 0, 11).unwrap();
+            assert!(first > 0, "{what}: the files below 11 are in sets");
+            conn.execute_batch("UPDATE meta SET value = 11 WHERE key = 'upgrade_root_sets'").unwrap();
             conn.execute_batch(WRITES).unwrap();
             assert_ne!(rows(&conn), counted, "{what}: a part is counted");
-            crate::root_sets::fill(&conn, 11, crate::counts::IDLE).unwrap();
+            let rest = crate::root_sets::fill(&conn, 11, crate::counts::IDLE).unwrap();
+            assert!(rest > 0, "{what}: the files from 11 are in sets");
             assert_eq!(rows(&conn), counted, "from {what}");
         }
 
@@ -1174,9 +1203,9 @@ mod tests {
                     5 => ("DELETE FROM links WHERE id = ?1", vec![link]),
                     _ => ("UPDATE file_writes SET parked_folder = ?2 WHERE file_id = ?1", vec![file, folder]),
                 };
-                for conn in [&sorted, &unsorted] {
-                    conn.execute(sql, rusqlite::params_from_iter(&values)).unwrap();
-                }
+                let sorted_changed = sorted.execute(sql, rusqlite::params_from_iter(&values)).unwrap();
+                let unsorted_changed = unsorted.execute(sql, rusqlite::params_from_iter(&values)).unwrap();
+                assert_eq!(sorted_changed, unsorted_changed, "seed {seed}, step {step}: {sql} {values:?}");
                 assert_eq!(state(&unsorted), state(&sorted), "seed {seed}, step {step}: {sql} {values:?}");
             }
         }
@@ -1197,7 +1226,7 @@ mod tests {
             .iter()
             .map(|sql| {
                 let mut st = conn.prepare(sql).unwrap();
-                st.raw_execute().unwrap();
+                assert_eq!(st.raw_execute().unwrap(), 1, "each statement changes its one link");
                 st.get_status(rusqlite::StatementStatus::Sort)
             })
             .collect()
@@ -1211,7 +1240,7 @@ mod tests {
     #[test]
     fn a_pending_change_stamps_its_file() {
         let conn = fresh_with_two_files();
-        conn.execute("UPDATE files SET pending = 0 WHERE id = 1", []).unwrap();
+        conn.execute_batch("UPDATE files SET pending = 0 WHERE id = 1").unwrap();
         let stamps = || -> (i64, i64) {
             conn.query_row("SELECT changed, seq FROM files WHERE id = 1", [], |r| {
                 Ok((r.get(0).unwrap(), r.get(1).unwrap()))
@@ -1221,11 +1250,11 @@ mod tests {
         let meta_seq =
             || -> i64 { conn.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap() };
         let before = stamps();
-        conn.execute("UPDATE files SET pending = 1 WHERE id = 1", []).unwrap();
+        conn.execute_batch("UPDATE files SET pending = 1 WHERE id = 1").unwrap();
         let due = meta_seq();
         assert_eq!(stamps(), (due, due), "due again: changed at the new change number");
         assert!(due > before.0);
-        conn.execute("UPDATE files SET pending = 1 WHERE id = 1", []).unwrap();
+        conn.execute_batch("UPDATE files SET pending = 1 WHERE id = 1").unwrap();
         assert_eq!(stamps(), (due, due), "a write that changes nothing stamps nothing");
     }
 
@@ -1244,14 +1273,14 @@ mod tests {
         let meta_seq =
             || -> i64 { conn.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap() };
         let before = stamps();
-        conn.execute("UPDATE files SET borders_due = 1 WHERE id = 1", []).unwrap();
+        conn.execute_batch("UPDATE files SET borders_due = 1 WHERE id = 1").unwrap();
         let due = meta_seq();
         assert_eq!(stamps(), (due, due), "due on: changed and seq at the new change number");
         assert!(due > before.0);
-        conn.execute("UPDATE files SET borders_due = 1 WHERE id = 1", []).unwrap();
+        conn.execute_batch("UPDATE files SET borders_due = 1 WHERE id = 1").unwrap();
         assert_eq!(stamps(), (due, due), "already due: a write that changes nothing stamps nothing");
         assert_eq!(meta_seq(), due, "and moves no change number");
-        conn.execute("UPDATE files SET borders_due = 0 WHERE id = 1", []).unwrap();
+        conn.execute_batch("UPDATE files SET borders_due = 0 WHERE id = 1").unwrap();
         assert_eq!(stamps(), (due, due), "due off stamps nothing");
     }
 
@@ -1269,13 +1298,13 @@ mod tests {
             conn.query_row("SELECT present FROM folders WHERE id = ?1", [id], |r| r.get(0)).unwrap()
         };
         assert_eq!(present(1), 2, "both files are present");
-        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
         assert_eq!(present(1), 1, "a missing file is not counted");
-        conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 0 WHERE file_id = 2").unwrap();
         assert_eq!(present(1), 2, "and counted again once present");
-        conn.execute("UPDATE links SET folder_id = 2 WHERE file_id = 1", []).unwrap();
+        conn.execute_batch("UPDATE links SET folder_id = 2 WHERE file_id = 1").unwrap();
         assert_eq!((present(1), present(2)), (1, 1), "a present file moves its count to its new folder");
-        conn.execute("DELETE FROM files WHERE id = 1", []).unwrap();
+        conn.execute_batch("DELETE FROM files WHERE id = 1").unwrap();
         assert_eq!((present(1), present(2)), (1, 0), "a deleted present file takes its count away");
     }
 
@@ -1301,20 +1330,19 @@ mod tests {
         // `present_xor` is the XOR of the ids of the files that hold the hash: files 1 and 2.
         let (first_id, second_id) = (1_i64, 2_i64);
         assert_eq!(run(), Some((2, 2, first_id ^ second_id)), "two present files share the hash");
-        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
         assert_eq!(run(), Some((2, 1, 1)), "a file that goes missing leaves the present count");
-        conn.execute(
+        conn.execute_batch(
             "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
                  VALUES (1, 1, 1, 1, 0, 0, 0, 1)",
-            [],
         )
         .unwrap();
         assert_eq!(run(), Some((1, 0, 0)), "a re-analysis without the hash takes its old contribution out");
-        conn.execute("UPDATE analysis SET file_hash = x'0A' WHERE file_id = 1", []).unwrap();
+        conn.execute_batch("UPDATE analysis SET file_hash = x'0A' WHERE file_id = 1").unwrap();
         assert_eq!(run(), Some((2, 1, 1)), "a hash set on an analysis adds its contribution");
-        conn.execute("DELETE FROM analysis WHERE file_id = 1", []).unwrap();
+        conn.execute_batch("DELETE FROM analysis WHERE file_id = 1").unwrap();
         assert_eq!(run(), Some((1, 0, 0)), "a deleted analysis takes its contribution out");
-        conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
+        conn.execute_batch("DELETE FROM files WHERE id = 2").unwrap();
         assert_eq!(run(), None, "the last analysis of the hash went with its file, and the run is gone");
     }
 
@@ -1339,24 +1367,24 @@ mod tests {
                  VALUES ({id}, 1, 1, 1, 0, 0, 0, x'0A', 1)"
             )
         };
-        conn.execute(&hash_of(1), []).unwrap();
+        conn.execute_batch(&hash_of(1)).unwrap();
         let first = changed(1);
-        conn.execute(&hash_of(2), []).unwrap();
+        conn.execute_batch(&hash_of(2)).unwrap();
         assert_eq!(changed(1), changed(2), "1 -> 2: the present file and the new one are stamped together");
         assert!(changed(1) > first, "and at the new change number");
         let stamped = (changed(1), changed(2));
-        conn.execute(&hash_of(3), []).unwrap();
+        conn.execute_batch(&hash_of(3)).unwrap();
         assert_eq!((changed(1), changed(2)), stamped, "2 -> 3 flips no status: nothing is stamped");
-        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 3", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 3").unwrap();
         assert_eq!((changed(1), changed(2)), stamped, "3 -> 2 (a missing third) flips no status either");
-        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
         assert!(changed(1) > stamped.0, "2 -> 1: the one left present is no longer a duplicate, so it is stamped");
         let left = changed(1);
-        conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap();
+        conn.execute_batch("UPDATE links SET missing = 0 WHERE file_id = 2").unwrap();
         assert!(changed(1) > left, "1 -> 2 again: the present one is stamped");
         assert!(changed(2) > left, "and the one come back");
         let before_delete = changed(1);
-        conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
+        conn.execute_batch("DELETE FROM files WHERE id = 2").unwrap();
         assert!(changed(1) > before_delete, "a present file's delete takes it from 2 to 1: the one left is stamped");
     }
 
@@ -1364,8 +1392,9 @@ mod tests {
     #[test]
     fn a_queued_write_is_in_its_kinds_range() {
         let conn = fresh_with_two_files();
-        conn.execute("INSERT INTO file_writes(file_id, kind, value, queued) VALUES (1, 'rating', 5, 0)", []).unwrap();
-        conn.execute("INSERT INTO file_writes(file_id, kind, value, queued) VALUES (2, 'rotation', 3, 0)", []).unwrap();
+        conn.execute_batch("INSERT INTO file_writes(file_id, kind, value, queued) VALUES (1, 'rating', 5, 0)").unwrap();
+        conn.execute_batch("INSERT INTO file_writes(file_id, kind, value, queued) VALUES (2, 'rotation', 3, 0)")
+            .unwrap();
         assert!(
             conn.execute("INSERT INTO file_writes(file_id, kind, value, queued) VALUES (2, 'rating', 6, 0)", [])
                 .is_err(),
@@ -1400,7 +1429,7 @@ mod tests {
         let owed: i64 = c.conn.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap();
         assert_eq!(owed, 0);
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// The application id is checked at every version, not only once the file has one: a file without this build's id is
@@ -1417,7 +1446,56 @@ mod tests {
         c.conn.pragma_update(None, "user_version", 0).unwrap();
         assert!(mismatch(&c.conn, want).unwrap().is_some(), "the id is checked at version 0 too");
         drop(c);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
+    }
+
+    /// The check reads the file as it was at one moment. A walk makes a set-aside index while another connection checks
+    /// the catalog: the build commits after the check has read what is owed and before it reads the file's schema (the
+    /// authorizer runs as that read is prepared, the one that reads `tbl_name`). Read apart, the index is neither
+    /// expected nor absent, and a healthy catalog is taken for a drifted one.
+    #[test]
+    fn an_index_made_during_the_check_is_not_drift() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        const INDEX: &str = "files_present_order";
+        let dir = pg_testkit::run_folder("scratch_catalog", "index-made-during-check").unwrap();
+        let path = dir.join("catalog.sqlite");
+        let mut c = crate::core::Catalog::prepare(&path, crate::test_support::versions(), PathRules::Windows).unwrap();
+        let sql: String =
+            c.conn.query_row("SELECT sql FROM sqlite_schema WHERE name = ?1", [INDEX], |r| r.get(0)).unwrap();
+        let owed = c.conn.execute(
+            "INSERT INTO deferred_ddl(name, kind, sql, scan) VALUES (?1, 'index', ?2, 1)",
+            [INDEX, sql.as_str()],
+        );
+        assert_eq!(owed.unwrap(), 1);
+        c.conn.execute_batch(&format!("DROP INDEX {INDEX}")).unwrap();
+        let want = current_expected().unwrap();
+        assert_eq!(mismatch(&c.conn, want).unwrap(), None, "an owed index is not drift");
+
+        let builder = Connection::open(&path).unwrap();
+        register(&builder, PathRules::Windows).unwrap();
+        let mut build = Some(format!("BEGIN; {sql}; DELETE FROM deferred_ddl; COMMIT;"));
+        let made = Arc::new(AtomicBool::new(false));
+        let done = made.clone();
+        c.conn
+            .authorizer(Some(move |asked: AuthContext<'_>| {
+                if matches!(asked.action, AuthAction::Read { column_name: "tbl_name", .. })
+                    && let Some(build) = build.take()
+                {
+                    builder.execute_batch(&build).unwrap();
+                    done.store(true, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert_eq!(mismatch(&c.conn, want).unwrap(), None, "made while the check ran");
+        assert!(made.load(Ordering::Relaxed), "the build ran during the check");
+        assert_eq!(mismatch(&c.conn, want).unwrap(), None, "made");
+        drop(c);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A catalog whose file has no incremental auto-vacuum is owed a VACUUM (its pragma came too late to take effect, or
@@ -1448,7 +1526,7 @@ mod tests {
         c.set_verdict(FileId::new(1), Some(Verdict::Pick)).unwrap();
         c.set_fix(FileId::new(2), true).unwrap();
         c.set_border_mark(FileId::new(2), true).unwrap();
-        c.queue_rotation(FileId::new(3), Turns::new(1)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(3), Turns::new(1)).unwrap(), (Turns::new(1), 1));
         let (_, now) = changed_since(&c, 0);
 
         // The rating is changed (its row updated), then taken away (its row deleted), then the verdict is changed and
@@ -1473,7 +1551,8 @@ mod tests {
         c.set_border_mark(FileId::new(2), false).unwrap();
         let (changed, now) = changed_since(&c, now);
         assert_eq!(changed, [LinkId::new(2)], "a border mark's delete");
-        c.queue_rotation(FileId::new(3), Turns::new(2)).unwrap();
+        // The second press adds to the first: the file's queued turns are three, and so is its counter.
+        assert_eq!(c.queue_rotation(FileId::new(3), Turns::new(2)).unwrap(), (Turns::new(3), 3));
         let (changed, now) = changed_since(&c, now);
         assert_eq!(changed, [LinkId::new(3)], "a queued write's update");
         // Written: the turn is taken off the row, which a zero deletes (`write_done`).
@@ -1483,7 +1562,7 @@ mod tests {
             temp: None,
             attempts: 0,
         };
-        c.write_done(&job, crate::queue::WriteEffect::Nothing).unwrap();
+        assert!(c.write_done(&job, crate::queue::WriteEffect::Nothing).unwrap().is_none(), "a turn rewrites no file");
         let (changed, _) = changed_since(&c, now);
         assert_eq!(changed, [LinkId::new(3)], "a queued write's delete");
     }
@@ -1552,7 +1631,7 @@ mod tests {
 
         c.set_rating(FileId::new(1), Rating::new(3), false).unwrap();
         c.set_border_mark(FileId::new(2), true).unwrap();
-        c.queue_rotation(FileId::new(3), Turns::new(1)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(3), Turns::new(1)).unwrap(), (Turns::new(1), 1));
         let (changed, after) = changed_since(&c, now);
         assert_eq!(changed, [LinkId::new(1), LinkId::new(2), LinkId::new(3)]);
         assert!(after > now);
@@ -1615,19 +1694,18 @@ mod tests {
         let meta_seq =
             || -> i64 { conn.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap() };
         let (changed, seq) = state();
-        conn.execute(
+        conn.execute_batch(
             "INSERT INTO placeholders(file_id, size, mtime, rotation, version, hash) VALUES (1, 1, 1, 0, 1, x'0102')",
-            [],
         )
         .unwrap();
         let (stored, thumbs) = state();
         assert_eq!((stored, thumbs), (meta_seq(), seq), "stored: the file is changed, its thumbnails are not");
         assert!(stored > changed);
-        conn.execute("UPDATE placeholders SET hash = x'0304' WHERE file_id = 1", []).unwrap();
+        conn.execute_batch("UPDATE placeholders SET hash = x'0304' WHERE file_id = 1").unwrap();
         let (replaced, thumbs) = state();
         assert_eq!((replaced, thumbs), (meta_seq(), seq), "replaced: the same");
         assert!(replaced > stored);
-        conn.execute("DELETE FROM placeholders WHERE file_id = 1", []).unwrap();
+        conn.execute_batch("DELETE FROM placeholders WHERE file_id = 1").unwrap();
         let (removed, thumbs) = state();
         assert_eq!((removed, thumbs), (meta_seq(), seq), "removed: the same");
         assert!(removed > replaced);

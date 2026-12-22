@@ -57,17 +57,16 @@ pub fn units_fit(path_units: usize, name_units: usize) -> bool {
 
 /// Whether `path`, with the longest name the catalog makes beside it (`name`) added, fits what SQLite can open: on Unix
 /// always; on Windows the [`units_fit`] limit, which the standard library's long-path prefix does not lift for SQLite.
+#[cfg(windows)]
 pub fn fits_beside(path: &Path, name: &str) -> bool {
-    #[cfg(unix)]
-    {
-        let _ = (path, name);
-        true
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        units_fit(path.as_os_str().encode_wide().count(), name.encode_utf16().count())
-    }
+    use std::os::windows::ffi::OsStrExt;
+    units_fit(path.as_os_str().encode_wide().count(), name.encode_utf16().count())
+}
+
+/// On Unix SQLite opens a path of any length, so there is no limit to fit.
+#[cfg(unix)]
+pub fn fits_beside(_path: &Path, _name: &str) -> bool {
+    true
 }
 
 /// The file name SQLite is given for an ATTACH of `path`, a path SQLite opens (under an [`openable_folder`]): on Unix
@@ -315,7 +314,9 @@ mod windows {
         let result = set_reparse(&name, substitute, print);
         if result.is_err() {
             // SAFETY: `name` is NUL-terminated; the folder was just made, and is empty.
-            unsafe { RemoveDirectoryW(name.as_ptr()) };
+            if unsafe { RemoveDirectoryW(name.as_ptr()) } == 0 {
+                crate::diag::failure("remove_link_folder", &std::io::Error::last_os_error().to_string());
+            }
         }
         result
     }
@@ -384,7 +385,9 @@ mod windows {
 
     fn close(handle: HANDLE) {
         // SAFETY: the handle came from a successful CreateFileW and is closed once, here.
-        unsafe { CloseHandle(handle) };
+        if unsafe { CloseHandle(handle) } == 0 {
+            crate::diag::failure("close_link_handle", &std::io::Error::last_os_error().to_string());
+        }
     }
 
     fn nul_terminated(units: impl Iterator<Item = u16>) -> Vec<u16> {
@@ -417,7 +420,7 @@ mod windows {
             std::fs::write(link.join("made-through-it.txt"), b"x").unwrap();
             assert!(folder.join("made-through-it.txt").exists());
             assert_eq!(alias_under(&root, &folder).unwrap(), link, "the same junction is reused");
-            let _ = std::fs::remove_dir_all(&dir);
+            crate::testing::remove_tree(&dir);
         }
 
         // A junction whose folder is gone is swept by the next alias made in its folder.
@@ -429,9 +432,10 @@ mod windows {
             let stale = alias_under(&root, &gone).unwrap();
             std::fs::remove_dir_all(&gone).unwrap();
             let kept = odd_folder(&dir, b"kept\xED\xA0\x80");
-            alias_under(&root, &kept).unwrap();
+            let kept_link = alias_under(&root, &kept).unwrap();
+            assert!(kept_link.symlink_metadata().is_ok(), "{} was not made", kept_link.display());
             assert!(stale.symlink_metadata().is_err(), "{} is still there", stale.display());
-            let _ = std::fs::remove_dir_all(&dir);
+            crate::testing::remove_tree(&dir);
         }
 
         // A junction whose target can't be checked (a name past the 255 units NTFS keeps, so its stat fails and is not
@@ -449,7 +453,7 @@ mod windows {
             make_link(&link, &substitute, &units).unwrap();
             sweep(&root);
             assert!(link.symlink_metadata().is_ok(), "a link whose target can't be checked is kept");
-            let _ = std::fs::remove_dir_all(&dir);
+            crate::testing::remove_tree(&dir);
         }
 
         // An empty folder left where the alias goes (an interrupted make: the folder made, the link not yet set) is removed
@@ -465,7 +469,7 @@ mod windows {
             assert_eq!(alias_under(&root, &folder).unwrap(), link, "the leftover is made into the alias");
             std::fs::write(link.join("made.txt"), b"x").unwrap();
             assert!(folder.join("made.txt").exists());
-            let _ = std::fs::remove_dir_all(&dir);
+            crate::testing::remove_tree(&dir);
         }
 
         // The alias may point at a folder on another volume than the alias's own: the target is in the temp folder, and
@@ -480,8 +484,8 @@ mod windows {
             let link = alias_under(&dir.join("aliases"), &folder).unwrap();
             std::fs::write(link.join("across.txt"), b"x").unwrap();
             assert!(folder.join("across.txt").exists());
-            let _ = std::fs::remove_dir_all(&temp);
-            let _ = std::fs::remove_dir_all(&dir);
+            crate::testing::remove_tree(&temp);
+            crate::testing::remove_tree(&dir);
         }
     }
 }
@@ -535,8 +539,11 @@ mod unix {
         for entry in entries.flatten() {
             let link = entry.path();
             let is_link = std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink());
-            if is_link && !link.exists() {
-                let _ = std::fs::remove_file(&link);
+            if is_link
+                && !link.exists()
+                && let Err(err) = std::fs::remove_file(&link)
+            {
+                crate::diag::failure("alias_left_behind", &format!("{}: {err}", link.display()));
             }
         }
     }

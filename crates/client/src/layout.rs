@@ -311,6 +311,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "each item of a row copies the row's top and height, so they are equal exactly"
+    )]
     fn frames_stack_the_rows_and_fill_their_width() {
         let aspects = [1.5, 0.66, 1.0, 1.0, 2.0, 0.75, 1.33, 1.0, 0.5];
         let (width, spacing, target) = (1000.0, 4.0, 200.0);

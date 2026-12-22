@@ -156,7 +156,9 @@ impl Images {
         let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         if !recent.iter().any(|r| r.key == key) {
             if recent.len() >= RECENT_FAILURES {
-                recent.pop_front();
+                // The evicted failure's removal is the effect: it is dropped here, so the ledger holds the last ones
+                // only.
+                drop(recent.pop_front());
             }
             recent.push_back(Recent { key, text: text.to_string() });
             drop(recent);
@@ -543,7 +545,7 @@ mod tests {
         assert!(ledger_until(&app, 0).is_empty());
         app.stop().unwrap();
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// An app on a test folder whose catalog holds file `id`, `name` in the folder `images` (made), size 10 and mtime 0. Its
@@ -603,7 +605,7 @@ mod tests {
         assert!(ledger_now(&app).is_empty());
         app.stop().unwrap();
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A thumbnail that doesn't decode is recorded even when a smaller one the cache keeps is shown instead (the
@@ -640,7 +642,7 @@ mod tests {
         assert_eq!(logged, 1, "the failure is logged once; the log said {records:#?}");
         app.stop().unwrap();
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A cache whose entries can't be read is a miss, not a failed request: the thumbnail is made from the file, and the
@@ -666,6 +668,15 @@ mod tests {
                 let shown = app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()).unwrap();
                 assert!(shown.made.is_some(), "the thumbnail is made from the file");
             }
+            // The cache's events reach the inbox on a thread of their own: the post is waited for, then written.
+            pg_testkit::wait_until(
+                Duration::from_secs(60),
+                || "the cache's failure to reach the inbox",
+                || {
+                    let listed = app.inbox().listing();
+                    listed.entries.iter().any(|e| matches!(e.notice, pg_model::notice::Notice::CacheNotRead { .. }))
+                },
+            );
             assert!(app.inbox().settle());
         });
         let posted = records
@@ -675,7 +686,7 @@ mod tests {
         assert_eq!(posted, 1, "one failure, posted once; the log said {records:#?}");
         app.stop().unwrap();
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // The viewer's original: bytes that don't decode are `Undecodable`, an original that can't be opened is `Original`.
@@ -688,7 +699,7 @@ mod tests {
         assert!(matches!(app.images().full_image(FileId::new(1), View::Full), Err(Error::Undecodable(_))));
         app.stop().unwrap();
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A file whose original is gone shows its kept thumbnail as the whole picture: the viewer has something to show rather
@@ -719,7 +730,7 @@ mod tests {
         assert!(app.images().full_image(file, View::Full).is_ok(), "the kept thumbnail stands for the gone original");
         app.stop().unwrap();
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     /// A folder on a drive the test's table does not have as connected: a file in it.
@@ -747,7 +758,7 @@ mod tests {
         };
         app.stop().unwrap();
         app.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
         text
     }
 

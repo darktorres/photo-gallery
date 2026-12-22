@@ -111,6 +111,6 @@ mod tests {
         first.execute_batch("COMMIT").unwrap();
         drop(state);
         drop((first, second, writer));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

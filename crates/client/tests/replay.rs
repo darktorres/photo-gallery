@@ -12,26 +12,24 @@ fn recording() -> Result<Vec<Record>, String> {
 }
 
 #[test]
-fn the_recorded_session_replays_to_the_recorded_commands() -> Result<(), String> {
-    let records = recording()?;
+fn the_recorded_session_replays_to_the_recorded_commands() {
+    let records = recording().expect("the recording parses");
     assert_eq!(replay(&records), Ok(records.len() - 1));
-    Ok(())
 }
 
 #[test]
-fn the_recording_contains_the_start_and_a_model_command() -> Result<(), String> {
-    let records = recording()?;
+fn the_recording_contains_the_start_and_a_model_command() {
+    let records = recording().expect("the recording parses");
     let gave = |want: fn(&Command) -> bool| {
         records.iter().any(|r| matches!(r, Record::Update { commands, .. } if commands.iter().any(want)))
     };
     assert!(gave(|c| matches!(c, Command::Started)), "the recording reaches the start");
     assert!(gave(|c| matches!(c, Command::Rate { .. })), "the recording rates an item");
-    Ok(())
 }
 
 #[test]
-fn a_changed_command_is_reported_at_its_record() -> Result<(), String> {
-    let mut records = recording()?;
+fn a_changed_command_is_reported_at_its_record() {
+    let mut records = recording().expect("the recording parses");
     let index = records
         .iter()
         .position(
@@ -43,7 +41,6 @@ fn a_changed_command_is_reported_at_its_record() -> Result<(), String> {
     }
     let error = replay(&records).expect_err("a changed command must not replay");
     assert!(error.starts_with(&format!("line {}:", index + 1)), "{error}");
-    Ok(())
 }
 
 #[test]

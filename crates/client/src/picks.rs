@@ -91,7 +91,8 @@ impl Picks {
     pub fn remove(&mut self, range: Range<usize>) {
         let end = range.end.min(self.picked.len());
         let range = range.start.min(end)..end;
-        self.picked.drain(range.clone());
+        // The drain takes the picks out when it is dropped here: that is the effect wanted.
+        drop(self.picked.drain(range.clone()));
         self.anchor = match self.anchor {
             Some(a) if range.contains(&a) => None,
             Some(a) if a >= range.end => Some(a - range.len()),

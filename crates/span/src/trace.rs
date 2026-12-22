@@ -29,7 +29,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::clock;
 use crate::names;
@@ -111,22 +111,22 @@ impl TraceOp {
 /// Whether the stream is on.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Times a writer found its ring full and waited.
-static WAITS: AtomicU64 = AtomicU64::new(0);
-
 /// Every thread's ring, registered at its creation; a ring whose thread ended is removed once it is drained.
 static RINGS: Mutex<Vec<Arc<Ring>>> = Mutex::new(Vec::new());
 
 /// The drain's copy buffer (one ring's records at most), kept between drains.
 static DRAIN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Set when a ring passes half full or a writer waits: the drain should run now.
-#[expect(
-    clippy::mutex_atomic,
-    reason = "WANTED is waited on with the condition variable WANTED_SIGNAL, which takes this mutex's guard, so it cannot be \
-              an atomic"
-)]
-static WANTED: Mutex<bool> = Mutex::new(false);
+/// What the writers ask of the drain, under one lock with the condition variable [`WANTED_SIGNAL`] that wakes the drain.
+#[derive(Debug)]
+struct Demand {
+    /// Set when a ring passes half full or a writer waits: the drain should run now.
+    wanted: bool,
+    /// Times a writer found its ring full and waited ([`trace_waits`]).
+    waits: u64,
+}
+
+static DEMAND: Mutex<Demand> = Mutex::new(Demand { wanted: false, waits: 0 });
 
 /// Wakes [`wait_traces`].
 static WANTED_SIGNAL: Condvar = Condvar::new();
@@ -204,7 +204,7 @@ impl Ring {
             }
             if !counted {
                 counted = true;
-                WAITS.fetch_add(1, Ordering::Relaxed);
+                lock(&DEMAND).waits += 1;
             }
             want_drain();
             if !self.wait_for_space() {
@@ -291,14 +291,23 @@ impl Producer {
         let mut dt = now_us.saturating_sub(self.last_us);
         if dt > u64::from(u32::MAX) {
             if !self.ring.push([tag_word(0, TraceOp::Time, 0, 0), 0, 0, now_us]) {
+                dropped_on_stop();
                 return;
             }
             dt = 0;
         }
         self.last_us = self.last_us.max(now_us);
         let (kind, a, b) = unit.map_or((0, 0, 0), Unit::parts);
-        let _ = self.ring.push([tag_word(dt, op, code, kind), a, b, value]);
+        if !self.ring.push([tag_word(dt, op, code, kind), a, b, value]) {
+            dropped_on_stop();
+        }
     }
+}
+
+/// A record a writer gave up on: the stream was turned off while its ring was full, so the record is not written (the
+/// stream is off, as the module notes say).
+fn dropped_on_stop() {
+    tracing::debug!("the trace stream was turned off while a ring was full: a record was not written");
 }
 
 /// The first word of a record: the delta in the low 32 bits, the tag in the high 32.
@@ -325,10 +334,13 @@ pub(crate) fn emit(op: TraceOp, code: u32, unit: Option<Unit>, value: u64) {
         return;
     }
     let now = clock::mono_us();
-    let _ = PRODUCER.try_with(|producer| {
-        let Ok(mut producer) = producer.try_borrow_mut() else { return };
-        producer.get_or_insert_with(|| Producer::new(now)).write(op, code, unit, value, now);
-    });
+    // A thread at teardown has no producer: its record is not written, as on the drain's thread.
+    PRODUCER
+        .try_with(|producer| {
+            let Ok(mut producer) = producer.try_borrow_mut() else { return };
+            producer.get_or_insert_with(|| Producer::new(now)).write(op, code, unit, value, now);
+        })
+        .unwrap_or_default();
 }
 
 /// One trace record on the calling thread: `name` with `value`, tagged with the thread's current unit. A no-op while
@@ -368,7 +380,7 @@ pub fn set_trace_enabled(on: bool) {
 
 /// Times a writer has waited on a full ring since the process started.
 pub fn trace_waits() -> u64 {
-    WAITS.load(Ordering::Relaxed)
+    lock(&DEMAND).waits
 }
 
 /// Every interned name with its code: the names the trace records' codes refer to. The table only grows, so a drain
@@ -377,18 +389,21 @@ pub fn trace_names() -> Vec<(u32, &'static str)> {
     names::all()
 }
 
-/// Blocks the drain thread until a ring is half full or a writer waits, or `timeout` passes. True when it was woken.
-pub fn wait_traces(timeout: Duration) -> bool {
-    let mut wanted = lock(&WANTED);
-    if !*wanted {
-        wanted = WANTED_SIGNAL.wait_timeout(wanted, timeout).unwrap_or_else(PoisonError::into_inner).0;
+/// Blocks the drain thread until a writer asks for a drain (a ring is half full or a writer waits), or `timeout` passes,
+/// whichever comes first. The request is consumed here: the drain that follows takes what the writers have written.
+pub fn wait_traces(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut demand = lock(&DEMAND);
+    while !demand.wanted {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+        demand = WANTED_SIGNAL.wait_timeout(demand, left).unwrap_or_else(PoisonError::into_inner).0;
     }
-    std::mem::replace(&mut *wanted, false)
+    demand.wanted = false;
 }
 
 /// Asks the drain to run now.
 fn want_drain() {
-    *lock(&WANTED) = true;
+    lock(&DEMAND).wanted = true;
     WANTED_SIGNAL.notify_all();
 }
 
@@ -416,7 +431,8 @@ impl TraceChunk<'_> {
 /// thread; the calling thread becomes the drain's thread for good (its own trace calls are no-ops from then on). Rings
 /// of threads that ended are dropped once drained.
 pub fn drain_traces(sink: &mut dyn FnMut(&TraceChunk<'_>)) {
-    let _ = DRAINER.try_with(|drainer| drainer.set(true));
+    // A thread at teardown cannot become the drainer; it then drains like any other.
+    DRAINER.try_with(|drainer| drainer.set(true)).unwrap_or_default();
     let mut buf = lock(&DRAIN);
     let rings: Vec<Arc<Ring>> = {
         let mut rings = lock(&RINGS);

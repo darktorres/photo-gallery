@@ -50,9 +50,16 @@ impl Catalog {
         let tx = crate::transaction::durable_transaction(conn)?;
         let file_id = file_id.get();
         match rating {
-            Some(rating) => tx.execute(SET_RATING, params![file_id, rating.get()])?,
-            None => tx.execute(DELETE_RATING, [file_id])?,
-        };
+            Some(rating) => {
+                let set = tx.execute(SET_RATING, params![file_id, rating.get()])?;
+                crate::error::one_row(set, "the file's rating")?;
+            }
+            None => {
+                // Zero rows when the file is unrated already: a normal outcome.
+                let cleared = tx.execute(DELETE_RATING, [file_id])?;
+                tracing::debug!(cleared, "a file's rating is cleared");
+            }
+        }
         // The file's kind, its analyzed format, and whether its analysis failed (a file the import couldn't read isn't
         // written into).
         let target: Option<(Kind, Option<Format>, bool)> = tx
@@ -71,7 +78,7 @@ impl Catalog {
             tx.query_row("SELECT value FROM file_ratings WHERE file_id = ?1", [file_id], |r| r.get(0)).optional()?;
         let wanted: Option<u8> = rating.map(Rating::get);
         if write_back && can_hold && wanted != in_file {
-            tx.execute(
+            let queued = tx.execute(
                 concat!(
                     "INSERT INTO file_writes(file_id, kind, value, queued) VALUES (?1, '",
                     write_rating!(),
@@ -81,11 +88,13 @@ impl Catalog {
                 ),
                 params![file_id, wanted.unwrap_or(0)],
             )?;
+            crate::error::one_row(queued, "the file's queued rating")?;
         } else {
             // Back to what the file holds (or not written back): nothing left to write. A write already being
             // copied in finishes, and then this value follows it; its attempts start again, so a copy that had failed
             // up to the cap is tried again for the change.
-            tx.execute(
+            // Zero rows when no rating write is queued, or only a copy in progress is: normal outcomes, logged.
+            let dropped = tx.execute(
                 concat!(
                     "DELETE FROM file_writes WHERE file_id = ?1 AND kind = '",
                     write_rating!(),
@@ -93,7 +102,7 @@ impl Catalog {
                 ),
                 [file_id],
             )?;
-            tx.execute(
+            let restarted = tx.execute(
                 concat!(
                     "UPDATE file_writes SET value = ?2, attempts = 0, parked_folder = NULL WHERE file_id = ?1 AND kind = '",
                     write_rating!(),
@@ -101,6 +110,7 @@ impl Catalog {
                 ),
                 params![file_id, wanted.unwrap_or(0)],
             )?;
+            tracing::debug!(dropped, restarted, "a file's queued rating is brought back to what it holds");
         }
         tx.commit()?;
         Ok(())
@@ -126,7 +136,7 @@ impl Catalog {
             )
             .optional()?;
         let total = Turns::of(queued.unwrap_or(0)).plus(turns);
-        tx.execute(
+        let written = tx.execute(
             concat!(
                 "INSERT INTO file_writes(file_id, kind, value, queued) VALUES (?1, '",
                 write_rotation!(),
@@ -136,7 +146,9 @@ impl Catalog {
             ),
             params![file_id, total.get()],
         )?;
-        tx.execute(
+        crate::error::one_row(written, "the file's queued turns")?;
+        // Zero rows when the queue is not at zero: the usual case, which keeps the row.
+        let emptied = tx.execute(
             concat!(
                 "DELETE FROM file_writes WHERE file_id = ?1 AND kind = '",
                 write_rotation!(),
@@ -144,13 +156,16 @@ impl Catalog {
             ),
             [file_id],
         )?;
+        tracing::debug!(emptied, "a file's queued turns that net to zero are dropped");
         // The counter moves with the queue, in the same transaction: a read that sees the queued turns sees the count. The
         // grid reads it as a `u32`, so a queue that would pass `u32::MAX` is refused: the transaction drops uncommitted, and
         // nothing of this queue is written.
-        tx.execute(
+        let counted = tx.execute(
             "UPDATE files SET turns_queued = turns_queued + ?2 WHERE id = ?1",
             params![file_id, i64::from(turns.get())],
         )?;
+        // The counter is read from this same row just below.
+        crate::error::one_row(counted, "the file's turns counter")?;
         let turns_queued: i64 =
             tx.query_row("SELECT turns_queued FROM files WHERE id = ?1", [file_id], |r| r.get(0))?;
         if turns_queued > i64::from(u32::MAX) {
@@ -320,12 +335,14 @@ impl Catalog {
     /// Forgets the job's recorded temp, and so its record: the original is as it was read, so the write is made again from
     /// the file (the writer's recovery does this when the copy never started). The temp file is the caller's to remove.
     pub fn clear_temp(&self, job: &Job) -> Result<()> {
-        self.conn.execute(
+        // Zero rows when the job's row is gone (a removal took it): nothing is left to forget, so the count is logged.
+        let cleared = self.conn.execute(
             "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL, temp_hash = NULL,
                 before_size = NULL, before_mtime = NULL
              WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key()],
         )?;
+        tracing::debug!(cleared, "a job's recorded temp is forgotten");
         Ok(())
     }
 
@@ -371,7 +388,9 @@ impl Catalog {
                     )
                     .optional()?;
                 if let Some(queued) = queued {
-                    tx.execute(
+                    // The row the lookup above found is the one updated: any other count means it changed under this
+                    // write.
+                    let rows = tx.execute(
                         concat!(
                             "UPDATE file_writes SET value = ?2 WHERE file_id = ?1 AND kind = '",
                             write_rotation!(),
@@ -379,8 +398,12 @@ impl Catalog {
                         ),
                         params![file_id, Turns::of(queued - written).get()],
                     )?;
+                    if rows != 1 {
+                        return Err(rusqlite::Error::StatementChangedRows(rows).into());
+                    }
                 }
-                tx.execute(
+                // Zero rows when no turns are left queued at zero: the usual case.
+                let emptied = tx.execute(
                     concat!(
                         "DELETE FROM file_writes WHERE file_id = ?1 AND kind = '",
                         write_rotation!(),
@@ -388,24 +411,32 @@ impl Catalog {
                     ),
                     [file_id],
                 )?;
+                tracing::debug!(emptied, "a written turn's queue at zero is dropped");
                 // The upright size at once: the grid lays the file out turned before its analysis is redone.
                 if turns.swaps_axes() {
-                    tx.execute("UPDATE analysis SET width = height, height = width WHERE file_id = ?1", [file_id])?;
+                    // Zero rows when the file has no analysis yet: its size is then read when it is analyzed.
+                    let swapped =
+                        tx.execute("UPDATE analysis SET width = height, height = width WHERE file_id = ?1", [file_id])?;
+                    tracing::debug!(swapped, "a turned file's analysis size is swapped");
                 }
             }
             Write::Rating(_) => {
-                tx.execute(
+                // Zero rows when the queued value moved on meanwhile: that value stays queued for the rest.
+                let dropped = tx.execute(
                     "DELETE FROM file_writes WHERE file_id = ?1 AND kind = ?2 AND value = ?3",
                     params![file_id, kind, written],
                 )?;
+                tracing::debug!(dropped, "a written rating's queue entry is dropped");
             }
         }
-        tx.execute(
+        // Zero rows when the write's row went with its value above: nothing is left to clear then.
+        let cleared = tx.execute(
             "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL, temp_hash = NULL,
                 before_size = NULL, before_mtime = NULL, attempts = 0, error = NULL
              WHERE file_id = ?1 AND kind = ?2",
             params![file_id, kind],
         )?;
+        tracing::debug!(cleared, "a written job's temp and attempts are cleared");
         tx.commit()?;
         Ok(generations)
     }
@@ -414,11 +445,13 @@ impl Catalog {
     /// success.
     pub fn write_failed(&self, job: &Job, message: &str, offline: bool) -> Result<()> {
         let conn = &self.conn;
-        conn.execute(
+        // Zero rows when the job's row is gone meanwhile (a removal took it): nothing is recorded then.
+        let recorded = conn.execute(
             "UPDATE file_writes SET attempts = attempts + ?3, error = ?4, queued = unixepoch()
              WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key(), if offline { 0 } else { 1 }, message],
         )?;
+        tracing::debug!(recorded, offline, "a job's failed attempt is recorded");
         Ok(())
     }
 
@@ -427,10 +460,12 @@ impl Catalog {
     pub fn drop_gone_write(&self, job: &Job) -> Result<()> {
         let conn = &self.conn;
         let tx = crate::transaction::durable_transaction(conn)?;
-        tx.execute(
+        // Zero rows when the row is gone already: dropping it is idempotent.
+        let dropped = tx.execute(
             "DELETE FROM file_writes WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key()],
         )?;
+        tracing::debug!(dropped, "a write for a gone file is dropped");
         tx.commit()?;
         Ok(())
     }
@@ -479,9 +514,16 @@ const NEXT_READY_REFERENCE: &str = "SELECT file_id, kind, value, temp, temp_valu
 /// Record what the file holds now (the rating it was last written with, or the import's reads).
 pub(crate) fn set_file_rating(conn: &Connection, file_id: FileId, value: Option<Rating>) -> Result<()> {
     match value {
-        Some(v) => conn.prepare_cached(SET_FILE_RATING)?.execute(params![file_id.get(), v.get()])?,
-        None => conn.prepare_cached(DELETE_FILE_RATING)?.execute([file_id.get()])?,
-    };
+        Some(v) => {
+            let set = conn.prepare_cached(SET_FILE_RATING)?.execute(params![file_id.get(), v.get()])?;
+            crate::error::one_row(set, "the file's rating as it holds it")?;
+        }
+        None => {
+            // Zero rows when the file holds no rating (unrated): a normal outcome.
+            let cleared = conn.prepare_cached(DELETE_FILE_RATING)?.execute([file_id.get()])?;
+            tracing::debug!(cleared, "the file holds no rating");
+        }
+    }
     Ok(())
 }
 
@@ -497,10 +539,15 @@ pub(crate) const REWRITTEN_LINKS: &str = "UPDATE links SET size = ?2, mtime = ?3
 pub(crate) fn rewrite_links(conn: &Connection, file_id: FileId, after: (u64, i64)) -> Result<Option<Generations>> {
     let mut generation = conn.prepare_cached("SELECT content_gen FROM files WHERE id = ?1")?;
     let before: Option<i64> = generation.query_row([file_id.get()], |r| r.get(0)).optional()?;
-    conn.prepare_cached(REWRITTEN_LINKS)?.execute(params![file_id.get(), after.0, after.1])?;
+    // Zero rows when the file has no links (no present name for it): nothing to take the values.
+    let links = conn.prepare_cached(REWRITTEN_LINKS)?.execute(params![file_id.get(), after.0, after.1])?;
+    tracing::debug!(links, "a rewritten file's links take its new size and mtime");
     let Some(before) = before else { return Ok(None) };
-    conn.prepare_cached("UPDATE files SET content_gen = ?2 + 1 WHERE id = ?1 AND content_gen = ?2")?
+    // Zero rows when the trigger has stepped the generation already: then there is no step left to make here.
+    let stepped = conn
+        .prepare_cached("UPDATE files SET content_gen = ?2 + 1 WHERE id = ?1 AND content_gen = ?2")?
         .execute(params![file_id.get(), before])?;
+    tracing::debug!(stepped, "a rewritten file's content generation is stepped here");
     let after: i64 = generation.query_row([file_id.get()], |r| r.get(0))?;
     Ok(Some(Generations { before, after }))
 }
@@ -520,7 +567,8 @@ fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result
         // An analysis stored without its duplicate hashes (`hashes_owed`) follows the file's size, mtime and content
         // generation, but takes no hash here: a file hash alone would make it look hashed while its pixel hashes are
         // missing. The Hashes pass makes all of them, from the file as it now is.
-        tx.execute(
+        // Zero rows when the analysis is not the one this file was before the rewrite: then it stays stale.
+        let analysed = tx.execute(
             "UPDATE analysis SET size = ?2, mtime = ?3, content_gen = ?8,
                 file_hash = CASE WHEN EXISTS (SELECT 1 FROM hashes_owed WHERE file_id = ?1) THEN file_hash ELSE ?4 END
              WHERE file_id = ?1 AND size = ?5 AND mtime = ?6 AND content_gen = ?7",
@@ -535,12 +583,14 @@ fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result
                 generations.after
             ],
         )?;
+        tracing::debug!(analysed, "a metadata-only rewrite's analysis follows the file");
         // The placeholder of the same pixels follows the file too: a rating written into the file is not a reason to
         // make it again (its identity is the file's size and mtime, `placeholders`).
-        tx.execute(
+        let placeholders = tx.execute(
             "UPDATE placeholders SET size = ?2, mtime = ?3 WHERE file_id = ?1 AND size = ?4 AND mtime = ?5",
             params![file_id.get(), after.0, after.1, before.0, before.1],
         )?;
+        tracing::debug!(placeholders, "a metadata-only rewrite's placeholder follows the file");
     }
     Ok(generations)
 }
@@ -553,7 +603,10 @@ fn analysis_turned_back(tx: &Transaction, file_id: FileId, turns: Turns, exif: O
     let back = |stored: Turns| Turns::of(i64::from(stored.get()) - i64::from(turns.get()));
     change_turns(tx, ("analysis", "file_id", "rotation"), file_id.get(), back)?;
     // The file's tag is what the write left in it: exact, where the rest of the analysis is only stale.
-    tx.execute("UPDATE analysis SET exif_orientation = ?2 WHERE file_id = ?1", (file_id.get(), exif.get()))?;
+    // Zero rows when the file has no analysis: its tag is then read when it is analyzed.
+    let tagged =
+        tx.execute("UPDATE analysis SET exif_orientation = ?2 WHERE file_id = ?1", (file_id.get(), exif.get()))?;
+    tracing::debug!(tagged, "a turned-back file's orientation tag is recorded");
     change_turns(tx, ("placeholders", "file_id", "rotation"), file_id.get(), back)
 }
 
@@ -575,7 +628,12 @@ fn change_turns(
         tx.query_row(&format!("SELECT {column} FROM {table} WHERE {key} = ?1"), [id], |r| r.get(0)).optional()?;
     if let Some(stored) = stored {
         let changed = change(Turns::of(stored));
-        tx.execute(&format!("UPDATE {table} SET {column} = ?2 WHERE {key} = ?1"), params![id, changed.get()])?;
+        // The row the lookup above found is the one updated.
+        let rows =
+            tx.execute(&format!("UPDATE {table} SET {column} = ?2 WHERE {key} = ?1"), params![id, changed.get()])?;
+        if rows != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(rows).into());
+        }
     }
     Ok(())
 }
@@ -617,10 +675,10 @@ mod tests {
         c.set_rating(FileId::new(3), Rating::new(5), false).unwrap();
         assert_eq!((raw::queued(&c, 4, "rating"), raw::queued(&c, 3, "rating")), (None, None));
         // Turns add up modulo 4; a full turn leaves nothing to do.
-        c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap();
-        c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap(), (Turns::new(1), 1));
+        assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap(), (Turns::new(2), 2));
         assert_eq!(raw::queued(&c, 1, "rotation"), Some(2));
-        c.queue_rotation(FileId::new(1), Turns::new(2)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(2)).unwrap(), (Turns::new(0), 4));
         assert_eq!(raw::queued(&c, 1, "rotation"), None);
     }
 
@@ -633,7 +691,7 @@ mod tests {
         assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(3)).unwrap(), (Turns::new(0), 4));
         assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(2)).unwrap(), (Turns::new(2), 6));
         let job = c.next_write(0).unwrap().unwrap();
-        c.write_done(&job, WriteEffect::KeptInCatalog(Turns::new(2))).unwrap();
+        assert!(c.write_done(&job, WriteEffect::KeptInCatalog(Turns::new(2))).unwrap().is_none());
         assert_eq!(c.grid_entry(pg_model::ids::LinkId::new(1)).unwrap().unwrap().turns_queued, 6);
     }
 
@@ -642,7 +700,8 @@ mod tests {
     #[test]
     fn a_queue_that_would_pass_the_counter_is_refused_whole() {
         let c = library(PathRules::Windows);
-        c.conn.execute("UPDATE files SET turns_queued = ?1 WHERE id = 1", [i64::from(u32::MAX) - 1]).unwrap();
+        let updated = c.conn.execute("UPDATE files SET turns_queued = ?1 WHERE id = 1", [i64::from(u32::MAX) - 1]);
+        assert_eq!(updated.unwrap(), 1);
         assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap(), (Turns::new(1), u64::from(u32::MAX)));
         let refused = c.queue_rotation(FileId::new(1), Turns::new(1));
         assert!(matches!(refused, Err(crate::error::Error::TurnsFull { id: 1 })), "{refused:?}");
@@ -654,7 +713,7 @@ mod tests {
     fn a_job_is_taken_once_it_settles_and_done_applies_its_effect() {
         let c = library(PathRules::Windows);
         c.set_rating(FileId::new(1), Rating::new(3), true).unwrap();
-        c.queue_rotation(FileId::new(2), Turns::new(1)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(2), Turns::new(1)).unwrap(), (Turns::new(1), 1));
         // Both are new: nothing is ready until they settle (a settle time of 0 takes them now).
         let first = c.next_write(0).unwrap().unwrap();
         assert_eq!((first.file_id, first.write), (FileId::new(1), Write::Rating(Rating::new(3))));
@@ -662,13 +721,13 @@ mod tests {
         let after = (11, 101);
         let rewrite =
             Rewrite { before: Some((10, 1)), after, metadata_only: Some(pg_model::analysis::FileHash([7; 32])) };
-        c.write_done(&first, WriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap();
+        assert!(c.write_done(&first, WriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap().is_some());
         assert_eq!(raw::queued(&c, 1, "rating"), None);
         assert_eq!(raw::file_size(&c, FileId::new(1)), 11);
         // The turn can't go in the file: the catalog keeps it, and the upright size swaps at once.
         let turn = c.next_write(0).unwrap().unwrap();
         assert_eq!((turn.file_id, turn.write), (FileId::new(2), Write::Rotation(Turns::new(1))));
-        c.write_done(&turn, WriteEffect::KeptInCatalog(Turns::new(1))).unwrap();
+        assert!(c.write_done(&turn, WriteEffect::KeptInCatalog(Turns::new(1))).unwrap().is_none());
         assert_eq!(raw::queued(&c, 2, "rotation"), None);
         assert_eq!(raw::rotation_and_width(&c, FileId::new(2)), (1, 3));
         assert!(c.next_write(0).unwrap().is_none());
@@ -680,19 +739,21 @@ mod tests {
     fn a_rewrite_of_an_unhashed_file_follows_its_size_and_takes_no_hash() {
         let c = library(PathRules::Windows);
         // The analysis was made from the file as it was before the write: its size and mtime are the rewrite's `before`.
-        c.conn
+        let analysed = c
+            .conn
             .execute(
                 "UPDATE analysis SET file_hash = NULL, pixel_hash = NULL, size = 10, mtime = 1 WHERE file_id = 1",
                 [],
             )
             .unwrap();
-        c.conn.execute("INSERT INTO hashes_owed(file_id) VALUES (1)", []).unwrap();
+        assert_eq!(analysed, 1);
+        assert_eq!(c.conn.execute("INSERT INTO hashes_owed(file_id) VALUES (1)", []).unwrap(), 1);
         c.set_rating(FileId::new(1), Rating::new(3), true).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         let after = (11, 101);
         let rewrite =
             Rewrite { before: Some((10, 1)), after, metadata_only: Some(pg_model::analysis::FileHash([7; 32])) };
-        c.write_done(&job, WriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap();
+        assert!(c.write_done(&job, WriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap().is_some());
         assert_eq!(raw::file_size(&c, FileId::new(1)), 11);
         let (size, file_hash): (i64, Option<Vec<u8>>) = c
             .conn
@@ -720,7 +781,8 @@ mod tests {
         let same: (u64, i64) =
             c.conn.query_row("SELECT size, mtime FROM files WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         // The analysis is of the file as it is.
-        c.conn
+        let analysed = c
+            .conn
             .execute(
                 "UPDATE analysis SET (size, mtime, rotation, kind, content_gen) =
                      (SELECT size, mtime, turns, kind, content_gen FROM files WHERE id = 1)
@@ -728,6 +790,7 @@ mod tests {
                 [],
             )
             .unwrap();
+        assert_eq!(analysed, 1);
         assert_eq!(pending(), 0);
         let first = generation();
 
@@ -780,14 +843,15 @@ mod tests {
         for id in 5..=44 {
             let name: &'static str = Box::leak(format!("f{id}.jpg").into_boxed_str());
             fixture::insert(&c, &[fixture::File::new(FileId::new(id), FolderId::new(1), name, 7, 8)]).unwrap();
-            c.queue_rotation(FileId::new(id), Turns::new(1)).unwrap();
+            assert_eq!(c.queue_rotation(FileId::new(id), Turns::new(1)).unwrap(), (Turns::new(1), 1));
             let temp = fixture::location(PathRules::Windows, &format!(r"D:\p\.f{id}.jpg.rotation.pg-write")).unwrap();
             let temp_bytes = PathRules::Windows.join(temp.place());
             let temp_volume = crate::types::volume_id(&c.conn, temp.volume()).unwrap();
             let attempts = i64::try_from(next(7)).unwrap();
             let queued = now - 10 - i64::try_from(next(60)).unwrap() * 3;
             let temped = next(3) == 0;
-            c.conn
+            let updated = c
+                .conn
                 .execute(
                     "UPDATE file_writes SET attempts = ?2, queued = ?3, temp = CASE WHEN ?4 THEN ?5 END,
                         temp_volume = CASE WHEN ?4 THEN ?6 END, temp_value = CASE WHEN ?4 THEN value END
@@ -795,6 +859,7 @@ mod tests {
                     params![id, attempts, queued, temped, temp_bytes, temp_volume],
                 )
                 .unwrap();
+            assert_eq!(updated, 1);
         }
         (c, now)
     }
@@ -825,18 +890,20 @@ mod tests {
     fn an_interrupted_copy_comes_before_an_older_change() {
         let c = library(PathRules::Windows);
         c.set_rating(FileId::new(1), Rating::new(3), true).unwrap();
-        c.queue_rotation(FileId::new(2), Turns::new(1)).unwrap();
-        c.conn.execute("UPDATE file_writes SET queued = 10 WHERE file_id = 1", []).unwrap();
-        c.conn.execute("UPDATE file_writes SET queued = 20 WHERE file_id = 2", []).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(2), Turns::new(1)).unwrap(), (Turns::new(1), 1));
+        assert_eq!(c.conn.execute("UPDATE file_writes SET queued = 10 WHERE file_id = 1", []).unwrap(), 1);
+        assert_eq!(c.conn.execute("UPDATE file_writes SET queued = 20 WHERE file_id = 2", []).unwrap(), 1);
         assert_eq!(c.next_write(0).unwrap().unwrap().file_id, FileId::new(1), "the older one first");
         let temp = fixture::location(PathRules::Windows, r"E:\p\.a.png.rotation.pg-write").unwrap();
         let volume = crate::types::volume_id(&c.conn, temp.volume()).unwrap();
-        c.conn
+        let recorded = c
+            .conn
             .execute(
                 "UPDATE file_writes SET temp = ?3, temp_volume = ?4, temp_value = value WHERE file_id = ?1 AND kind = ?2",
                 params![2, "rotation", PathRules::Windows.join(temp.place()), volume],
             )
             .unwrap();
+        assert_eq!(recorded, 1);
         assert_eq!(c.next_write(0).unwrap().unwrap().file_id, FileId::new(2), "a recorded temp first");
         assert_eq!(c.next_ready_reference(0).unwrap().unwrap().file_id, FileId::new(2));
     }
@@ -848,14 +915,16 @@ mod tests {
         let c = library(PathRules::Windows);
         c.set_rating(FileId::new(1), Rating::new(3), true).unwrap();
         c.set_rating(FileId::new(2), Rating::new(3), true).unwrap();
-        c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap(), (Turns::new(1), 1));
         let fail = |id: i64, kind: &str, queued: i64, error: &str| {
-            c.conn
+            let changed = c
+                .conn
                 .execute(
                     "UPDATE file_writes SET error = ?3, queued = ?4 WHERE file_id = ?1 AND kind = ?2",
                     params![id, kind, error, queued],
                 )
                 .unwrap();
+            assert_eq!(changed, 1);
         };
         fail(1, "rating", 100, "oldest");
         fail(1, "rotation", 200, "tied, lower file");
@@ -881,23 +950,26 @@ mod tests {
     fn a_finished_copy_leaves_a_later_change_queued() {
         let c = library(PathRules::Windows);
         // Three turns recorded in a temp; then one more turn (a full circle in all), and a failed copy.
-        c.queue_rotation(FileId::new(1), Turns::new(3)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(3)).unwrap(), (Turns::new(3), 3));
         let job = c.next_write(0).unwrap().unwrap();
         let temp = fixture::location(PathRules::Windows, r"D:\p\.b.jpg.rotation.pg-write").unwrap();
         let three = Write::Rotation(Turns::new(3));
-        c.record_write_temp(&job, &temp, three, recorded()).unwrap();
-        c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap();
+        assert!(c.record_write_temp(&job, &temp, three, recorded()).unwrap());
+        assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap(), (Turns::new(0), 4));
         assert_eq!(raw::queued(&c, 1, "rotation"), Some(0), "kept while its temp is recorded");
         let job = c.next_write(0).unwrap().unwrap();
-        assert_eq!(job.temp, Some((temp.clone(), three)));
+        assert_eq!(job.temp, Some((temp, three)));
         c.write_failed(&job, "locked", false).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         let rewrite = Rewrite { before: None, after: (31, 7), metadata_only: None };
-        c.write_done(
-            &Job { write: three, ..job.clone() },
-            WriteEffect::TurnedBack { rewrite, turns: Turns::new(3), exif: Orientation::new(6).unwrap() },
-        )
-        .unwrap();
+        assert!(
+            c.write_done(
+                &Job { write: three, ..job },
+                WriteEffect::TurnedBack { rewrite, turns: Turns::new(3), exif: Orientation::new(6).unwrap() },
+            )
+            .unwrap()
+            .is_some()
+        );
         // Three turns are in the file: one is left to make the full circle. The file's tag is what the write left in it.
         assert_eq!(raw::queued(&c, 1, "rotation"), Some(1));
         let tag = raw::rows_of(&c, "SELECT exif_orientation FROM analysis WHERE file_id = 1", [], |r| {
@@ -915,7 +987,7 @@ mod tests {
         assert_eq!((job.file_id, job.kind()), (FileId::new(2), WriteKind::Rating));
         let temp = fixture::location(PathRules::Windows, r"E:\p\.a.png.rating.pg-write").unwrap();
         let (three, five) = (Rating::new(3).unwrap(), Rating::new(5).unwrap());
-        c.record_write_temp(&job, &temp, Write::Rating(Some(three)), recorded()).unwrap();
+        assert!(c.record_write_temp(&job, &temp, Write::Rating(Some(three)), recorded()).unwrap());
         c.set_rating(FileId::new(2), Some(five), true).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         assert_eq!(
@@ -923,11 +995,14 @@ mod tests {
             (FileId::new(2), Write::Rating(Some(five)), Some(Write::Rating(Some(three))))
         );
         let rewrite = Rewrite { before: None, after: (11, 9), metadata_only: None };
-        c.write_done(
-            &Job { write: Write::Rating(Some(three)), ..job.clone() },
-            WriteEffect::FileRating { rewrite, rating: Some(three) },
-        )
-        .unwrap();
+        assert!(
+            c.write_done(
+                &Job { write: Write::Rating(Some(three)), ..job },
+                WriteEffect::FileRating { rewrite, rating: Some(three) },
+            )
+            .unwrap()
+            .is_some()
+        );
         assert_eq!(raw::queued(&c, 2, "rating"), Some(5));
         let in_file: u8 =
             c.conn.query_row("SELECT value FROM file_ratings WHERE file_id = 2", [], |r| r.get(0)).unwrap();
@@ -943,7 +1018,7 @@ mod tests {
         let job = c.next_write(0).unwrap().unwrap();
         let temp = fixture::location(PathRules::Windows, r"E:\p\.a.png.rating.pg-write").unwrap();
         let three = Write::Rating(Rating::new(3));
-        c.record_write_temp(&job, &temp, three, recorded()).unwrap();
+        assert!(c.record_write_temp(&job, &temp, three, recorded()).unwrap());
         let stuck = |c: &Catalog| {
             for _ in 0..MAX_ATTEMPTS {
                 c.write_failed(&job, "locked", false).unwrap();
@@ -960,7 +1035,7 @@ mod tests {
         assert_eq!(c.retry_write_copies().unwrap(), 1);
         assert_eq!(attempts(&c, 2, "rating"), 0);
         // A failing write without a temp is not a copy: it keeps its attempts.
-        c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap(), (Turns::new(1), 1));
         let turn = Job { file_id: FileId::new(1), write: Write::Rotation(Turns::new(1)), temp: None, attempts: 0 };
         c.write_failed(&turn, "locked", false).unwrap();
         assert_eq!(c.retry_write_copies().unwrap(), 0);
@@ -1010,7 +1085,8 @@ mod tests {
     fn a_million_settled_rows_cost_a_seek_per_probe() {
         let c = library(PathRules::Windows);
         c.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-        c.conn
+        let inserted = c
+            .conn
             .execute(
                 "INSERT INTO file_writes(file_id, kind, value, queued, attempts)
                  WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
@@ -1018,6 +1094,7 @@ mod tests {
                 [],
             )
             .unwrap();
+        assert_eq!(inserted, 1_000_000);
         // The earliest queued row is the one with the largest i % 97 (96), and the least rowid of those: file 96.
         let job = c.next_write(2).unwrap().unwrap();
         assert_eq!(job.file_id, FileId::new(96));

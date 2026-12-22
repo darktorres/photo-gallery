@@ -1,14 +1,15 @@
 //! The catalog's write transaction, which every module that writes begins: a leaf, below `core`. With it, the catalog's
 //! checkpoints of its write-ahead log, each recorded as the event `catalog.checkpoint` ([`checkpoint`]).
 //!
-//! The tests of the crates around the catalog measure how long each write transaction holds the write lock
-//! (`watch_holds`, through `crate::fixture::WriteHolds`): a walk must never hold it across a listing or a pause.
+//! The tests of the crates around the catalog watch each write transaction's hold of the write lock (`watch_holds`,
+//! through `crate::fixture::WriteHolds`): the SQL work done under it, and whether one is open now. A walk must never hold
+//! it across a listing or a pause.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_dbfile::{Checkpoint, CheckpointMode, WriteHolder};
@@ -84,6 +85,32 @@ fn keep_waiting() -> bool {
     patient
 }
 
+thread_local! {
+    static GIVE_UP: RefCell<Option<Arc<OnceLock<Instant>>>> = const { RefCell::new(None) };
+}
+
+/// Makes this thread's write transactions stop waiting for their turn at a catalog's write gate from the time `at` is
+/// given, until the guard is dropped, when the one it replaced comes back. `at` may be given while a write already waits.
+///
+/// For a writer with a close to meet (the inbox's): until then it waits its turn as any write does, in the order it
+/// arrived, so the writes of a long scan or import don't pass it by. A turn waited for past the time is the busy error.
+pub fn give_up_writes_at(at: Arc<OnceLock<Instant>>) -> GiveUpGuard {
+    let earlier = GIVE_UP.with_borrow_mut(|g| g.replace(at));
+    GiveUpGuard { earlier }
+}
+
+/// The time set by [`give_up_writes_at`], restored when dropped.
+pub struct GiveUpGuard {
+    earlier: Option<Arc<OnceLock<Instant>>>,
+}
+
+impl Drop for GiveUpGuard {
+    fn drop(&mut self) {
+        let earlier = self.earlier.take();
+        GIVE_UP.with_borrow_mut(|g| *g = earlier);
+    }
+}
+
 /// The stop flag of this thread's patience, when it has one: a batch's WAL-ceiling waits stop with it (`batch`).
 pub(crate) fn patience_stop() -> Option<Arc<AtomicBool>> {
     PATIENCE.with_borrow(|p| p.as_ref().map(|p| p.stop.clone()))
@@ -156,7 +183,13 @@ fn take_turn(conn: &Connection) -> rusqlite::Result<Option<GateTurn>> {
     let parked = (line.now_serving != ticket).then(|| pg_span::parked_for(WRITE_LOCK_WAIT));
     while line.now_serving != ticket {
         if !gate_patient(waited) {
-            line.abandoned.insert(ticket);
+            // Each ticket is taken once, by this thread alone, so it is new to the set: a repeat is a broken line.
+            if !line.abandoned.insert(ticket) {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERNAL),
+                    Some("the write gate's line abandoned a ticket twice".to_string()),
+                ));
+            }
             return Err(busy("the write gate's line did not reach this write in time"));
         }
         line = gate.turn.wait_timeout(line, RETRY_EVERY).unwrap_or_else(PoisonError::into_inner).0;
@@ -167,12 +200,14 @@ fn take_turn(conn: &Connection) -> rusqlite::Result<Option<GateTurn>> {
     Ok(Some(GateTurn { gate, path, since: Instant::now() }))
 }
 
-/// Whether a waiter for a gate, which began waiting at `waited`, is still waiting. Two things end the wait (plan §1.4): a
-/// stop set for this thread's [`Patience`] cancels it, and the connection's busy timeout runs out (the wait a busy
-/// `BEGIN IMMEDIATE` would have given). A [`Patience`] deadline does not extend a gate wait.
+/// Whether a waiter for a gate, which began waiting at `waited`, is still waiting. Three things end the wait (plan §1.4): a
+/// stop set for this thread's [`Patience`] cancels it, the thread's [`give_up_writes_at`] time passes, and the catalog's
+/// busy timeout (`pg_dbfile::BUSY_TIMEOUT`, whatever the connection's own is) runs out. A [`Patience`] deadline does not
+/// extend a gate wait.
 fn gate_patient(waited: Instant) -> bool {
     let stopped = PATIENCE.with_borrow(|p| p.as_ref().is_some_and(|p| p.stop.load(Ordering::SeqCst)));
-    !stopped && waited.elapsed() < pg_dbfile::BUSY_TIMEOUT
+    let given_up = GIVE_UP.with_borrow(|g| g.as_ref().and_then(|at| at.get()).is_some_and(|&at| Instant::now() >= at));
+    !stopped && !given_up && waited.elapsed() < pg_dbfile::BUSY_TIMEOUT
 }
 
 fn busy(message: &str) -> rusqlite::Error {
@@ -186,7 +221,8 @@ impl Drop for GateTurn {
         }
         HELD_GATES.with_borrow_mut(|held| {
             if let Some(at) = held.iter().rposition(|p| *p == self.path) {
-                held.remove(at);
+                // The removal is the effect: this turn's path leaves the list, and nothing needs the string back.
+                drop(held.remove(at));
             }
         });
         let mut guard = lock_line(&self.gate.line);
@@ -344,9 +380,11 @@ impl<'c> Durable<'c> {
 
 impl Drop for Durable<'_> {
     fn drop(&mut self) {
-        // Nothing to report from a drop. The next durable transaction sets the level again, and a failed restore leaves
-        // the connection at FULL, which only costs syncs.
-        let _ = self.0.pragma_update(None, "synchronous", "NORMAL");
+        // A drop can't return an error. The next durable transaction sets the level again, and a failed restore leaves
+        // the connection at FULL, which only costs syncs: it is logged, and nothing else follows from it.
+        if let Err(error) = self.0.pragma_update(None, "synchronous", "NORMAL") {
+            tracing::warn!(%error, "the connection's synchronous level was not restored to NORMAL");
+        }
     }
 }
 
@@ -407,34 +445,54 @@ impl WriteTx<'_> {
 
 #[cfg(any(test, feature = "fixture"))]
 mod holds {
-    use std::cell::RefCell;
-    use std::time::{Duration, Instant};
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         /// The holds measured on this thread while a watch is on (`watch_holds`), in the order they ended.
-        static WATCHED: RefCell<Option<Vec<Duration>>> = const { RefCell::new(None) };
+        static WATCHED: RefCell<Option<Vec<Option<u64>>>> = const { RefCell::new(None) };
+        /// The watched holds this thread has open now.
+        static OPEN: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// One write transaction's hold of the lock, timed when a watch is on.
-    pub(crate) struct Hold(Option<Instant>);
+    /// One write transaction's hold of the lock, watched when a watch is on.
+    pub(crate) struct Hold(Option<Began>);
+
+    /// A watched hold's beginning: the thread's SQL counter then (`pg_dbfile::install_progress` moves it), when the
+    /// thread has one.
+    struct Began {
+        ticks: Option<u64>,
+    }
+
+    fn sql_ticks() -> Option<u64> {
+        pg_span::current().map(|thread| thread.sql_ticks())
+    }
 
     impl Hold {
         pub(crate) fn begin() -> Hold {
-            Hold(WATCHED.with_borrow(Option::is_some).then(Instant::now))
+            Hold(WATCHED.with_borrow(Option::is_some).then(|| {
+                OPEN.set(OPEN.get().saturating_add(1));
+                Began { ticks: sql_ticks() }
+            }))
         }
     }
 
     impl Drop for Hold {
         fn drop(&mut self) {
-            if let Some(began) = self.0 {
-                let held = began.elapsed();
+            if let Some(began) = &self.0 {
+                OPEN.set(OPEN.get().saturating_sub(1));
+                let used = began.ticks.zip(sql_ticks()).map(|(a, b)| b.wrapping_sub(a));
                 WATCHED.with_borrow_mut(|w| {
                     if let Some(holds) = w.as_mut() {
-                        holds.push(held);
+                        holds.push(used);
                     }
                 });
             }
         }
+    }
+
+    /// Whether this thread has a watched write transaction open now.
+    pub(crate) fn holding() -> bool {
+        OPEN.get() > 0
     }
 
     /// Start timing this thread's write transactions (any earlier holds measured are dropped).
@@ -443,7 +501,7 @@ mod holds {
     }
 
     /// The holds measured on this thread since the watch began, taken: the watch goes on, empty.
-    pub(crate) fn take_holds() -> Vec<Duration> {
+    pub(crate) fn take_holds() -> Vec<Option<u64>> {
         WATCHED.with_borrow_mut(|w| w.as_mut().map(std::mem::take).unwrap_or_default())
     }
 
@@ -454,7 +512,7 @@ mod holds {
 }
 
 #[cfg(any(test, feature = "fixture"))]
-pub(crate) use holds::{Hold, take_holds, unwatch_holds, watch_holds};
+pub(crate) use holds::{Hold, holding, take_holds, unwatch_holds, watch_holds};
 
 /// Without the test fixture, nothing is timed.
 #[cfg(not(any(test, feature = "fixture")))]
@@ -519,7 +577,7 @@ mod tests {
             until: Instant::now() + Duration::from_secs(5),
         });
         let tx = write_transaction(&mine).unwrap();
-        tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+        assert_eq!(tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap(), 1);
         tx.commit().unwrap();
         releaser.join().unwrap();
     }
@@ -559,7 +617,7 @@ mod tests {
     fn a_write_transaction_names_its_holder_while_it_holds_the_lock() {
         use std::sync::mpsc;
 
-        pg_testkit::capture(|| {
+        let ((), records) = pg_testkit::capture(|| {
             let dir = pg_testkit::run_folder("scratch_catalog", "write-holder").unwrap();
             let path = dir.join("catalog.sqlite");
             let first = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
@@ -586,7 +644,7 @@ mod tests {
             let me = pg_span::current().expect("the test thread has a pulse").serial();
 
             std::thread::scope(|s| {
-                s.spawn(move || {
+                let waiter_thread = s.spawn(move || {
                     let _entered = waiter_scope.enter();
                     let _patience = wait_for_writers(Patience {
                         stop: Arc::new(AtomicBool::new(false)),
@@ -596,8 +654,9 @@ mod tests {
                     waiting_tx.send(serial).unwrap();
                     let tx = write_transaction(&second.conn).expect("the waiter begins once the holder lets go");
                     begun_tx.send(serial).unwrap();
-                    // Holds its transaction until the test has read the registry; a dropped sender ends the hold too.
-                    let _ = release_rx.recv();
+                    // Holds its transaction until the test has read the registry and sent the release. A test that ends
+                    // without sending it panics here, and the scope with it.
+                    release_rx.recv().expect("the test sends the release");
                     drop(tx);
                 });
 
@@ -629,9 +688,14 @@ mod tests {
                 let text = named().expect("the waiter's transaction is named");
                 assert!(holder_since(&text, waiter).is_some(), "{text}");
                 release_tx.send(()).unwrap();
+                waiter_thread.join().unwrap();
             });
             assert_eq!(named(), None, "the name goes with the waiter's transaction");
         });
+        assert!(
+            records.iter().any(|r| r.kind == pg_testkit::Kind::Close && r.name == "test.write-holder"),
+            "the holder's span closed in the capture"
+        );
     }
 
     /// A lock the gate does not see (a connection outside the catalog's transactions, as another process's would be) is
@@ -639,7 +703,7 @@ mod tests {
     /// `BEGIN IMMEDIATE`, released after a pause the waiter's patience outlasts.
     #[test]
     fn a_lock_the_gate_does_not_see_is_waited_for_as_busy() {
-        pg_testkit::capture(|| {
+        let ((), records) = pg_testkit::capture(|| {
             let (_setup, holder, mine) = two_connections("write-busy-split");
             holder.execute_batch("BEGIN IMMEDIATE").unwrap();
             let scope = pg_span::pg_span!(tracing::Level::INFO, "pass.write-busy", tally_scope = true);
@@ -653,7 +717,7 @@ mod tests {
                 until: Instant::now() + Duration::from_secs(30),
             });
             let tx = write_transaction(&mine).unwrap();
-            tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+            assert_eq!(tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap(), 1);
             tx.commit().unwrap();
             drop(entered);
             releaser.join().unwrap();
@@ -665,6 +729,10 @@ mod tests {
             assert!(busy.total_ms >= 100.0, "the wait for the lock is the busy one: {busy:?}");
             assert!(gate.total_ms < busy.total_ms, "the gate's turn came at once: {gate:?} against {busy:?}");
         });
+        assert!(
+            records.iter().any(|r| r.kind == pg_testkit::Kind::Close && r.name == "pass.write-busy"),
+            "the scope's span closed in the capture"
+        );
     }
 
     /// A checkpoint is recorded as `catalog.checkpoint`, with its caller, its mode and SQLite's row, and the log's size
@@ -674,7 +742,7 @@ mod tests {
         let ((), records) = pg_testkit::capture(|| {
             let (_setup, _holder, mine) = two_connections("checkpoint-record");
             for i in 0..20 {
-                mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap();
+                assert_eq!(mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap(), 1);
             }
             let done = checkpoint(&mine, CheckpointMode::Passive, "test.checkpoint-record").unwrap();
             assert!(!done.busy && done.log_frames > 0 && done.ckpt_frames == done.log_frames, "{done:?}");
@@ -703,10 +771,10 @@ mod tests {
     /// is still not a merge.
     #[test]
     fn a_truncate_that_moved_every_frame_is_a_merge_though_a_reader_kept_the_log() {
-        pg_testkit::capture(|| {
+        let ((), records) = pg_testkit::capture(|| {
             let (_setup, reader, mine) = two_connections("checkpoint-busy-merged");
             for i in 0..20 {
-                mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap();
+                assert_eq!(mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap(), 1);
             }
             reader.execute_batch("BEGIN; SELECT count(*) FROM t;").unwrap();
             let done = checkpoint(&mine, CheckpointMode::Truncate, "test.busy-merged").unwrap();
@@ -718,12 +786,16 @@ mod tests {
             // The reader's snapshot comes before the writes now: the frames after it stay in the log.
             reader.execute_batch("BEGIN; SELECT count(*) FROM t;").unwrap();
             for i in 0..20 {
-                mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap();
+                assert_eq!(mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap(), 1);
             }
             let err = checkpoint_truncate_by(&mine, "test.busy-merged").unwrap_err();
             assert!(matches!(err, Error::WalNotMerged { .. }), "{err}");
             reader.execute_batch("COMMIT").unwrap();
         });
+        assert!(
+            records.iter().any(|r| r.field("caller") == Some("test.busy-merged")),
+            "the merge was recorded with its caller"
+        );
     }
 
     /// A truncate's record is `info` even when it found the log empty: the close's result is in the log at the level the
@@ -735,7 +807,8 @@ mod tests {
             // The table's creation is in the log: a first truncate empties it.
             checkpoint_truncate_by(&mine, "test.empty-first").unwrap();
             checkpoint_truncate_by(&mine, "test.empty-truncate").unwrap();
-            checkpoint(&mine, CheckpointMode::Passive, "test.empty-truncate").unwrap();
+            let passive = checkpoint(&mine, CheckpointMode::Passive, "test.empty-truncate").unwrap();
+            assert_eq!(passive.log_frames, 0, "the log is empty: the passive checkpoint finds nothing");
         });
         let ours: Vec<_> = records
             .iter()
@@ -752,11 +825,15 @@ mod tests {
     /// The caller of a record whose caller did not say is the current span's name, and `unnamed` outside every span.
     #[test]
     fn the_caller_here_is_the_current_span() {
-        pg_testkit::capture(|| {
+        let ((), records) = pg_testkit::capture(|| {
             assert_eq!(caller_here(), "unnamed");
             let span = tracing::info_span!("test.caller-here");
             assert_eq!(span.in_scope(caller_here), "test.caller-here");
         });
+        assert!(
+            records.iter().any(|r| r.kind == pg_testkit::Kind::Close && r.name == "test.caller-here"),
+            "the span closed in the capture"
+        );
     }
 
     /// A durable transaction commits at `synchronous = FULL` and the connection is back at `NORMAL` once it ends, committed
@@ -768,7 +845,7 @@ mod tests {
         mine.pragma_update(None, "synchronous", "NORMAL").unwrap();
         let tx = durable_transaction(&mine).unwrap();
         assert_eq!(level(&mine), 2, "FULL while the durable transaction runs");
-        tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+        assert_eq!(tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap(), 1);
         tx.commit().unwrap();
         assert_eq!(level(&mine), 1, "NORMAL again after the commit");
         {
@@ -794,14 +871,15 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let open = &open;
         std::thread::scope(|s| {
+            let mut threads = Vec::new();
             for i in 0..8u64 {
                 let order = order.clone();
-                s.spawn(move || {
+                threads.push(s.spawn(move || {
                     let conn = open();
                     let turn = take_turn(&conn).unwrap().expect("a turn");
                     order.lock().unwrap().push(i);
                     drop(turn);
-                });
+                }));
                 // The holder took ticket 0, so thread i's ticket is the (i + 2)th count once it is in the line.
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while queued() < i + 2 {
@@ -810,6 +888,9 @@ mod tests {
                 }
             }
             drop(held);
+            for thread in threads {
+                thread.join().unwrap();
+            }
         });
         assert_eq!(*order.lock().unwrap(), (0..8).collect::<Vec<u64>>());
     }
@@ -839,10 +920,10 @@ mod tests {
         // The loop also ends at a deadline, so a failed assertion below cannot hang the scope's join.
         let deadline = Instant::now() + Duration::from_secs(60);
         std::thread::scope(|s| {
-            s.spawn(move || {
+            let looper = s.spawn(move || {
                 while !stop_ref.load(Ordering::SeqCst) && Instant::now() < deadline {
                     let tx = write_transaction(&looping).unwrap();
-                    tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+                    assert_eq!(tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap(), 1);
                     tx.commit().unwrap();
                 }
             });
@@ -854,10 +935,11 @@ mod tests {
                 let began = Instant::now();
                 let tx = write_transaction(&waiting).expect("the second connection begins");
                 assert!(began.elapsed() < Duration::from_secs(5), "the wait was {:?}", began.elapsed());
-                tx.execute("INSERT INTO t (x) VALUES (2)", []).unwrap();
+                assert_eq!(tx.execute("INSERT INTO t (x) VALUES (2)", []).unwrap(), 1);
                 tx.commit().unwrap();
             }
             stop_ref.store(true, Ordering::SeqCst);
+            looper.join().unwrap();
         });
     }
 }

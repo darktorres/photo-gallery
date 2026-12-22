@@ -13,9 +13,6 @@ use pg_jobs::control::Control;
 use pg_model::path::PathArena;
 use pg_testkit::files_under;
 
-/// The tests' result: any error of the crates they use.
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
 /// The letterboxed picture (the crop tests' size and bars, from `crop_setup`) written as a TIFF.
 fn letterboxed_tiff() -> pg_codec::Result<Vec<u8>> {
     pg_codec::fixtures::encode(W, H, &pg_testkit::letterboxed_rgb(W, H, BAR), pg_codec::fixtures::Encoding::Tiff)
@@ -27,15 +24,15 @@ fn classes_of<'a>(records: &'a [pg_testkit::Captured], message: &str) -> Vec<&'a
 }
 
 #[test]
-fn a_copy_that_cannot_be_tagged_fails_and_leaves_nothing_behind() -> Result<()> {
-    let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags", &["images"])?;
+fn a_copy_that_cannot_be_tagged_fails_and_leaves_nothing_behind() {
+    let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags", &["images"]).unwrap();
     // A TIFF: the copy has no metadata of its own, so the crop copies the tags with ExifTool.
-    std::fs::write(dir.join("images").join("d.tif"), letterboxed_tiff()?)?;
+    std::fs::write(dir.join("images").join("d.tif"), letterboxed_tiff().unwrap()).unwrap();
 
-    let c = with_borders(&dir, &[dir.join("images")])?;
+    let c = with_borders(&dir, &[dir.join("images")]).unwrap();
     let ctl = Control::new();
     let opts = opts();
-    let id = state::file_id(&c, "d.tif")?;
+    let id = state::file_id(&c, "d.tif").unwrap();
 
     // ExifTool can't run: the copy is published, then its tags can't be copied into it.
     let missing = dir.join("no-such-exiftool");
@@ -47,23 +44,22 @@ fn a_copy_that_cannot_be_tagged_fails_and_leaves_nothing_behind() -> Result<()> 
     assert_eq!(classes_of(&records, "crop.save.failed"), ["exiftool"], "counted under the step that failed");
     let left = files_under(&out);
     assert!(left.is_empty(), "no untagged copy and no temporary is left: {left:?}");
-    Ok(())
 }
 
 /// A TIFF cut whose tags can't be copied (ExifTool can't run) fails, and the original is as it was: the bytes, no
 /// temporary beside it, and the catalog still has its borders to cut.
 #[test]
-fn a_cut_that_cannot_be_tagged_leaves_the_original_as_it_was() -> Result<()> {
-    let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags-cut", &["images"])?;
+fn a_cut_that_cannot_be_tagged_leaves_the_original_as_it_was() {
+    let dir = pg_testkit::run_folder_with("scratch_library", "crop-tags-cut", &["images"]).unwrap();
     let images = dir.join("images");
     let path = images.join("d.tif");
-    std::fs::write(&path, letterboxed_tiff()?)?;
+    std::fs::write(&path, letterboxed_tiff().unwrap()).unwrap();
 
-    let c = with_borders(&dir, std::slice::from_ref(&images))?;
+    let c = with_borders(&dir, std::slice::from_ref(&images)).unwrap();
     let ctl = Control::new();
     let opts = opts();
-    let id = state::file_id(&c, "d.tif")?;
-    let before = std::fs::read(&path)?;
+    let id = state::file_id(&c, "d.tif").unwrap();
+    let before = std::fs::read(&path).unwrap();
 
     let missing = dir.join("no-such-exiftool");
     let mounts = common::mounts();
@@ -72,8 +68,10 @@ fn a_cut_that_cannot_be_tagged_leaves_the_original_as_it_was() -> Result<()> {
     });
     assert_eq!((stats.saved, stats.failed), (0, 1), "the tags could not be copied: a failure ({:?})", stats.failures);
     assert_eq!(classes_of(&records, "crop.cut.failed"), ["exiftool"], "counted under the step that failed");
-    assert_eq!(std::fs::read(&path)?, before, "the original is as it was");
-    assert_eq!(files_under(&images), vec![path.clone()], "no temporary is left beside it");
-    assert!(c.crop_source(id, &mut PathArena::default())?.is_some(), "the catalog still has the borders to cut");
-    Ok(())
+    assert_eq!(std::fs::read(&path).unwrap(), before, "the original is as it was");
+    assert_eq!(files_under(&images), vec![path], "no temporary is left beside it");
+    assert!(
+        c.crop_source(id, &mut PathArena::default()).unwrap().is_some(),
+        "the catalog still has the borders to cut"
+    );
 }

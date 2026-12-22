@@ -76,13 +76,23 @@ impl Settling {
 }
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pg_model::num::count_u64;
 
-/// The marks of every connection's walk, in the process: the gauges' values.
-static SEEN_ROWS: AtomicU64 = AtomicU64::new(0);
-static FRESH_ROWS: AtomicU64 = AtomicU64::new(0);
+/// The marks of every connection's walk, in the process: the gauges' values. One lock holds both sums, so a commit or a
+/// reset moves them with plain updates; an atomic's `fetch_add` would hand back the value it replaced, which nothing reads.
+#[derive(Debug)]
+struct Totals {
+    seen: u64,
+    fresh: u64,
+}
+
+static TOTALS: Mutex<Totals> = Mutex::new(Totals { seen: 0, fresh: 0 });
+
+fn totals() -> MutexGuard<'static, Totals> {
+    TOTALS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Marks made by one transaction, or held by one set: the rows the set took (`seen`), and those of them that are
 /// unpaired (`fresh`). A transaction's marks also carry which of its new rows are written settled (`settling`, the
@@ -181,8 +191,9 @@ impl SeenCount {
         let (seen, fresh) = (committed.seen.get(), committed.fresh.get());
         self.marks.seen.set(self.marks.seen.get() + seen);
         self.marks.fresh.set(self.marks.fresh.get() + fresh);
-        SEEN_ROWS.fetch_add(seen, Ordering::Relaxed);
-        FRESH_ROWS.fetch_add(fresh, Ordering::Relaxed);
+        let mut sums = totals();
+        sums.seen = sums.seen.wrapping_add(seen);
+        sums.fresh = sums.fresh.wrapping_add(fresh);
     }
 
     /// Empties the count, as the set is emptied: its values go back out of the process-wide sums. The walk is over, and
@@ -191,8 +202,9 @@ impl SeenCount {
         self.settling.set(Settling::None);
         let seen = self.marks.seen.replace(0);
         let fresh = self.marks.fresh.replace(0);
-        SEEN_ROWS.fetch_sub(seen, Ordering::Relaxed);
-        FRESH_ROWS.fetch_sub(fresh, Ordering::Relaxed);
+        let mut sums = totals();
+        sums.seen = sums.seen.wrapping_sub(seen);
+        sums.fresh = sums.fresh.wrapping_sub(fresh);
     }
 }
 
@@ -206,8 +218,8 @@ impl Drop for SeenCount {
 /// Registers the walk's gauges, `catalog.seen_rows` and `catalog.fresh_rows` (idempotent: the first registration of a
 /// name stays, and every registration reads the same sums).
 pub(crate) fn register_gauges() {
-    pg_span::gauge("catalog.seen_rows", || SEEN_ROWS.load(Ordering::Relaxed));
-    pg_span::gauge("catalog.fresh_rows", || FRESH_ROWS.load(Ordering::Relaxed));
+    pg_span::gauge("catalog.seen_rows", || totals().seen);
+    pg_span::gauge("catalog.fresh_rows", || totals().fresh);
 }
 
 #[cfg(test)]

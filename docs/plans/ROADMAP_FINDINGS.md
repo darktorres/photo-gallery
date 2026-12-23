@@ -7,7 +7,7 @@ What 24 reviewers found in `docs/ROADMAP.md` at commit `29006278`. The line numb
 Each finding has an ID, its severity, the lines, what is wrong, the proposed change, and its sources: `r9 F10` is finding F10 in `r9.md` in the folder
 `D:\PhotoGallery\dev\roadmap-review\round3\reports`, outside the repository, which holds the full evidence and the exact proposed wording. A finding that several reviewers made is written once with all its sources.
 
-**A finding here is a claim, not a fact.** The result of the validation is in the section "Results of the validation" at the end, by the same IDs. Thirteen IDs are missing in the lists because their entries were merged into others; the results say where each went.
+**A finding here is a claim, not a fact.** The result of the validation is in the section "Results of the validation" at the end, by the same IDs. 28 IDs are missing in the lists: 13 entries were merged into others, and the results say where each went; 15 were refuted and removed (B35, C20, H3, H4, H9, H11, H13, H21, H24, H26, H30, H33, H34, H36 and P14).
 
 Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped by the rewrite and still needed), *gap* (a builder would have to guess), *unclear*.
 
@@ -93,7 +93,6 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **B32** [gap, small] L160. The holder's name file can name the wrong process. *Change:* process number with start time. — r10 27
 - **B33** [contradiction, small] L157, 774–775. A hung reader keeps its connection past the deadline: by RM7 the lock may then not be released, by step 4 it is. The other files' workers are not named. — r10 28
 - **B34** [gap] L251. A verdict names no value it replaces, so two clients overwrite each other. A value changed by the import isn't covered. — r10 29
-- **B35** [gap] L677. A full disk at the open could be taken for damage. *Change:* add it to the causes that never lead to an empty catalog. — r10 E
 
 - **B36** [gap] L143, 197, 201. Edits still in the edit log are missing from the backup made before a migration. *Change:* apply them before the backup, or put them into it. — r6 4
 - **B37** [gap] L139–141, 146. It is not said how a statement is known to be long, so when an edit goes to the log. *Change:* an edit the writer can't begin within a stated time goes there. — r6 16, r10 18
@@ -122,7 +121,6 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **C17** [gap] L644. LIBRARY_FEATURES 10.2 (the health panel) is listed but no text or test has it. — r1 18
 - **C18** [unclear] L604. Whether RM22 also covers a saved result of the image search. — r1 18
 - **C19** [gap] L663. No test for a copy saved through a linked folder into the library (SEC-079, SEC-083). — r1 18, r6 C
-- **C20** [small] L711. SEC-144 asks for a cap too, so nine may be ten. — r1 18
 - **C21** [contradiction, serious] L678, 736, 183–184. A bad row: a salvage leaves it out, or stops? That a migration stops at one can be read into the repair of a damaged catalog. *Change:* a salvage leaves out and lists, a migration never does. — r6 20, r19 3
 - **C22** [gap] L487, 434, 681. Set-aside data waits in stage 1 with the waiting finds that stage 2 builds. *Change:* in stage 1 the file becomes a photo at once and is joined at the end. — r6 18
 - **C23** [gap] L621–622. Whether a rating given to a photo with an unsettled leftover waits, and where the replaced version is kept, is not said. — r6 29
@@ -211,38 +209,26 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 
 - **H1** [lost, most serious here] L66, 670. "Neither unreadable preferences nor `pg-driver` turns them on" reads as true today; the old text said that stage 1 sees to it and that `pg-driver` turns every feature on now. — r7 1, r8 1
 - **H2** [lost] L501. RM12's principle: a retry waits for its cause to be gone, a timer is only the fallback. — r7 3
-- **H3** [lost] L584. "No limit decides what a large run is." — r7 7
-- **H4** [lost] L587. Why embeddings need a second read (models change; pictures large enough don't fit). — r7 8
 - **H5** [lost] L559–567. RM31: "GPU decoders *measured*"; jpeggpu refuses progressive files and nvJPEG needs an NVIDIA card; the app's own build and Linux are not tested; the run's speed isn't known. — r7 9
 - **H6** [lost] L591–593, 700. RM25's list is the least and not a limit; nothing that plays today stops. — r7 10, r8 2
 - **H7** [lost] L207. That the second disk is E: here. — r7 11
 - **H8** [lost] L198, 644, 680. A backup is not a copy of the catalog, though 10.1 (listed for stage 1) says it is; the 20 GB is a judgement. — r7 12, r8 19
-- **H9** [lost] L461. Why a match without fingerprints is only a question (0.6% wrong in a model, none with fingerprints). — r7 13
 - **H10** [lost] L426, 432. RM19's reasons: 5 stars waiting would lose to the file's 3; a photo parted earlier looks like one deleted and later replaced. — r7 14
-- **H11** [lost] L326. RM37: why "detachable" is no sign, and that the two settings for it aren't built. — r7 15
 - **H12** [lost] L633. RM42: the passed spikes decoded in the player's own process and don't count as the test. — r7 16
-- **H13** [weaker] L86. RM41: that the present FFmpeg build must not be distributed. (r12 says that this plan statement is itself out of date: the obstacle, libzvbi, is gone.) — r7 17, r12 table
 - **H14** [lost] L157. RM7: why neither `.live` nor `window.lock` can serve. — r7 18, r2 11, r10 26
 - **H15** [lost] L525. RM12: why the drive's limits are two. — r7 19
 - **H16** [lost] L5–6. That the rules are the owner's to change; and now any stage note beats a plan. — r7 20
 - **H17** [lost] facts about today's code that say what must change: the creation time must differ for a replacement (L419); a new row with data is never paired (L422); a known photo whose ID went elsewhere is hidden (L439); removing a folder deletes the data (L481); what the rebuild does with bad rows (L184); every read error is one class (L501); any error sends a JPEG to the second decoder (L562); hashes come from a scaled decode (L572); placeholders stop with the cache (L582); probes (L530); folders that differ by case are one entry (L378); a rejected photo goes when the viewer closes (L247); no fuzz target decodes a whole picture (L107); a decoder crash ends the app (L544); a scan imports `.a.cut-tags.jpg` and a second cut overwrites the first one's temp (L617, 622); local photos in Dropbox are skipped (L398); a video without a decoder fails (L598). — r7 B1–B17, r8 7, 8, 19
 - **H19** [lost, small] reasons and caveats: one writer isn't faster (L120); why a write is reread (L131); why tombstones go (L253); that the time of the conversion isn't known (L192); a separate search server was refused (L285); the search file isn't fed by 7.16's change feed (L301, 809); RM27 isn't tested (L363); 9 to 21 million entries are listed again (L372); why ICU4X is pinned (L268); what RM35 costs, and W9 (L113); why a journal counts as a scan (L346); why the delete is the sign (L349); that a download's cancel isn't documented (L404, 708); no plan has been corrected yet (L5). — r7 C1–C15, r8 19
 - **H20** [changed] L356. "Every move" was "all four kinds tested". — r7 D1
-- **H21** [narrower] L346. A journal pass counts as a scan only for RM19, 21 and 28; confirm. — r7 D2
 - **H23** [stronger] L199, 295, 258, 322. "Made-up" dropped from the 100 MB; FTS5's rule "could miss names"; the scrollbar "may be" approximate; "some hours" is an estimate. — r7 D4, D5, E, r16 5, 7
-- **H24** [lost] L105, 712. That the review's findings are public already, so they may go into `OPEN_ITEMS`. — r7 C11, r8 3
 - **H25** [weaker] L711. The memory-cap findings are refused by the owner's rule, not "since the app has none". — r8 4
-- **H26** [lost] L712. That the review never read 106 of the 199 files. — r8 5
 - **H27** [stronger, contradiction] L737, 41, 215. "All of the user's data" is restored includes waiting writes, which RM20 doesn't queue. — r8 6
 - **H28** [lost] L948. The shared decode also replaces two owner decisions in `PLAN` (thumbnails 2026-10-30, borders 2026-11-01). — r8 9
 - **H29** [lost] L979. NTFS rows 1.10 and 1.11 wrongly say "built". — r8 10
-- **H30** [lost] L950. On Linux nested mounts are recorded but never imported; on Windows mounted folders are skipped. — r8 11
 - **H31** [gap] L951, 308. What RM44 has to change is only Linux's list of file systems; ext2 and ext3 share ext4's number. — r8 12
 - **H32** [unclear] L258, 830. A filtered list's file is by the letter forbidden by RM11. — r8 13
-- **H33** [lost] L818. That the code's order still ends in the link's ID. — r8 14
-- **H34** [changed] L1024. The pairing "may hold neither every picture nor the pairs"; meant is that neither may grow with the library. — r8 16
 - **H35** [lost] L1043–1044, 107. That the weekly fuzz run is RM40's, not VALUE_PROVENANCE's (phase 8). — r8 17, r24 12
-- **H36** [narrower] L990. "Where there is never a journal, as on Linux" became Linux only. — r8 18
 - **H37** [small] L548, 1018, 711, 664, 929, 1109, 1111. "Today" for the number of helpers; "from samples"; "partly open"; BMP saves always fail; "as today"; MOUNT_POINTS decision 8 is replaced by RM16; UI_UX was answered. — r8 19, r16 4, 12
 
 ## I. Facts about Windows, NTFS, cloud files, libraries and formats
@@ -386,7 +372,6 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **P11** [gap] L184, 213, 432, 461, 474, 493, 524. Lists and questions that can hold thousands to millions of entries, without pages or one answer for all. — r20 12
 - **P12** [gap] L508. A file that is gone lists its folder; 1,000 gone files list a folder of 9 million 1,000 times. — r20 13
 - **P13** [gap] L368. Looking up each missing file by its ID: hours, unless in the drive's order. — r20 14
-- **P14** [gap] L217–219, 782. C: has 22 GB free, so stage 1's rule stops all jobs until C12 is built in stage 2. (Compare C6: most of C12 is built.) — r20 15
 - **P15** [gap] L192, 906. The conversion takes 1 to 2 hours with the app closed; progress for it comes only in stage 5. — r20 16
 - **P16** [gap] L596. The sound codecs need every video opened: 4 to 7 hours of E:. — r20 17
 - **P17** [gap] L241–244, 862. Filter counts start again at each change and never finish during a scan. — r20 18
@@ -470,9 +455,8 @@ Done 2026-12-23, by reading the roadmap, the plans, the code and the documentati
 |---|---|---|
 | Confirmed | 252 | The defect is real. The proposed change may still be wrong, see below |
 | Partly | 120 | A part of it is real |
-| Refuted | 15 | No defect, nothing to change |
 | Not decidable by reading | 2 | Needs a test |
-| **Total** | **389** | 402 were reviewed, and 13 of them merged into others |
+| **Total** | **374** | 402 were reviewed: 13 were merged into others, and 15 refuted and removed |
 
 In the lists below, "as written" means that the finding holds and its proposed change can be used as it stands. Where a change is given here, it **replaces** the one in the entry above. "Data" marks what can lose or spoil a rating, a mark, a turn or a photo. "Decision 1" to "Decision 16" are the owner's, listed at the end.
 
@@ -549,7 +533,7 @@ Only the photo that was present until this scan can be saved over, or one delete
 ### B. Crashes and edits at the same time
 
 - **As written:** B2, B3, B5, B6, B10, B13, B14, B17 to B21, B23, B28, B30 to B32, B34, B39.
-- **Partly:** B16, B21, B22, B30, B37, B40. **Refuted:** B35. All others are confirmed. **Data:** B1 to B9, B11, B18 to B20, B34, B36, B38.
+- **Partly:** B16, B21, B22, B30, B37, B40. All others are confirmed. **Data:** B1 to B9, B11, B18 to B20, B34, B36, B38.
 - **The edit log as one design (B1 to B7, B11, B16, B36, B37).** The changes break each other one by one. The most proper form: **every edit goes to the edit log first**, so there is one path and one order. An entry names its format, the client, its number, the catalog, the photo and the value it replaces. It is compared with the catalog and the waiting entries, stored and answered under one lock. The writer empties the log in order, before anything else. A failure keeps the entry and the order; a refusal, or an entry that panicked twice, is decided and told to the user. Every reader, the backup included, takes the waiting entries in: the log first, then the catalog, skipping what the catalog already has. The cost is a second flush for each edit.
 - **B7** A client with a waiting entry is never forgotten.
 - **B8** Writes that have begun are finished, those not begun are dropped, the steps are stored, and no edits are taken meanwhile.
@@ -570,7 +554,7 @@ Only the photo that was present until this scan can be saved over, or one delete
 ### C. Stage 1
 
 - **As written:** C1 (its wait ends with the next listing of the folder), C2 (joined with A29), C3, C4, C7, C9, C11, C12, C13, C14, C16, C17, C19, C22.
-- **Partly:** C2, C7, C9, C10, C14, C15, C21, C25. **Refuted:** C20 (line 711's "nine" is right). All others are confirmed. **Data:** C1, C11, C19, C21.
+- **Partly:** C2, C7, C9, C10, C14, C15, C21, C25. All others are confirmed. **Data:** C1, C11, C19, C21.
 - **C5** Can't be read: all three off until it can be read. Can't be understood: off until the user turns them on.
 - **C6** Line 218 names the catalog's drive. What is left is the room check named above.
 - **C8** The cut is recorded when asked. A waiting cut is set aside with the folder, not dropped.
@@ -604,7 +588,7 @@ Proposed order:
 
 ### F, L, P. Grid, search, figures and scale
 
-- **As written:** F1 to F5, F9, F10, F12, L2 to L5, P2, P6, P12, P13, P16 to P19. **Partly:** P1, P3 to P11, P15, P20. **Refuted:** P14 (SQLite's temporary files are on the catalog's drive since 2026-12-18). All others are confirmed.
+- **As written:** F1 to F5, F9, F10, F12, L2 to L5, P2, P6, P12, P13, P16 to P19. **Partly:** P1, P3 to P11, P15, P20. All others are confirmed.
 - **F6** The fork takes FTS5 out of the list that starts with every connection; only the search file's opener starts it. **F7** The key is in the index only, unless a measurement asks for a column. **F13** A client takes a new ID at each start.
 - **L1** One sentence for the catalog's final size: about 93 to 111 GB, calculated.
 - **P1** A large folder's listing is sorted on disk by the index's key and walked beside the index, in pages.
@@ -612,14 +596,13 @@ Proposed order:
 - **P3** The disk alone needs about 1.5 to 3 days; the processor probably more. No one has measured the decode at full size.
 - **P4** D: has 370 GB free (2026-12-23). All of stages 2 to 6 fits with both old catalogs kept, and 130 to 153 GB stay above the 20 GB floor. The later semantic model (225 GB) does not fit.
 - **P5** A drive that holds a known drive's folders, names, sizes and times, while that one is away, is offered as "This is the same drive".
-- **P7** "Hours" is refuted. Reading a journal of 320 MB took 2 to 16 seconds, without acting on it.
+- **P7** "Hours" is wrong. Reading a journal of 320 MB took 2 to 16 seconds, without acting on it.
 - **P8, P9** Missing photos and known names are found by one seek in each folder. Only turns need an index, made in stage 3's conversion.
 - **P10** Measured on names of real length. **P11** The rule on pages and one answer for a group; its rows on lines 493, 524 and 947 lack only pages. **P15** The preparing screen exists; the time is to be stated. **P20** Decision 11, for the cache filled by online-only photos; its other rows as written.
 
 ### G, H. References, words, and what the rewrite lost
 
-- **As written:** G1 to G3, G6, G7, G9 to G13, G15 to G20, G22, H1, H2, H12, H20, H25, H31 (by the type name, not the number), H35. **Partly:** G7, G8, G14, G20, G21, G23, H2, H5, H7, H8, H10, H14, H15, H16, H17, H19, H23, H28, H29, H32, H37. All others that are not refuted are confirmed. **Data:** H10.
-- **Refuted:** H3, H4, H9, H11, H13, H21, H24, H26, H30, H33, H34, H36. H13's change would have been wrong: the present FFmpeg is built without libzvbi. Lines 39 and 910 of `VIDEO_PLAYER` still say otherwise and are corrected.
+- **As written:** G1 to G3, G6, G7, G9 to G13, G15 to G20, G22, H1, H2, H12, H20, H25, H31 (by the type name, not the number), H35. **Partly:** G7, G8, G14, G20, G21, G23, H2, H5, H7, H8, H10, H14, H15, H16, H17, H19, H23, H28, H29, H32, H37. All others are confirmed. **Data:** H10.
 - **H5** Line 559 says "the GPU decoders measured", since not all were. Line 564 says that no such test exists yet: equal pixels were seen with another build of libjpeg-turbo, not with the app's own and not on Linux.
 - **H10** The reason for the rating rule isn't needed. For line 432, what "certain" means is: decision 1 lets it pass without a question. The same folder and name is not enough, since a photo parted by the old rule looks the same as one that was deleted and later replaced.
 - **H15** With E11, which rewrites the second limit: "20 of the last 1,000 stops a drive that fails often. 1,000 in all stops one that fails 1 file in 200, which the first limit misses."
@@ -696,6 +679,7 @@ Proposed order:
 - **X21** Four places of the roadmap don't say what the user can do: how often a scan is offered again (327), why RM30 asks for a scan (389), where a set-aside save lies (657, 689), and damaged rows (683, 692).
 - **X22** `MOUNT_POINTS_PLAN` line 43 says that a cloned disk gets a new identity, which is probably wrong. Two scratch volumes settle it.
 - **X23** Line 711 refuses nine findings because they ask for a memory cap. Two of the defects behind them are real and need no cap. SEC-014: `read_keep_times` (`crates/platform/src/file.rs`) takes memory for a whole file with `Vec::with_capacity`, which ends the app when there is not enough; it must be an error (`try_reserve_exact`), as line 701 already asks for sizes a file declares. SEC-058, 061 and 121: the image search keeps the whole file of every result in memory while the search is shown (`Fetched::file`, `crates/app/src/yandex/images.rs`), up to 100 MiB each; the files go to disk, and only the grid's pictures stay in memory. Line 711 refuses the caps, not these two.
+- **X24** `VIDEO_PLAYER` lines 39 and 910 say that the pinned FFmpeg must not be distributed because of libzvbi. The present build is made without it (`--disable-libzvbi`). Both lines are corrected; line 86 of the roadmap is right as it is.
 
 ### The owner's decisions
 

@@ -469,8 +469,8 @@ Done 2026-12-23, by reading the roadmap, the plans, the code and the documentati
 | Verdict | Count | Meaning |
 |---|---|---|
 | Confirmed | 252 | The defect is real. The proposed change may still be wrong, see below |
-| Partly | 116 | A part of it is real |
-| Refuted | 19 | No defect, nothing to change |
+| Partly | 120 | A part of it is real |
+| Refuted | 15 | No defect, nothing to change |
 | Not decidable by reading | 2 | Needs a test |
 | **Total** | **389** | 402 were reviewed, and 13 of them merged into others |
 
@@ -618,8 +618,12 @@ Proposed order:
 
 ### G, H. References, words, and what the rewrite lost
 
-- **As written:** G1 to G3, G6, G7, G9 to G13, G15 to G20, G22, H1, H2, H12, H20, H25, H31 (by the type name, not the number), H35. **Partly:** G7, G8, G14, G20, G21, G23, H2, H7, H8, H14, H16, H17, H19, H23, H28, H29, H37. All others that are not refuted are confirmed. **Data:** none.
-- **Refuted:** H3, H4, H5, H9, H10, H11, H13, H15, H21, H24, H26, H30, H32, H33, H34, H36. H13's change would have been wrong: the present FFmpeg is built without libzvbi.
+- **As written:** G1 to G3, G6, G7, G9 to G13, G15 to G20, G22, H1, H2, H12, H20, H25, H31 (by the type name, not the number), H35. **Partly:** G7, G8, G14, G20, G21, G23, H2, H5, H7, H8, H10, H14, H15, H16, H17, H19, H23, H28, H29, H32, H37. All others that are not refuted are confirmed. **Data:** H10.
+- **Refuted:** H3, H4, H9, H11, H13, H21, H24, H26, H30, H33, H34, H36. H13's change would have been wrong: the present FFmpeg is built without libzvbi. Lines 39 and 910 of `VIDEO_PLAYER` still say otherwise and are corrected.
+- **H5** Line 559 says "the GPU decoders measured", since not all were. Line 564 says that no such test exists yet: equal pixels were seen with another build of libjpeg-turbo, not with the app's own and not on Linux.
+- **H10** The reason for the rating rule isn't needed. For line 432, what "certain" means is: decision 1 lets it pass without a question. The same folder and name is not enough, since a photo parted by the old rule looks the same as one that was deleted and later replaced.
+- **H15** With E11, which rewrites the second limit: "20 of the last 1,000 stops a drive that fails often. 1,000 in all stops one that fails 1 file in 200, which the first limit misses."
+- **H32** One text with H23 at line 258: "no list is saved to disk, except the few matches of a narrow filter, for as long as its view is open (stage 3)".
 - **G4** Only the rechecks for another instance's lease go. **G8** "A1 (W10)". **G14** Decisions 3 and 4 and the trimming of 6 go to line 1063. **G21** Words for set aside, cut and crop, lane, root, placeholder and image key. **G23** Added to line 906, with I4.
 - **H6** RM25's list is what both builds must play; no whitelist refuses the rest.
 - **H7** The app proposes the fixed local disk with the most room, other than the catalog's. **H8** "And not a copy of the catalog" at line 198. **H14** One text with B31: "The lock is a new file. Neither `.live`, which every connection holds shared, nor `window.lock`, which lets the app go on when it can't be taken, can serve. `.live` is held beside it only to keep out builds from before the lock." **H16** "The rules are the owner's decisions; only the owner changes them."
@@ -691,6 +695,7 @@ Proposed order:
 - **X20** The bytes of line 584 need a pass over the files, so they appear after the number.
 - **X21** Four places of the roadmap don't say what the user can do: how often a scan is offered again (327), why RM30 asks for a scan (389), where a set-aside save lies (657, 689), and damaged rows (683, 692).
 - **X22** `MOUNT_POINTS_PLAN` line 43 says that a cloned disk gets a new identity, which is probably wrong. Two scratch volumes settle it.
+- **X23** Line 711 refuses nine findings because they ask for a memory cap. Two of the defects behind them are real and need no cap. SEC-014: `read_keep_times` (`crates/platform/src/file.rs`) takes memory for a whole file with `Vec::with_capacity`, which ends the app when there is not enough; it must be an error (`try_reserve_exact`), as line 701 already asks for sizes a file declares. SEC-058, 061 and 121: the image search keeps the whole file of every result in memory while the search is shown (`Fetched::file`, `crates/app/src/yandex/images.rs`), up to 100 MiB each; the files go to disk, and only the grid's pictures stay in memory. Line 711 refuses the caps, not these two.
 
 ### The owner's decisions
 

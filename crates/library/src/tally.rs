@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pg_jobs::NoticeSink;
+use pg_model::containers::{MapExt as _, SetExt as _};
 use pg_model::notice::{ERROR_CAP, FilePass, Notice, Op, Trigger, tidy};
 use pg_model::num::count_u64;
 use pg_model::size::ThumbHeight;
@@ -18,7 +19,7 @@ use pg_thumbs::LedgerOutcome;
 
 /// One lane's latest report of a pass's reads: the files it couldn't read, whether the pass ran to its end, and the lane's
 /// drive for people (empty when the drive can't be told).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Reads {
     unreadable: usize,
     complete: bool,
@@ -78,7 +79,7 @@ impl Tally {
             return;
         }
         let reads = Reads { unreadable, complete, drive: drive.to_string() };
-        *state.reads.entry(pass).or_default().entry(lane).or_default() = reads;
+        state.reads.entry(pass).or_default().put(lane, reads);
         self.settle_reads(&state, pass);
     }
 
@@ -113,17 +114,16 @@ impl Tally {
             RoundEnd::Failed(error) => {
                 let error = tidy(&error, ERROR_CAP);
                 self.notices.post(Notice::RoundFailed { error: error.clone() });
-                *state.rounds.entry(lane).or_default() = error;
+                state.rounds.put(lane, error);
             }
             RoundEnd::Panicked(message) => {
                 let message = tidy(&message, ERROR_CAP);
                 self.notices.post(Notice::RoundPanicked { message: message.clone() });
-                *state.rounds.entry(lane).or_default() = message;
+                state.rounds.put(lane, message);
             }
             RoundEnd::Said => {}
             RoundEnd::Done => {
-                // The lanes are few (one per drive), so a scan of the failed ones is as cheap as a lookup.
-                state.rounds.retain(|&held, _| held != lane);
+                state.rounds.forget(&lane);
                 if state.rounds.is_empty() {
                     self.notices.resolve(Trigger::Op(Op::Round));
                 }
@@ -137,7 +137,7 @@ impl Tally {
         if state.retired.contains(&lane) {
             return;
         }
-        *state.full.entry(lane).or_insert((height, made)) = (height, made);
+        state.full.put(lane, (height, made));
         let total: usize = state.full.values().map(|(_, n)| *n).sum();
         self.notices.post(Notice::CacheFull { height, made: count_u64(total) });
     }
@@ -161,7 +161,7 @@ impl Tally {
             LedgerOutcome::Failed(error) => {
                 let error = tidy(&error, ERROR_CAP);
                 self.notices.post(Notice::LedgerNotWritten { error: error.clone() });
-                *state.ledger.entry(lane).or_default() = error;
+                state.ledger.put(lane, error);
             }
             LedgerOutcome::Written => {
                 if state.ledger.remove(&lane).is_some() && state.ledger.is_empty() {
@@ -175,12 +175,11 @@ impl Tally {
     /// Lane `lane` was retired: it holds nothing any more, so the notices that it alone held are settled as the others are.
     pub(crate) fn lane_retired(&self, lane: usize) {
         let mut state = self.state();
-        state.retired.extend([lane]);
+        state.retired.put(lane);
         let passes: Vec<FilePass> = state.reads.keys().copied().collect();
         for pass in passes {
             if let Some(lanes) = state.reads.get_mut(&pass) {
-                // The lanes are few (one per drive), so a scan of this pass's is as cheap as a lookup.
-                lanes.retain(|&held, _| held != lane);
+                lanes.forget(&lane);
             }
             self.settle_reads(&state, pass);
         }

@@ -87,7 +87,7 @@ impl Checkpoint {
 }
 
 /// Runs a checkpoint of `conn`'s database in `mode`, as the named statement `wal_checkpoint(<mode>)` on the calling
-/// thread, and returns what it did. The file's log marks are updated from its row ([`crate::wal_lag_frames`]). The error
+/// thread, and returns what it did. The file's log marks are read again after it ([`crate::wal_lag_frames`]). The error
 /// is SQLite's failure to run it; a checkpoint that did not finish is `busy`, not an error.
 pub fn checkpoint(conn: &Connection, mode: CheckpointMode) -> rusqlite::Result<Checkpoint> {
     let wal_bytes_before = wal_bytes(conn);
@@ -97,9 +97,7 @@ pub fn checkpoint(conn: &Connection, mode: CheckpointMode) -> rusqlite::Result<C
         conn.query_row(mode.sql(), [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
     };
     let time = began.elapsed();
-    if let Some(path) = conn.path().filter(|p| !p.is_empty()) {
-        note_checkpoint(path, log_frames, ckpt_frames);
-    }
+    note_checkpoint(conn);
     Ok(Checkpoint {
         mode,
         busy: busy != 0,

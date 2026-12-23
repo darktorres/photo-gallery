@@ -3,18 +3,19 @@
 //! (the producers: `set_rating`, `queue_rotation`). The writer takes the oldest settled job with `next_write`, records
 //! the temp file it made with `record_write_temp` once the original is open for the copy (a recorded temp means the copy
 //! into the original may have started; the record holds the temp's BLAKE3 and the original's size and mtime as they were,
-//! `TempRecord`, which recovery checks), and ends the job with `write_done` (with what the write changed in the catalog, a
-//! `WriteEffect`), `write_failed`, or `drop_gone_write`. A failure never discards a recorded temp: a copy that keeps failing
-//! stays recorded, and `retry_write_copies` lets each start of the writer try it again. `drop_gone_write` is the one
-//! exception: it removes the row of a write whose original is gone under a removal, temp included, and the temp file is
-//! left in place for the writer to name to the user. Each call is one transaction or one statement, so no reader sees a
-//! write both done and still queued.
+//! `TempRecord`, which recovery checks), and ends the job with `rewrite_done` (the file was rewritten to hold the value, a
+//! `RewriteEffect`), `write_done` (the file is as it was, a `CatalogEffect`), `write_failed`, or `drop_gone_write`. A
+//! failure never discards a recorded temp: a copy that keeps failing stays recorded, and `retry_write_copies` lets each
+//! start of the writer try it again. `drop_gone_write` is the one exception: it removes the row of a write whose original is
+//! gone under a removal, temp included, and the temp file is left in place for the writer to name to the user. Each call is
+//! one transaction or one statement, so no reader sees a write both done and still queued.
 
 use crate::core::Catalog;
 use crate::error::Result;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::format::Format;
 use pg_model::ids::FileId;
 use pg_model::location::Location;
@@ -29,7 +30,7 @@ use pg_model::{write_rating, write_rotation};
 use crate::types::{DELETE_FILE_RATING, DELETE_RATING, SET_FILE_RATING, SET_RATING, bad_value};
 
 mod job;
-pub use job::{Generations, Job, Rewrite, TempRecord, WriteEffect};
+pub use job::{CatalogEffect, Generations, Job, Rewrite, RewriteEffect, TempRecord};
 
 mod park;
 pub use park::{
@@ -52,13 +53,10 @@ impl Catalog {
         match rating {
             Some(rating) => {
                 let set = tx.execute(SET_RATING, params![file_id, rating.get()])?;
-                crate::error::one_row(set, "the file's rating")?;
+                expect_rows(set, 1, format_args!("the rating of file {file_id}"))?;
             }
-            None => {
-                // Zero rows when the file is unrated already: a normal outcome.
-                let cleared = tx.execute(DELETE_RATING, [file_id])?;
-                tracing::debug!(cleared, "a file's rating is cleared");
-            }
+            // The file may be unrated already.
+            None => any_rows(tx.execute(DELETE_RATING, [file_id])?),
         }
         // The file's kind, its analyzed format, and whether its analysis failed (a file the import couldn't read isn't
         // written into).
@@ -88,29 +86,27 @@ impl Catalog {
                 ),
                 params![file_id, wanted.unwrap_or(0)],
             )?;
-            crate::error::one_row(queued, "the file's queued rating")?;
+            expect_rows(queued, 1, format_args!("the queued rating of file {file_id}"))?;
         } else {
             // Back to what the file holds (or not written back): nothing left to write. A write already being
             // copied in finishes, and then this value follows it; its attempts start again, so a copy that had failed
             // up to the cap is tried again for the change.
-            // Zero rows when no rating write is queued, or only a copy in progress is: normal outcomes, logged.
-            let dropped = tx.execute(
+            any_rows(tx.execute(
                 concat!(
                     "DELETE FROM file_writes WHERE file_id = ?1 AND kind = '",
                     write_rating!(),
                     "' AND temp IS NULL"
                 ),
                 [file_id],
-            )?;
-            let restarted = tx.execute(
+            )?);
+            any_rows(tx.execute(
                 concat!(
                     "UPDATE file_writes SET value = ?2, attempts = 0, parked_folder = NULL WHERE file_id = ?1 AND kind = '",
                     write_rating!(),
                     "'"
                 ),
                 params![file_id, wanted.unwrap_or(0)],
-            )?;
-            tracing::debug!(dropped, restarted, "a file's queued rating is brought back to what it holds");
+            )?);
         }
         tx.commit()?;
         Ok(())
@@ -146,17 +142,16 @@ impl Catalog {
             ),
             params![file_id, total.get()],
         )?;
-        crate::error::one_row(written, "the file's queued turns")?;
-        // Zero rows when the queue is not at zero: the usual case, which keeps the row.
-        let emptied = tx.execute(
+        expect_rows(written, 1, format_args!("the queued turns of file {file_id}"))?;
+        // Turns that net to zero leave nothing to write.
+        any_rows(tx.execute(
             concat!(
                 "DELETE FROM file_writes WHERE file_id = ?1 AND kind = '",
                 write_rotation!(),
                 "' AND value = 0 AND temp IS NULL"
             ),
             [file_id],
-        )?;
-        tracing::debug!(emptied, "a file's queued turns that net to zero are dropped");
+        )?);
         // The counter moves with the queue, in the same transaction: a read that sees the queued turns sees the count. The
         // grid reads it as a `u32`, so a queue that would pass `u32::MAX` is refused: the transaction drops uncommitted, and
         // nothing of this queue is written.
@@ -164,8 +159,7 @@ impl Catalog {
             "UPDATE files SET turns_queued = turns_queued + ?2 WHERE id = ?1",
             params![file_id, i64::from(turns.get())],
         )?;
-        // The counter is read from this same row just below.
-        crate::error::one_row(counted, "the file's turns counter")?;
+        expect_rows(counted, 1, format_args!("the turns counter of file {file_id}"))?;
         let turns_queued: i64 =
             tx.query_row("SELECT turns_queued FROM files WHERE id = ?1", [file_id], |r| r.get(0))?;
         if turns_queued > i64::from(u32::MAX) {
@@ -335,123 +329,62 @@ impl Catalog {
     /// Forgets the job's recorded temp, and so its record: the original is as it was read, so the write is made again from
     /// the file (the writer's recovery does this when the copy never started). The temp file is the caller's to remove.
     pub fn clear_temp(&self, job: &Job) -> Result<()> {
-        // Zero rows when the job's row is gone (a removal took it): nothing is left to forget, so the count is logged.
-        let cleared = self.conn.execute(
+        // A removal may have taken the job's row.
+        any_rows(self.conn.execute(
             "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL, temp_hash = NULL,
                 before_size = NULL, before_mtime = NULL
              WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key()],
-        )?;
-        tracing::debug!(cleared, "a job's recorded temp is forgotten");
+        )?);
         Ok(())
     }
 
-    /// The job is written: its value (a rating, or the turns) is now in the file or the catalog. `effect` changes the
+    /// The job is written into its file, which was rewritten to hold its value (a rating, or the turns). `effect` changes the
     /// catalog in the same transaction that takes the job off the queue (a rating or turns changed again meanwhile stays
-    /// queued for the rest). For an effect that rewrote the file, the file's content generations before and after the
-    /// rewrite (`None` for the others, and for a file no longer in the catalog).
-    pub fn write_done(&self, job: &Job, effect: WriteEffect) -> Result<Option<Generations>> {
-        let conn = &self.conn;
-        let (file_id, kind) = (job.file_id.get(), job.kind().key());
-        // What the queue records as written: the job's rating, or its turns.
-        let written = job.write.stored();
-        let tx = crate::transaction::durable_transaction(conn)?;
+    /// queued for the rest). The file's content generations before and after the rewrite (`None` for a file no longer in
+    /// the catalog).
+    pub fn rewrite_done(&self, job: &Job, effect: RewriteEffect) -> Result<Option<Generations>> {
+        let tx = crate::transaction::durable_transaction(&self.conn)?;
         let generations = match effect {
-            WriteEffect::FileRating { rewrite, rating } => {
+            RewriteEffect::FileRating { rewrite, rating } => {
                 let generations = file_rewritten(&tx, job.file_id, rewrite)?;
                 set_file_rating(&tx, job.file_id, rating)?;
                 generations
             }
-            WriteEffect::TurnedBack { rewrite, turns, exif } => {
+            RewriteEffect::TurnedBack { rewrite, turns, exif } => {
                 let generations = file_rewritten(&tx, job.file_id, rewrite)?;
                 analysis_turned_back(&tx, job.file_id, turns, exif)?;
                 generations
             }
-            WriteEffect::KeptInCatalog(turns) => {
-                add_catalog_rotation(&tx, job.file_id, turns)?;
-                None
-            }
-            WriteEffect::Nothing => None,
         };
-        match job.write {
-            Write::Rotation(turns) => {
-                // The queued turns less the ones written, as a `Turns` (what is left is the turns still to write).
-                let queued: Option<i64> = tx
-                    .query_row(
-                        concat!(
-                            "SELECT value FROM file_writes WHERE file_id = ?1 AND kind = '",
-                            write_rotation!(),
-                            "'"
-                        ),
-                        [file_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(queued) = queued {
-                    // The row the lookup above found is the one updated: any other count means it changed under this
-                    // write.
-                    let rows = tx.execute(
-                        concat!(
-                            "UPDATE file_writes SET value = ?2 WHERE file_id = ?1 AND kind = '",
-                            write_rotation!(),
-                            "'"
-                        ),
-                        params![file_id, Turns::of(queued - written).get()],
-                    )?;
-                    if rows != 1 {
-                        return Err(rusqlite::Error::StatementChangedRows(rows).into());
-                    }
-                }
-                // Zero rows when no turns are left queued at zero: the usual case.
-                let emptied = tx.execute(
-                    concat!(
-                        "DELETE FROM file_writes WHERE file_id = ?1 AND kind = '",
-                        write_rotation!(),
-                        "' AND value = 0"
-                    ),
-                    [file_id],
-                )?;
-                tracing::debug!(emptied, "a written turn's queue at zero is dropped");
-                // The upright size at once: the grid lays the file out turned before its analysis is redone.
-                if turns.swaps_axes() {
-                    // Zero rows when the file has no analysis yet: its size is then read when it is analyzed.
-                    let swapped =
-                        tx.execute("UPDATE analysis SET width = height, height = width WHERE file_id = ?1", [file_id])?;
-                    tracing::debug!(swapped, "a turned file's analysis size is swapped");
-                }
-            }
-            Write::Rating(_) => {
-                // Zero rows when the queued value moved on meanwhile: that value stays queued for the rest.
-                let dropped = tx.execute(
-                    "DELETE FROM file_writes WHERE file_id = ?1 AND kind = ?2 AND value = ?3",
-                    params![file_id, kind, written],
-                )?;
-                tracing::debug!(dropped, "a written rating's queue entry is dropped");
-            }
-        }
-        // Zero rows when the write's row went with its value above: nothing is left to clear then.
-        let cleared = tx.execute(
-            "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL, temp_hash = NULL,
-                before_size = NULL, before_mtime = NULL, attempts = 0, error = NULL
-             WHERE file_id = ?1 AND kind = ?2",
-            params![file_id, kind],
-        )?;
-        tracing::debug!(cleared, "a written job's temp and attempts are cleared");
+        take_off_queue(&tx, job)?;
         tx.commit()?;
         Ok(generations)
+    }
+
+    /// The job is done with its file as it was: its value is in the catalog, or there was nothing to write. `effect` changes
+    /// the catalog in the same transaction that takes the job off the queue, as [`Catalog::rewrite_done`] does.
+    pub fn write_done(&self, job: &Job, effect: CatalogEffect) -> Result<()> {
+        let tx = crate::transaction::durable_transaction(&self.conn)?;
+        match effect {
+            CatalogEffect::KeptInCatalog(turns) => add_catalog_rotation(&tx, job.file_id, turns)?,
+            CatalogEffect::Nothing => {}
+        }
+        take_off_queue(&tx, job)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The write failed. An offline drive's failure doesn't count as an attempt. The message is the status line's until a
     /// success.
     pub fn write_failed(&self, job: &Job, message: &str, offline: bool) -> Result<()> {
         let conn = &self.conn;
-        // Zero rows when the job's row is gone meanwhile (a removal took it): nothing is recorded then.
-        let recorded = conn.execute(
+        // A removal may have taken the job's row.
+        any_rows(conn.execute(
             "UPDATE file_writes SET attempts = attempts + ?3, error = ?4, queued = unixepoch()
              WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key(), if offline { 0 } else { 1 }, message],
-        )?;
-        tracing::debug!(recorded, offline, "a job's failed attempt is recorded");
+        )?);
         Ok(())
     }
 
@@ -460,12 +393,11 @@ impl Catalog {
     pub fn drop_gone_write(&self, job: &Job) -> Result<()> {
         let conn = &self.conn;
         let tx = crate::transaction::durable_transaction(conn)?;
-        // Zero rows when the row is gone already: dropping it is idempotent.
-        let dropped = tx.execute(
+        // The removal may have taken the row already.
+        any_rows(tx.execute(
             "DELETE FROM file_writes WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key()],
-        )?;
-        tracing::debug!(dropped, "a write for a gone file is dropped");
+        )?);
         tx.commit()?;
         Ok(())
     }
@@ -511,18 +443,74 @@ const NEXT_READY_REFERENCE: &str = "SELECT file_id, kind, value, temp, temp_valu
      WHERE attempts < ?1 AND queued <= unixepoch() - ?2 * (attempts + 1) AND file_id NOT IN rarray(?3)
      ORDER BY temp IS NULL, queued, rowid LIMIT 1";
 
+/// Takes a written job off the queue: the value it wrote goes from what is queued, and what was changed again meanwhile
+/// stays queued for the rest, with no temp and its attempts back to 0.
+fn take_off_queue(tx: &Transaction, job: &Job) -> Result<()> {
+    let (file_id, kind) = (job.file_id.get(), job.kind().key());
+    // What the queue records as written: the job's rating, or its turns.
+    let written = job.write.stored();
+    match job.write {
+        Write::Rotation(turns) => {
+            // The queued turns less the ones written, as a `Turns` (what is left is the turns still to write).
+            let queued: Option<i64> = tx
+                .query_row(
+                    concat!("SELECT value FROM file_writes WHERE file_id = ?1 AND kind = '", write_rotation!(), "'"),
+                    [file_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(queued) = queued {
+                let left = tx.execute(
+                    concat!(
+                        "UPDATE file_writes SET value = ?2 WHERE file_id = ?1 AND kind = '",
+                        write_rotation!(),
+                        "'"
+                    ),
+                    params![file_id, Turns::of(queued - written).get()],
+                )?;
+                expect_rows(left, 1, format_args!("the turns left queued of file {file_id}"))?;
+            }
+            any_rows(tx.execute(
+                concat!(
+                    "DELETE FROM file_writes WHERE file_id = ?1 AND kind = '",
+                    write_rotation!(),
+                    "' AND value = 0"
+                ),
+                [file_id],
+            )?);
+            // The upright size at once: the grid lays the file out turned before its analysis is redone. A file with no
+            // analysis has no size to turn.
+            if turns.swaps_axes() {
+                any_rows(
+                    tx.execute("UPDATE analysis SET width = height, height = width WHERE file_id = ?1", [file_id])?,
+                );
+            }
+        }
+        // A rating changed again meanwhile is another value, which stays.
+        Write::Rating(_) => any_rows(tx.execute(
+            "DELETE FROM file_writes WHERE file_id = ?1 AND kind = ?2 AND value = ?3",
+            params![file_id, kind, written],
+        )?),
+    }
+    // Only a job changed again meanwhile still has its row.
+    any_rows(tx.execute(
+        "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL, temp_hash = NULL,
+            before_size = NULL, before_mtime = NULL, attempts = 0, error = NULL
+         WHERE file_id = ?1 AND kind = ?2",
+        params![file_id, kind],
+    )?);
+    Ok(())
+}
+
 /// Record what the file holds now (the rating it was last written with, or the import's reads).
 pub(crate) fn set_file_rating(conn: &Connection, file_id: FileId, value: Option<Rating>) -> Result<()> {
     match value {
         Some(v) => {
             let set = conn.prepare_cached(SET_FILE_RATING)?.execute(params![file_id.get(), v.get()])?;
-            crate::error::one_row(set, "the file's rating as it holds it")?;
+            expect_rows(set, 1, format_args!("the rating file {} holds", file_id.get()))?;
         }
-        None => {
-            // Zero rows when the file holds no rating (unrated): a normal outcome.
-            let cleared = conn.prepare_cached(DELETE_FILE_RATING)?.execute([file_id.get()])?;
-            tracing::debug!(cleared, "the file holds no rating");
-        }
+        // The file may have held none before.
+        None => any_rows(conn.prepare_cached(DELETE_FILE_RATING)?.execute([file_id.get()])?),
     }
     Ok(())
 }
@@ -539,15 +527,13 @@ pub(crate) const REWRITTEN_LINKS: &str = "UPDATE links SET size = ?2, mtime = ?3
 pub(crate) fn rewrite_links(conn: &Connection, file_id: FileId, after: (u64, i64)) -> Result<Option<Generations>> {
     let mut generation = conn.prepare_cached("SELECT content_gen FROM files WHERE id = ?1")?;
     let before: Option<i64> = generation.query_row([file_id.get()], |r| r.get(0)).optional()?;
-    // Zero rows when the file has no links (no present name for it): nothing to take the values.
-    let links = conn.prepare_cached(REWRITTEN_LINKS)?.execute(params![file_id.get(), after.0, after.1])?;
-    tracing::debug!(links, "a rewritten file's links take its new size and mtime");
+    any_rows(conn.prepare_cached(REWRITTEN_LINKS)?.execute(params![file_id.get(), after.0, after.1])?);
     let Some(before) = before else { return Ok(None) };
-    // Zero rows when the trigger has stepped the generation already: then there is no step left to make here.
-    let stepped = conn
-        .prepare_cached("UPDATE files SET content_gen = ?2 + 1 WHERE id = ?1 AND content_gen = ?2")?
-        .execute(params![file_id.get(), before])?;
-    tracing::debug!(stepped, "a rewritten file's content generation is stepped here");
+    // No row when the trigger has made the step.
+    any_rows(
+        conn.prepare_cached("UPDATE files SET content_gen = ?2 + 1 WHERE id = ?1 AND content_gen = ?2")?
+            .execute(params![file_id.get(), before])?,
+    );
     let after: i64 = generation.query_row([file_id.get()], |r| r.get(0))?;
     Ok(Some(Generations { before, after }))
 }
@@ -567,8 +553,8 @@ fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result
         // An analysis stored without its duplicate hashes (`hashes_owed`) follows the file's size, mtime and content
         // generation, but takes no hash here: a file hash alone would make it look hashed while its pixel hashes are
         // missing. The Hashes pass makes all of them, from the file as it now is.
-        // Zero rows when the analysis is not the one this file was before the rewrite: then it stays stale.
-        let analysed = tx.execute(
+        // An analysis that was not of the file as it was before the rewrite stays stale.
+        any_rows(tx.execute(
             "UPDATE analysis SET size = ?2, mtime = ?3, content_gen = ?8,
                 file_hash = CASE WHEN EXISTS (SELECT 1 FROM hashes_owed WHERE file_id = ?1) THEN file_hash ELSE ?4 END
              WHERE file_id = ?1 AND size = ?5 AND mtime = ?6 AND content_gen = ?7",
@@ -582,15 +568,13 @@ fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result
                 generations.before,
                 generations.after
             ],
-        )?;
-        tracing::debug!(analysed, "a metadata-only rewrite's analysis follows the file");
+        )?);
         // The placeholder of the same pixels follows the file too: a rating written into the file is not a reason to
         // make it again (its identity is the file's size and mtime, `placeholders`).
-        let placeholders = tx.execute(
+        any_rows(tx.execute(
             "UPDATE placeholders SET size = ?2, mtime = ?3 WHERE file_id = ?1 AND size = ?4 AND mtime = ?5",
             params![file_id.get(), after.0, after.1, before.0, before.1],
-        )?;
-        tracing::debug!(placeholders, "a metadata-only rewrite's placeholder follows the file");
+        )?);
     }
     Ok(generations)
 }
@@ -602,11 +586,9 @@ fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result
 fn analysis_turned_back(tx: &Transaction, file_id: FileId, turns: Turns, exif: Orientation) -> Result<()> {
     let back = |stored: Turns| Turns::of(i64::from(stored.get()) - i64::from(turns.get()));
     change_turns(tx, ("analysis", "file_id", "rotation"), file_id.get(), back)?;
-    // The file's tag is what the write left in it: exact, where the rest of the analysis is only stale.
-    // Zero rows when the file has no analysis: its tag is then read when it is analyzed.
-    let tagged =
-        tx.execute("UPDATE analysis SET exif_orientation = ?2 WHERE file_id = ?1", (file_id.get(), exif.get()))?;
-    tracing::debug!(tagged, "a turned-back file's orientation tag is recorded");
+    // The file's tag is what the write left in it: exact, where the rest of the analysis is only stale. A file with no
+    // analysis has its tag read when it is analyzed.
+    any_rows(tx.execute("UPDATE analysis SET exif_orientation = ?2 WHERE file_id = ?1", (file_id.get(), exif.get()))?);
     change_turns(tx, ("placeholders", "file_id", "rotation"), file_id.get(), back)
 }
 
@@ -628,12 +610,9 @@ fn change_turns(
         tx.query_row(&format!("SELECT {column} FROM {table} WHERE {key} = ?1"), [id], |r| r.get(0)).optional()?;
     if let Some(stored) = stored {
         let changed = change(Turns::of(stored));
-        // The row the lookup above found is the one updated.
         let rows =
             tx.execute(&format!("UPDATE {table} SET {column} = ?2 WHERE {key} = ?1"), params![id, changed.get()])?;
-        if rows != 1 {
-            return Err(rusqlite::Error::StatementChangedRows(rows).into());
-        }
+        expect_rows(rows, 1, format_args!("the turns of file {id} in {table}"))?;
     }
     Ok(())
 }
@@ -691,7 +670,7 @@ mod tests {
         assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(3)).unwrap(), (Turns::new(0), 4));
         assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(2)).unwrap(), (Turns::new(2), 6));
         let job = c.next_write(0).unwrap().unwrap();
-        assert!(c.write_done(&job, WriteEffect::KeptInCatalog(Turns::new(2))).unwrap().is_none());
+        c.write_done(&job, CatalogEffect::KeptInCatalog(Turns::new(2))).unwrap();
         assert_eq!(c.grid_entry(pg_model::ids::LinkId::new(1)).unwrap().unwrap().turns_queued, 6);
     }
 
@@ -721,13 +700,15 @@ mod tests {
         let after = (11, 101);
         let rewrite =
             Rewrite { before: Some((10, 1)), after, metadata_only: Some(pg_model::analysis::FileHash([7; 32])) };
-        assert!(c.write_done(&first, WriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap().is_some());
+        let generations =
+            c.rewrite_done(&first, RewriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap();
+        assert!(generations.is_some());
         assert_eq!(raw::queued(&c, 1, "rating"), None);
         assert_eq!(raw::file_size(&c, FileId::new(1)), 11);
         // The turn can't go in the file: the catalog keeps it, and the upright size swaps at once.
         let turn = c.next_write(0).unwrap().unwrap();
         assert_eq!((turn.file_id, turn.write), (FileId::new(2), Write::Rotation(Turns::new(1))));
-        assert!(c.write_done(&turn, WriteEffect::KeptInCatalog(Turns::new(1))).unwrap().is_none());
+        c.write_done(&turn, CatalogEffect::KeptInCatalog(Turns::new(1))).unwrap();
         assert_eq!(raw::queued(&c, 2, "rotation"), None);
         assert_eq!(raw::rotation_and_width(&c, FileId::new(2)), (1, 3));
         assert!(c.next_write(0).unwrap().is_none());
@@ -753,7 +734,8 @@ mod tests {
         let after = (11, 101);
         let rewrite =
             Rewrite { before: Some((10, 1)), after, metadata_only: Some(pg_model::analysis::FileHash([7; 32])) };
-        assert!(c.write_done(&job, WriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap().is_some());
+        let generations = c.rewrite_done(&job, RewriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap();
+        assert!(generations.is_some());
         assert_eq!(raw::file_size(&c, FileId::new(1)), 11);
         let (size, file_hash): (i64, Option<Vec<u8>>) = c
             .conn
@@ -768,7 +750,7 @@ mod tests {
     }
 
     /// A write of the app's is new content even when the file's size and mtime come back as they were (a write within
-    /// the mtime's tick): the file is one content generation up, and `write_done` says both generations (what the
+    /// the mtime's tick): the file is one content generation up, and `rewrite_done` says both generations (what the
     /// thumbnails move between). A rating write's analysis follows the file to the new generation; an analysis that does
     /// not follow (the bytes before the write unknown) is stale, though the size and mtime match it.
     #[test]
@@ -798,7 +780,7 @@ mod tests {
         let job = c.next_write(0).unwrap().unwrap();
         let rewrite =
             Rewrite { before: Some(same), after: same, metadata_only: Some(pg_model::analysis::FileHash([7; 32])) };
-        let generations = c.write_done(&job, WriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap();
+        let generations = c.rewrite_done(&job, RewriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap();
         assert_eq!(generations, Some(Generations { before: first, after: first + 1 }));
         assert_eq!(generation(), first + 1);
         assert_eq!(pending(), 0, "the analysis follows a rating write to the new generation");
@@ -806,7 +788,7 @@ mod tests {
         c.set_rating(FileId::new(1), Rating::new(4), true).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         let rewrite = Rewrite { before: None, after: same, metadata_only: None };
-        let generations = c.write_done(&job, WriteEffect::FileRating { rewrite, rating: Rating::new(4) }).unwrap();
+        let generations = c.rewrite_done(&job, RewriteEffect::FileRating { rewrite, rating: Rating::new(4) }).unwrap();
         assert_eq!(generations, Some(Generations { before: first + 1, after: first + 2 }));
         assert_eq!(pending(), 1, "an analysis of the generation before is stale, though its size and mtime match");
     }
@@ -962,14 +944,8 @@ mod tests {
         c.write_failed(&job, "locked", false).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         let rewrite = Rewrite { before: None, after: (31, 7), metadata_only: None };
-        assert!(
-            c.write_done(
-                &Job { write: three, ..job },
-                WriteEffect::TurnedBack { rewrite, turns: Turns::new(3), exif: Orientation::new(6).unwrap() },
-            )
-            .unwrap()
-            .is_some()
-        );
+        let effect = RewriteEffect::TurnedBack { rewrite, turns: Turns::new(3), exif: Orientation::new(6).unwrap() };
+        assert!(c.rewrite_done(&Job { write: three, ..job }, effect).unwrap().is_some());
         // Three turns are in the file: one is left to make the full circle. The file's tag is what the write left in it.
         assert_eq!(raw::queued(&c, 1, "rotation"), Some(1));
         let tag = raw::rows_of(&c, "SELECT exif_orientation FROM analysis WHERE file_id = 1", [], |r| {
@@ -995,14 +971,9 @@ mod tests {
             (FileId::new(2), Write::Rating(Some(five)), Some(Write::Rating(Some(three))))
         );
         let rewrite = Rewrite { before: None, after: (11, 9), metadata_only: None };
-        assert!(
-            c.write_done(
-                &Job { write: Write::Rating(Some(three)), ..job },
-                WriteEffect::FileRating { rewrite, rating: Some(three) },
-            )
-            .unwrap()
-            .is_some()
-        );
+        let written = Job { write: Write::Rating(Some(three)), ..job };
+        let effect = RewriteEffect::FileRating { rewrite, rating: Some(three) };
+        assert!(c.rewrite_done(&written, effect).unwrap().is_some());
         assert_eq!(raw::queued(&c, 2, "rating"), Some(5));
         let in_file: u8 =
             c.conn.query_row("SELECT value FROM file_ratings WHERE file_id = 2", [], |r| r.get(0)).unwrap();

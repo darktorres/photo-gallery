@@ -120,14 +120,16 @@ mod tests {
     #[test]
     fn a_device_that_never_comes_is_given_up() {
         let (release, hold) = mpsc::channel::<()>();
+        let (tell, told) = mpsc::channel();
         let stuck = start(move || {
-            let _ = hold.recv();
+            tell.send(hold.recv()).unwrap();
             1
         });
         let began = Instant::now();
         assert_eq!(stuck.within(Duration::from_millis(100)), None);
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
         drop(release);
+        assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(Err(mpsc::RecvError)), "it was held until now");
         assert_eq!(start(|| 2).within(Duration::from_secs(20)), Some(2));
         let broken = start(|| -> i32 { panic!("the driver broke") });
         assert_eq!(broken.within(Duration::from_secs(20)), None);

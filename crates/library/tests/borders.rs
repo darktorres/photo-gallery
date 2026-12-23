@@ -7,12 +7,13 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use common::{Result, opts, scanned};
 use pg_catalog::Catalog;
 use pg_catalog::fixture::state;
 use pg_jobs::control::Control;
+use pg_model::meter::Counter;
 use pg_model::notice::FilePass;
 use pg_platform::testing::held::{Access, hold};
 
@@ -111,7 +112,7 @@ fn the_borders_pass_is_covered_by_its_steps_and_its_flows_balance() {
     let stats = found.unwrap();
     assert_eq!((stats.files, stats.stored, stats.complete), (1, 1, true));
     pg_testkit::assert_coverage(&records, "borders.find", 0.8);
-    let text: Vec<String> = records.iter().map(ToString::to_string).collect();
+    let text: Vec<String> = pg_testkit::own_records(&records).iter().map(ToString::to_string).collect();
     assert!(!text.iter().any(|r| r.contains("flow imbalance")), "the pass's flows balance");
     assert!(text.iter().any(|r| r.contains("borders.flow.fed")), "the fed flow is tallied");
     assert!(text.iter().any(|r| r.contains("borders.config")), "the pass says what it runs with");
@@ -213,25 +214,20 @@ fn a_batch_that_cant_be_written_stores_nothing_and_leaves_its_files_due() {
 /// goes when its borders are found.
 #[test]
 fn the_ledgers_changes_are_announced() {
-    use std::sync::{Arc, Mutex};
-
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, good, mut c) = imported("borders-announced").unwrap();
     let roots = common::roots(&c);
     let ctl = Control::new();
-    let announced = Arc::new(Mutex::new(Vec::<()>::new()));
+    let announced = Arc::new(Counter::default());
     let counted = announced.clone();
-    ctl.on_ledger_change(move || {
-        counted.lock().unwrap().push(());
-    })
-    .unwrap();
+    ctl.on_ledger_change(move || counted.add(1)).unwrap();
     damage(&a, good.len()).unwrap();
     assert_eq!(pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap().failed, 1);
-    assert_eq!(announced.lock().unwrap().len(), 1);
+    assert_eq!(announced.get(), 1);
     rewrite(&a, &good).unwrap();
     state::make_borders_due(&c, "a.png").unwrap();
     assert_eq!(pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap().stored, 1);
-    assert_eq!(announced.lock().unwrap().len(), 2);
+    assert_eq!(announced.get(), 2);
     assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
 }
 
@@ -239,30 +235,25 @@ fn the_ledgers_changes_are_announced() {
 /// nothing for a file it does not hold: a found file with no row announces no ledger change.
 #[test]
 fn a_found_file_the_ledger_does_not_hold_is_not_written() {
-    use std::sync::{Arc, Mutex};
-
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, good, mut c) = imported("borders-unheld").unwrap();
     let roots = common::roots(&c);
     let ctl = Control::new();
-    let announced = Arc::new(Mutex::new(Vec::<()>::new()));
+    let announced = Arc::new(Counter::default());
     let counted = announced.clone();
-    ctl.on_ledger_change(move || {
-        counted.lock().unwrap().push(());
-    })
-    .unwrap();
+    ctl.on_ledger_change(move || counted.add(1)).unwrap();
     // Due from the import and not in the ledger: found, and the ledger is not written.
     assert_eq!(pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap().stored, 1);
     assert_eq!(state::borders_due(&c, "a.png").unwrap(), 0);
-    assert_eq!(announced.lock().unwrap().len(), 0, "no ledger change for a file it does not hold");
+    assert_eq!(announced.get(), 0, "no ledger change for a file it does not hold");
     // Held: it fails and is recorded, then it is mended and due again, found, and its row goes.
     damage(&a, good.len()).unwrap();
     state::make_borders_due(&c, "a.png").unwrap();
     assert_eq!(pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap().failed, 1);
-    assert_eq!(announced.lock().unwrap().len(), 1);
+    assert_eq!(announced.get(), 1);
     rewrite(&a, &good).unwrap();
     state::make_borders_due(&c, "a.png").unwrap();
     assert_eq!(pg_borders::find(&mut c, &common::mounts(), &opts(), &roots, &ctl).unwrap().stored, 1);
-    assert_eq!(announced.lock().unwrap().len(), 2);
+    assert_eq!(announced.get(), 2);
     assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
 }

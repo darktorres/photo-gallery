@@ -393,7 +393,7 @@ impl Runner {
 
     /// The hide job's passes finished so far (a test waits for its first pass, which runs at the job's start).
     #[cfg(test)]
-    pub(crate) fn hide_passes(&self) -> usize {
+    pub(crate) fn hide_passes(&self) -> u64 {
         self.lanes.shared.hooks.hide_passes()
     }
 }
@@ -464,7 +464,6 @@ fn register_gauges(catalog_path: &std::path::Path, thumbs: Option<&std::path::Pa
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
     use pg_catalog::Catalog;
@@ -472,6 +471,7 @@ mod tests {
     use pg_jobs::schedule::{Pass, Step};
     use pg_jobs_testkit::{Call, Quiet, RecordingSink};
     use pg_model::features::Features;
+    use pg_model::meter::Counter;
     use pg_model::notice::{FilePass, Key, Notice, Op, ScanNote, Trigger};
     use pg_model::size::ThumbHeight;
     use pg_platform::native::PATH_RULES;
@@ -498,17 +498,15 @@ mod tests {
     fn a_height_is_held_and_each_change_wakes_the_job_once() {
         let heights = HeightCell::default();
         assert_eq!(heights.get(), None, "no height until the grid asks");
-        let woke = Arc::new(Mutex::new(Vec::<()>::new()));
+        let woke = Arc::new(Counter::default());
         let counter = woke.clone();
-        heights.listen(move || {
-            counter.lock().unwrap().push(());
-        });
+        heights.listen(move || counter.add(1));
         let at = |px| ThumbHeight::new(px).expect("a height in range");
         heights.set(at(220));
         heights.set(at(220));
         heights.set(at(440));
         assert_eq!(heights.get(), Some(at(440)));
-        assert_eq!(woke.lock().unwrap().len(), 2, "one wake for each change of the height");
+        assert_eq!(woke.get(), 2, "one wake for each change of the height");
     }
 
     /// The features are held as they were set, and each change to other features wakes the job once; the same features
@@ -516,17 +514,15 @@ mod tests {
     #[test]
     fn features_are_held_and_each_change_wakes_the_job_once() {
         let features = FeatureCell::new(Features::ALL);
-        let woke = Arc::new(Mutex::new(Vec::<()>::new()));
+        let woke = Arc::new(Counter::default());
         let counter = woke.clone();
-        features.listen(move || {
-            counter.lock().unwrap().push(());
-        });
+        features.listen(move || counter.add(1));
         let no_duplicates = Features { borders: true, duplicates: false };
         features.set(Features::ALL);
         features.set(no_duplicates);
         features.set(no_duplicates);
         assert_eq!(features.get(), no_duplicates);
-        assert_eq!(woke.lock().unwrap().len(), 1, "one wake for the change to other features");
+        assert_eq!(woke.get(), 1, "one wake for the change to other features");
     }
 
     /// A library folder `images` in a run folder, holding `names` (small PNGs), scanned and imported into the catalog
@@ -604,14 +600,14 @@ mod tests {
         let inner = job(&catalog_path, cache, sink);
         let run = inner.ctl.run_id().to_string();
         let (round, records) = pg_testkit::capture(|| inner.round(&mut None, Streak::default()));
-        assert!(round.is_ok(), "the round runs: {:?}", round.as_ref().err());
+        assert!(!round.unwrap().said, "no pass of the round failed");
         assert_eq!(phase_order(&records, &run), ["thumbs", "placeholders", "hashes", "pairs", "borders"]);
     }
 
     /// The passes of the run `run` (its number, `Control::run_id`) whose phase spans closed, in the order they closed,
     /// among the four the round's order is about (a pass that ends with nothing to do closes its span too, and says so as
     /// the others do). Only span closes count: each phase is one span, named `phase.<name>` (`pg_jobs::control`), and the
-    /// run's own phases carry its number as `run`, so the other tests' phases in this binary are left out.
+    /// run's own phases carry its number as `run`.
     fn phase_order(records: &[Captured], run: &str) -> Vec<&'static str> {
         records
             .iter()
@@ -635,8 +631,8 @@ mod tests {
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache, sink);
         let mut conn = None;
-        let round = inner.round(&mut conn, Streak::default());
-        assert!(round.is_ok(), "the round runs: {:?}", round.as_ref().err());
+        let round = inner.round(&mut conn, Streak::default()).unwrap();
+        assert!(!round.said, "no pass of the round failed");
         assert!(conn.as_ref().expect("the round keeps its catalog").passive_checkpoints() >= 1);
     }
 
@@ -1226,6 +1222,10 @@ mod tests {
         let (dir, catalog_path, root) = library("runner-cache-retry", &["a.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         pg_thumbcache::fault::refuse_stores(&dir.join("thumbs.sqlite")).unwrap();
+        let hooks = Arc::new(TestHooks::default());
+        // The rounds run on the lane's thread: their records are this test's.
+        let me = std::thread::current().id();
+        hooks.on_round(move |_| pg_testkit::join_capture(me));
         let (runner, records) = pg_testkit::capture(|| {
             let runner = Runner::start_hooked(
                 catalog_path.clone(),
@@ -1233,7 +1233,7 @@ mod tests {
                 height_64(),
                 FeatureCell::new(Features::ALL),
                 Arc::new(SystemDrives),
-                Arc::new(TestHooks::default()),
+                hooks,
             )
             .unwrap();
             runner.scan(vec![root]);
@@ -1392,7 +1392,7 @@ mod tests {
         let inner = job(&catalog_path, cache, RecordingSink::new());
         let demoted = Streak { failures: DEMOTE_AFTER, demoted: true };
         let (round, records) = pg_testkit::capture(|| inner.round(&mut None, demoted));
-        assert!(round.is_ok(), "the round runs: {:?}", round.as_ref().err());
+        assert!(!round.unwrap().said, "no pass of the round failed");
         let closed = |name: &str| -> Vec<tracing::Level> {
             records.iter().filter(|r| r.kind == Kind::Close && r.name == name).map(|r| r.level).collect()
         };
@@ -1416,7 +1416,10 @@ mod tests {
         let hooks = Arc::new(TestHooks::default());
         let starts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counter = starts;
+        // The rounds run on the lane's thread: their records are this test's.
+        let me = std::thread::current().id();
         hooks.on_round(move |_| {
+            pg_testkit::join_capture(me);
             assert!(counter.fetch_add(1, Ordering::SeqCst) >= DEMOTE_AFTER, "the test's failing round");
         });
         let (runner, records) = pg_testkit::capture(|| {

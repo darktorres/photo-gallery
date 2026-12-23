@@ -4,7 +4,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use pg_platform::file::{ReadHint, open_read_hinted};
+use pg_model::num::count_u64;
+use pg_platform::file::{ReadHint, open_read_hinted, range};
 use pg_platform::native::{NativePath, set_os_str};
 
 /// The reads of one thread's files: the bytes read and the calls that read them.
@@ -19,6 +20,27 @@ impl Reads {
     pub(crate) fn merge(&mut self, other: &Reads) {
         self.bytes += other.bytes;
         self.calls += other.calls;
+    }
+}
+
+/// The files a thread read on to their end, and the bytes those reads gave.
+#[derive(Default)]
+pub(crate) struct WholeReads {
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
+}
+
+impl WholeReads {
+    /// Counts one file read to its end, by a read that gave `bytes`.
+    pub(crate) fn add(&mut self, bytes: usize) {
+        self.files += 1;
+        self.bytes += count_u64(bytes);
+    }
+
+    /// Adds `other` to these reads.
+    pub(crate) fn merge(&mut self, other: &WholeReads) {
+        self.files += other.files;
+        self.bytes += other.bytes;
     }
 }
 
@@ -61,11 +83,7 @@ pub(crate) fn open<'a>(path: &Path, hint: Option<ReadHint>, reads: &'a mut Reads
     Ok(Counted { file: open_read_hinted(&native, hint)?, reads })
 }
 
-/// The whole file, read from its start into `bytes` (replacing its contents); gives the bytes read.
-pub(crate) fn whole(file: &mut Counted, bytes: &mut Vec<u8>) -> io::Result<u64> {
-    if file.seek(SeekFrom::Start(0))? != 0 {
-        return Err(io::Error::other("the seek to the start did not reach the start"));
-    }
-    bytes.clear();
-    Ok(u64::try_from(file.read_to_end(bytes)?).unwrap_or(0))
+/// The whole file, read from its start wherever the reads before left it.
+pub(crate) fn whole(file: &mut Counted<'_>) -> io::Result<Vec<u8>> {
+    range(file, 0, u64::MAX)
 }

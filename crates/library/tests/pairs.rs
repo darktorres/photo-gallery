@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::{opts, scanned};
 use pg_catalog::Catalog;
 use pg_catalog::fixture::state;
-use pg_catalog::queue::WriteEffect;
+use pg_catalog::queue::CatalogEffect;
 use pg_jobs::control::Control;
 use pg_model::bytes::ByteUnits;
 use pg_model::ids::FileId;
@@ -108,7 +108,7 @@ fn turned(c: &Catalog, turns: u8) -> Result<()> {
     let queued = c.queue_rotation(state::file_id(c, "b.png")?, Turns::new(turns))?.0;
     require(queued == Turns::new(turns), "the turn is queued")?;
     let job = c.next_write(0)?.ok_or("b.png's turn is queued")?;
-    require(c.write_done(&job, WriteEffect::KeptInCatalog(Turns::new(turns)))?.is_none(), "the turn is kept")
+    Ok(c.write_done(&job, CatalogEffect::KeptInCatalog(Turns::new(turns)))?)
 }
 
 /// `b.png`'s file time, set to `mtime`.

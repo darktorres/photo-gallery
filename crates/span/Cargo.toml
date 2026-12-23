@@ -14,8 +14,9 @@ workspace = true
 # It writes nothing: the subscriber that writes the records and the trace file is `pg-log`, and the crates that do the
 # work emit through `tracing`'s macros and depend on this one for the parts `tracing` lacks. `tracing-subscriber` is
 # here only for the registry downcast a tally, a live counter and a balance need. `pg-platform` gives the thread id and
-# the thread CPU time.
+# the thread CPU time, and `pg-model` the counters and the changes to a map that return nothing.
 [dependencies]
+pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -10,6 +10,7 @@ use pg_app::Legend;
 use pg_client::grid::{Grid, TurnCount};
 use pg_client::revision::{Revisions, Ticket};
 use pg_desktop_core::mount_events::Registration;
+use pg_model::containers::{MapExt as _, QueueExt as _};
 use pg_model::details::Details;
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::FileId;
@@ -322,17 +323,11 @@ impl GalleryRust {
 
     /// A queued border mark's write is done, written or not: the first one asked for of the file is no longer waiting.
     pub fn mark_done(&mut self, file: FileId) {
-        let empty = match self.mark_writes.get_mut(&file) {
-            Some(queue) => {
-                let waited = queue.pop_front();
-                debug_assert!(waited.is_some(), "a kept queue of border marks is never empty");
-                queue.is_empty()
+        if let Some(queue) = self.mark_writes.get_mut(&file) {
+            queue.drop_front();
+            if queue.is_empty() {
+                self.mark_writes.forget(&file);
             }
-            None => false,
-        };
-        if empty {
-            let removed = self.mark_writes.remove(&file);
-            debug_assert!(removed.is_some_and(|queue| queue.is_empty()), "the emptied queue is the one removed");
         }
     }
 
@@ -349,17 +344,11 @@ impl GalleryRust {
 
     /// A queued fix mark's write is done, written or not: the first one asked for of the file is no longer waiting.
     pub fn fix_done(&mut self, file: FileId) {
-        let empty = match self.fix_writes.get_mut(&file) {
-            Some(queue) => {
-                let waited = queue.pop_front();
-                debug_assert!(waited.is_some(), "a kept queue of fix marks is never empty");
-                queue.is_empty()
+        if let Some(queue) = self.fix_writes.get_mut(&file) {
+            queue.drop_front();
+            if queue.is_empty() {
+                self.fix_writes.forget(&file);
             }
-            None => false,
-        };
-        if empty {
-            let removed = self.fix_writes.remove(&file);
-            debug_assert!(removed.is_some_and(|queue| queue.is_empty()), "the emptied queue is the one removed");
         }
     }
 

@@ -20,6 +20,7 @@ use std::time::Instant;
 use pg_catalog::browse::read::pool::ListPool;
 use pg_catalog::{Catalog, Role, Versions};
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::OptionExt as _;
 use pg_model::grid::{Entry, GridSplit};
 use pg_model::query::{Query, Sort, SortKey};
 use pg_model::rules::{Merged, PathRules};
@@ -119,11 +120,11 @@ fn main() -> Result<()> {
         let split = GridSplit { first: 500, rest: 5000 };
         catalog.listed_grid_parts(&folder, recursive, &Query::default(), sort, split, |part| {
             let now = started.elapsed().as_secs_f64() * 1e3;
-            if !part.entries.is_empty() && shown_at.is_none() {
-                shown_at = Some(now);
+            if !part.entries.is_empty() {
+                shown_at.keep_first(now);
             }
-            if part.totals.is_some() && totals_at.is_none() {
-                totals_at = Some(now);
+            if part.totals.is_some() {
+                totals_at.keep_first(now);
             }
             in_parts += part.entries.len();
             parts += 1;
@@ -145,11 +146,11 @@ fn main() -> Result<()> {
         let (mut shown_at, mut totals_at, mut in_parts, mut parts) = (None, None, 0, 0_usize);
         pool.listed_grid_parts(&folder, recursive, &Query::default(), sort, split, |part| {
             let now = started.elapsed().as_secs_f64() * 1e3;
-            if !part.entries.is_empty() && shown_at.is_none() {
-                shown_at = Some(now);
+            if !part.entries.is_empty() {
+                shown_at.keep_first(now);
             }
-            if part.totals.is_some() && totals_at.is_none() {
-                totals_at = Some(now);
+            if part.totals.is_some() {
+                totals_at.keep_first(now);
             }
             in_parts += part.entries.len();
             parts += 1;

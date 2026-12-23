@@ -1,5 +1,6 @@
-//! The catalog's SQL macros. A macro is a fragment that more than one statement uses, so every statement stays a
-//! constant (`concat!`), none made at run time. `lib.rs` declares this module first, with `#[macro_use]`: `macro_rules!`
+//! The catalog's SQL macros, and the one statement that is run alone in several modules ([`take_seq`]). A macro
+//! is a fragment that more than one statement uses, so every statement stays a constant (`concat!`), none made at run
+//! time. `lib.rs` declares this module first, with `#[macro_use]`: `macro_rules!`
 //! is textually scoped, so the modules declared after it can use these.
 
 /// Whether the `files` row being written needs its analysis (re)done: no analysis made from it as it is now (at
@@ -14,11 +15,18 @@ macro_rules! stale {
     };
 }
 
-/// The next number of the change sequence, for `files.seq`: `next_seq!()` first, then `seq = seq!()`.
+/// The next number of the change sequence, for `files.seq`: `next_seq!()` first, then `seq = seq!()`. [`take_seq`] runs it
+/// by itself.
 macro_rules! next_seq {
     () => {
         "UPDATE meta SET value = value + 1 WHERE key = 'seq'"
     };
+}
+
+/// Takes the next number of the change sequence (`next_seq!`): the statements after it in the transaction read it as
+/// `seq!()`.
+pub(crate) fn take_seq(conn: &rusqlite::Connection) -> crate::error::Result<()> {
+    Ok(pg_dbfile::expect_rows(conn.execute(next_seq!(), [])?, 1, "the meta row seq")?)
 }
 
 macro_rules! seq {

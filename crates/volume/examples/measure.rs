@@ -38,6 +38,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::{OptionExt as _, SetExt as _};
 use pg_model::num::{count, size};
 use pg_platform::mft::{ALIGN, AccessChecker, AlignedBuf, LIST_FOLDER, VolumeReader};
 use pg_volume::mft::{self, Mft};
@@ -157,9 +158,7 @@ fn read_all(
                     }
                 }
                 Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(format!("read {i}: {e}").into());
-                    }
+                    first_error.keep_first(format!("read {i}: {e}").into());
                     returns.clear();
                 }
             }
@@ -466,7 +465,8 @@ fn rows(dir: &Path, prefix: &str, width: usize) -> Result<Vec<Vec<u8>>> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if name.starts_with(prefix) && name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bin")) {
+        // The sweep writes these names itself, so the extension is compared as it is.
+        if name.starts_with(prefix) && path.extension().is_some_and(|ext| ext == "bin") {
             out.extend(fs::read(&path)?.chunks_exact(width).map(<[u8]>::to_vec));
         }
     }
@@ -512,10 +512,7 @@ fn access(args: &[String]) -> Result<()> {
     for (&id, sd) in &descriptors {
         match checker.granted(sd, LIST_FOLDER) {
             Ok(true) => {}
-            Ok(false) => {
-                let added = denied.insert(id);
-                debug_assert!(added, "each descriptor's id is visited once");
-            }
+            Ok(false) => denied.put_new(id),
             Err(_) => failed += 1,
         }
     }

@@ -376,9 +376,8 @@ mod windows_probe {
         {
             let mut insert = tx.prepare("INSERT INTO files (name, mid, missing) VALUES (?1, ?2, 0)")?;
             for (i, name) in names.iter().enumerate() {
-                if insert.execute(params![name.as_bytes(), i64::try_from(i % 50)?])? != 1 {
-                    return Err(format!("the file {i} was not inserted").into());
-                }
+                let added = insert.execute(params![name.as_bytes(), i64::try_from(i % 50)?])?;
+                pg_dbfile::expect_rows(added, 1, format_args!("the file {i}"))?;
             }
         }
         tx.commit()?;

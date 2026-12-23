@@ -452,8 +452,7 @@ struct Positioned<'a, R> {
 impl<R: Read + Seek> Positioned<'_, R> {
     fn read(&mut self, at: usize, len: usize) -> io::Result<Vec<u8>> {
         let target = u64::try_from(at).unwrap_or(u64::MAX);
-        let landed = self.file.seek(SeekFrom::Start(target))?;
-        debug_assert_eq!(landed, target, "a seek from the start lands on the offset asked for");
+        self.file.seek(SeekFrom::Start(target)).map(|_position| ())?;
         let mut bytes = vec![0; len];
         self.file.read_exact(&mut bytes)?;
         Ok(bytes)

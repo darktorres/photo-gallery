@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
 
+use pg_model::containers::MapExt as _;
+
 /// Writes `bytes` to a new file at `path` and flushes them to disk: the step that both an atomic replace and a claimed
 /// save start with (each names its temporary its own way).
 pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -101,13 +103,29 @@ pub fn open_read_hinted(path: &NativePath, hint: Option<ReadHint>) -> io::Result
 /// The whole file at `path` (a `names::disk_path`), read as every original is ([`open_path_keep_times`], read ahead):
 /// `std::fs::read` without the last-access update. Its buffer is sized from the open handle, so it is allocated once.
 pub fn read_keep_times(path: &Path) -> io::Result<Vec<u8>> {
-    use std::io::Read;
     let mut file = open_path_keep_times(path, Some(ReadHint::Sequential), None)?;
     let size = usize::try_from(file.metadata()?.len()).unwrap_or(0);
     let mut bytes = Vec::with_capacity(size);
-    let read = file.read_to_end(&mut bytes)?;
-    // The count is the number of bytes appended, which is `bytes.len()`: checked, and returned as the bytes.
-    debug_assert_eq!(read, bytes.len(), "read_to_end counts the bytes it appends");
+    append_rest(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Adds the rest of `source`, from its position to its end, to `bytes`. How much that was is the growth of `bytes`.
+pub fn append_rest(source: &mut impl io::Read, bytes: &mut Vec<u8>) -> io::Result<()> {
+    source.read_to_end(bytes).map(|_added| ())
+}
+
+/// Adds the next `most` bytes of `source`, or all that is left when that is less, to `bytes`.
+pub fn append_up_to(source: &mut impl io::Read, bytes: &mut Vec<u8>, most: u64) -> io::Result<()> {
+    append_rest(&mut io::Read::take(source, most), bytes)
+}
+
+/// The bytes of `source` from `offset`: `most` of them, or all there are when that is less. An `offset` past the end
+/// reads nothing. The position is left after the bytes read.
+pub fn range(source: &mut (impl io::Read + io::Seek), offset: u64, most: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source.seek(io::SeekFrom::Start(offset)).map(|_position| ())?;
+    append_up_to(source, &mut bytes, most)?;
     Ok(bytes)
 }
 
@@ -178,7 +196,7 @@ impl KeepTimes {
     /// `volume`'s files are opened as `opening` from now on.
     fn learn(&self, volume: Option<u64>, opening: Opening) {
         if let Some(volume) = volume {
-            *self.volumes.write().unwrap_or_else(PoisonError::into_inner).entry(volume).or_insert(opening) = opening;
+            self.volumes.write().unwrap_or_else(PoisonError::into_inner).put(volume, opening);
         }
     }
 
@@ -997,7 +1015,21 @@ fn out_of_space_code(code: i32) -> bool {
 mod tests {
     use super::*;
     use pg_model::bytes::ByteUnits;
-    use std::io::{Read, Write};
+    use std::io::Write;
+
+    // Each read adds to what the buffer holds, stops at its limit or the end, and leaves the position after what it read.
+    #[test]
+    fn the_reads_add_to_the_callers_buffer() {
+        let mut source = io::Cursor::new(*b"0123456789");
+        let mut bytes = b"kept ".to_vec();
+        append_up_to(&mut source, &mut bytes, 3).unwrap();
+        assert_eq!(bytes, b"kept 012");
+        append_rest(&mut source, &mut bytes).unwrap();
+        assert_eq!(bytes, b"kept 0123456789");
+        assert_eq!(range(&mut source, 7, 2).unwrap(), b"78");
+        assert_eq!(range(&mut source, 7, 50).unwrap(), b"789");
+        assert_eq!(range(&mut source, 50, 2).unwrap(), b"", "past the end");
+    }
 
     // A rename onto an existing name is refused and moves nothing; onto a free one it moves the file.
     #[test]
@@ -1106,8 +1138,7 @@ mod tests {
         crate::native::set_os_str(&mut native, path.as_os_str());
         let mut bytes = Vec::new();
         let mut file = keep.open(&native, Some(ReadHint::Sequential), volume).unwrap();
-        let read = file.read_to_end(&mut bytes).unwrap();
-        assert_eq!(read, bytes.len(), "the read's count is the bytes read");
+        append_rest(&mut file, &mut bytes).unwrap();
         bytes
     }
 
@@ -1121,9 +1152,7 @@ mod tests {
         std::fs::write(&path, vec![7u8; 64 * usize::KIB]).unwrap();
         set_access_back(&path);
         let before = times_of(&path);
-        let mut plain = Vec::new();
-        let read = File::open(&path).unwrap().read_to_end(&mut plain).unwrap();
-        assert_eq!(read, 64 * usize::KIB, "the plain read gets the whole file");
+        assert_eq!(std::fs::read(&path).unwrap().len(), 64 * usize::KIB, "the plain read gets the whole file");
         if times_of(&path).0 == before.0 {
             eprintln!("skipped: a plain read doesn't update last-access times on {} here", dir.display());
             return;
@@ -1198,8 +1227,7 @@ mod tests {
         let mut native = NativePath::default();
         crate::native::set_os_str(&mut native, path.as_os_str());
         let mut bytes = Vec::new();
-        let read = keep.open(&native, Some(ReadHint::Sequential), Some(6)).unwrap().read_to_end(&mut bytes).unwrap();
-        assert_eq!(read, bytes.len(), "the read's count is the bytes read");
+        append_rest(&mut keep.open(&native, Some(ReadHint::Sequential), Some(6)).unwrap(), &mut bytes).unwrap();
         assert_eq!(bytes.len(), 64 * usize::KIB);
         assert_eq!(accessed(), before, "the last-access time is as it was");
         assert_eq!(keep.known(Some(6)), None, "nothing is learnt from an open that kept it");
@@ -1227,8 +1255,7 @@ mod tests {
         let mut native = NativePath::default();
         crate::native::set_os_str(&mut native, path.as_os_str());
         let mut bytes = Vec::new();
-        let read = keep.open(&native, None, Some(5)).unwrap().read_to_end(&mut bytes).unwrap();
-        assert_eq!(read, bytes.len(), "the read's count is the bytes read");
+        append_rest(&mut keep.open(&native, None, Some(5)).unwrap(), &mut bytes).unwrap();
         assert!(!bytes.is_empty(), "the file is read");
         assert_eq!(keep.known(Some(5)), None, "a file's owner's refusal is not the volume's");
     }
@@ -1325,9 +1352,8 @@ mod tests {
         if cfg!(windows) {
             assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err(), "another writer is refused");
         }
-        let mut read = String::new();
-        let n = std::fs::File::open(&path).unwrap().read_to_string(&mut read).unwrap();
-        assert_eq!((n, read.as_str()), (6, "before"), "a reader is let in");
+        let read = io::read_to_string(File::open(&path).unwrap()).unwrap();
+        assert_eq!(read, "before", "a reader is let in");
         file.write_all(b"after!").unwrap();
         drop(file);
         assert_eq!(std::fs::read(&path).unwrap(), b"after!");

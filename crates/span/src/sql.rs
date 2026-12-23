@@ -171,7 +171,7 @@ pub(crate) fn normalise(sql: &str) -> String {
         let cut = out.char_indices().nth(CUT_AT).map_or(out.len(), |(index, _)| index);
         let hash = fnv1a(out.as_bytes());
         out.truncate(cut);
-        out.push_str(&format!("…#{hash:016x}"));
+        return format!("{out}…#{hash:016x}");
     }
     out
 }

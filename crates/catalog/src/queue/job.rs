@@ -63,10 +63,10 @@ pub struct Generations {
     pub after: i64,
 }
 
-/// What a finished write changed in the catalog. Applied in the transaction that takes the job off the queue
-/// (`done`), so the catalog and the queue never disagree. The effect's value is the job's.
+/// What a write that rewrote its file changes in the catalog. Applied in the transaction that takes the job off the queue
+/// (`Catalog::rewrite_done`), so the catalog and the queue never disagree. The effect's value is the job's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WriteEffect {
+pub enum RewriteEffect {
     /// The rating is in the file, which was rewritten to hold it (`None`: it holds none).
     FileRating {
         /// The rewrite that holds the rating.
@@ -83,6 +83,12 @@ pub enum WriteEffect {
         /// The file's EXIF orientation tag as it now holds it (the turns in the tag, or 1 when the pixels were turned).
         exif: pg_model::orientation::Orientation,
     },
+}
+
+/// What a finished write that left its file as it was changes in the catalog, applied as a [`RewriteEffect`] is
+/// (`Catalog::write_done`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogEffect {
     /// The file can't hold the turns: the catalog keeps them (`files.rotation`).
     KeptInCatalog(Turns),
     /// Nothing to record: the write is done, and the catalog already says so.

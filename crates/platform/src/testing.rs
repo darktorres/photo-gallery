@@ -347,7 +347,7 @@ fn run_in(base: &Path, prefix: &str) -> io::Result<PathBuf> {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(in_folder(base, err)),
         };
-        seam(Step::ClaimLocked(&lock_path));
+        seam(Step::ClaimLocked);
         // `create_dir` on purpose: its AlreadyExists is the leftover case below; `create_dir_all` would accept it.
         #[expect(clippy::create_dir, reason = "AlreadyExists is the leftover signal; create_dir_all would accept it")]
         let made = fs::create_dir(&folder);
@@ -362,7 +362,7 @@ fn run_in(base: &Path, prefix: &str) -> io::Result<PathBuf> {
             }
             Err(err) => return Err(in_folder(base, err)),
         }
-        seam(Step::ClaimMade(&folder));
+        seam(Step::ClaimMade);
         HELD.lock().unwrap_or_else(PoisonError::into_inner).push(lock);
         return Ok(folder);
     }
@@ -454,7 +454,7 @@ fn sweep(base: &Path, prefix: &str) {
     for name in &folders {
         let folder = base.join(name);
         let lock_path = base.join(format!("{name}{LOCK_SUFFIX}"));
-        seam(Step::SweepBeforeAcquire(&lock_path));
+        seam(Step::SweepBeforeAcquire);
         // A lock another process holds (or that a claim is making) is not ours: the folder is kept.
         if let Some(lock) = settled(&lock_path, lock::acquire_for_delete(&lock_path)) {
             remove_folder(&folder, lock);
@@ -492,7 +492,7 @@ fn remove_folder(folder: &Path, lock: HeldLock) {
         Ok(Some(owner)) => {
             clear_except(folder, OLD_OWNER);
             left_behind(folder, owner.delete());
-            seam(Step::OldBeforeRemove(folder));
+            seam(Step::OldBeforeRemove);
             left_behind(folder, fs::remove_dir(folder));
         }
         // Held by the earlier build's process: keep the folder.
@@ -569,40 +569,5 @@ impl Drop for ChildGuard {
         if let Err(err) = self.kill() {
             crate::diag::failure("test_child_not_killed", &err.to_string());
         }
-    }
-}
-
-/// A count that a test's closures bump from any thread, and the test reads. It is a mutex around a struct, not an atomic:
-/// an atomic's add returns the count before it, which a bump that only counts has no use for, and a mutex over a bare
-/// integer is the shape `clippy::mutex_atomic` denies.
-#[cfg(test)]
-#[derive(Default)]
-pub struct Calls(Mutex<Tally>);
-
-/// The totals a [`Calls`] keeps.
-#[cfg(test)]
-#[derive(Default)]
-struct Tally {
-    /// The calls counted so far.
-    count: usize,
-}
-
-#[cfg(test)]
-impl Calls {
-    /// Counts one more call.
-    pub fn bump(&self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).count += 1;
-    }
-
-    /// Counts one more call, and returns the count now (1 for the first call).
-    pub fn bump_and_get(&self) -> usize {
-        let mut tally = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        tally.count += 1;
-        tally.count
-    }
-
-    /// The calls counted so far.
-    pub fn get(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).count
     }
 }

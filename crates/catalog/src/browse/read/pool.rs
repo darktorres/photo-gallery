@@ -14,6 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::ScopedJoinHandle;
 
+use pg_model::containers::MapExt as _;
 use pg_model::grid::{Entry, GridPart, GridSplit, GridTotals};
 use pg_model::query::{Query, Sort};
 use pg_model::rules::{Merged, PathRules};
@@ -194,9 +195,7 @@ impl ListPool {
         self.shared = true;
         let Ended::Read { examined } = ended? else { return Ok(()) };
         // A sorted list: every key is read, and the list follows in parts.
-        if !sorter.hand_on(split, examined, &mut emit) {
-            return Ok(());
-        }
+        sorter.hand_on(split, examined, &mut emit);
         Ok(())
     }
 }
@@ -312,7 +311,7 @@ impl Job<'_> {
                 }
                 loop {
                     match read.try_recv() {
-                        Ok((k, r)) => hand.keep(k, r)?,
+                        Ok((k, r)) => hand.early.put_new(k, r),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => return Err(ended_early()),
                     }
@@ -325,7 +324,7 @@ impl Job<'_> {
                 break;
             }
             let (k, r) = read.recv().map_err(|_| ended_early())?;
-            hand.keep(k, r)?;
+            hand.early.put_new(k, r);
             if !hand.give(sorted, totals, sorter, emit)? {
                 return Ok(Ended::Stopped);
             }
@@ -415,7 +414,7 @@ struct Hand {
     examined: usize,
     /// The links of each piece cut and not handed on, in order.
     sizes: VecDeque<usize>,
-    /// The pieces read before their turn.
+    /// The pieces read before their turn, by their number: each piece is read once.
     early: BTreeMap<usize, Result<Read>>,
     /// The totals, once handed on.
     totals: Option<GridTotals>,
@@ -424,14 +423,6 @@ struct Hand {
 }
 
 impl Hand {
-    /// Keeps a read that came before its turn. Each piece is read once, so its key is not yet in `early`.
-    fn keep(&mut self, k: usize, r: Result<Read>) -> Result<()> {
-        match self.early.insert(k, r) {
-            None => Ok(()),
-            Some(_) => Err(Error::bare(std::io::Error::other("a piece was read twice"))),
-        }
-    }
-
     /// Hands on the pieces whose turn has come. False when `emit` asks to stop; the error of a piece that failed, in its turn.
     fn give(
         &mut self,

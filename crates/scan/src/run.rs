@@ -13,7 +13,7 @@ use pg_model::rules::{Path as RulePath, PathRules};
 use pg_platform::dir::Lister;
 use pg_platform::mounts::MountTable;
 use pg_platform::names::units_of;
-use pg_span::{Class, Counts};
+use pg_span::{Class, Counts, set_field};
 
 use crate::error::{Error, ScanError, lost, out_of_space, removed};
 #[cfg(feature = "bench")]
@@ -158,7 +158,12 @@ pub(crate) fn walk_paced<L: Listing>(
         tracing::Level::INFO,
         "scan.root",
         tally_scope = true,
-        folder = %rules.display(full)
+        folder = %rules.display(full),
+        scan_id = tracing::field::Empty,
+        changed = tracing::field::Empty,
+        missing = tracing::field::Empty,
+        folders = tracing::field::Empty,
+        errors = tracing::field::Empty
     );
     let _pass = pass.enter();
     // The setup: the root opened and its volume read, the lease taken (its temporary sets cleared, each a named statement),
@@ -190,8 +195,7 @@ pub(crate) fn walk_paced<L: Listing>(
         e => ScanError::from(e),
     })?;
     let scan_id = lease.id();
-    // The scan's id is known only once its lease is taken, so it is said inside the span.
-    tracing::debug!(scan_id = scan_id.get(), "scan.root: its scan begins");
+    set_field(&pass, "scan_id", scan_id.get());
     // A first import (a catalog with no files, or a library folder's first walk continued after a stop or a crash) sets
     // the indexes its batches would keep in order aside for the walk, and makes them again when it ends (`pg_catalog`'s
     // `deferred`); a continued one first takes over those its cut-short walk left owed, so they stay set aside. Then the
@@ -256,14 +260,10 @@ pub(crate) fn walk_paced<L: Listing>(
     drop(teardown);
     if let Ok(stats) = &walked {
         pass.items(stats.files);
-        // The root's counts are known only once its walk ended: they are said inside its span.
-        tracing::info!(
-            changed = stats.changed,
-            missing = stats.missing,
-            folders = stats.folders,
-            errors = stats.errors,
-            "scan.root: its counts"
-        );
+        set_field(&pass, "changed", stats.changed);
+        set_field(&pass, "missing", stats.missing);
+        set_field(&pass, "folders", stats.folders);
+        set_field(&pass, "errors", stats.errors);
     }
     walked
 }
@@ -304,7 +304,16 @@ mod tests {
 
     fn entry(name: &str, folder: bool, file_id: u64) -> TreeEntry {
         let size = u64::from(!folder);
-        TreeEntry { name: units_of(name.as_bytes()), folder, reparse: false, file_id, size, mtime: 1, device: None }
+        TreeEntry {
+            name: units_of(name.as_bytes()),
+            folder,
+            reparse: false,
+            file_id,
+            size,
+            mtime: 1,
+            device: None,
+            created: None,
+        }
     }
 
     fn file(name: &str, file_id: u64) -> TreeEntry {

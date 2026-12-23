@@ -22,7 +22,7 @@ use pg_model::media::Kind;
 use pg_model::num::count_u64;
 use pg_model::progress::PassPhase;
 use pg_platform::mounts::MountTable;
-use pg_span::Counts as _;
+use pg_span::{Counts as _, set_field};
 
 /// The folder the owed set's sort is made in, when it outgrows a page: the catalog's own folder (the scratch root is not
 /// yet the sorts' home: no caller of `ScratchRoot::open` exists), or the system's temporary folder for a catalog in memory.
@@ -103,7 +103,21 @@ pub fn hash_at(
     level: PassLevel,
 ) -> Result<Stats> {
     // The pass's span: the owed set's build and sort, and its phase. Its transactions' time is rolled up into it.
-    let pass = run_span!(level, "hashes.run", pass = "hashes", tally_scope = true);
+    let pass = run_span!(
+        level,
+        "hashes.run",
+        pass = "hashes",
+        tally_scope = true,
+        pending = tracing::field::Empty,
+        stored = tracing::field::Empty,
+        unreadable = tracing::field::Empty,
+        changed = tracing::field::Empty,
+        guard_rejected = tracing::field::Empty,
+        stopped_in_hash = tracing::field::Empty,
+        stopped = tracing::field::Empty,
+        jpeg_fallbacks = tracing::field::Empty,
+        complete = tracing::field::Empty
+    );
     let _pass = pass.enter();
     let scratch = sort_root(catalog);
     at_level!(
@@ -129,6 +143,7 @@ pub fn hash_at(
         return Ok(Stats { complete: false, ..Stats::default() });
     };
     pass.total(owed);
+    set_field(&pass, "pending", owed);
     pg_span::live(&pass).total(owed);
     if owed > 0 {
         at_level!(level, count = owed, "pending.hashes");
@@ -200,19 +215,14 @@ pub fn hash_at(
     pg_span::balance(&pass, SUNK.name, OUTCOMES);
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
-    // The totals are known only now, so they are events in the pass's span (a span's fields are set when it is made).
-    at_level!(
-        level,
-        stored = count_u64(stats.stored),
-        unreadable = count_u64(stats.unreadable),
-        changed = count_u64(stats.changed),
-        guard_rejected = count_u64(stats.guard_rejected),
-        stopped_in_hash = count_u64(stats.stopped_in_hash),
-        stopped = count_u64(stats.stopped),
-        jpeg_fallbacks = count_u64(stats.jpeg_fallbacks),
-        complete = complete,
-        "hashes.totals"
-    );
+    set_field(&pass, "stored", count_u64(stats.stored));
+    set_field(&pass, "unreadable", count_u64(stats.unreadable));
+    set_field(&pass, "changed", count_u64(stats.changed));
+    set_field(&pass, "guard_rejected", count_u64(stats.guard_rejected));
+    set_field(&pass, "stopped_in_hash", count_u64(stats.stopped_in_hash));
+    set_field(&pass, "stopped", count_u64(stats.stopped));
+    set_field(&pass, "jpeg_fallbacks", count_u64(stats.jpeg_fallbacks));
+    set_field(&pass, "complete", complete);
     Ok(stats)
 }
 

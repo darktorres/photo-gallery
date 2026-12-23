@@ -12,7 +12,7 @@ pub const CHUNK: usize = 5000;
 #[derive(Debug)]
 #[expect(
     clippy::rc_buffer,
-    reason = "a chunk that no other list shares is changed in place (`Arc::make_mut`), and a `Vec` can shrink where a slice cannot: `pop` takes the last value off the last chunk"
+    reason = "a chunk that no other list shares is changed in place (`Arc::make_mut`), and a `Vec` can shrink where a slice cannot: `drop_last` takes the last value off the last chunk"
 )]
 struct Chunk<T> {
     end: usize,
@@ -116,16 +116,17 @@ impl<T: Copy> Chunks<T> {
         self.chunks.iter().map(|c| &c.values)
     }
 
-    /// Takes the last value out.
-    pub fn pop(&mut self) -> Option<T> {
-        let last = self.chunks.last_mut()?;
-        let value = Arc::make_mut(&mut last.values).pop();
-        last.end -= 1;
-        if last.values.is_empty() {
-            let kept = self.chunks.len() - 1;
-            self.chunks.truncate(kept);
+    /// Takes the last value out, if there is one.
+    pub fn drop_last(&mut self) {
+        match self.chunks.last_mut() {
+            Some(last) if last.values.len() > 1 => {
+                last.end -= 1;
+                let values = Arc::make_mut(&mut last.values);
+                values.truncate(values.len() - 1);
+            }
+            // The chunk holds that value alone, and a chunk is never empty: it goes whole.
+            _ => drop(self.chunks.pop()),
         }
-        value
     }
 
     /// Changes the value at `at` in place; nothing past the end.
@@ -283,7 +284,10 @@ mod tests {
                 let (copy, was) = (list.clone(), plain.clone());
                 let at = usize::from(at) % (plain.len() + 1);
                 match kind {
-                    0 => prop_assert_eq!(list.pop(), plain.pop()),
+                    0 => {
+                        list.drop_last();
+                        plain.truncate(plain.len().saturating_sub(1));
+                    }
                     1 => {
                         list.edit(at, |v| *v = v.wrapping_add(1));
                         if let Some(v) = plain.get_mut(at) {

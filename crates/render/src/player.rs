@@ -443,7 +443,7 @@ mod tests {
         assert!(sink.presented.lock().unwrap().iter().all(|&size| size == (4, 4)));
         drop(player);
         assert!(*sink.closed.lock().unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     #[test]
@@ -496,6 +496,6 @@ mod tests {
         );
         assert!(sink.presented.lock().unwrap().iter().all(|&size| size == (4, 4)));
         drop(player);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

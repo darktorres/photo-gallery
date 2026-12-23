@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pg_model::containers::MapExt as _;
+
 /// The holders by database file name.
 static HOLDERS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
@@ -15,14 +17,8 @@ static HOLDERS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 pub fn set_write_lock_holder(db: &str, holder: Option<String>) {
     let mut holders = lock(&HOLDERS);
     match holder {
-        Some(holder) => {
-            // Replaces an existing entry as `insert` does; `extend` returns `()`.
-            holders.extend([(db.to_string(), holder)]);
-        }
-        None => {
-            // A handful of databases are held at once, so the scan is cheap; `retain` returns `()`.
-            holders.retain(|name, _| name.as_str() != db);
-        }
+        Some(holder) => holders.put(db.to_string(), holder),
+        None => holders.forget(db),
     }
 }
 

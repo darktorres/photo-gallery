@@ -52,6 +52,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use pg_model::containers::SetExt as _;
+
     use crate::qml_source::{DESKTOP_CRATES, Qml};
 
     /// The QML files of the desktop's crates, in each crate's `qml` folder.
@@ -194,7 +196,7 @@ mod tests {
         let mut used = ids_in_qml();
         used.extend(ids_in_native());
         for hint in pg_client::keys::Hint::ALL {
-            used.extend([hint.key_id().to_string()]);
+            used.put(hint.key_id().to_string());
             used.extend(hint.label_id().map(str::to_string));
         }
         used.extend(
@@ -217,7 +219,7 @@ mod tests {
         // The rating chips' and filter line's "Unrated" is worded by `pg_wording::choice_label`, which is not in the desktop's
         // sources, so it is named here. So are the verdict chips' words and the fix box's choices, which `choice_label`
         // and `describe` word.
-        used.extend(["ui-unrated"].map(str::to_string));
+        used.put("ui-unrated".to_string());
         // A range field's two ends are chosen by a ternary in `FilterPanel.qml` (`words.text(field.end === 0 ? … : …)`), which the
         // scan above does not read, so they are named here.
         used.extend(["ui-range-from", "ui-range-to"].map(str::to_string));

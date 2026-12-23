@@ -205,6 +205,11 @@ impl Record {
         }
     }
 
+    /// Sets the field `key` to `value`, in place of any value it had.
+    pub(crate) fn set(&mut self, key: &str, value: Value) {
+        set(&mut self.fields, key, value);
+    }
+
     /// The record as one strict JSON line, with its newline: [`Record::into_line`] on a copy.
     pub fn to_line(&self) -> Vec<u8> {
         self.clone().into_line()
@@ -241,11 +246,11 @@ impl Record {
                 }
                 let Some(Value::Object(fields)) = root.get_mut("fields") else { break };
                 let Some((n, key)) = largest_unelided(fields) else { break };
-                fields.extend([(key, elided_value(n))]);
+                set(fields, key, elided_value(n));
                 elided = true;
             }
             if elided {
-                root.extend([("elided".to_string(), Value::Bool(true))]);
+                set(&mut root, "elided", Value::Bool(true));
                 line = serde_json::to_vec(&root).unwrap_or_default();
             }
         }
@@ -272,7 +277,7 @@ impl Record {
             ("parent_sid".to_string(), json!(self.parent_sid)),
         ]);
         if let Some(unit) = self.unit {
-            root.extend([("unit".to_string(), Value::String(unit))]);
+            set(&mut root, "unit", Value::String(unit));
         }
         if let Some(end) = self.end {
             root.extend([
@@ -282,7 +287,7 @@ impl Record {
                 ("active_ms".to_string(), num(end.active_ms)),
             ]);
             if let Some(cpu) = end.cpu_ms {
-                root.extend([("cpu_ms".to_string(), num(cpu))]);
+                set(&mut root, "cpu_ms", num(cpu));
             }
             root.extend([
                 ("items".to_string(), json!(end.items)),
@@ -292,12 +297,17 @@ impl Record {
             ]);
             for (key, map) in [("own", end.own), ("rolled", end.rolled), ("flows", end.flows)] {
                 if !map.is_empty() {
-                    root.extend([(key.to_string(), Value::Object(map))]);
+                    set(&mut root, key, Value::Object(map));
                 }
             }
         }
         root
     }
+}
+
+/// Sets `key` of a JSON object to `value`, in place of any value it had.
+pub(crate) fn set(map: &mut Map<String, Value>, key: impl Into<String>, value: Value) {
+    drop(map.insert(key.into(), value));
 }
 
 /// A finite float as a JSON number, and `null` for a value JSON has no form for (NaN, infinity).

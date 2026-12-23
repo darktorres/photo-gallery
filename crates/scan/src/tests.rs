@@ -13,6 +13,7 @@ use pg_model::ids::{FileId, LinkId};
 use pg_model::ledger::FolderFailure;
 use pg_model::location::Location;
 use pg_model::media::Ext;
+use pg_model::meter::{Counter, Gauge};
 use pg_model::name::Name;
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::{Path as RulePath, PathRules};
@@ -21,7 +22,6 @@ use pg_platform::native::{PATH_RULES, Unit};
 
 use crate::error::{Error, ScanError, Space, out_of_space};
 use crate::fake::{self, TreeEntry, TreeListing};
-use crate::gauge::Gauge;
 use crate::pace::{BATCH, Pacing, RENEW_EVERY};
 use crate::pool::AHEAD_ENTRIES;
 use crate::run;
@@ -44,7 +44,7 @@ fn a_listed_name_is_kept_exactly() {
 
 /// A file entry, on the folder's volume.
 fn file(name: &str, file_id: u64, size: u64) -> TreeEntry {
-    TreeEntry { name: units_of(name.as_bytes()), folder: false, reparse: false, file_id, size, mtime: 1, device: None }
+    TreeEntry { size, folder: false, ..folder(name, file_id) }
 }
 
 /// A folder entry.
@@ -57,6 +57,7 @@ fn folder(name: &str, file_id: u64) -> TreeEntry {
         size: 0,
         mtime: 1,
         device: None,
+        created: None,
     }
 }
 
@@ -638,6 +639,21 @@ fn a_write_back_between_the_listing_and_the_batch_is_kept_and_a_real_change_is_n
     assert!(row(&c, 5, 1, 3).unwrap(), "a real change was blocked by a change number");
 }
 
+/// A creation time the file system gives at last is a change the walk tells, once: the grid sorts by it, and the library
+/// reads its views again only after a walk that changed something.
+#[test]
+fn a_creation_time_filled_in_is_a_change_the_walk_tells() {
+    let path = on_disk("scan-created");
+    let mut c = open(&path);
+    let without = [("", vec![file("f.jpg", 7, 1)])];
+    let with = [("", vec![TreeEntry { created: Some(5), ..file("f.jpg", 7, 1) }])];
+    assert_eq!(scan_fake(&mut c, &without, 1).changed, 1, "the new file");
+    assert_eq!(scan_fake(&mut c, &without, 1).changed, 0);
+    assert_eq!(scan_fake(&mut c, &with, 1).changed, 1, "its creation time");
+    assert_eq!(scan_fake(&mut c, &with, 1).changed, 0);
+    assert_eq!(scan_fake(&mut c, &without, 1).changed, 0, "a time not given takes none away");
+}
+
 // A write-back that commits once a folder's entries are given, before the walk goes on (the hook after the root's
 // listing): the batch keeps the row the write-back made. The folder's rows were read before its listing, so the
 // row no longer equals them, and the file is only marked seen.
@@ -1011,23 +1027,18 @@ fn walk_of_tree(prefix: &str, tree: &[(&str, Vec<TreeEntry>)], workers: usize) -
 
 #[test]
 fn the_walk_record_names_what_no_step_covers() {
-    // The walk's counts, its unaccounted time among them, are said in an event inside its span (`scan.walk: its counts`):
-    // the span's own fields are its pacing, and its totals are written at close, which the capture does not read.
+    // The capture collects the span's close with its fields; the step tallies are the span's own totals, which the
+    // subscriber writes at close and the capture does not read.
     let ((_, files, _), records) = pg_testkit::capture(|| walk_of_tree("walk-steps", &judged_tree(), 0));
     assert!(files > 0, "the walk saw files");
-    assert!(
-        records.iter().any(|r| r.kind == pg_testkit::Kind::Close && r.name == "scan.walk"),
-        "the walk's span closed"
-    );
-    // The span is made in the walk's module, so the event's target is that module's path.
-    let counts = records
+    let walk = records
         .iter()
-        .find(|r| {
-            r.kind == pg_testkit::Kind::Event && r.target == "pg_scan::walk" && r.field("unaccounted_ms").is_some()
-        })
-        .expect("the walk's counts event");
-    let unaccounted = counts.field("unaccounted_ms").and_then(|ms| ms.parse::<f64>().ok());
-    assert!(unaccounted.is_some_and(|ms| ms >= 0.0), "{counts:?}");
+        .find(|r| r.kind == pg_testkit::Kind::Close && r.name == "scan.walk")
+        .expect("the walk's span closed");
+    // The span is made in the walk's module, so its target is that module's path.
+    assert_eq!(walk.target, "pg_scan::walk", "{walk:?}");
+    let unaccounted = walk.field("unaccounted_ms").and_then(|ms| ms.parse::<f64>().ok());
+    assert!(unaccounted.is_some_and(|ms| ms >= 0.0), "{walk:?}");
 }
 
 #[test]
@@ -1291,13 +1302,13 @@ fn the_workers_list_a_deep_tree_ahead_of_the_walk_down_every_level() {
         }
     }
     let total = u64::try_from(deep_folders.len()).unwrap();
-    let by_workers = Arc::new(Mutex::new(0u64));
+    let by_workers = Arc::new(Counter::new());
     let mut lister = fake_listing(1, &tree).slow_opens(Duration::from_millis(2));
     for rel in &deep_folders {
         let counted = Arc::clone(&by_workers);
         lister = lister.on_listing(rel, move || {
             if std::thread::current().name().is_some_and(|n| n.contains("scan-worker")) {
-                *counted.lock().unwrap() += 1;
+                counted.add(1);
             }
         });
     }
@@ -1307,7 +1318,7 @@ fn the_workers_list_a_deep_tree_ahead_of_the_walk_down_every_level() {
     lister = lister.on_listing("s", move || {
         if listings.fetch_add(1, Ordering::SeqCst) == 1 {
             let bound = Instant::now() + Duration::from_secs(10);
-            while *seen.lock().unwrap() < total && Instant::now() < bound {
+            while seen.get() < total && Instant::now() < bound {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1320,7 +1331,7 @@ fn the_workers_list_a_deep_tree_ahead_of_the_walk_down_every_level() {
     assert!(stats.complete);
     let alone = walk_with("deep-alone", &tree, Pacing { inline_entries: 8, ..paced(0) });
     assert_eq!((stats.folders, stats.files), (alone.0.folders, alone.0.files), "a single-threaded walk's judgments");
-    assert_eq!(*by_workers.lock().unwrap(), total, "a worker listed every deep folder, once");
+    assert_eq!(by_workers.get(), total, "a worker listed every deep folder, once");
     let from_worker = walk_flow(&records, "scan.from_worker");
     let by_walk = walk_flow(&records, "scan.listed_by_walk");
     assert!(from_worker >= total, "the walk took {from_worker} folders from the workers, of {total} deep ones");
@@ -1345,7 +1356,7 @@ fn the_walk_bumps_the_calling_threads_pulse_once_per_entry() {
 fn a_walks_seen_share_leaves_the_total_when_it_ends() {
     static TOTAL: Gauge = Gauge::new();
     {
-        let mut share = SeenCount::new(&TOTAL);
+        let share = SeenCount::new(&TOTAL);
         share.added();
         share.added();
         assert_eq!(TOTAL.get(), 2);
@@ -1625,15 +1636,12 @@ fn records_mention(records: &[serde_json::Value], text: &str) -> bool {
     pg_testkit::own_records(records).iter().any(|r| r.to_string().contains(text))
 }
 
-/// The reasons of the unreadable-folder warnings the calling test's thread logged in `records`, in order. An event
-/// carries no span id (`own_records` keeps span records), so its thread names whose it is; a folder's failure is
+/// The reasons of the unreadable-folder warnings among the calling test's own `records`, in order: a folder's failure is
 /// recorded on the walk's thread, the test's.
 fn unreadable_reasons(records: &[serde_json::Value]) -> Vec<String> {
-    let me = std::thread::current().name().map(str::to_string);
-    records
+    pg_testkit::own_records(records)
         .iter()
         .filter(|r| r.get("kind").and_then(serde_json::Value::as_str) == Some("event"))
-        .filter(|r| r.get("thread").and_then(serde_json::Value::as_str).map(str::to_string) == me)
         .filter(|r| r.pointer("/fields/class").and_then(serde_json::Value::as_str) == Some("unreadable"))
         .filter_map(|r| r.pointer("/fields/reason").and_then(serde_json::Value::as_str).map(str::to_string))
         .collect()
@@ -1684,17 +1692,17 @@ fn folders_back_from_the_spill_are_listed_by_the_workers() {
     for i in 0..8u64 {
         tree.push((format!("f{i}"), vec![file(&format!("p{i}.jpg"), 100 + i, 1)]));
     }
-    let by_worker = Arc::new(Mutex::new(0u64));
+    let by_worker = Arc::new(Counter::new());
     let mut lister = fake_listing(1, &tree);
     for i in 0..4 {
         let counted = Arc::clone(&by_worker);
         lister = lister.on_listing(&format!("f{i}"), move || {
             if std::thread::current().name().is_some_and(|n| n.contains("scan-worker")) {
-                *counted.lock().unwrap() += 1;
+                counted.add(1);
                 return;
             }
             let bound = Instant::now() + Duration::from_secs(5);
-            while *counted.lock().unwrap() == 0 && Instant::now() < bound {
+            while counted.get() == 0 && Instant::now() < bound {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
@@ -1704,7 +1712,7 @@ fn folders_back_from_the_spill_are_listed_by_the_workers() {
     let stats = walk_paced(&mut open(&path), &fake_root(), &Control::new(), &mut lister, pacing).unwrap();
     assert!(stats.complete);
     assert_eq!((stats.files, stats.folders), (8, 9));
-    assert!(*by_worker.lock().unwrap() > 0, "a folder that came back from the spill was listed by a worker");
+    assert!(by_worker.get() > 0, "a folder that came back from the spill was listed by a worker");
 }
 
 /// A stopped walk's workers break their listings (D-8): the stop is asked as the wide folder's listing begins, and no
@@ -1720,16 +1728,16 @@ fn a_stopped_walks_workers_break_their_listings() {
     ];
     let ctl = Arc::new(Control::new());
     let stop = Arc::clone(&ctl);
-    let ended = Arc::new(Mutex::new(0u64));
+    let ended = Arc::new(Counter::new());
     let ending = Arc::clone(&ended);
     let mut lister =
         fake_listing(1, &tree).on_listing("wide", move || stop.request_stop()).after_listing("wide", move || {
-            *ending.lock().unwrap() += 1;
+            ending.add(1);
         });
     let path = on_disk("stop-breaks-workers");
     let stats = walk_paced(&mut open(&path), &fake_root(), &ctl, &mut lister, paced(4)).unwrap();
     assert!(!stats.complete, "the walk stopped");
-    assert_eq!(*ended.lock().unwrap(), 0, "a listing of the wide folder ran to its end after the stop");
+    assert_eq!(ended.get(), 0, "a listing of the wide folder ran to its end after the stop");
 }
 
 /// Out of space is typed (3.1, "Out of space"): a full scratch disk is `Space::Scratch`, and other errors are not out of space.

@@ -9,9 +9,13 @@
 #![forbid(unsafe_code)]
 
 mod capture;
-// The capture's items have one public path, the root: `pg_testkit::capture(...)`, `pg_testkit::Captured`, `pg_testkit::Kind`,
-// `pg_testkit::capture_records(...)`, `pg_testkit::assert_coverage(...)`.
-pub use capture::{Captured, Kind, assert_coverage, capture, capture_records, coverage, own_records};
+// The capture's items have one public path, the root: `pg_testkit::capture(...)`, `pg_testkit::capture_all(...)`,
+// `pg_testkit::Captured`, `pg_testkit::Kind`, `pg_testkit::capture_records(...)`, `pg_testkit::assert_coverage(...)`.
+pub use capture::{
+    Captured, Kind, assert_coverage, capture, capture_all, capture_records, coverage, join_capture, own_records,
+};
+mod gate;
+pub use gate::{Gate, GateWait, gate};
 pub mod holder;
 pub mod inputs;
 
@@ -75,9 +79,12 @@ pub fn run_folder_with(scratch: &str, prefix: &str, dirs: &[&str]) -> Result<Pat
     Ok(dir)
 }
 
-/// A run folder a test made, removed when the test ends (by [`remove_app_folder`]). Declare it before the handles a test opens
-/// on it: locals drop in reverse order, so the handles close first and the removal is the test's last step. A removal that
-/// fails is reported on stderr, which the test harness shows when the test fails.
+/// A run folder a test made ([`run_folder`], [`run_folder_with`]), used as its path and removed when the test ends.
+/// Declare it before the handles a test opens on it: locals drop in reverse order, so the handles close first and the
+/// removal is the test's last step. A removal that fails fails the test, since something still holds a file there; a
+/// test that has failed already keeps its own message. A catalog's scratch root that is still claimed stays, and the
+/// folder with it (see [`remove_app_folder`]).
+#[derive(Debug)]
 pub struct RunFolder(PathBuf);
 
 impl RunFolder {
@@ -97,10 +104,17 @@ impl Deref for RunFolder {
 
 impl Drop for RunFolder {
     fn drop(&mut self) {
-        if let Err(error) = remove_app_folder(&self.0) {
-            pg_platform::testing::say(&format!("could not remove the run folder {}: {error}", self.0.display()));
+        if let Err(error) = remove_run_folder(&self.0) {
+            assert!(std::thread::panicking(), "could not remove the run folder {}: {error}", self.0.display());
         }
     }
+}
+
+/// Removes a run folder: what [`remove_app_folder`] removes, then the folder itself unless a live scratch root is left
+/// in it.
+fn remove_run_folder(dir: &Path) -> io::Result<()> {
+    remove_app_folder(dir)?;
+    if holds_live_root(dir)? { Ok(()) } else { remove_path(dir) }
 }
 
 /// Removes an app test's run folder as the app's own files go: everything in it, except the catalog scratch roots that still
@@ -323,6 +337,41 @@ mod app_folder_tests {
         drop(claim);
         drop(root);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_folder_goes_with_all_it_holds_when_it_is_dropped() {
+        let path = run_folder_with("testkit", "drop-whole", &["images/sub"]).unwrap();
+        let folder = RunFolder::new(path.clone());
+        std::fs::write(folder.join("images").join("sub").join("a.png"), b"x").unwrap();
+        drop(folder);
+        assert!(!path.exists(), "the folder itself is removed too");
+    }
+
+    #[test]
+    fn a_dropped_run_folder_stays_around_a_live_scratch_root() {
+        let path = run_folder_with("testkit", "drop-live", &["catalog"]).unwrap();
+        let folder = RunFolder::new(path.clone());
+        std::fs::write(folder.join("gallery.json"), b"{}").unwrap();
+        let root = pg_spill::scratch::ScratchRoot::open(&folder.join("catalog").join("catalog.sqlite")).unwrap();
+        let claim = root.claim(pg_spill::owner::Owner::Sqlite, 0, pg_spill::scratch::Priority::Interactive).unwrap();
+        drop(folder);
+        assert!(root.root().is_dir(), "the live scratch root is kept");
+        assert!(!path.join("gallery.json").exists(), "and nothing else is");
+        drop(claim);
+        drop(root);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// A folder that is gone before its drop can't be removed: the drop fails the test, as it does for a file still
+    /// held.
+    #[test]
+    fn a_run_folder_that_cannot_be_removed_fails_the_test() {
+        let path = run_folder("testkit", "drop-refused").unwrap();
+        let folder = RunFolder::new(path.clone());
+        std::fs::remove_dir_all(&path).unwrap();
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(folder)));
+        assert!(dropped.is_err(), "the failed removal is a failed assertion");
     }
 
     #[test]

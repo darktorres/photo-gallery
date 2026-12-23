@@ -12,7 +12,9 @@ use std::rc::Rc;
 use rusqlite::types::Value;
 use rusqlite::{CachedStatement, Connection, OptionalExtension, Statement, Transaction, params};
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::analysis::{Analysis, FileHash, ImageHashes, ThumbHash};
+use pg_model::containers::{MapExt as _, SetExt as _};
 use pg_model::detection::Detection;
 use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileIdentity, FolderId, ScanId};
@@ -24,14 +26,14 @@ use pg_model::rules::PathRules;
 use pg_model::versions::PLACEHOLDER_VERSION;
 
 use crate::convert::identity_to_sql;
-use crate::error::{Error, Result, at_most_one_row, one_row};
+use crate::error::{Error, Result};
 use crate::ledger::failure::{Failure, kept_error};
 use crate::seen_count::{Marks, SETTLED};
 use crate::tree;
 use crate::types::PairingWork;
 use crate::types::{
     DELETE_FILE_RATING, DELETE_RATING, DELETE_SIDES, FOLDER_FAILED, Folder, Hit, HitLink, Recorded, SET_FILE_RATING,
-    SET_RATING, ScannedFile, SeenRow, Subtree, WorkItem, covering_root, under_params,
+    SET_RATING, ScannedFile, SeenRow, Subtree, WorkItem, covering_root, under_params, volume_id,
 };
 use pg_model::ledger::FolderFailure;
 use pg_span::Class;
@@ -149,11 +151,7 @@ fn write_stage(conn: &Connection, rows: &[StagedRow]) -> Result<()> {
             for (k, row) in chunk.iter().enumerate() {
                 row.bind(&mut insert, k * STAGE_PARAMS + 1)?;
             }
-            // The statement inserts all of the chunk's rows or fails: its count is checked.
-            let inserted = insert.raw_execute()?;
-            if inserted != size {
-                return Err(Error::Invalid(format!("{inserted} staged rows were written, {size} were expected")));
-            }
+            expect_rows(insert.raw_execute()?, size, "the batch's staged rows")?;
         }
         rest = tail;
     }
@@ -223,10 +221,12 @@ pub(crate) fn flush_staged(conn: &Connection, marks: &Marks, stage: &Stage) -> R
             .query_map(params![settles, above, volume], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    expect_rows(files.len(), stage.new_files.len(), "the batch's new files")?;
     let last_link: i64 = conn.prepare_cached(LAST_LINK)?.query_row([], |r| r.get::<_, Option<i64>>(0))?.unwrap_or(0);
     {
         let _statement = pg_span::in_statement("scan.flush_links");
-        conn.execute_batch(FLUSH_LINKS)?;
+        let linked = conn.prepare_cached(FLUSH_LINKS)?.execute([])?;
+        expect_rows(linked, stage.rows.len(), "the batch's new links")?;
     }
     {
         let _statement = pg_span::in_statement("scan.flush_seen");
@@ -239,12 +239,15 @@ pub(crate) fn flush_staged(conn: &Connection, marks: &Marks, stage: &Stage) -> R
         for (ids, unpaired) in [(fresh, true), (settled, false)] {
             if !ids.is_empty() {
                 let value = if unpaired { 1 } else { SETTLED };
-                marks.count(mark.execute((Rc::new(ids), value))?, unpaired);
+                let new = ids.len();
+                let marked = mark.execute((Rc::new(ids), value))?;
+                expect_rows(marked, new, "the batch's new files, marked seen")?;
+                marks.count(marked, unpaired);
             }
         }
-        // The links' marks are not counted into `marks` (the batch's counts are the files'): the count is logged.
-        let linked = conn.prepare_cached(MARK_LINKS)?.execute([last_link])?;
-        tracing::debug!(linked, "scan.flush.links_marked");
+        // The links' marks are not counted into `marks`: its counts are the files'.
+        let marked = conn.prepare_cached(MARK_LINKS)?.execute([last_link])?;
+        expect_rows(marked, stage.rows.len(), "the batch's new links, marked seen")?;
     }
     for (file, volume, file_ref, _) in files {
         // Every staged row's volume has its serial in the stage.
@@ -254,9 +257,16 @@ pub(crate) fn flush_staged(conn: &Connection, marks: &Marks, stage: &Stage) -> R
     }
     {
         let _statement = pg_span::in_statement("DELETE FROM temp.scan_new");
-        conn.execute_batch("DELETE FROM temp.scan_new")?;
+        clear_stage(conn, stage)?;
     }
     Ok(())
+}
+
+/// Empties `temp.scan_new` of the rows of `stage`, which are all it holds: every batch empties it when it has written its
+/// rows, and one that rolls back takes its rows along.
+fn clear_stage(conn: &Connection, stage: &Stage) -> Result<()> {
+    let cleared = conn.prepare_cached("DELETE FROM temp.scan_new")?.execute([])?;
+    Ok(expect_rows(cleared, stage.rows.len(), "the batch's staged rows, cleared")?)
 }
 
 /// The tests' oracle of [`flush_staged`] (`Stage::row_by_row`): the stage written as the writer wrote it before, each row
@@ -268,7 +278,7 @@ fn flush_row_by_row(conn: &Connection, marks: &Marks, stage: &Stage) -> Result<(
     let mut insert = conn.prepare_cached(&stage_insert(1))?;
     for row in &stage.rows {
         row.bind(&mut insert, 1)?;
-        one_row(insert.raw_execute()?, "a staged row")?;
+        expect_rows(insert.raw_execute()?, 1, format_args!("the staged row {row:?}"))?;
     }
     let settling = marks.settling();
     let (settles, above, volume) = settling.params();
@@ -292,6 +302,8 @@ fn flush_row_by_row(conn: &Connection, marks: &Marks, stage: &Stage) -> Result<(
         .prepare_cached(concat!(flush_links!(), " RETURNING id"))?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    expect_rows(files.len(), stage.new_files.len(), "the batch's new files")?;
+    expect_rows(links.len(), stage.rows.len(), "the batch's new links")?;
     let mut seen = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?;
     for (file, _, _, unpaired) in files {
         marks.count(seen.execute([file, if unpaired { 1 } else { SETTLED }])?, unpaired);
@@ -299,10 +311,9 @@ fn flush_row_by_row(conn: &Connection, marks: &Marks, stage: &Stage) -> Result<(
     let mut seen_link = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
     for link in links {
         // A new link is not marked yet: each insert marks exactly one row.
-        one_row(seen_link.execute([link])?, "a new link marked seen")?;
+        expect_rows(seen_link.execute([link])?, 1, format_args!("the mark of the new link {link}"))?;
     }
-    conn.execute_batch("DELETE FROM temp.scan_new")?;
-    Ok(())
+    clear_stage(conn, stage)
 }
 
 /// Un-settles the rows this settling walk wrote settled (marked [`SETTLED`] in its set): unpaired again and fresh in
@@ -312,14 +323,13 @@ fn flush_row_by_row(conn: &Connection, marks: &Marks, stage: &Stage) -> Result<(
 fn unsettle(conn: &Connection, marks: &Marks) -> Result<()> {
     let _tag = pg_dbfile::write_tag("scan.unsettle");
     let _statement = pg_span::in_statement("scan.unsettle");
-    // The files un-settled are logged; the walk's marks are counted from the set, below.
-    let files = pg_dbfile::execute_write(
+    // Any of the files may be unpaired already (the displaced one is); the marks are counted from the set.
+    any_rows(pg_dbfile::execute_write(
         conn,
         "UPDATE files SET unpaired = 1 WHERE unpaired = 0 AND id IN (SELECT id FROM temp.scan_seen WHERE unpaired = ?1)",
         [SETTLED],
-    )?;
+    )?);
     let rows = conn.execute("UPDATE temp.scan_seen SET unpaired = 1 WHERE unpaired = ?1", [SETTLED])?;
-    tracing::debug!(files, rows, "scan.unsettle");
     marks.unsettle(rows);
     Ok(())
 }
@@ -358,10 +368,11 @@ impl Staging<'_> {
         let file_ref = identity_to_sql(f.identity.file_index);
         let mut stage = self.stage.borrow_mut();
         if new_file {
-            stage.new_files.extend([(volume.id, file_ref)]);
+            // One new file per identity: its next listing in the batch is staged as another link of it.
+            stage.new_files.put_new((volume.id, file_ref));
         }
-        // A volume's serial is the same for each of its rows, so the entry is written with it.
-        stage.serials.extend([(volume.id, volume.serial)]);
+        // A volume's serial is the same for each of its rows.
+        stage.serials.keep_first(volume.id, volume.serial);
         stage.rows.push(StagedRow {
             new_file,
             volume: volume.id,
@@ -494,33 +505,26 @@ fn write_moved(conn: &Connection, f: &ScannedFile, folder: &Folder, link: i64) -
 }
 
 /// The interned volumes a writer has resolved: a volume's serial (as stored, `identity_to_sql`) to its `volumes.id`,
-/// made the first time a file of the volume is written. A row is never deleted, so a resolved id stays valid.
-pub(crate) struct Volumes<'tx> {
-    find: CachedStatement<'tx>,
-    make: CachedStatement<'tx>,
+/// made the first time a file of the volume is written ([`volume_id`]). A row is never deleted, so a resolved id stays
+/// valid.
+struct Volumes<'tx> {
+    tx: &'tx Connection,
     ids: BTreeMap<i64, i64>,
 }
 
 impl<'tx> Volumes<'tx> {
     /// The resolver of `tx`.
-    pub(crate) fn new(tx: &'tx Connection) -> Result<Volumes<'tx>> {
-        Ok(Volumes {
-            find: tx.prepare_cached("SELECT id FROM volumes WHERE serial = ?1")?,
-            make: tx.prepare_cached("INSERT INTO volumes(serial) VALUES (?1) RETURNING id")?,
-            ids: BTreeMap::new(),
-        })
+    fn new(tx: &'tx Connection) -> Volumes<'tx> {
+        Volumes { tx, ids: BTreeMap::new() }
     }
 
     /// The id of the volume whose stored serial is `serial`, made if the catalog has none.
-    pub(crate) fn id(&mut self, serial: i64) -> Result<i64> {
+    fn id(&mut self, serial: i64) -> Result<i64> {
         if let Some(&id) = self.ids.get(&serial) {
             return Ok(id);
         }
-        let id = match self.find.query_row([serial], |r| r.get(0)).optional()? {
-            Some(id) => id,
-            None => self.make.query_row([serial], |r| r.get(0))?,
-        };
-        self.ids.extend([(serial, id)]);
+        let id = volume_id(self.tx, serial.cast_unsigned())?;
+        self.ids.put_new(serial, id);
         Ok(id)
     }
 }
@@ -624,7 +628,8 @@ impl<'tx> ScanWriter<'tx> {
                 "SELECT id, unpaired FROM files WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND file_ref = ?2",
             )?,
             insert_seen: tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?,
-            insert_seen_link: tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?,
+            insert_seen_link: tx
+                .prepare_cached("INSERT INTO temp.scan_seen_links(id) VALUES (?1) ON CONFLICT(id) DO NOTHING")?,
             marks,
             backfill: tx.prepare_cached("UPDATE files SET created = ?2 WHERE id = ?1 AND created IS NULL")?,
             set_kind: tx.prepare_cached("UPDATE files SET kind = ?2 WHERE id = ?1 AND kind <> ?2")?,
@@ -634,7 +639,7 @@ impl<'tx> ScanWriter<'tx> {
             bump: tx.prepare_cached(BUMP_SEQ)?,
             folder_failed: tx.prepare_cached(FOLDER_FAILED)?,
             change: None,
-            volumes: Volumes::new(tx)?,
+            volumes: Volumes::new(tx),
             conn: tx,
         })
     }
@@ -658,12 +663,7 @@ impl<'tx> ScanWriter<'tx> {
     /// was written.
     pub fn folder_failed(&mut self, folder: &Location, failure: FolderFailure, error: &str) -> Result<bool> {
         let Some(root) = self.covering else { return Ok(false) };
-        let (folder_id, merged) = tree::ensure_place(self.conn, self.rules, folder)?;
-        // Respelling the folder's rows keeps their merged id (the key does not change): the id it returns must be the one
-        // `ensure_place` found, or the rows are not the folder's.
-        if tree::respell(self.conn, self.rules, folder)? != merged {
-            return Err(Error::Stored { what: "a folder's merged id, which its respelling keeps" });
-        }
+        let (folder_id, _) = tree::ensure_spelled(self.conn, self.rules, folder)?;
         let written =
             self.folder_failed.execute(params![root, folder_id, failure.key(), kept_error(error), self.scan])?;
         Ok(written > 0)
@@ -679,10 +679,9 @@ impl<'tx> ScanWriter<'tx> {
         let (id, mid) = match self.folder_ids.get(&key) {
             Some(&found) => found,
             None => {
-                let (id, _) = tree::ensure_place(self.conn, self.rules, folder)?;
-                let mid = tree::respell(self.conn, self.rules, folder)?;
-                self.folder_ids.extend([(key, (id, mid))]);
-                (id, mid)
+                let row = tree::ensure_spelled(self.conn, self.rules, folder)?;
+                self.folder_ids.put_new(key, row);
+                row
             }
         };
         Ok(Folder { id: FolderId::new(id), mid })
@@ -707,7 +706,10 @@ impl<'tx> ScanWriter<'tx> {
             return Ok(Folder { id: FolderId::new(id), mid });
         }
         let (id, mid) = match tree::row_of(self.conn, self.rules, folder)? {
-            Some((id, _)) => (id, tree::respell(self.conn, self.rules, folder)?),
+            Some(row) => {
+                tree::respell(self.conn, self.rules, folder)?;
+                row
+            }
             None => {
                 let mut moved = None;
                 for (old, place) in self.places_of(identity)? {
@@ -719,16 +721,14 @@ impl<'tx> ScanWriter<'tx> {
                         break;
                     }
                 }
-                let row = match moved {
+                match moved {
                     Some(old) => tree::move_folder(self.conn, self.rules, old, folder)?,
                     None => tree::ensure_place(self.conn, self.rules, folder)?,
-                };
-                tree::name_directory(self.conn, row.0, identity)?;
-                row
+                }
             }
         };
         tree::name_directory(self.conn, id, identity)?;
-        self.folder_ids.extend([(key, (id, mid))]);
+        self.folder_ids.put_new(key, (id, mid));
         Ok(Folder { id: FolderId::new(id), mid })
     }
 
@@ -797,7 +797,8 @@ impl<'tx> ScanWriter<'tx> {
         for (serial, refs) in by_volume {
             let mut rows = read.query((serial, Rc::new(refs)))?;
             while let Some(r) = rows.next()? {
-                self.unknown.extend([(serial, r.get(0)?)]);
+                // Two names of a new file in the batch are one identity, asked for twice.
+                self.unknown.put((serial, r.get(0)?));
             }
         }
         Ok(())
@@ -892,11 +893,10 @@ impl<'tx> ScanWriter<'tx> {
         if matches!((hit.created, f.created), (Some(a), Some(b)) if a != b) {
             {
                 let _tag = pg_dbfile::write_tag("scan.displace");
-                // The links' count is logged: any number of them may be present, zero included. The row is the one the lookup
-                // just found, so the file's own update must change it.
-                let links_displaced = pg_dbfile::execute_write(conn, DISPLACE_LINKS, params![hit.id])?;
-                tracing::debug!(file = hit.id, links_displaced, "scan.displace.links");
-                one_row(pg_dbfile::execute_write(conn, DISPLACE, params![hit.id])?, "a displaced file's identity")?;
+                // The file may have no present link; its own row is the one the lookup just found.
+                any_rows(pg_dbfile::execute_write(conn, DISPLACE_LINKS, params![hit.id])?);
+                let displaced = pg_dbfile::execute_write(conn, DISPLACE, params![hit.id])?;
+                expect_rows(displaced, 1, format_args!("the displaced file {}", hit.id))?;
             }
             // The displaced row is a replacement candidate for the fresh rows at its names: a settling walk un-settles
             // the rows it wrote settled, so the pairing reads them as it would have (`seen_count`).
@@ -910,8 +910,11 @@ impl<'tx> ScanWriter<'tx> {
         }
         // The identity is this file's: linked to its id in the trace stream (a new file's is linked when it is written).
         link_identity(volume, file_ref, hit.id);
-        if hit.created.is_none() && f.created.is_some() {
-            one_row(backfill.execute(params![hit.id, f.created])?, "a file's creation time to backfill")?;
+        // A creation time the row lacked is filled in: a change, as the grid sorts by it.
+        let created_filled = hit.created.is_none() && f.created.is_some();
+        if created_filled {
+            let filled = backfill.execute(params![hit.id, f.created])?;
+            expect_rows(filled, 1, format_args!("the creation time of file {}", hit.id))?;
         }
         let seen = |link| SeenRow { link, file: hit.id, unpaired: hit.unpaired };
         let kind_changed = !hit.kind_same && set_kind.execute(params![hit.id, kind])? > 0;
@@ -941,7 +944,7 @@ impl<'tx> ScanWriter<'tx> {
                 }
             },
         };
-        Ok(if recorded || kind_changed { Recorded::Changed } else { Recorded::Same })
+        Ok(if recorded || kind_changed || created_filled { Recorded::Changed } else { Recorded::Same })
     }
 
     /// Mark the file with this identity as seen by this walk, changing nothing else. A reparse point is recorded this
@@ -956,12 +959,11 @@ impl<'tx> ScanWriter<'tx> {
             .optional()?;
         if let Some((id, unpaired)) = row {
             self.marks.count(self.insert_seen.execute(params![id, unpaired != 0])?, unpaired != 0);
-            // The file's links marked seen: how many were marked now is logged (zero when they were marked already).
-            let linked = self.conn.execute(
+            // Any of the file's links may be marked already.
+            any_rows(self.conn.execute(
                 "INSERT OR IGNORE INTO temp.scan_seen_links(id) SELECT id FROM links WHERE file_id = ?1 AND missing = 0",
                 [id],
-            )?;
-            tracing::debug!(file = id, linked, "scan.seen_identity.links");
+            )?);
         }
         Ok(())
     }
@@ -976,8 +978,9 @@ fn mark_row(
     row: SeenRow,
 ) -> Result<()> {
     marks.count(insert_seen.execute(params![row.file, row.unpaired])?, row.unpaired);
-    // Marked once: 1 when the link was marked now, 0 when it was marked already.
-    at_most_one_row(insert_seen_link.execute([row.link])?, "a link marked in the walk's set")
+    // The link may be marked already.
+    any_rows(insert_seen_link.execute([row.link])?);
+    Ok(())
 }
 
 /// The duplicate hashes the Hashes pass makes for a file the import stored without them (`hashes_owed`): an image's
@@ -1017,12 +1020,10 @@ const SET_BORDERS_UNREADABLE: &str =
 /// fixtures alike, since no trigger does. A failure is an analysis row too. The writers hold the statements
 /// themselves (`AnalysisWriter::touch_file`); this is for the connection-level writes of the tests and the fixtures.
 #[cfg(any(test, feature = "fixture"))]
-pub(crate) fn touch_analysis(conn: &Connection, file: i64) -> rusqlite::Result<()> {
+pub(crate) fn touch_analysis(conn: &Connection, file: i64) -> Result<()> {
     let change: i64 = conn.query_row(BUMP_SEQ, [], |r| r.get(0))?;
-    match conn.execute(TOUCH_FILE, params![file, change])? {
-        1 => Ok(()),
-        changed => Err(rusqlite::Error::StatementChangedRows(changed)),
-    }
+    let touched = conn.execute(TOUCH_FILE, params![file, change])?;
+    Ok(expect_rows(touched, 1, format_args!("the file {file} of a new analysis row"))?)
 }
 
 /// The value of one `meta` key, bound as `?1`: the marks the writers compare with this build's versions.
@@ -1075,8 +1076,10 @@ impl<'tx> AnalysisWriter<'tx> {
                          CASE WHEN ?13 THEN unixepoch(?12, 'unixepoch', 'localtime') ELSE ?12 END,
                          CASE WHEN ?13 THEN ?12 END, ?14, ?15, ?16, ?17, ?18)",
             )?,
-            owe_pairs: tx.prepare_cached("INSERT OR IGNORE INTO pairs_owed(file_id) VALUES (?1)")?,
-            owe_hashes: tx.prepare_cached("INSERT OR IGNORE INTO hashes_owed(file_id) VALUES (?1)")?,
+            owe_pairs: tx
+                .prepare_cached("INSERT INTO pairs_owed(file_id) VALUES (?1) ON CONFLICT(file_id) DO NOTHING")?,
+            owe_hashes: tx
+                .prepare_cached("INSERT INTO hashes_owed(file_id) VALUES (?1) ON CONFLICT(file_id) DO NOTHING")?,
             set_image_hashes: tx.prepare_cached(
                 "UPDATE analysis SET file_hash = ?2, pixel_hash = ?3, pdq_dihedral = ?4, pdq_quality = ?5
                  WHERE file_id = ?1",
@@ -1125,8 +1128,8 @@ impl<'tx> AnalysisWriter<'tx> {
     /// The file's state after a new analysis row of it (`touch_analysis`, with the statements this writer holds).
     fn touch_file(&mut self, file: FileId) -> Result<()> {
         let change: i64 = self.bump.query_row([], |r| r.get(0))?;
-        one_row(self.touch.execute(params![file.get(), change])?, "a file an analysis row touches")?;
-        Ok(())
+        let touched = self.touch.execute(params![file.get(), change])?;
+        Ok(expect_rows(touched, 1, format_args!("the file {} of a new analysis row", file.get()))?)
     }
 
     /// Store an analysis, unless the file changed since it was listed (see `current`). Whether it was stored. The
@@ -1139,15 +1142,13 @@ impl<'tx> AnalysisWriter<'tx> {
         let a = analyzed;
         // A re-analysis invalidates the file's tier-1 pairs and its hashes: the REPLACE below deletes the old analysis and,
         // through the foreign key, its `pairs_owed` and `hashes_owed` rows, so the new row owes both again.
-        // The file's pairs may be none: the count of the pairs cleared is logged with the store's other clears.
-        let pairs_cleared = self.delete_pairs.execute([item.id.get()])?;
+        any_rows(self.delete_pairs.execute([item.id.get()])?);
         let (taken, taken_utc) = a.taken.map_or((None, false), |t| {
             let (seconds, utc) = t.parts();
             (Some(seconds), utc)
         });
         let (image, video) = (a.image(), a.video());
-        // The analysis row is written as one row (the REPLACE), or the statement fails: its count is checked.
-        let changed = self.analysis.execute(params![
+        let stored = self.analysis.execute(params![
             item.id.get(),
             a.version,
             item.size,
@@ -1169,15 +1170,13 @@ impl<'tx> AnalysisWriter<'tx> {
             a.exif_orientation.get(),
             item.content_gen,
         ])?;
-        one_row(changed, "the file's analysis row")?;
+        expect_rows(stored, 1, format_args!("the analysis of file {}", item.id.get()))?;
         self.touch_file(item.id)?;
-        // The file owes its hashes: an owed row is made once (1), or was there already (0).
-        at_most_one_row(self.owe_hashes.execute([item.id.get()])?, "a file's owed hashes")?;
-        // The borders of what was there before are gone; the borders pass finds the new ones. The file's own row is the
-        // one just touched, so its update must change it; the sides may be none.
-        one_row(self.borders_due.execute([item.id.get()])?, "a file whose borders are due again")?;
-        let sides_cleared = self.delete_sides.execute([item.id.get()])?;
-        tracing::debug!(file = item.id.get(), pairs_cleared, sides_cleared, "analysis.stored");
+        any_rows(self.owe_hashes.execute([item.id.get()])?);
+        // The borders of what was there before are gone; the borders pass finds the new ones.
+        let due = self.borders_due.execute([item.id.get()])?;
+        expect_rows(due, 1, format_args!("the due borders of file {}", item.id.get()))?;
+        any_rows(self.delete_sides.execute([item.id.get()])?);
         self.sync_file_rating(item.id, image.and_then(|i| i.file_rating))?;
         Ok(true)
     }
@@ -1193,31 +1192,25 @@ impl<'tx> AnalysisWriter<'tx> {
         match hashes {
             OwedHashes::Image(h) => {
                 // The analysis that owes these hashes is the one row there is for the file (its owed row's foreign key).
-                one_row(
-                    self.set_image_hashes.execute(params![
-                        id,
-                        &h.file.0[..],
-                        &h.pixels.pixel_hash[..],
-                        pg_model::pdq::to_blob(&h.pixels.pdq.orientations),
-                        h.pixels.pdq.quality,
-                    ])?,
-                    "an analysis that owes its image hashes",
-                )?;
+                let stored = self.set_image_hashes.execute(params![
+                    id,
+                    &h.file.0[..],
+                    &h.pixels.pixel_hash[..],
+                    pg_model::pdq::to_blob(&h.pixels.pdq.orientations),
+                    h.pixels.pdq.quality,
+                ])?;
+                expect_rows(stored, 1, format_args!("the image hashes of file {id}"))?;
                 if h.pixels.pdq.quality >= pg_model::pdq::MIN_QUALITY {
-                    // The pairs owed are made once (1), or were owed already (0).
-                    at_most_one_row(self.owe_pairs.execute([id])?, "a file's owed pairs")?;
+                    any_rows(self.owe_pairs.execute([id])?);
                 }
             }
             OwedHashes::Video(file) => {
-                one_row(
-                    self.set_video_hash.execute(params![id, &file.0[..]])?,
-                    "an analysis that owes its video hash",
-                )?;
+                let stored = self.set_video_hash.execute(params![id, &file.0[..]])?;
+                expect_rows(stored, 1, format_args!("the video hash of file {id}"))?;
             }
         }
-        // The owed row may already be gone: zero is normal, and the count is logged.
-        let owed_cleared = self.clear_owed_hashes.execute([id])?;
-        tracing::debug!(file = id, owed_cleared, "hashes.stored");
+        // The owed row may already be gone.
+        any_rows(self.clear_owed_hashes.execute([id])?);
         Ok(true)
     }
 
@@ -1226,12 +1219,10 @@ impl<'tx> AnalysisWriter<'tx> {
         if !self.current(item)? {
             return Ok(false);
         }
-        // The file's pairs, and the thumbnail failure a Thumbs pass left, may be none: their counts are logged below.
-        let pairs_cleared = self.delete_pairs.execute([item.id.get()])?;
+        any_rows(self.delete_pairs.execute([item.id.get()])?);
         // A failed analysis is the file's failure now: a row the Thumbs or Placeholders pass left for it is stale.
-        let thumbs_cleared = self.delete_thumbs_failure.execute([item.id.get()])?;
-        // The failure row is written as one row (the REPLACE), or the statement fails: its count is checked.
-        let changed = self.failure.execute(params![
+        any_rows(self.delete_thumbs_failure.execute([item.id.get()])?);
+        let stored = self.failure.execute(params![
             item.id.get(),
             self.import,
             item.size,
@@ -1241,12 +1232,12 @@ impl<'tx> AnalysisWriter<'tx> {
             error,
             item.content_gen
         ])?;
-        one_row(changed, "the file's failure row")?;
+        expect_rows(stored, 1, format_args!("the failure of file {}", item.id.get()))?;
         // A failure has no borders to look for, so the file's `borders_due` is cleared with its analysis.
-        one_row(self.clear_borders_due.execute([item.id.get()])?, "a file whose failed borders are cleared")?;
+        let settled = self.clear_borders_due.execute([item.id.get()])?;
+        expect_rows(settled, 1, format_args!("the due borders of file {}", item.id.get()))?;
         self.touch_file(item.id)?;
-        let sides_cleared = self.delete_sides.execute([item.id.get()])?;
-        tracing::debug!(file = item.id.get(), pairs_cleared, thumbs_cleared, sides_cleared, "failure.stored");
+        any_rows(self.delete_sides.execute([item.id.get()])?);
         Ok(true)
     }
 
@@ -1257,7 +1248,8 @@ impl<'tx> AnalysisWriter<'tx> {
         if !self.current(item)? {
             return Ok(false);
         }
-        one_row(self.set_unreadable.execute([item.id.get()])?, "a file marked unreadable in this run")?;
+        let marked = self.set_unreadable.execute([item.id.get()])?;
+        expect_rows(marked, 1, format_args!("the unreadable file {}", item.id.get()))?;
         Ok(true)
     }
 
@@ -1267,7 +1259,8 @@ impl<'tx> AnalysisWriter<'tx> {
         if !self.current(item)? {
             return Ok(false);
         }
-        one_row(self.set_hashes_unreadable.execute([item.id.get()])?, "a file whose hashes are marked unreadable")?;
+        let marked = self.set_hashes_unreadable.execute([item.id.get()])?;
+        expect_rows(marked, 1, format_args!("the file {}, whose hashes are unreadable", item.id.get()))?;
         Ok(true)
     }
 
@@ -1282,16 +1275,19 @@ impl<'tx> AnalysisWriter<'tx> {
         if in_file == known || queued {
             return Ok(());
         }
-        // The rating rows are set (an upsert: one row each) or cleared (a clear may find none, so its count is logged).
+        let id = file_id.get();
         match in_file {
             Some(v) => {
-                one_row(self.set_rating.execute(params![file_id.get(), v.get()])?, "the file's rating")?;
-                one_row(self.set_file_rating.execute(params![file_id.get(), v.get()])?, "the rating in the file")?;
+                let set = self.set_rating.execute(params![id, v.get()])?;
+                expect_rows(set, 1, format_args!("the rating of file {id}"))?;
+                let set = self.set_file_rating.execute(params![id, v.get()])?;
+                expect_rows(set, 1, format_args!("the rating file {id} holds"))?;
             }
             None => {
-                let cleared =
-                    self.delete_rating.execute([file_id.get()])? + self.delete_file_rating.execute([file_id.get()])?;
-                tracing::debug!(file = file_id.get(), cleared, "file_rating.cleared");
+                // The user may have cleared the catalog's rating already; the file's known one is what differed.
+                any_rows(self.delete_rating.execute([id])?);
+                let cleared = self.delete_file_rating.execute([id])?;
+                expect_rows(cleared, 1, format_args!("the rating file {id} held"))?;
             }
         }
         Ok(())
@@ -1399,9 +1395,7 @@ impl<'tx> PairsWriter<'tx> {
         }
         let ids = Rc::new(work.malformed.iter().map(|id| Value::Integer(id.get())).collect::<Vec<Value>>());
         let bytes = i64::try_from(pg_model::pdq::BLOB_BYTES).unwrap_or(i64::MAX);
-        // The owed rows of the malformed pictures may be none: zero is normal, and the count is logged.
-        let unowed = self.conn.prepare_cached(UNOWE_MALFORMED)?.execute((ids.clone(), bytes))?;
-        tracing::debug!(unowed, "pairs.unowe_malformed");
+        any_rows(self.conn.prepare_cached(UNOWE_MALFORMED)?.execute((ids.clone(), bytes))?);
         Ok(self.conn.prepare_cached(REPEND_MALFORMED)?.execute((ids, bytes))?)
     }
 
@@ -1528,7 +1522,8 @@ impl<'tx> BordersWriter<'tx> {
         if !crate::current::query_current(&mut self.current, item.id, &item.listed())? {
             return Ok(false);
         }
-        one_row(self.set_unreadable.execute([item.id.get()])?, "a file whose borders are marked unreadable")?;
+        let marked = self.set_unreadable.execute([item.id.get()])?;
+        expect_rows(marked, 1, format_args!("the file {}, whose borders are unreadable", item.id.get()))?;
         Ok(true)
     }
 
@@ -1555,26 +1550,22 @@ impl<'tx> BordersWriter<'tx> {
         }
         let cut = borders.map(Detection::cut);
         // The analysis the borders are stored on is the one row there is for the file.
-        one_row(
-            self.cut.execute(params![
-                item.id.get(),
-                cut.map(|c| c[0]),
-                cut.map(|c| c[1]),
-                cut.map(|c| c[2]),
-                cut.map(|c| c[3]),
-                size.map(|s| s.0),
-                size.map(|s| s.1),
-            ])?,
-            "an analysis whose borders are stored",
-        )?;
-        one_row(self.clear_borders_due.execute([item.id.get()])?, "a file whose borders are no longer due")?;
-        // The sides a file had are replaced by these: how many there were is logged (zero for a file with none).
-        let sides_cleared = self.delete_sides.execute([item.id.get()])?;
-        tracing::debug!(file = item.id.get(), sides_cleared, "borders.sides.replaced");
+        let stored = self.cut.execute(params![
+            item.id.get(),
+            cut.map(|c| c[0]),
+            cut.map(|c| c[1]),
+            cut.map(|c| c[2]),
+            cut.map(|c| c[3]),
+            size.map(|s| s.0),
+            size.map(|s| s.1),
+        ])?;
+        expect_rows(stored, 1, format_args!("the cut of file {}", item.id.get()))?;
+        let settled = self.clear_borders_due.execute([item.id.get()])?;
+        expect_rows(settled, 1, format_args!("the due borders of file {}", item.id.get()))?;
+        any_rows(self.delete_sides.execute([item.id.get()])?);
         for s in borders.map_or(&[][..], |b| &b.sides) {
             let color = s.packed_color();
-            // One row per side, or the statement fails: its count is checked.
-            let changed = self.side.execute(params![
+            let stored = self.side.execute(params![
                 item.id.get(),
                 s.pass,
                 s.edge.code(),
@@ -1587,7 +1578,7 @@ impl<'tx> BordersWriter<'tx> {
                 s.drift,
                 s.rejected.map(|r| r.code()),
             ])?;
-            one_row(changed, "a border side")?;
+            expect_rows(stored, 1, format_args!("a border side of file {}", item.id.get()))?;
         }
         Ok(true)
     }
@@ -1742,12 +1733,12 @@ fn file_ids_json(files: &[FileId]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use crate::browse::fixtures::{spelled, under_both_rules};
-    use crate::error::{at_most_one_row, one_row};
     use crate::fixture::{self, raw};
     use crate::seen_count::{SETTLED, Settling};
     use crate::test_support::*;
     use crate::writers::PairsWritten;
     use crate::{Catalog, PairingWork, PairsBatch, Recorded, ScannedFile, WorkItem, queue};
+    use pg_dbfile::any_rows;
     use pg_model::analysis::{Analysis, FileHash, ImageHashes, PixelHashes, Taken};
     use pg_model::bytes::ByteUnits;
     use pg_model::detection::Detection;
@@ -1964,7 +1955,10 @@ mod tests {
         let identity = FileIdentity::new(1, 7);
         // Unknown on the first scan (a file system that doesn't give it), then known: it is filled in.
         assert_eq!(found_as(&mut c, scan, identity, None), Recorded::Changed);
+        // The row changed, and the grid sorts by the time: it is told as a change, once.
+        assert_eq!(found_as(&mut c, scan, identity, Some(5)), Recorded::Changed);
         assert_eq!(found_as(&mut c, scan, identity, Some(5)), Recorded::Same);
+        assert_eq!(found_as(&mut c, scan, identity, None), Recorded::Same, "a time not given takes none away");
         let created: Option<i64> =
             c.conn.query_row("SELECT created FROM files WHERE volume IS NOT NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(created, Some(5));
@@ -2009,7 +2003,7 @@ mod tests {
         assert!(c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(3)), record).unwrap());
         assert!(!stored(&mut c, &item));
         assert!(due(&c, item.id), "still due");
-        assert!(c.write_done(&job, queue::WriteEffect::Nothing).unwrap().is_none(), "no rewrite, so no generations");
+        c.write_done(&job, queue::CatalogEffect::Nothing).unwrap();
         // Changed since it was listed.
         assert!(scanned(&mut c, scan, "a.jpg", 11, 101));
         assert!(!stored(&mut c, &item));
@@ -2045,7 +2039,8 @@ mod tests {
         raw::set_size(&c, FileId::new(1), 11);
         assert!(raw::thumb_sources(&c).is_empty(), "the analysis of the old content still made the file a source");
         c.conn
-            .execute_batch(
+            .change(
+                1,
                 "UPDATE analysis SET size = 11, content_gen = (SELECT content_gen FROM files WHERE id = 1)
                  WHERE file_id = 1",
             )
@@ -2082,7 +2077,8 @@ mod tests {
                 prior: None,
             };
             let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
-            tracing::debug!(?recorded, index, "writers.test.record");
+            // No test of these lists a file as it was: each one is new, displaced, or at another name.
+            assert_eq!(recorded, Recorded::Changed, "file {index} at {text}");
         }
         drop(writer);
         tx.commit().unwrap();
@@ -2215,7 +2211,7 @@ mod tests {
                 let ext = Ext::of_name(text).unwrap();
                 let file = ScannedFile { identity, name: &name, ext, size: 10, mtime: 100, created: None, prior: None };
                 let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
-                tracing::debug!(?recorded, ?identity, "writers.test.record");
+                assert_eq!(recorded, Recorded::Changed, "{text} is a new file");
             }
             drop(writer);
             tx.commit().unwrap();
@@ -2498,12 +2494,11 @@ mod tests {
                 c
             };
             let (mut new, mut old) = (made(), made());
-            for (c, set_based) in [(&mut new, true), (&mut old, false)] {
+            let walk_y = |c: &mut Catalog, set_based: bool| {
                 let scan = begin(c, &y);
-                // This first walk's counts are not compared; the batches below are, count by count and row by row. They are logged.
-                let first = write_planned(c, scan, &y, &other_root, set_based);
-                tracing::debug!(?first, set_based, "writers.test.first_walk");
-            }
+                write_planned(c, scan, &y, &other_root, set_based)
+            };
+            assert_eq!(walk_y(&mut new, true), walk_y(&mut old, false), "seed {seed}: the other root's walk");
             let mut mix = Rng::new(seed ^ 0x5eed);
             for (w, (begins, batches)) in walks.iter().enumerate() {
                 if w > 0 {
@@ -2704,7 +2699,7 @@ mod tests {
 
         // A new detector: due again, without a new import; the mark stays.
         raw::older_borders_version(&c);
-        raw::start_borders_version(&c);
+        assert_eq!(raw::start_borders_version(&c), crate::lifecycle::MarkChange::Raised);
         assert!(c.pending_import(&crate::test_support::all_roots(&c)).unwrap().is_empty());
         let due = c.pending_borders(&crate::test_support::all_roots(&c)).unwrap();
         assert_eq!(due.len(), 1);
@@ -2830,7 +2825,7 @@ mod tests {
         assert_eq!(cut, 1, "the file's one analysis");
         let now = stamped(&c, now);
         let sides = c.conn.execute("DELETE FROM border_sides WHERE file_id = ?1", [item.id.get()]).unwrap();
-        tracing::debug!(sides, "writers.test.sides_deleted");
+        assert_eq!(sides, 1, "the one side stored");
         let now = stamped(&c, now);
         let removed = c.conn.execute("DELETE FROM analysis WHERE file_id = ?1", [item.id.get()]).unwrap();
         assert_eq!(removed, 1, "the file's one analysis");
@@ -2875,7 +2870,7 @@ mod tests {
                 prior: None,
             };
             let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
-            tracing::debug!(?recorded, name, "writers.test.record");
+            assert_eq!(recorded, Recorded::Changed, "{name} is a new file");
             drop(writer);
             tx.commit().unwrap();
             let item = c.pending_import(&crate::test_support::all_roots(&c)).unwrap().items.remove(0);
@@ -3072,10 +3067,10 @@ mod tests {
         // An analysis that goes (a path taken over by another file, `pair.rs`) takes its row with it.
         store_for(&mut c, 1, &picture([4; 32], 100));
         assert!(owes(&c, 1));
-        c.conn.execute_batch("DELETE FROM analysis WHERE file_id = 1").unwrap();
+        c.conn.change(1, "DELETE FROM analysis WHERE file_id = 1").unwrap();
         assert!(!owes(&c, 1));
         // A row needs its analysis.
-        assert!(c.conn.execute("INSERT INTO pairs_owed(file_id) VALUES (2)", []).is_ok());
+        c.conn.change(1, "INSERT INTO pairs_owed(file_id) VALUES (2)").unwrap();
         assert!(c.conn.execute("INSERT INTO pairs_owed(file_id) VALUES (99)", []).is_err(), "no analysis 99");
     }
 
@@ -3128,7 +3123,7 @@ mod tests {
     fn a_pair_with_a_partner_a_removal_deleted_is_skipped_not_failed(rules: PathRules) {
         let mut c = pictures(rules, 2);
         let work = c.pairing_work().unwrap();
-        c.conn.execute_batch("DELETE FROM files WHERE id = 2").unwrap();
+        c.conn.change(1, "DELETE FROM files WHERE id = 2").unwrap();
         let written = write_batch(&mut c, &work, &[0], &[(0, 1, 5)]);
         assert_eq!(written.map_or(0, |w| w.pairs), 0, "no pair with the deleted partner");
         assert_eq!(pair_distance(&c, 1, 2), None);
@@ -3172,7 +3167,8 @@ mod tests {
         assert_eq!(state_owed(&c), vec![3, 5]);
         // An analysis that is gone (a rebind or a replacement deletes it), with its file or alone: its pairs are left
         // out, with no foreign-key failure.
-        c.conn.execute_batch("DELETE FROM analysis WHERE file_id = 2; DELETE FROM files WHERE id = 6").unwrap();
+        c.conn.change(1, "DELETE FROM analysis WHERE file_id = 2").unwrap();
+        c.conn.change(1, "DELETE FROM files WHERE id = 6").unwrap();
         assert_eq!(write_batch(&mut c, &work, &[], &[(1, 3, 2), (3, 5, 2)]).unwrap().pairs, 0);
     }
 
@@ -3230,11 +3226,9 @@ mod tests {
         after > before
     }
 
-    /// A change that is one statement.
+    /// A change that is one statement, of one row.
     fn sql(statement: &'static str) -> impl Fn(&mut Catalog) {
-        move |c: &mut Catalog| {
-            c.conn.execute_batch(statement).unwrap();
-        }
+        move |c: &mut Catalog| c.conn.change(1, statement).unwrap()
     }
 
     /// The baseline's pairing triggers: `meta.pairing_epoch` moves on each change to an analysis the pairs are guarded by,
@@ -3255,7 +3249,7 @@ mod tests {
         assert!(moves(&mut c, &sql("UPDATE analysis SET pdq_dihedral = zeroblob(128) WHERE file_id = 2")));
         assert!(!moves(&mut c, &sql("UPDATE analysis SET pdq_quality = 80 WHERE file_id = 2")));
         // An analysis moved to another file (no writer does it; the guard would find the row gone).
-        c.conn.execute_batch("DELETE FROM pairs_owed WHERE file_id = 4").unwrap();
+        c.conn.change(1, "DELETE FROM pairs_owed WHERE file_id = 4").unwrap();
         add_file(&c, 6, "f.jpg");
         assert!(moves(&mut c, &sql("UPDATE analysis SET file_id = 6 WHERE file_id = 4")));
         assert!(moves(&mut c, &sql("UPDATE analysis SET file_id = 4 WHERE file_id = 6")));
@@ -3333,16 +3327,12 @@ mod tests {
         let blob = |i: usize| pg_model::pdq::to_blob(&work.hashes[i]);
         for &(a, b, distance) in pairs {
             let (lo, hi) = if id(a) < id(b) { (a, b) } else { (b, a) };
-            // The oracle's writes are compared as rows, not counted: a pair its guard refuses inserts nothing (0), and a pair
-            // written is one row at most.
-            let written = pair.execute(params![id(lo), id(hi), distance, &blob(lo)[..], &blob(hi)[..]]).unwrap();
-            at_most_one_row(written, "an oracle pair").unwrap();
+            // The guard may refuse the pair, or the owner below: the test compares the rows they leave.
+            any_rows(pair.execute(params![id(lo), id(hi), distance, &blob(lo)[..], &blob(hi)[..]]).unwrap());
         }
-        let mut cleared = 0;
         for &i in owners {
-            cleared += done.execute(params![id(i), &blob(i)[..]]).unwrap();
+            any_rows(done.execute(params![id(i), &blob(i)[..]]).unwrap());
         }
-        tracing::debug!(cleared, "writers.oracle.owed_cleared");
         drop((pair, done));
         tx.commit().unwrap();
     }
@@ -3366,29 +3356,17 @@ mod tests {
                 let item = item_of(c, id);
                 analyzed(c, &item);
             }
-            // Its analysis gone, alone or with its file. The rows changed are logged: a change may find none to change.
-            3 => {
-                let cleared = c.conn.execute("DELETE FROM analysis WHERE file_id = ?1", [id]).unwrap();
-                tracing::debug!(id, cleared, "writers.test.change.analysis");
-            }
-            4 => {
-                let removed = c.conn.execute("DELETE FROM files WHERE id = ?1", [id]).unwrap();
-                tracing::debug!(id, removed, "writers.test.change.file");
-            }
+            // Its analysis gone (an earlier change may have deleted it), alone or with its file.
+            3 => any_rows(c.conn.execute("DELETE FROM analysis WHERE file_id = ?1", [id]).unwrap()),
+            4 => assert_eq!(c.conn.execute("DELETE FROM files WHERE id = ?1", [id]).unwrap(), 1),
             // Its file missing, or pending.
-            5 => {
-                let missing = c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = ?1", [id]).unwrap();
-                tracing::debug!(id, missing, "writers.test.change.missing");
-            }
-            6 => {
-                let marked = c.mark_pending(&[FileId::new(id)]).unwrap();
-                tracing::debug!(id, marked, "writers.test.change.pending");
-            }
+            5 => assert_eq!(c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = ?1", [id]).unwrap(), 1),
+            6 => any_rows(c.mark_pending(&[FileId::new(id)]).unwrap()),
             // Owed again (a row needs its analysis).
             7 => {
                 if exists(c, "SELECT EXISTS(SELECT 1 FROM analysis WHERE file_id = ?1)") {
-                    let owed = c.conn.execute("INSERT OR IGNORE INTO pairs_owed(file_id) VALUES (?1)", [id]).unwrap();
-                    tracing::debug!(id, owed, "writers.test.change.owed");
+                    let owe = "INSERT INTO pairs_owed(file_id) VALUES (?1) ON CONFLICT(file_id) DO NOTHING";
+                    any_rows(c.conn.execute(owe, [id]).unwrap());
                 }
             }
             // Something the pairs are not made from: its rating.
@@ -3408,12 +3386,11 @@ mod tests {
                 // Half the pictures owe nothing (they are partners), and 13's analysis is below the quality and owed (a
                 // malformed row: no picture's, so no batch's).
                 for id in (2..=12).step_by(2) {
-                    let unowed = c.conn.execute("DELETE FROM pairs_owed WHERE file_id = ?1", [id]).unwrap();
-                    tracing::debug!(id, unowed, "writers.test.partners");
+                    assert_eq!(c.conn.execute("DELETE FROM pairs_owed WHERE file_id = ?1", [id]).unwrap(), 1);
                 }
                 add_file(&c, 13, "m.jpg");
                 store_for(&mut c, 13, &picture([13; 32], pg_model::pdq::MIN_QUALITY - 1));
-                c.conn.execute_batch("INSERT INTO pairs_owed(file_id) VALUES (13)").unwrap();
+                c.conn.change(1, "INSERT INTO pairs_owed(file_id) VALUES (13)").unwrap();
                 c
             };
             let (mut new, mut old) = (made(), made());
@@ -3436,11 +3413,12 @@ mod tests {
                     change(c, id, which);
                 }
                 if by_hand {
-                    c.conn.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'pairing_epoch'").unwrap();
+                    c.conn.change(1, "UPDATE meta SET value = value + 1 WHERE key = 'pairing_epoch'").unwrap();
                 }
             }
+            let moved = marks(&new).epoch != work.marks.epoch;
             let written = write_batch(&mut new, &work, &owners, &pairs).unwrap();
-            tracing::debug!(?written, "writers.test.batch");
+            assert_eq!(written.guarded, moved, "seed {seed}: the guard runs when the epoch moved");
             oracle_write(&mut old, &work, &owners, &pairs);
             let all_pairs = |c: &Catalog| -> Vec<(i64, i64, i64)> {
                 raw::rows_of(c, "SELECT a, b, distance FROM pdq_pairs ORDER BY a, b", [], |r| {
@@ -3463,7 +3441,7 @@ mod tests {
         let mut c = two_files(rules);
         store_for(&mut c, 1, &picture([1; 32], 100));
         store_for(&mut c, 2, &picture([2; 32], pg_model::pdq::MIN_QUALITY - 1));
-        c.conn.execute_batch("DELETE FROM pairs_owed").unwrap();
+        c.conn.change(1, "DELETE FROM pairs_owed").unwrap();
         raw::add_pdq_pair(&c, 1, 2, 5);
         // The same version: nothing changes.
         assert_eq!(
@@ -3521,18 +3499,18 @@ mod tests {
         add_file(&c, 9, "i.jpg");
         store_for(&mut c, 1, &picture([1; 32], 100));
         store_for(&mut c, 2, &picture([2; 32], 100));
-        c.conn.execute_batch("DELETE FROM pairs_owed WHERE file_id = 2").unwrap();
+        c.conn.change(1, "DELETE FROM pairs_owed WHERE file_id = 2").unwrap();
         // A failure: no hashes at all.
         let failed = item_of(&c, 3);
         analyzed(&mut c, &failed);
         // Legacy: a reliable quality but no stored hashes, and so no pairs owed (an older build's analysis, or one
         // whose hashes failed the migration's check).
         store_for(&mut c, 4, &picture([4; 32], 100));
-        c.conn.execute_batch("UPDATE analysis SET pdq_dihedral = NULL WHERE file_id = 4").unwrap();
-        c.conn.execute_batch("DELETE FROM pairs_owed WHERE file_id = 4").unwrap();
+        c.conn.change(1, "UPDATE analysis SET pdq_dihedral = NULL WHERE file_id = 4").unwrap();
+        c.conn.change(1, "DELETE FROM pairs_owed WHERE file_id = 4").unwrap();
         // Missing, and pending: partners like any other (their analyses are stored), though they owe their pairs too.
         store_for(&mut c, 5, &picture([5; 32], 100));
-        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 5").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 1 WHERE file_id = 5").unwrap();
         store_for(&mut c, 6, &picture([6; 32], 100));
         assert_eq!(c.mark_pending(&[FileId::new(6)]).unwrap(), 1, "a present file is marked");
         // Displaced (no identity, as `ScanWriter::record_file` leaves a row whose identity is another file's): left out.
@@ -3548,9 +3526,9 @@ mod tests {
             store_for(&mut c, id, &picture([8; 32], 100));
             let nulled = c.conn.execute("UPDATE analysis SET pdq_dihedral = NULL WHERE file_id = ?1", [id]).unwrap();
             let unowed = c.conn.execute("DELETE FROM pairs_owed WHERE file_id = ?1", [id]).unwrap();
-            tracing::debug!(id, nulled, unowed, "writers.test.legacy");
+            assert_eq!((nulled, unowed), (1, 1), "the analysis just stored, and its owed row");
         }
-        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 8").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 1 WHERE file_id = 8").unwrap();
         assert_eq!(c.mark_pending(&[FileId::new(9)]).unwrap(), 1, "a present file is marked");
         let work = c.pairing_work().unwrap();
         let read = c.reader(u64::MIB).unwrap().pairing_work().unwrap();
@@ -3568,7 +3546,7 @@ mod tests {
         assert_eq!(c.owed_pairs().unwrap(), 1);
         assert!(c.has_owed_pairs().unwrap());
         assert_eq!(state_owed(&c), vec![1, 5, 6, 7]);
-        c.conn.execute_batch("DELETE FROM pairs_owed WHERE file_id = 1").unwrap();
+        c.conn.change(1, "DELETE FROM pairs_owed WHERE file_id = 1").unwrap();
         assert_eq!(c.owed_pairs().unwrap(), 0);
         assert!(!c.has_owed_pairs().unwrap());
     }
@@ -3671,7 +3649,7 @@ mod tests {
                         store_for(&mut c, id, &picture(hash, 100));
                         let nulled =
                             c.conn.execute("UPDATE analysis SET pdq_dihedral = NULL WHERE file_id = ?1", [id]).unwrap();
-                        tracing::debug!(id, nulled, "writers.test.random.nulled");
+                        assert_eq!(nulled, 1, "the analysis just stored");
                     }
                     _ => {}
                 }
@@ -3687,32 +3665,27 @@ mod tests {
                     _ => &[],
                 };
                 for sql in state {
-                    let changed = c.conn.execute(sql, [id]).unwrap();
-                    tracing::debug!(id, changed, "writers.test.random.state");
+                    assert_eq!(c.conn.execute(sql, [id]).unwrap(), 1, "file {id}, or its one link");
                 }
                 let owed = if mix.below(3) == 0 {
                     "DELETE FROM pairs_owed WHERE file_id = ?1"
                 } else {
                     "INSERT OR IGNORE INTO pairs_owed(file_id) SELECT file_id FROM analysis WHERE file_id = ?1"
                 };
-                let owed_changed = c.conn.execute(owed, [id]).unwrap();
-                tracing::debug!(id, owed_changed, "writers.test.random.owed");
+                any_rows(c.conn.execute(owed, [id]).unwrap());
             }
             c.conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-            one_row(
-                c.conn
-                    .execute(
-                        "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, pdq_quality, pdq_dihedral,
-                                              content_gen)
-                         VALUES (?1, 1, 10, 100, 0, 0, 0, 100, zeroblob(128), 1)",
-                        [next + 1],
-                    )
-                    .unwrap(),
-                "the test's analysis row",
-            )
-            .unwrap();
-            let owed = c.conn.execute("INSERT INTO pairs_owed(file_id) VALUES (?1)", [next + 1]).unwrap();
-            one_row(owed, "the test's owed row").unwrap();
+            let analysis = c
+                .conn
+                .execute(
+                    "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, pdq_quality, pdq_dihedral,
+                                          content_gen)
+                     VALUES (?1, 1, 10, 100, 0, 0, 0, 100, zeroblob(128), 1)",
+                    [next + 1],
+                )
+                .unwrap();
+            assert_eq!(analysis, 1);
+            assert_eq!(c.conn.execute("INSERT INTO pairs_owed(file_id) VALUES (?1)", [next + 1]).unwrap(), 1);
             c.conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
             (c, next + 1)
         }
@@ -3774,16 +3747,14 @@ mod tests {
             1,
             "the analysis just stored"
         );
-        one_row(
-            c.conn
-                .execute(
-                    "UPDATE meta SET value = ?1 WHERE key = 'pairing_version'",
-                    [pg_model::versions::PAIRING_VERSION.saturating_add(1)],
-                )
-                .unwrap(),
-            "the pairing version's mark",
-        )
-        .unwrap();
+        let marked = c
+            .conn
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'pairing_version'",
+                [pg_model::versions::PAIRING_VERSION.saturating_add(1)],
+            )
+            .unwrap();
+        assert_eq!(marked, 1);
         let work = c.pairing_work().unwrap();
         assert!(work.ids.is_empty() && work.malformed.is_empty() && work.hashes.is_empty(), "nothing read");
         assert_ne!(work.marks.version, pg_model::versions::PAIRING_VERSION);
@@ -3846,7 +3817,7 @@ mod tests {
     fn the_store_refuses_a_zero_rating_row() {
         let (c, id) = one_file(pg_model::rules::PathRules::Windows);
         assert!(c.conn.execute("INSERT INTO file_ratings(file_id, value) VALUES (?1, 0)", [id]).is_err());
-        assert!(c.conn.execute("INSERT INTO file_ratings(file_id, value) VALUES (?1, 5)", [id]).is_ok());
+        assert_eq!(c.conn.execute("INSERT INTO file_ratings(file_id, value) VALUES (?1, 5)", [id]).unwrap(), 1);
     }
 
     /// A file rated before its first import: the rating is queued for the file (its format isn't known yet), and the

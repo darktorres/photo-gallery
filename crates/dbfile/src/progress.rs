@@ -6,10 +6,12 @@
 use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rusqlite::Connection;
+use pg_model::meter::Peak;
 use rusqlite::config::DbConfig;
+use rusqlite::wal::CheckpointMode;
+use rusqlite::{Connection, MAIN_DB};
 
 use crate::profile::install_profile;
 
@@ -40,7 +42,7 @@ const CALLS_PER_TICK: u32 = 100;
 /// a partial index matched through a bound value (the statements write those conditions as literals).
 pub fn install_progress(conn: &mut Connection, cancel: Option<Arc<AtomicBool>>) -> rusqlite::Result<()> {
     // SQLite answers with the setting it now has. Off means the guarantee above is not in place: that costs re-planning
-    // and nothing else, so it is logged (as `config` logs its own refused setting) and the install goes on.
+    // and nothing else, so it is logged and the install goes on.
     if !conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)? {
         tracing::debug!("SQLite refused the query planner stability guarantee: statements may be planned again");
     }
@@ -68,24 +70,64 @@ pub const DEFAULT_WAL_AUTOCHECKPOINT: u32 = 1000;
 /// ([`crate::checkpoint`]). The numbers are frames (pages) of the log.
 struct WalMarks {
     /// The largest log a commit has left ([`wal_high_water`]).
-    high: AtomicU32,
-    /// The log's frames at the last commit or checkpoint seen: SQLite's `mxFrame` then.
-    log: AtomicU32,
-    /// The frames of that log already in the file, as of the last checkpoint seen: SQLite's `nBackfill` then.
-    backfilled: AtomicU32,
+    high: Peak,
+    /// The log as SQLite last described it.
+    log: Mutex<LogState>,
     /// The log's frames at which a commit runs a PASSIVE checkpoint; 0: never ([`set_wal_autocheckpoint`]).
     auto: AtomicU32,
+}
+
+/// A log at one moment, as SQLite describes it ([`log_state`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct LogState {
+    /// The frames in the log: SQLite's `mxFrame`.
+    frames: u32,
+    /// Those of them already in the file: SQLite's `nBackfill`.
+    backfilled: u32,
 }
 
 impl Default for WalMarks {
     fn default() -> Self {
         WalMarks {
-            high: AtomicU32::new(0),
-            log: AtomicU32::new(0),
-            backfilled: AtomicU32::new(0),
+            high: Peak::new(),
+            log: Mutex::new(LogState::default()),
             auto: AtomicU32::new(DEFAULT_WAL_AUTOCHECKPOINT),
         }
     }
+}
+
+impl WalMarks {
+    fn log(&self) -> MutexGuard<'_, LogState> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps the log's state as `ask` reads it from SQLite now. The connections' commits and checkpoints are reported
+    /// in any order, so what one of them saw may be old by the time it is reported. The question is therefore asked
+    /// while the lock is held: a state stored later was also read later.
+    ///
+    /// SQLite refuses the question while the asking connection still has a transaction open (a statement being read
+    /// beside the commit), and answers -1 for a file that is not in WAL mode. The state then stays as it was, until the
+    /// next commit or checkpoint.
+    fn refresh(&self, ask: impl FnOnce() -> rusqlite::Result<(c_int, c_int)>) {
+        let mut log = self.log();
+        if let Ok((frames, backfilled)) = ask()
+            && let (Ok(frames), Ok(backfilled)) = (u32::try_from(frames), u32::try_from(backfilled))
+        {
+            *log = LogState { frames, backfilled };
+        }
+    }
+
+    /// The frames of the log that no checkpoint has moved into the file.
+    fn lag(&self) -> u32 {
+        let log = *self.log();
+        log.frames.saturating_sub(log.backfilled)
+    }
+}
+
+/// The frames in the log of `conn`'s main file, and those of them already in the file: a checkpoint that moves nothing
+/// and takes no lock, only for its answer.
+fn log_state(conn: &Connection) -> rusqlite::Result<(c_int, c_int)> {
+    conn.wal_checkpoint_v2(Some(MAIN_DB), CheckpointMode::NOOP)
 }
 
 /// Sets the automatic checkpoint of `conn`'s database file: a commit that leaves its log at `frames` frames or more runs a
@@ -119,60 +161,54 @@ fn marks_if_any(path: &str) -> Option<Arc<WalMarks>> {
 
 /// The largest write-ahead log, in pages, a commit has left on the database at `path` since the process started: 0 when no
 /// connection to it has committed in WAL mode. The sampler of the verification harness reads it (plan §1.2, D18).
-pub fn wal_high_water(path: &str) -> u32 {
-    marks_if_any(path).map_or(0, |marks| marks.high.load(Ordering::Relaxed))
+pub fn wal_high_water(path: &str) -> u64 {
+    marks_if_any(path).map_or(0, |marks| marks.high.get())
 }
 
-/// The frames of the database at `path`'s write-ahead log that no checkpoint has moved into the file yet, as this process
-/// last saw them: the log's frames at its last commit, less the frames its last checkpoint had moved. 0 when nothing was
-/// seen. A file whose automatic checkpoint is off (the catalog's: [`set_wal_autocheckpoint`] with 0) grows this
-/// between its writers' checkpoints: the gauge `catalog.wal_ckpt_lag_frames` reads it.
+/// The frames of the database at `path`'s write-ahead log that no checkpoint has moved into the file yet, as SQLite
+/// told this process after its last commit or checkpoint. 0 when nothing was seen. A file whose automatic checkpoint is
+/// off (the catalog's: [`set_wal_autocheckpoint`] with 0) grows this between its writers' checkpoints: the gauge
+/// `catalog.wal_ckpt_lag_frames` reads it.
 ///
-/// It is this process's view: another process's commits and checkpoints are not seen, and neither is the checkpoint
-/// SQLite runs when the last connection to the file closes.
+/// It is as old as this process's last commit or checkpoint: what another process did after it is not seen, and neither
+/// is the checkpoint SQLite runs when the last connection to the file closes.
 pub fn wal_lag_frames(path: &str) -> u32 {
-    marks_if_any(path)
-        .map_or(0, |marks| marks.log.load(Ordering::Relaxed).saturating_sub(marks.backfilled.load(Ordering::Relaxed)))
+    marks_if_any(path).map_or(0, |marks| marks.lag())
 }
 
-/// Records a checkpoint of the database at `path`: its log held `log` frames, of which `backfilled` are now in the file.
-/// Negative values (SQLite's -1, not in WAL mode) record nothing.
-pub(crate) fn note_checkpoint(path: &str, log: i64, backfilled: i64) {
-    let (Ok(log), Ok(backfilled)) = (u32::try_from(log), u32::try_from(backfilled)) else { return };
-    let marks = marks_of(path);
-    marks.log.store(log, Ordering::Relaxed);
-    marks.backfilled.store(backfilled, Ordering::Relaxed);
+/// Records the log of `conn`'s database after a checkpoint `conn` ran. A connection with no path (in memory) has none.
+pub(crate) fn note_checkpoint(conn: &Connection) {
+    if let Some(path) = conn.path().filter(|p| !p.is_empty()) {
+        marks_of(path).refresh(|| log_state(conn));
+    }
 }
 
-/// Records each commit's log size (SQLite's `nLog`, the pages the log holds) as the file's high-water and its current log.
-/// A commit adds at least one frame to the log it writes to, so a log no larger than the one seen before is a log that
-/// started over (a writer resets the log once a checkpoint has moved all of it): nothing of it is in the file yet. A
-/// connection with no path (in memory) has no log to record, and keeps SQLite's own hook.
+/// Records, at each commit to the main file, the log it left: its size (SQLite's `nLog`, the pages the log holds) for
+/// the high-water, and the log's state for the lag. SQLite calls the hook after the commit, with the write lock
+/// released, so another connection may have committed or run a checkpoint since: the state is read from SQLite
+/// ([`WalMarks::refresh`]) and not worked out from this commit. A connection with no path (in memory) has no log to
+/// record, and keeps SQLite's own hook.
 ///
-/// The hook replaces SQLite's automatic checkpoint (one WAL callback per connection), so it runs that checkpoint as SQLite
-/// would: a PASSIVE one once the log holds the file's threshold ([`set_wal_autocheckpoint`], by default SQLite's own),
-/// its failure not the commit's (SQLite ignores its own's result too). What it moved is recorded as any checkpoint is.
+/// The hook replaces SQLite's automatic checkpoint (one WAL callback per connection), so it runs that checkpoint as
+/// SQLite would: a PASSIVE one once the log holds the file's threshold ([`set_wal_autocheckpoint`], by default SQLite's
+/// own), its failure not the commit's (SQLite ignores its own's result too). It runs before the state is read, so what
+/// it moved is in it. SQLite calls the hook for an attached file's commits too: they get the checkpoint, and are not in
+/// the marks.
 fn install_wal_hook(conn: &mut Connection) -> rusqlite::Result<()> {
     let Some(path) = conn.path().filter(|p| !p.is_empty()).map(str::to_owned) else { return Ok(()) };
     let marks = marks_of(&path);
     conn.wal_hook(Some(move |wal: &mut rusqlite::hooks::Wal, pages: c_int| {
         let pages = u32::try_from(pages).unwrap_or(0);
-        // The hook runs inside the commit, under SQLite's write lock: no other writer moves the mark between this read
-        // and its store, so this is `fetch_max`'s effect (which has no unit-returning form).
-        if pages > marks.high.load(Ordering::Relaxed) {
-            marks.high.store(pages, Ordering::Relaxed);
-        }
-        if marks.log.swap(pages, Ordering::Relaxed) >= pages {
-            marks.backfilled.store(0, Ordering::Relaxed);
-        }
         let auto = marks.auto.load(Ordering::Relaxed);
         if auto > 0
             && pages >= auto
-            && let Ok((log, moved)) = wal.checkpoint_v2(rusqlite::wal::CheckpointMode::PASSIVE)
-            && let (Ok(log), Ok(moved)) = (u32::try_from(log), u32::try_from(moved))
+            && let Err(error) = wal.checkpoint_v2(CheckpointMode::PASSIVE)
         {
-            marks.log.store(log, Ordering::Relaxed);
-            marks.backfilled.store(moved, Ordering::Relaxed);
+            tracing::debug!(%error, "the automatic checkpoint did not run: a later commit runs it");
+        }
+        if wal.name() == MAIN_DB {
+            marks.high.raise(u64::from(pages));
+            marks.refresh(|| wal.checkpoint_v2(CheckpointMode::NOOP));
         }
         Ok(())
     }))
@@ -181,8 +217,8 @@ fn install_wal_hook(conn: &mut Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pg_model::meter::Counter;
     use rusqlite::functions::FunctionFlags;
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     /// A commit in WAL mode leaves its log's size as the file's high-water, which any connection to the file reads back.
@@ -197,6 +233,48 @@ mod tests {
         conn.execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1), (2), (3);").unwrap();
         assert!(wal_high_water(&path_text) > 0, "a commit in WAL mode left its log recorded");
         assert_eq!(wal_high_water(&dir.join("never-opened.sqlite").to_string_lossy()), 0);
+    }
+
+    /// Two connections' commits and a checkpoint, reported in the reverse of the order they happened in: the marks are
+    /// the largest log and the log as it is now, not the log of the event reported last. A connection with a
+    /// transaction open can't ask, and leaves the marks as they are.
+    #[test]
+    fn events_reported_in_reverse_leave_the_marks_of_the_log_as_it_is() {
+        let dir = pg_testkit::run_folder("scratch_dbfile", "wal-reverse").unwrap();
+        let path = dir.join("wal.sqlite");
+        // Without the hook: the test reports the events itself.
+        let first = Connection::open(&path).unwrap();
+        first.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let second = Connection::open(&path).unwrap();
+        first.execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);").unwrap();
+        // A connection knows of the log once it has read the file.
+        let rows: i64 = second.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2);
+        let (large, moved) = log_state(&first).unwrap();
+        assert_eq!(moved, 0, "nothing is checkpointed yet");
+        let checkpointed = second.wal_checkpoint_v2(Some(MAIN_DB), CheckpointMode::PASSIVE).unwrap();
+        assert_eq!(checkpointed, (large, large), "the checkpoint moved the whole log");
+        // The next commit starts the log over.
+        assert_eq!(second.execute("INSERT INTO t VALUES (3)", []).unwrap(), 1);
+        let (small, moved) = log_state(&second).unwrap();
+        assert_eq!(moved, 0, "nothing of the new log is checkpointed");
+        assert!(0 < small && small < large, "the log started over: {small} frames after {large}");
+
+        let (large, small) = (u32::try_from(large).unwrap(), u32::try_from(small).unwrap());
+        let marks = WalMarks::default();
+        marks.high.raise(u64::from(small));
+        marks.refresh(|| log_state(&second));
+        marks.refresh(|| log_state(&second));
+        marks.high.raise(u64::from(large));
+        marks.refresh(|| log_state(&first));
+        assert_eq!(marks.high.get(), u64::from(large));
+        assert_eq!(marks.lag(), small, "the log as it is now");
+
+        first.execute_batch("BEGIN; SELECT count(*) FROM t;").unwrap();
+        let refused = log_state(&first).unwrap_err();
+        assert_eq!(refused.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseLocked));
+        marks.refresh(|| log_state(&first));
+        assert_eq!(marks.lag(), small, "a refused question changes nothing");
     }
 
     /// The hook takes the place of SQLite's automatic checkpoint, so it runs it: a file that set no threshold has its log
@@ -223,7 +301,7 @@ mod tests {
             (wal_high_water(&path), wal_lag_frames(&path), conn)
         };
         let (high, lag, _keep) = commits("default.sqlite", None);
-        assert!(high >= DEFAULT_WAL_AUTOCHECKPOINT, "the log reached the threshold: {high}");
+        assert!(high >= u64::from(DEFAULT_WAL_AUTOCHECKPOINT), "the log reached the threshold: {high}");
         assert!(lag < DEFAULT_WAL_AUTOCHECKPOINT, "a checkpoint moved the log at the threshold: {lag} frames left");
         let (_, lag, _keep) = commits("off.sqlite", Some(0));
         assert!(lag > DEFAULT_WAL_AUTOCHECKPOINT, "no checkpoint ran with the threshold off: {lag} frames left");
@@ -351,13 +429,13 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         install_progress(&mut conn, Some(cancel.clone())).unwrap();
         let tripped = Arc::new(AtomicBool::new(false));
-        // Each row the statement ran after the cancel is an entry: the count of entries is the rows.
-        let after = Arc::new(Mutex::new(Vec::<i64>::new()));
+        // The rows the statement ran after the cancel.
+        let after = Arc::new(Counter::new());
         let (flag, seen, counted) = (cancel, tripped, after.clone());
         conn.create_scalar_function("trip", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
             let x: i64 = ctx.get(0)?;
             if seen.load(Ordering::SeqCst) {
-                counted.lock().unwrap_or_else(PoisonError::into_inner).push(x);
+                counted.add(1);
             }
             if x == 1_000 {
                 seen.store(true, Ordering::SeqCst);
@@ -371,7 +449,7 @@ mod tests {
             "SELECT count(trip(x)) FROM c"
         );
         assert!(conn.query_row(long, [], |r| r.get::<_, i64>(0)).is_err(), "the cancel stops the statement");
-        let rows_after = after.lock().unwrap_or_else(PoisonError::into_inner).len();
+        let rows_after = after.get();
         assert!(rows_after <= 1_000, "{rows_after} rows ran after the cancel: more than one check interval");
     }
 }

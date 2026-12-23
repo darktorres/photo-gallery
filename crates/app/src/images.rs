@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_catalog::ledger::Failure;
+use pg_model::containers::QueueExt as _;
 use pg_model::ids::FileId;
 use pg_model::image::{ImageKey, Version, View};
 use pg_model::size::ThumbHeight;
@@ -155,12 +156,7 @@ impl Images {
         let key = failure_key(file_id, src);
         let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         if !recent.iter().any(|r| r.key == key) {
-            if recent.len() >= RECENT_FAILURES {
-                // The evicted failure's removal is the effect: it is dropped here, so the ledger holds the last ones
-                // only.
-                drop(recent.pop_front());
-            }
-            recent.push_back(Recent { key, text: text.to_string() });
+            recent.push_last(Recent { key, text: text.to_string() }, RECENT_FAILURES);
             drop(recent);
             tracing::warn!(file = file_id.get(), error = text, "a thumbnail couldn't be made");
             let state = &src.state;
@@ -663,7 +659,8 @@ mod tests {
         let cache = pg_library::layout::Layout::in_home(&dir).thumbs_path();
         pg_thumbcache::fault::break_reads(&cache).unwrap();
         let key = ImageKey { file: FileId::new(ID), version: None };
-        let ((), records) = pg_testkit::capture(|| {
+        // The post is logged on the inbox's thread, under no span of this test's. No other test posts this notice.
+        let ((), records) = pg_testkit::capture_all(|| {
             for _ in 0..3 {
                 let shown = app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()).unwrap();
                 assert!(shown.made.is_some(), "the thumbnail is made from the file");

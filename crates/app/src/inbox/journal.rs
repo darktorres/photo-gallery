@@ -166,9 +166,9 @@ mod tests {
         let (path, dir) = journal_in("journal-restart");
         let mut journal = Journal::open(path.clone()).unwrap();
         let (first, ok) = journal.append(mark(1));
-        assert!(ok.is_ok());
+        ok.unwrap();
         let (second, ok) = journal.append(QueuedInboxWrite::Retry(FilePass::Thumbs));
-        assert!(ok.is_ok());
+        ok.unwrap();
         journal.applied(first).unwrap();
         drop(journal);
         let mut journal = Journal::open(path.clone()).unwrap();
@@ -190,7 +190,7 @@ mod tests {
         let mut journal = Journal::open(path.clone()).unwrap();
         assert_eq!(journal.pending(), vec![(4, mark(4))]);
         let (id, ok) = journal.append(mark(6));
-        assert!(ok.is_ok());
+        ok.unwrap();
         assert_eq!(id, 5, "above the ids in the file");
         drop(journal);
         let text = std::fs::read_to_string(&path).unwrap();

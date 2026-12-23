@@ -1,9 +1,8 @@
 //! The emitting side of the logging pipeline.
 //!
-//! - [`pg_span!`]: a span. Its standard counters (`items`, `bytes`, `failed`, `paused_ms`, `total`) are set with
-//!   [`Counts`], which emits a counter event inside the span; the subscriber takes them from those events and reads them
-//!   at close. Other fields (`pass = "scan"`, `lane = 2`, `tally_scope = true`, `rollup = true`) are ordinary fields the
-//!   caller passes.
+//! - [`pg_span!`]: a span with the standard counters declared (`items`, `bytes`, `failed`, `paused_ms`, `total`), which
+//!   [`Counts`] sets. Other fields (`pass = "scan"`, `lane = 2`, `tally_scope = true`, `rollup = true`) are ordinary
+//!   fields the caller passes; [`set_field`] sets one whose value is known only later.
 //! - [`tick`]: each thread's movement counters. Loops call it and emit nothing; the watchdog in `pg-log` reads the
 //!   counters from live state and decides whether a stalled span is stalled.
 //! - [`tally_here`] and [`TallyHandle`]: a step repeated many times, totalled across the threads that run it, attached
@@ -71,8 +70,9 @@ pub use trace::{
 pub use unit::{Unit, current_unit};
 pub use unit_scope::{UnitScope, link_units, unit_here, unit_paused};
 
-/// Declares a span, then the caller's fields. The level may be a runtime value, as `tracing`'s macros accept. The span's
-/// counters are set with [`Counts`], not declared here.
+/// Declares a span with the standard counters (`items`, `bytes`, `failed`, `paused_ms`, `total`) as Empty fields, which
+/// [`Counts`] sets, then the caller's fields. The level may be a runtime value, as `tracing`'s macros accept. A field whose
+/// value is known only later is declared `Empty` and set with [`set_field`].
 ///
 /// ```ignore
 /// let span = pg_span::pg_span!(tracing::Level::INFO, "pass.scan", pass = "scan", tally_scope = true);
@@ -81,11 +81,17 @@ pub use unit_scope::{UnitScope, link_units, unit_here, unit_paused};
 /// ```
 #[macro_export]
 macro_rules! pg_span {
-    ($level:expr, $name:expr) => {
-        ::tracing::span!($level, $name)
-    };
-    ($level:expr, $name:expr, $($rest:tt)+) => {
-        ::tracing::span!($level, $name, $($rest)+)
+    ($level:expr, $name:expr $(, $($rest:tt)*)?) => {
+        ::tracing::span!(
+            $level,
+            $name,
+            items = ::tracing::field::Empty,
+            bytes = ::tracing::field::Empty,
+            failed = ::tracing::field::Empty,
+            paused_ms = ::tracing::field::Empty,
+            total = ::tracing::field::Empty,
+            $($($rest)*)?
+        )
     };
 }
 
@@ -94,37 +100,50 @@ macro_rules! pg_span {
 /// (`parent: None`), so it never keeps open the span its thread was started in (a step of the app's open, a round), and it
 /// is the scope of its own tallies (`tally_scope`). `resident = true` tells the watchdog that its threads all waiting is
 /// the span at rest, not a stall: it is not given the `stalled (all idle)` verdict, while the spans of its work below it
-/// still are. Other fields follow the name.
+/// still are. The standard counters are declared as with [`pg_span!`], and other fields follow the name.
 ///
 /// ```ignore
 /// let span = pg_span::resident!("service.mounts");
 /// ```
 #[macro_export]
 macro_rules! resident {
-    ($name:expr) => {
-        ::tracing::span!(parent: None, ::tracing::Level::INFO, $name, resident = true, tally_scope = true)
-    };
-    ($name:expr, $($rest:tt)+) => {
+    ($name:expr $(, $($rest:tt)*)?) => {
         ::tracing::span!(
             parent: None,
             ::tracing::Level::INFO,
             $name,
+            items = ::tracing::field::Empty,
+            bytes = ::tracing::field::Empty,
+            failed = ::tracing::field::Empty,
+            paused_ms = ::tracing::field::Empty,
+            total = ::tracing::field::Empty,
             resident = true,
             tally_scope = true,
-            $($rest)+
+            $($($rest)*)?
         )
     };
 }
 
-/// The target of the counter events [`Counts`] emits. A subscriber reads their fields as the span's counters (the last
-/// set of each wins) and writes no record for them.
-pub const COUNT_TARGET: &str = "pg_span::count";
-
-/// The standard counters of a span, set while it is open. A disabled span ignores them.
+/// Sets the field `name` of `span`, which the span declared (`name = tracing::field::Empty`). The last value set is the one
+/// its end record has. A disabled span ignores it.
 ///
-/// Each call emits one counter event inside the span (target [`COUNT_TARGET`], at `INFO`) with the value; the subscriber
-/// keeps the last value set for each counter and reports it at the span's close. A value known when the span is created
-/// is better declared as a field of the span instead.
+/// `tracing` ignores a field the span did not declare, so its value would be lost in silence: that is a mistake in the
+/// program, and a debug build stops on it.
+#[track_caller]
+pub fn set_field(span: &tracing::Span, name: &'static str, value: impl tracing::field::Value) {
+    /// Ends the borrow the span gives back for a chain of calls.
+    fn done(_: &tracing::Span) {}
+    // A span the filter turned off has no metadata, and declares nothing.
+    debug_assert!(
+        span.metadata().is_none_or(|meta| meta.fields().field(name).is_some()),
+        "the span does not declare the field `{name}`"
+    );
+    done(span.record(name, value));
+}
+
+/// The standard counters of a span, set while it is open: the last value set of each is the one its end record has. A
+/// disabled span ignores them. The span declares them ([`pg_span!`], [`resident!`]). A value known when the span is created
+/// is better given there.
 pub trait Counts {
     /// Items this step processed.
     fn items(&self, n: u64);
@@ -141,24 +160,23 @@ pub trait Counts {
 
 impl Counts for tracing::Span {
     fn items(&self, n: u64) {
-        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, items = n);
+        set_field(self, "items", n);
     }
 
     fn bytes(&self, n: u64) {
-        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, bytes = n);
+        set_field(self, "bytes", n);
     }
 
     fn failed(&self, n: u64) {
-        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, failed = n);
+        set_field(self, "failed", n);
     }
 
     fn paused(&self, d: Duration) {
-        let paused_ms = d.as_secs_f64() * 1000.0;
-        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, paused_ms = paused_ms);
+        set_field(self, "paused_ms", d.as_secs_f64() * 1000.0);
     }
 
     fn total(&self, n: u64) {
-        tracing::event!(target: COUNT_TARGET, parent: self.id(), tracing::Level::INFO, total = n);
+        set_field(self, "total", n);
     }
 }
 
@@ -203,6 +221,25 @@ mod tests {
         assert!(timing());
         set_timing(before);
         assert_eq!(timing(), before);
+    }
+
+    /// A span with no metadata (one the filter turned off) takes any field and stops nothing.
+    #[test]
+    fn a_disabled_span_ignores_its_fields_and_counters() {
+        let off = tracing::Span::none();
+        set_field(&off, "anything", 1u64);
+        off.items(1);
+        off.paused(Duration::from_millis(1));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "does not declare the field `late`")]
+    fn a_field_the_span_does_not_declare_stops_a_debug_build() {
+        tracing::subscriber::with_default(tracing_subscriber::registry(), || {
+            let span = tracing::info_span!("test.fields.undeclared");
+            set_field(&span, "late", 1u64);
+        });
     }
 }
 

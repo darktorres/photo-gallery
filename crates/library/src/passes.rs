@@ -16,7 +16,7 @@ use pg_model::notice::{ERROR_CAP, FileFailure, FilePass, Key, Notice, Op, Trigge
 use pg_model::num::count_u64;
 use pg_model::refusal::RefusedReason;
 use pg_scan::ScanError;
-use pg_span::{Class, Counts};
+use pg_span::{Class, Counts, set_field};
 use pg_thumbs::PassLevel;
 
 use crate::Error;
@@ -129,7 +129,7 @@ pub(crate) fn after_pairing(inner: &Inner, catalog: &Catalog, path: &Location, p
     // thumbnail). The ids of a pairing past one page are in the catalog's outbox, drained below.
     let stale: Vec<FileId> = pairing.replaced_ids.iter().chain(&pairing.deleted_ids).copied().collect();
     // This span is the owner of the thumbnails' forgetting, with the count up front, so a stall in them shows as this span's.
-    let span = pg_span::pg_span!(tracing::Level::INFO, "scan.forget");
+    let span = pg_span::pg_span!(tracing::Level::INFO, "scan.forget", outbox_pages = tracing::field::Empty);
     let _entered = span.enter();
     span.total(count_u64(stale.len()));
     {
@@ -158,7 +158,7 @@ pub(crate) fn after_pairing(inner: &Inner, catalog: &Catalog, path: &Location, p
         };
         catalog.drain_pair_outbox(&never, &mut forget)
     };
-    tracing::info!(outbox_pages = pages, "scan.forget: the outbox is drained");
+    set_field(&span, "outbox_pages", pages);
     if let Err(e) = drained {
         let error = tidy(&format!("the pairing's outbox was not drained: {e}"), ERROR_CAP);
         inner.notify(Notice::ScanFailed { root: path.clone(), error, walk: false });

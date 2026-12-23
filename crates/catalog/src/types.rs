@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use pg_model::bytes::ByteUnits;
 use pg_model::format::Format;
@@ -163,15 +163,19 @@ pub(crate) fn folders_under(conn: &Connection, rules: PathRules, loc: &Location)
 }
 
 /// The interned id of the volume `serial` (`volumes.id`) on `conn` (a transaction's too), its row made when the volume
-/// is first written. One statement: the row it makes, or the one it has (a no-op update of the serial returns it).
+/// is first written. Looked up first: a volume has its row at every call but the first, and then nothing is written.
 pub(crate) fn volume_id(conn: &Connection, serial: u64) -> Result<i64> {
     let serial = identity_to_sql(serial);
-    Ok(conn
-        .prepare_cached(concat!(
-            "INSERT INTO volumes(serial) VALUES (?1) ",
-            "ON CONFLICT(serial) DO UPDATE SET serial = excluded.serial RETURNING id"
-        ))?
-        .query_row([serial], |r| r.get(0))?)
+    let known: Option<i64> = conn
+        .prepare_cached("SELECT id FROM volumes WHERE serial = ?1")?
+        .query_row([serial], |r| r.get(0))
+        .optional()?;
+    match known {
+        Some(id) => Ok(id),
+        None => Ok(conn
+            .prepare_cached("INSERT INTO volumes(serial) VALUES (?1) RETURNING id")?
+            .query_row([serial], |r| r.get(0))?),
+    }
 }
 
 /// The folders a scan did not list: each folder of `skipped` (whatever the reason: one it couldn't read, a mount it
@@ -699,7 +703,7 @@ pub enum Recorded {
     /// marked seen by this scan.
     Same,
     /// A new file or a new name of one (a hard link, here or in another library folder), moved, renamed, rewritten, back
-    /// from missing, or the file that now has an identity another row had.
+    /// from missing, given the creation time its row lacked, or the file that now has an identity another row had.
     Changed,
 }
 

@@ -13,10 +13,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_dbfile::{Checkpoint, CheckpointMode, WriteHolder};
+use pg_model::containers::SetExt as _;
 use pg_span::Class;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use crate::error::{Error, Result};
+use crate::held_setting::HeldSetting;
 
 /// The four intervals of a write transaction, for the span records (plan F11):
 /// - `catalog.tx.gate`: the wait for this thread's turn at the file's write gate (the other writers of this process);
@@ -183,13 +185,8 @@ fn take_turn(conn: &Connection) -> rusqlite::Result<Option<GateTurn>> {
     let parked = (line.now_serving != ticket).then(|| pg_span::parked_for(WRITE_LOCK_WAIT));
     while line.now_serving != ticket {
         if !gate_patient(waited) {
-            // Each ticket is taken once, by this thread alone, so it is new to the set: a repeat is a broken line.
-            if !line.abandoned.insert(ticket) {
-                return Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERNAL),
-                    Some("the write gate's line abandoned a ticket twice".to_string()),
-                ));
-            }
+            // Each ticket is taken once, by this thread alone, so it is new to the set.
+            line.abandoned.put_new(ticket);
             return Err(busy("the write gate's line did not reach this write in time"));
         }
         line = gate.turn.wait_timeout(line, RETRY_EVERY).unwrap_or_else(PoisonError::into_inner).0;
@@ -274,6 +271,12 @@ pub(crate) fn checkpoint(conn: &Connection, mode: CheckpointMode, caller: &str) 
     Ok(done)
 }
 
+/// Runs a PASSIVE [`checkpoint`] for a caller that goes on the same whatever it moved: its row is in the record.
+pub(crate) fn checkpoint_passive(conn: &Connection, caller: &str) -> rusqlite::Result<()> {
+    record_checkpoint(&pg_dbfile::checkpoint(conn, CheckpointMode::Passive)?, caller);
+    Ok(())
+}
+
 /// Records the checkpoint `done` as the event `catalog.checkpoint` (see [`checkpoint`]).
 fn record_checkpoint(done: &Checkpoint, caller: &str) {
     let ms = done.time.as_secs_f64() * 1000.0;
@@ -341,7 +344,7 @@ fn begin(conn: &Connection, durable: bool) -> rusqlite::Result<WriteTx<'_>> {
     };
     // The sync level is set before the transaction begins (its commit is the one it governs), and restored when the
     // transaction ends, however it ends: a failed begin drops the guard here.
-    let durable = durable.then(|| Durable::set(conn)).transpose()?;
+    let synced = durable.then(|| HeldSetting::synced(conn)).transpose()?;
     // The wait for SQLite's lock: the busy timeout inside each `BEGIN IMMEDIATE` and the patience's retries between them,
     // `catalog.tx.busy`. Parked as a whole: the thread waits by design for the holder of the lock.
     let inner = {
@@ -361,43 +364,23 @@ fn begin(conn: &Connection, durable: bool) -> rusqlite::Result<WriteTx<'_>> {
         inner,
         _hold: Hold::begin(),
         span_hold: pg_span::tally_timer(CLASS_TX_HOLD),
-        _durable: durable,
+        _synced: synced,
         _holder: holder,
         _gate: turn,
     })
-}
-
-/// A connection held at `synchronous = FULL` (a durable transaction's commit), back at the catalog's `NORMAL` when dropped
-/// (`schema::SETTINGS`).
-struct Durable<'c>(&'c Connection);
-
-impl<'c> Durable<'c> {
-    fn set(conn: &'c Connection) -> rusqlite::Result<Durable<'c>> {
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        Ok(Durable(conn))
-    }
-}
-
-impl Drop for Durable<'_> {
-    fn drop(&mut self) {
-        // A drop can't return an error. The next durable transaction sets the level again, and a failed restore leaves
-        // the connection at FULL, which only costs syncs: it is logged, and nothing else follows from it.
-        if let Err(error) = self.0.pragma_update(None, "synchronous", "NORMAL") {
-            tracing::warn!(%error, "the connection's synchronous level was not restored to NORMAL");
-        }
-    }
 }
 
 /// A write transaction ([`write_transaction`]): a `rusqlite::Transaction` that also times its hold of the write lock,
 /// from its begin to its commit or rollback. It is used as the transaction it derefs to; [`WriteTx::commit`] ends it.
 pub(crate) struct WriteTx<'c> {
     inner: Transaction<'c>,
-    /// Dropped after `inner` ends (fields drop in order, and `commit` drops it last).
+    /// The watch of the hold's SQL work (test and fixture builds). Dropped after `inner` ends (fields drop in order, and
+    /// `commit` drops it after the commit).
     _hold: Hold,
     /// The hold for the span records: the interval from the begin to the commit, credited to the enclosing scope.
     span_hold: pg_span::Timer<'static>,
     /// The sync level a [`durable_transaction`] set, restored after the transaction ends.
-    _durable: Option<Durable<'c>>,
+    _synced: Option<HeldSetting<'c>>,
     /// Clears the database's write-lock marker when the transaction ends.
     _holder: WriteHolder,
     /// The gate's turn, passed on last: after the marker is cleared, so the next holder's marker is not cleared by this one.
@@ -413,10 +396,10 @@ impl<'c> Deref for WriteTx<'c> {
 }
 
 impl WriteTx<'_> {
-    /// Commit, and end the hold: `_hold` is dropped at the end of the body, after the commit it times. A durable
-    /// transaction's sync level is restored at the end too, after its commit. The gate is passed on last of all.
+    /// Commit, and end the hold: `_hold` is dropped at the end of the body, after the commit. A durable transaction's sync
+    /// level is restored at the end too, after its commit. The gate is passed on last of all.
     pub(crate) fn commit(self) -> rusqlite::Result<()> {
-        let WriteTx { inner, _hold, span_hold, _durable, _holder, _gate } = self;
+        let WriteTx { inner, _hold, span_hold, _synced, _holder, _gate } = self;
         // The connection's cache is read before the commit, between statements; the reading is the batch's own.
         crate::cache::sample(&inner);
         let span_commit = pg_span::tally_timer(CLASS_TX_COMMIT);
@@ -430,7 +413,7 @@ impl WriteTx<'_> {
         // Locals drop in reverse declaration order, which would pass the gate on first: the ends are taken in the order
         // a struct's own drop takes them, and the turn last.
         drop(_holder);
-        drop(_durable);
+        drop(_synced);
         // `Hold` has a drop only in the test and fixture builds (the watch); elsewhere it is a unit value and the call
         // marks the order all the same.
         #[cfg_attr(
@@ -448,7 +431,7 @@ mod holds {
     use std::cell::{Cell, RefCell};
 
     thread_local! {
-        /// The holds measured on this thread while a watch is on (`watch_holds`), in the order they ended.
+        /// The SQL work of each hold on this thread while a watch is on (`watch_holds`), in the order they ended.
         static WATCHED: RefCell<Option<Vec<Option<u64>>>> = const { RefCell::new(None) };
         /// The watched holds this thread has open now.
         static OPEN: Cell<usize> = const { Cell::new(0) };
@@ -495,17 +478,17 @@ mod holds {
         OPEN.get() > 0
     }
 
-    /// Start timing this thread's write transactions (any earlier holds measured are dropped).
+    /// Start counting the SQL work of this thread's write transactions (the counts of earlier holds are dropped).
     pub(crate) fn watch_holds() {
         WATCHED.with_borrow_mut(|w| *w = Some(Vec::new()));
     }
 
-    /// The holds measured on this thread since the watch began, taken: the watch goes on, empty.
+    /// The SQL work of each hold that ended on this thread since the watch began, taken: the watch goes on, empty.
     pub(crate) fn take_holds() -> Vec<Option<u64>> {
         WATCHED.with_borrow_mut(|w| w.as_mut().map(std::mem::take).unwrap_or_default())
     }
 
-    /// Stop timing this thread's write transactions.
+    /// Stop counting the SQL work of this thread's write transactions.
     pub(crate) fn unwatch_holds() {
         WATCHED.with_borrow_mut(|w| *w = None);
     }
@@ -514,18 +497,18 @@ mod holds {
 #[cfg(any(test, feature = "fixture"))]
 pub(crate) use holds::{Hold, holding, take_holds, unwatch_holds, watch_holds};
 
-/// Without the test fixture, nothing is timed.
+/// Without the test fixture, no hold is watched.
 #[cfg(not(any(test, feature = "fixture")))]
 #[expect(
     clippy::cfg_not_test,
-    reason = "holds are timed in the test and fixture builds only; elsewhere a hold is a unit value"
+    reason = "holds are watched in the test and fixture builds only; elsewhere a hold is a unit value"
 )]
 pub(crate) struct Hold;
 
 #[cfg(not(any(test, feature = "fixture")))]
 #[expect(
     clippy::cfg_not_test,
-    reason = "holds are timed in the test and fixture builds only; elsewhere a hold is a unit value"
+    reason = "holds are watched in the test and fixture builds only; elsewhere a hold is a unit value"
 )]
 impl Hold {
     fn begin() -> Hold {

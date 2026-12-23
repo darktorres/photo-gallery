@@ -14,6 +14,7 @@ workspace = true
 # (`pg_codec::fixtures`, which needs the encoders). The job layer's helpers are `pg-jobs-testkit`.
 [dependencies]
 pg-env = { path = "../env" }
+pg-model = { path = "../model" }
 pg-platform = { path = "../platform", features = ["testing"] }
 # The scratch roots a run folder keeps (`scratch::is_live_root`): a catalog's claims, held by the process until it exits.
 pg-spill = { path = "../spill" }

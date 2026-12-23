@@ -11,9 +11,9 @@
 //! JPEGs are separate tables, so the entries pack densely while the JPEGs stay in their own pages, and the totals
 //! (the whole cache, each height, and each chunk of 65,536 ids) are kept by triggers, so nothing ever sums the entries.
 //! Opening reads the totals, not the entries, and costs the same at any size. The totals are checked against the entries
-//! at most once a day (`HEAL_INTERVAL`): an open that finds the check due queues it, and the writer runs it in chunks
-//! between its ops (`maintenance::heal_chunk`). The totals are right for every connection and process that writes the
-//! file (the app, `pg-driver run`).
+//! at most once a day (`HEAL_INTERVAL`): an open that finds the check due starts the writer with it, which runs it in
+//! chunks between its ops (`maintenance::heal_chunk`). The totals are right for every connection and process that
+//! writes the file (the app, `pg-driver run`).
 //!
 //! Reads take no lock: each thread reads through its own connection (WAL readers never wait for the writer).
 //! Writes go through one writer per cache (a `Service`), in IMMEDIATE transactions: an on-demand thumbnail is handed
@@ -168,8 +168,8 @@ impl ThumbCache {
     /// a writer thread that can't be spawned). With `cap_bytes`, that is the
     /// cache's cap from now on, for every process (one far over it comes down at the next write); without, the cap
     /// stays as it is ([`default_cap_bytes`] for a new cache). The totals are checked against the entries once a day
-    /// (`HEAL_INTERVAL`): an open that finds the check due queues it, and the writer runs it in chunks between its other
-    /// work, so the open itself reads no entries. A fix is published on `events` when the writer makes it (an
+    /// (`HEAL_INTERVAL`): an open that finds the check due starts the writer with it, which runs it in chunks between
+    /// its other work, so the open itself reads no entries. A fix is published on `events` when the writer makes it (an
     /// [`Event::TotalsFixed`]): subscribe first. A file SQLite finds damaged, or that is not a database at all, is moved
     /// aside to `thumbs.sqlite.bad` and made anew (an [`Event::StartedOver`] says so): damage in the file's header or
     /// layout is found here. Damage in the entries' pages is found by the check, which stops for this run and records
@@ -298,18 +298,15 @@ impl ThumbCache {
             events.publish(Event::StartedOver { reason: why.reason, path: old, detail: why.detail });
         }
         let inbox = Arc::new(Inbox::new());
-        if heal_due && !inbox.push(Op::HealIfDue) {
-            // The queue was made just above and nothing has closed it: a refusal here is a broken invariant. The writer
-            // runs the check between its ops, from the first one on.
-            return Err(Error::invalid("the thumbnail cache's queue was closed before its writer started"));
-        }
         let body = inbox.clone();
         let read_events = events.clone();
         // The writer's span, for its life: the scope of its steps (`thumbcache.op.*`, its transactions, its heal chunks), so
         // a snapshot shows what the writer is doing and how its time went, whichever pass is waiting on it.
         let span = pg_span::resident!("thumbcache.writer");
-        let writer = Service::start("thumbnail cache", span, move |waker| write_loop(conn, &body, &events, waker))
-            .map_err(|e| Error::step("start the thumbnail cache writer", e))?;
+        let writer = Service::start("thumbnail cache", span, move |waker| {
+            write_loop(conn, heal_due, &body, &events, waker);
+        })
+        .map_err(|e| Error::step("start the thumbnail cache writer", e))?;
         // The ops waiting for the writers, read by the watchdog at each snapshot: a queue that grows is a writer that falls
         // behind its callers. Registered once for the process (the first registration of a name stays).
         pg_span::gauge("thumbcache.queue", writer::queued);
@@ -816,8 +813,8 @@ impl ThumbCache {
         if self.store().is_none() {
             return Ok(());
         }
-        // The free pages left after the pass: information, logged (a pass that frees nothing is the routine case).
-        self.call(WAIT_SHRINK, Op::Shrink)?.map(|free| tracing::debug!(free, "thumbcache.shrink"))
+        // The free pages left say whether another pass is worth it, which only `shrink_all` asks.
+        self.call(WAIT_SHRINK, Op::Shrink)?.map(|_free_pages| ())
     }
 
     /// Give back every free page above the cache's slack, in as many bounded passes as that takes: a removal's forgotten
@@ -882,7 +879,6 @@ impl ThumbCache {
         }
         // The writer's hold on the bus went when it returned; this one goes now, so the bus has no holder left and its
         // subscribers (the app's event forwarder, which `App::shutdown` joins) see it end.
-        // Dropping the taken bus is the effect this line is for.
         drop(self.events.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
 }
@@ -976,7 +972,10 @@ mod tests {
             ThumbCache::open(&cache_path(&dir), CATALOG_ID, None, pg_model::versions::THUMBS_VERSION, bus).unwrap();
         assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap());
         // A hit queues a touch only for an entry last used long ago (set before the trigger refuses its writes).
-        Connection::open(cache_path(&dir)).unwrap().execute_batch("UPDATE entries SET last_used = 0").unwrap();
+        assert_eq!(
+            Connection::open(cache_path(&dir)).unwrap().execute("UPDATE entries SET last_used = 0", []).unwrap(),
+            1
+        );
         let refuse = "CREATE TRIGGER refuse_touches BEFORE UPDATE OF last_used ON entries BEGIN SELECT RAISE(ABORT, 'refused'); END;";
         Connection::open(cache_path(&dir)).unwrap().execute_batch(refuse).unwrap();
         let touched = || {
@@ -1009,7 +1008,10 @@ mod tests {
             .unwrap();
         assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap());
         // A hit queues a touch only for an entry last used long ago.
-        Connection::open(cache_path(&dir)).unwrap().execute_batch("UPDATE entries SET last_used = 0").unwrap();
+        assert_eq!(
+            Connection::open(cache_path(&dir)).unwrap().execute("UPDATE entries SET last_used = 0", []).unwrap(),
+            1
+        );
         assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
         let refuse = "CREATE TRIGGER refuse_touches BEFORE UPDATE OF last_used ON entries BEGIN SELECT RAISE(ABORT, 'refused'); END;";
         Connection::open(cache_path(&dir)).unwrap().execute_batch(refuse).unwrap();
@@ -1430,7 +1432,7 @@ mod tests {
         assert_eq!(cache.totals().unwrap(), (1000, 10));
         // At another height it may evict the 50 px ones, the least recently used first.
         let c = Connection::open(cache_path(&dir)).unwrap();
-        c.execute_batch("UPDATE entries SET last_used = last_used - 100 + file_id").unwrap();
+        assert_eq!(c.execute("UPDATE entries SET last_used = last_used - 100 + file_id", []).unwrap(), 10);
         assert!(cache.put_batch(&mut vec![thumb(20, 80, 1, 150)], Some(ThumbHeight::of::<80>())).unwrap());
         assert!(cache.get_nearest(FileId::new(0), ThumbHeight::of::<50>(), src(1)).unwrap().is_none());
         assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<50>(), src(1)).unwrap().is_none());
@@ -1491,7 +1493,7 @@ mod tests {
         let cache = open(&dir, i64::GIB);
         assert!(cache.put_batch(&mut (0..200).map(|i| thumb(i, 50, 1, 8000)).collect(), None).unwrap());
         let c = Connection::open(cache_path(&dir)).unwrap();
-        c.execute_batch("DELETE FROM entries").unwrap();
+        assert_eq!(c.execute("DELETE FROM entries", []).unwrap(), 200);
         let free = || -> i64 { c.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap() };
         let before = free();
         assert!(before > 300, "{before}");
@@ -1499,7 +1501,7 @@ mod tests {
         assert!(free() <= SHRINK_ABOVE_PAGES, "{before} -> {}", free());
         // The whole of it, in passes until none gives more back: the same floor, and the call ends.
         assert!(cache.put_batch(&mut (0..200).map(|i| thumb(i, 50, 1, 8000)).collect(), None).unwrap());
-        c.execute_batch("DELETE FROM entries").unwrap();
+        assert_eq!(c.execute("DELETE FROM entries", []).unwrap(), 200);
         cache.shrink_all().unwrap();
         assert!(free() <= SHRINK_ABOVE_PAGES, "shrink_all: {}", free());
     }
@@ -1512,7 +1514,7 @@ mod tests {
         let c = Connection::open(cache_path(&dir)).unwrap();
         let last_used = || -> i64 { c.query_row("SELECT last_used FROM entries", [], |r| r.get(0)).unwrap() };
         // Shown an hour ago or more: touched (when the writer flushes); recently: left alone.
-        c.execute_batch("UPDATE entries SET last_used = 1000").unwrap();
+        assert_eq!(c.execute("UPDATE entries SET last_used = 1000", []).unwrap(), 1);
         assert_eq!(
             cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().unwrap().0,
             ThumbHeight::of::<100>()
@@ -1529,7 +1531,7 @@ mod tests {
         cache.flush();
         assert_eq!(last_used(), touched - 10);
         // Closing writes what's waiting.
-        c.execute_batch("UPDATE entries SET last_used = 1000").unwrap();
+        assert_eq!(c.execute("UPDATE entries SET last_used = 1000", []).unwrap(), 1);
         assert_eq!(
             cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().unwrap().0,
             ThumbHeight::of::<100>()
@@ -1674,7 +1676,7 @@ mod tests {
             .unwrap();
         let (cache, reason, path, why) = open_started_over(&dir, CATALOG_ID, None);
         assert!(why.contains("entries"), "{why}");
-        assert_eq!((reason, path), (StartOverReason::OtherBuild, dir.join("thumbs.sqlite.stale")));
+        assert_eq!((reason, path), (StartOverReason::OtherBuild, cache_path(&dir)));
         assert_eq!((cache.totals().unwrap(), cache.cap().unwrap()), ((0, 0), 12345));
         drop(cache);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1784,7 +1786,7 @@ mod tests {
         }
         drop(cache);
         let conn = Connection::open(cache_path(dir)).unwrap();
-        conn.execute_batch("UPDATE meta SET value = 0 WHERE key = 'healed'").unwrap();
+        assert_eq!(conn.execute("UPDATE meta SET value = 0 WHERE key = 'healed'", []).unwrap(), 1);
         let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
         drop(conn);
         assert!(!dir.join("thumbs.sqlite-wal").exists(), "the WAL is merged");
@@ -2047,13 +2049,11 @@ mod tests {
         drop(open(&dir, 1_000 * i64::GIB));
         {
             let file = Connection::open(cache_path(&dir)).unwrap();
-            file.execute_batch(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
+            let entries = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
                  INSERT INTO entries(id, file_id, height, mtime, rotation, content_gen, format, bytes, last_used)
-                 SELECT i, i, 100, 1, 0, 1, 'jpeg', 100, 0 FROM n;",
-            )
-            .unwrap();
-            file.execute_batch("UPDATE meta SET value = 0 WHERE key = 'healed'").unwrap();
+                 SELECT i, i, 100, 1, 0, 1, 'jpeg', 100, 0 FROM n";
+            assert_eq!(file.execute(entries, []).unwrap(), 1_000_000);
+            assert_eq!(file.execute("UPDATE meta SET value = 0 WHERE key = 'healed'", []).unwrap(), 1);
         }
         let started = std::time::Instant::now();
         let cache = open_quiet(&dir, CATALOG_ID, None);
@@ -2084,7 +2084,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Waits (ten seconds at most) until the cache's day check is recorded as done (`meta.healed`). A check queued at open
+    /// Waits (ten seconds at most) until the cache's day check is recorded as done (`meta.healed`). A check due at open
     /// runs on the writer, so a test that changes the totals waits for it first.
     fn wait_healed(dir: &Path) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2109,7 +2109,7 @@ mod tests {
         wait_healed(&dir);
         assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(2, 100, 5, 20)], None).unwrap());
         let mut file = Connection::open(cache_path(&dir)).unwrap();
-        file.execute_batch("UPDATE totals SET bytes = 999, count = 7").unwrap();
+        assert_eq!(file.execute("UPDATE totals SET bytes = 999, count = 7", []).unwrap(), 1);
         assert_eq!(heal_all(&mut file).unwrap(), Some(Drift { kept: (999, 7), actual: (30, 2) }));
         assert_eq!(cache.totals().unwrap(), (30, 2));
         assert_eq!(heal_all(&mut file).unwrap(), None);
@@ -2188,16 +2188,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A check queued by an open publishes its fix from the writer, when the writer makes it: not before `open` returns.
+    /// A check due at an open publishes its fix from the writer, when the writer makes it.
     #[test]
-    fn a_check_queued_at_open_publishes_the_fix_it_makes() {
+    fn a_check_due_at_open_publishes_the_fix_it_makes() {
         let dir = run_folder(SCRATCH, "fix-event").unwrap();
         drop(open(&dir, i64::GIB));
         wait_healed(&dir);
-        // A day on (the last check is put back a day), so this open queues a check, which fixes the totals.
+        // A day on (the last check is put back a day), so this open starts a check, which fixes the totals.
         let file = Connection::open(cache_path(&dir)).unwrap();
-        file.execute_batch("UPDATE totals SET bytes = 999, count = 7").unwrap();
-        file.execute_batch("UPDATE meta SET value = 0 WHERE key = 'healed'").unwrap();
+        assert_eq!(file.execute("UPDATE totals SET bytes = 999, count = 7", []).unwrap(), 1);
+        assert_eq!(file.execute("UPDATE meta SET value = 0 WHERE key = 'healed'", []).unwrap(), 1);
         let bus = Arc::new(Bus::new(4));
         let events = bus.subscribe();
         let cache = ThumbCache::open(
@@ -2224,8 +2224,10 @@ mod tests {
         let dir = run_folder(SCRATCH, "heal-daily").unwrap();
         drop(open(&dir, i64::GIB));
         wait_healed(&dir);
-        Connection::open(cache_path(&dir)).unwrap().execute_batch("UPDATE totals SET bytes = 999, count = 7").unwrap();
-        // Within the day of the last check, an open doesn't queue one: the drift stays until the next day's open.
+        let file = Connection::open(cache_path(&dir)).unwrap();
+        assert_eq!(file.execute("UPDATE totals SET bytes = 999, count = 7", []).unwrap(), 1);
+        drop(file);
+        // Within the day of the last check, an open doesn't start one: the drift stays until the next day's open.
         let bus = Arc::new(Bus::new(4));
         let events = bus.subscribe();
         let cache = ThumbCache::open(
@@ -2325,7 +2327,7 @@ mod tests {
         drop(cache);
         let (reopened, reason, path, why) = open_started_over(&dir, "rebuilt", None);
         assert!(why.contains("another catalog"), "{why}");
-        assert_eq!((reason, path), (StartOverReason::OtherCatalog, dir.join("thumbs.sqlite.stale")));
+        assert_eq!((reason, path), (StartOverReason::OtherCatalog, cache_path(&dir)));
         assert!(
             reopened.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_none(),
             "file 1 is another file now"

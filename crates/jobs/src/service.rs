@@ -296,31 +296,27 @@ impl Drop for Service {
 mod tests {
     use std::sync::mpsc;
 
-    use super::*;
+    use pg_model::meter::Counter;
+    use pg_testkit::gate;
 
-    /// Waits for the test's release of the body: a message, or the sender dropped, which releases it as well. The body
-    /// goes on either way, so both results are the same to it.
-    fn released(rx: &mpsc::Receiver<()>) {
-        rx.recv().unwrap_or(());
-    }
+    use super::*;
 
     #[test]
     fn the_body_runs_for_each_wake_and_returns_on_quit() {
-        // One entry per run of the body: the body's thread is the only writer, and the test reads the count.
-        let runs = Arc::new(Mutex::new(Vec::new()));
+        let runs = Arc::new(Counter::new());
         let counted = runs.clone();
         let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             while waker.wait(None) == Woke::Work {
-                counted.lock().unwrap().push(());
+                counted.add(1);
             }
         })
         .unwrap();
         // The first wait returns at once (started woken); the others wait for a wake.
-        pg_testkit::wait_until(Duration::from_secs(5), || "the body ran once", || !runs.lock().unwrap().is_empty());
+        pg_testkit::wait_until(Duration::from_secs(5), || "the body ran once", || runs.get() >= 1);
         service.wake();
         service.wake();
         assert!(service.stop_within(Duration::from_secs(5)));
-        assert!(!runs.lock().unwrap().is_empty());
+        assert!(runs.get() >= 1);
     }
 
     /// A service is idle only once its body is back in its wait: not from a wake on, however long the work it starts takes.
@@ -331,7 +327,10 @@ mod tests {
         let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             while waker.wait(None) == Woke::Work {
                 begun_tx.send(()).expect("the test holds the receiver until it has stopped the body");
-                released(&end_rx);
+                // The test ends each piece of work with a message, and the body itself by dropping the sender.
+                if end_rx.recv().is_err() {
+                    return;
+                }
             }
         })
         .unwrap();
@@ -366,8 +365,7 @@ mod tests {
         })
         .unwrap();
         let notifier = notifier_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let other = notifier;
-        let waker = std::thread::spawn(move || other.wake());
+        let waker = std::thread::spawn(move || notifier.wake());
         // The second wait returns as Work from the notifier's wake, not as Idle after the five seconds.
         let woke = woke_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(woke, Woke::Work);
@@ -379,13 +377,13 @@ mod tests {
     /// their count; an idle return took no wake.
     #[test]
     fn the_body_reads_the_tag_and_the_count_of_the_wake_it_took() {
-        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (go, held) = gate();
         let (seen_tx, seen_rx) = mpsc::channel();
         let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             let first = waker.wait(None);
             seen_tx.send((first, waker.woken_by(), waker.wakes())).expect("the test reads each wake");
-            // The test wakes twice while the body waits for its go, so the next wait takes both at once.
-            released(&go_rx);
+            // The test wakes twice while the body is held at the gate, so the next wait takes both at once.
+            held.wait();
             let second = waker.wait_for(None, "test");
             seen_tx.send((second, waker.woken_by(), waker.wakes())).expect("the test reads each wake");
             let third = waker.wait(Some(Duration::from_millis(5)));
@@ -396,7 +394,7 @@ mod tests {
         assert_eq!(seen_rx.recv_timeout(five).unwrap(), (Woke::Work, Some(START), 1));
         service.wake_by("first");
         service.wake();
-        go_tx.send(()).unwrap();
+        go.open();
         assert_eq!(seen_rx.recv_timeout(five).unwrap(), (Woke::Work, Some("first"), 2));
         assert_eq!(seen_rx.recv_timeout(five).unwrap(), (Woke::Idle, None, 0));
         service.stop();
@@ -418,13 +416,10 @@ mod tests {
 
     #[test]
     fn a_body_that_is_stuck_is_left_running_past_a_bounded_stop() {
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
-            released(&release_rx);
-        })
-        .unwrap();
+        let (release, stuck) = gate();
+        let service = Service::start("test", pg_span::resident!("service.test"), move |_| stuck.wait()).unwrap();
         assert!(!service.stop_within(Duration::from_millis(20)));
-        release_tx.send(()).unwrap();
+        release.open();
         // Released right before the second stop: the stop waits for the body to return, within its bound.
         assert!(service.stop_within(Duration::from_secs(5)));
     }
@@ -433,11 +428,8 @@ mod tests {
     /// returns. The body is released afterwards, so its thread ends.
     #[test]
     fn dropping_a_service_whose_bounded_stop_timed_out_does_not_wait_for_the_stuck_body() {
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
-            released(&release_rx);
-        })
-        .unwrap();
+        let (release, stuck) = gate();
+        let service = Service::start("test", pg_span::resident!("service.test"), move |_| stuck.wait()).unwrap();
         assert!(!service.stop_within(Duration::from_millis(20)));
         let (dropped_tx, dropped_rx) = mpsc::channel();
         let dropper = std::thread::spawn(move || {
@@ -446,8 +438,8 @@ mod tests {
         });
         let returned = dropped_rx.recv_timeout(Duration::from_secs(5));
         // Released whether or not the drop returned, so a failure does not leave the body blocked.
-        release_tx.send(()).unwrap();
-        assert!(returned.is_ok(), "the drop waited for a body that was stuck");
+        release.open();
+        returned.expect("the drop does not wait for a body that is stuck");
         dropper.join().expect("the drop ended");
     }
 
@@ -460,13 +452,10 @@ mod tests {
 
     #[test]
     fn a_body_is_running_until_it_returns() {
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
-            released(&release_rx);
-        })
-        .unwrap();
+        let (release, held) = gate();
+        let service = Service::start("test", pg_span::resident!("service.test"), move |_| held.wait()).unwrap();
         assert!(service.is_running());
-        release_tx.send(()).unwrap();
+        release.open();
         let start = std::time::Instant::now();
         while service.is_running() {
             assert!(start.elapsed() < Duration::from_secs(5), "the body didn't end");

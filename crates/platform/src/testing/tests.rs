@@ -3,7 +3,7 @@
 use super::seam::{Hook, Hooked, set};
 use super::*;
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
@@ -22,7 +22,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// Installs `hook` for the test, on this thread, until the guard drops.
-fn hook(hook: impl for<'a> FnMut(&Step<'a>) + 'static) -> Hooked {
+fn hook(hook: impl FnMut(Step) + 'static) -> Hooked {
     let boxed: Hook = Box::new(hook);
     set(boxed)
 }
@@ -141,7 +141,7 @@ fn an_earlier_builds_folder_is_removed_only_under_its_lock() {
     let refused: Rc<RefCell<Option<io::ErrorKind>>> = Rc::new(RefCell::new(None));
     let seen = refused.clone();
     let _guard = hook(move |step| {
-        if matches!(step, Step::OldBeforeRemove(_)) {
+        if matches!(step, Step::OldBeforeRemove) {
             // A claim of the same name, while the cleanup is about to remove the folder: it is refused.
             *seen.borrow_mut() = lock::create_held(&lock_path).err().map(|err| err.kind());
         }
@@ -160,7 +160,7 @@ fn a_claim_made_between_a_cleanups_look_and_its_lock_keeps_the_folder() {
     let claimed: Rc<RefCell<Option<HeldLock>>> = Rc::new(RefCell::new(None));
     let kept = claimed.clone();
     let _guard = hook(move |step| {
-        if matches!(step, Step::SweepBeforeAcquire(_)) {
+        if matches!(step, Step::SweepBeforeAcquire) {
             // A claim of the same name, as a run makes one: its lock first.
             *kept.borrow_mut() = lock::create_held(&lock_path).ok();
         }
@@ -175,7 +175,7 @@ fn a_cleanup_during_each_step_of_a_claim_keeps_the_claim() {
     let base = fixture("claim-steps");
     let root = base.clone();
     let _guard = hook(move |step| {
-        if matches!(step, Step::ClaimLocked(_) | Step::ClaimMade(_)) {
+        if matches!(step, Step::ClaimLocked | Step::ClaimMade) {
             sweep(&root, "steps");
         }
     });
@@ -194,7 +194,7 @@ fn a_claim_whose_hidden_name_a_cleanup_takes_starts_over() {
     let mut done = false;
     let _guard = hook(move |step| {
         // Once: the cleanup takes the hidden name of the first attempt, and the claim makes the next one.
-        if matches!(step, Step::ClaimHidden(_)) && !done {
+        if matches!(step, Step::ClaimHidden) && !done {
             done = true;
             sweep(&root, "hidden");
         }
@@ -216,7 +216,7 @@ fn a_lock_whose_name_was_made_again_is_not_taken() {
     let again = path.clone();
     let mut done = false;
     let _guard = hook(move |step| {
-        if matches!(step, Step::TakeLocked(_)) && !done {
+        if matches!(step, Step::TakeLocked) && !done {
             done = true;
             fs::remove_file(&again).unwrap();
             fs::write(&again, b"new").unwrap();
@@ -236,7 +236,7 @@ fn a_claim_made_in_a_cleanups_delete_window_survives() {
     let root = base.clone();
     let claim_folder = folder.clone();
     let _guard = hook(move |step| {
-        if matches!(step, Step::BeforeClose(_)) {
+        if matches!(step, Step::BeforeClose) {
             // The cleanup has removed the folder and the lock's name: a claim of the same name, then a cleanup of its own.
             let lock = lock::create_held(&root.join("window-999999999-0.owner")).unwrap();
             // The cleanup removed this folder, so the claim makes it new: a folder left there is the bug this test is for.
@@ -293,8 +293,7 @@ fn child_holds_a_run_folder() {
     let folder = run_in(&base(SCRATCH), &prefix).unwrap();
     println!("PG_TESTING_HELD {}", folder.display());
     let mut rest = Vec::new();
-    let read = std::io::stdin().read_to_end(&mut rest).unwrap();
-    assert_eq!(read, rest.len(), "stdin was read to its end");
+    crate::file::append_rest(&mut std::io::stdin(), &mut rest).unwrap();
 }
 
 #[test]

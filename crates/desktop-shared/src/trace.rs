@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use pg_model::meter::Peak;
 use pg_trace::{pg_stage_first_frame, pg_stage_ready};
 
 impl qobject::Stages {
@@ -41,7 +42,7 @@ static ANCHOR: OnceLock<Instant> = OnceLock::new();
 static LAST_BEAT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The latest a beat has come since the gauge was last read, in milliseconds past [`HEARTBEAT`].
-static WORST_LAG_MS: AtomicU64 = AtomicU64::new(0);
+static WORST_LAG_MS: Peak = Peak::new();
 
 /// Now, on the beats' clock.
 fn now_ms() -> u64 {
@@ -56,12 +57,7 @@ fn beat(now: u64) {
         pg_span::gauge("ui.lag_ms", || lag_now(now_ms()));
         return;
     }
-    // Only the Qt thread beats (`heartbeat`), so no other write can come between this load and the store: the mark is
-    // raised exactly as `fetch_max` raises it.
-    let late = lateness(last, now);
-    if late > WORST_LAG_MS.load(Ordering::Relaxed) {
-        WORST_LAG_MS.store(late, Ordering::Relaxed);
-    }
+    WORST_LAG_MS.raise(lateness(last, now));
 }
 
 /// The gauge `ui.lag_ms` at `now`: the latest beat since the last read, or the beat overdue now when it is later (a GUI
@@ -71,7 +67,7 @@ fn beat(now: u64) {
 fn lag_now(now: u64) -> u64 {
     let last = LAST_BEAT_MS.load(Ordering::Relaxed);
     let overdue = if last == 0 { 0 } else { lateness(last, now) };
-    WORST_LAG_MS.swap(0, Ordering::Relaxed).max(overdue).max(pg_desktop_core::pump::take_longest_held_ms())
+    WORST_LAG_MS.take().max(overdue).max(pg_desktop_core::pump::take_longest_held_ms())
 }
 
 /// Takes the trace's anchor before the first stage.

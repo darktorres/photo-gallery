@@ -3,9 +3,7 @@
 //! Multimedia share (`gpu_device`). The `pg.gallery.media` QML module holds their QObject types, which have no QML files.
 
 pub mod animation;
-// The cxx-qt and cxx bridges and the state they hold. cxx-qt-build takes one directory per QML module (src/bridges/), and
-// its generated code writes `unsafe` on every item, so the allow covers that module and nothing written by hand.
-#[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
+// The cxx-qt and cxx bridges and the state they hold: cxx-qt-build takes one directory per QML module (src/bridges/).
 pub mod bridges;
 pub mod frame_sink;
 pub mod gpu_device;

@@ -1,5 +1,5 @@
 //! The cxx-qt bridge of [`crate::video_player`]: the declarations alone, so that the allow the macro's output needs is
-//! on the `bridges` module (`lib.rs`), not on anything written here.
+//! on this module's line in `bridges.rs`, not on anything written here.
 
 /// The video player's source device: its C++ type and calls (cpp/video_source.h). No QObject.
 #[cxx_qt::bridge]

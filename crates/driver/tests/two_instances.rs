@@ -29,24 +29,15 @@ const WARNING: &str = "previous run ended with these spans open";
 const PICTURES: usize = 12;
 const PICTURE: (u32, u32) = (1600, 1200);
 
-/// A child process, killed when the test ends, so a failed assertion does not leave it running.
+/// A child process, killed when the test ends, so a failed assertion does not leave it running. A child that can't be
+/// ended fails the test, unless the test is failing already.
 struct Driver(Child);
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        match self.0.try_wait() {
-            // Still running: killed, and reaped so that none is left behind. A child that has ended needs nothing.
-            Ok(None) => {
-                if let Err(error) = self.0.kill() {
-                    pg_platform::testing::say(&format!("could not kill a driver process: {error}"));
-                }
-                if let Err(error) = self.0.wait() {
-                    pg_platform::testing::say(&format!("could not reap a driver process: {error}"));
-                }
-            }
-            Ok(Some(_)) => {}
-            Err(error) => pg_platform::testing::say(&format!("could not look at a driver process: {error}")),
-        }
+        // A child that has ended already is no error to kill, and the wait reaps it so that none is left behind.
+        let ended = self.0.kill().and_then(|()| self.0.wait());
+        assert!(ended.is_ok() || std::thread::panicking(), "a driver process could not be ended: {ended:?}");
     }
 }
 

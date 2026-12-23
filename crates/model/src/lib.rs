@@ -19,6 +19,8 @@
 //!   the reader counts the lanes learned per disk (`profile`).
 //! - The settings and limits every crate shares: the background features the owner can switch off (`features`), the
 //!   grid's and the thumbnail cache's size values (`size`), and the versions of the persisted artifacts (`versions`).
+//! - The small tools every crate shares: the numbers many threads move (`meter`), the changes to a map, a set or a queue
+//!   that return nothing (`containers`), and text and hex built in memory (`text`).
 
 // no_std: the model reads no clock, thread, file, socket, process or environment, by construction. The `specta` feature
 // (the web client's TypeScript types) needs std: its derive expands to `::std` paths.
@@ -33,6 +35,7 @@ pub mod addition;
 pub mod analysis;
 pub mod bytes;
 pub mod cache;
+pub mod containers;
 pub mod date;
 pub mod details;
 pub mod detection;
@@ -49,6 +52,7 @@ pub mod job;
 pub mod ledger;
 pub mod location;
 pub mod media;
+pub mod meter;
 pub mod name;
 pub mod notice;
 pub mod num;
@@ -66,6 +70,7 @@ pub mod root;
 pub mod rules;
 pub mod size;
 pub mod state;
+pub mod text;
 pub mod tree;
 pub mod turns;
 pub mod upcase;

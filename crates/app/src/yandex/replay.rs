@@ -19,6 +19,7 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use pg_model::containers::MapExt as _;
 use pg_model::format::Format;
 use pg_yandex::{
     Download, Gate, OtherSize, Permit, ResultUrl, Similar, SimilarPage, Upload, YandexError, is_captcha_page,
@@ -58,7 +59,7 @@ impl Recording {
                     return Err(format!("downloads.tsv: {name:?} is not a file name in the session folder"));
                 }
                 let bytes = std::fs::read(file(name)).map_err(|e| format!("{}: {e}", file(name).display()))?;
-                *downloads.entry(url.to_string()).or_default() = bytes;
+                downloads.put(url.to_string(), bytes);
             }
         }
         Ok(Recording { upload, other_sizes, similar, downloads })
@@ -264,8 +265,7 @@ mod tests {
     #[test]
     fn a_recorded_file_is_found_by_the_address_as_recorded() {
         let url = ResultUrl::parse("https://a.example").unwrap();
-        let mut downloads = BTreeMap::new();
-        assert!(downloads.insert("https://a.example".to_string(), b"recorded".to_vec()).is_none());
+        let downloads = BTreeMap::from([("https://a.example".to_string(), b"recorded".to_vec())]);
         let recording =
             Arc::new(Recording { upload: String::new(), other_sizes: String::new(), similar: Vec::new(), downloads });
         let gate = Gate::new(pg_yandex::PER_SERVER);

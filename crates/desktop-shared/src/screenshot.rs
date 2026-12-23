@@ -90,22 +90,13 @@ fn millis(seconds: f64) -> i32 {
 mod tests {
     use std::path::PathBuf;
 
+    use pg_testkit::RunFolder;
+
     use super::*;
 
-    /// A scratch folder, removed when it goes.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            Self(pg_testkit::run_folder("scratch_desktop", &format!("screenshot-{tag}")).unwrap())
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0)
-                .unwrap_or_else(|e| eprintln!("the scratch folder {} stays: {e}", self.0.display()));
-        }
+    /// The run folder of the test `tag`, removed when it goes.
+    fn scratch(tag: &str) -> RunFolder {
+        RunFolder::new(pg_testkit::run_folder("scratch_desktop", &format!("screenshot-{tag}")).unwrap())
     }
 
     fn log_of(path: &Path) -> PathBuf {
@@ -116,8 +107,8 @@ mod tests {
 
     #[test]
     fn the_image_and_its_settle_log_are_written_at_the_exact_path() {
-        let dir = Scratch::new("exact");
-        let path = dir.0.join(pg_platform::testing::odd_name("shot"));
+        let dir = scratch("exact");
+        let path = dir.join(pg_platform::testing::odd_name("shot"));
         write_taken(&path, b"\x89PNG", true, "settled after 5 ms").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG");
         assert_eq!(std::fs::read_to_string(log_of(&path)).unwrap(), "settled after 5 ms\n");
@@ -125,8 +116,8 @@ mod tests {
 
     #[test]
     fn a_window_that_cant_be_encoded_leaves_its_log_and_no_image() {
-        let dir = Scratch::new("unencoded");
-        let path = dir.0.join(pg_platform::testing::odd_name("shot"));
+        let dir = scratch("unencoded");
+        let path = dir.join(pg_platform::testing::odd_name("shot"));
         let err = write_taken(&path, &[], true, "timed out after 10000 ms").unwrap_err();
         assert_eq!(err.to_string(), "the window can't be encoded as a PNG");
         assert!(!path.exists());
@@ -135,9 +126,9 @@ mod tests {
 
     #[test]
     fn no_window_and_an_unencoded_window_say_different_things() {
-        let dir = Scratch::new("reasons");
-        let no_window = write_taken(&dir.0.join("none.png"), &[], false, "timed out").unwrap_err().to_string();
-        let unencoded = write_taken(&dir.0.join("bad.png"), &[], true, "timed out").unwrap_err().to_string();
+        let dir = scratch("reasons");
+        let no_window = write_taken(&dir.join("none.png"), &[], false, "timed out").unwrap_err().to_string();
+        let unencoded = write_taken(&dir.join("bad.png"), &[], true, "timed out").unwrap_err().to_string();
         assert_eq!(no_window, "there is no window to save");
         assert_ne!(no_window, unencoded);
     }

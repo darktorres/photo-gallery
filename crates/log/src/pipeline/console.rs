@@ -7,6 +7,7 @@ use std::fmt::{self, Debug};
 use std::io::{self, Write as _};
 use std::sync::OnceLock;
 
+use pg_model::text::Text;
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
@@ -50,21 +51,18 @@ fn build(directives: &str) -> Result<EnvFilter, String> {
         .map_err(|error| error.to_string())
 }
 
-/// The console's filter: events the directives admit, and no span at all. The counter events `pg_span::Counts` emits are
-/// not console lines: the file layer reads them.
+/// The console's filter: events the directives admit, and no span at all.
 struct EventsOnly {
     env: reload::Layer<EnvFilter, Registry>,
 }
 
 impl Filter<Registry> for EventsOnly {
     fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, Registry>) -> bool {
-        meta.is_event()
-            && meta.target() != pg_span::COUNT_TARGET
-            && <reload::Layer<EnvFilter, Registry> as Filter<Registry>>::enabled(&self.env, meta, cx)
+        meta.is_event() && <reload::Layer<EnvFilter, Registry> as Filter<Registry>>::enabled(&self.env, meta, cx)
     }
 
     fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
-        if meta.is_event() && meta.target() != pg_span::COUNT_TARGET {
+        if meta.is_event() {
             <reload::Layer<EnvFilter, Registry> as Filter<Registry>>::callsite_enabled(&self.env, meta)
         } else {
             Interest::never()
@@ -84,7 +82,8 @@ impl<S: Subscriber> Layer<S> for ConsoleLayer {
         let mut fields = Line::default();
         event.record(&mut fields);
         let meta = event.metadata();
-        let line = format!("{:>5} {}: {}{}", meta.level(), meta.target(), fields.message, fields.rest);
+        let (message, rest) = (fields.message.as_str(), fields.rest.as_str());
+        let line = format!("{:>5} {}: {message}{rest}", meta.level(), meta.target());
         // A console that cannot be written to is no reason to fail the command: the record is in the run file, so a failed
         // write is left out here on purpose.
         writeln!(io::stderr().lock(), "{line}").unwrap_or_default();
@@ -104,24 +103,24 @@ impl fmt::Display for DebugText<'_> {
 /// An event's text: the message, and the other fields as ` name=value`.
 #[derive(Default)]
 struct Line {
-    message: String,
-    rest: String,
+    message: Text,
+    rest: Text,
 }
 
 impl Visit for Line {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
-            self.message.push_str(value);
+            self.message.add(format_args!("{value}"));
         } else {
-            self.rest.push_str(&format!(" {}={}", field.name(), DebugText(&value)));
+            self.rest.add(format_args!(" {}={}", field.name(), DebugText(&value)));
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         if field.name() == "message" {
-            self.message.push_str(&DebugText(value).to_string());
+            self.message.add(format_args!("{}", DebugText(value)));
         } else {
-            self.rest.push_str(&format!(" {}={}", field.name(), DebugText(value)));
+            self.rest.add(format_args!(" {}={}", field.name(), DebugText(value)));
         }
     }
 }

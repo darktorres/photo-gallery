@@ -20,6 +20,10 @@ pub enum Error {
     /// a damage check finds it (`pg_dbfile::Damage::in_chain`).
     #[error("{0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// A statement changed another number of rows than the cache's own state allows: a row it has just read or made is
+    /// not there.
+    #[error(transparent)]
+    RowCount(#[from] pg_dbfile::WrongRowCount),
     /// A file-system call that has no step of its own.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -41,12 +45,6 @@ pub(crate) fn is_value(e: &rusqlite::Error) -> bool {
             | rusqlite::Error::FromSqlConversionFailure(..)
             | rusqlite::Error::IntegralValueOutOfRange(..)
     )
-}
-
-/// Whether a statement changed the one row it must, by its count `changed`: any other count is the error SQLite's own
-/// checks give (`StatementChangedRows`, as the catalog's checks give it).
-pub(crate) fn one_row(changed: usize) -> rusqlite::Result<()> {
-    if changed == 1 { Ok(()) } else { Err(rusqlite::Error::StatementChangedRows(changed)) }
 }
 
 impl Error {

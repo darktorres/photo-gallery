@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use crate::core::Catalog;
-use crate::lifecycle::{set_borders_version, set_import_version, set_thumbs_version};
+use crate::lifecycle::{MarkChange, set_borders_version, set_import_version, set_thumbs_version};
 use crate::queue;
 use pg_model::ids::FileId;
 use pg_model::rating::Rating;
@@ -114,23 +114,11 @@ pub(crate) fn set_missing(c: &Catalog, id: FileId) {
 /// missing first, as the writers' displace does), interned as a writer interns it: the fixture inserts every file on
 /// volume 1, so a test that spreads files over volumes moves them here.
 pub(crate) fn set_volume(c: &Catalog, id: FileId, volume: Option<i64>) {
-    match volume {
-        Some(serial) => {
-            // A volume the catalog has already is not inserted again: zero rows is normal, and the count is logged.
-            let added = c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (?1)", [serial]).unwrap();
-            tracing::debug!(serial, added, "fixture.volume.interned");
-        }
-        None => set_missing(c, id),
+    let volume = volume.map(|serial| crate::types::volume_id(&c.conn, serial.cast_unsigned()).unwrap());
+    if volume.is_none() {
+        set_missing(c, id);
     }
-    assert_eq!(
-        c.conn
-            .execute(
-                "UPDATE files SET volume = (SELECT id FROM volumes WHERE serial = ?2) WHERE id = ?1",
-                params![id.get(), volume],
-            )
-            .unwrap(),
-        1
-    );
+    assert_eq!(c.conn.execute("UPDATE files SET volume = ?2 WHERE id = ?1", params![id.get(), volume]).unwrap(), 1);
 }
 
 /// A file's size changed in the catalog alone, on its links (the triggers move it to the file and the thumbnail source).
@@ -347,11 +335,10 @@ pub(crate) fn older_import_version(c: &Catalog) {
         .unwrap();
 }
 
-/// This build starts on the catalog: its import version is taken, and the files it changes are due again.
-pub(crate) fn start_import_version(c: &Catalog) {
-    // Raised when the stored version was older, Same when it was this build's already: the caller's own checks say which.
-    let change = set_import_version(&c.conn, IMPORT_VERSION).unwrap();
-    tracing::debug!(?change, "fixture.start.import_version");
+/// This build starts on the catalog: its import version is taken, and the files it changes are due again. What it did to
+/// the stored version.
+pub(crate) fn start_import_version(c: &Catalog) -> MarkChange {
+    set_import_version(&c.conn, IMPORT_VERSION).unwrap()
 }
 
 /// The stored borders version, older than this build's detector. 0 is the sentinel for an older build's mark: the
@@ -360,11 +347,9 @@ pub(crate) fn older_borders_version(c: &Catalog) {
     assert_eq!(c.conn.execute("UPDATE meta SET value = 0 WHERE key = 'borders_version'", []).unwrap(), 1);
 }
 
-/// This build starts on the catalog: its detector's version is taken.
-pub(crate) fn start_borders_version(c: &Catalog) {
-    // Raised when the stored version was older, Same when it was this build's already: the caller's own checks say which.
-    let change = set_borders_version(&c.conn, BORDERS_VERSION).unwrap();
-    tracing::debug!(?change, "fixture.start.borders_version");
+/// This build starts on the catalog: its detector's version is taken. What it did to the stored version.
+pub(crate) fn start_borders_version(c: &Catalog) -> MarkChange {
+    set_borders_version(&c.conn, BORDERS_VERSION).unwrap()
 }
 
 /// A later build's detector has taken the catalog's borders mark: this build's detections are refused.
@@ -385,10 +370,9 @@ pub(crate) fn older_thumbs_version(c: &Catalog) {
 }
 
 /// This build starts on the catalog: its thumbnailer's version is taken, and a failure of an older one is listed again.
-pub(crate) fn start_thumbs_version(c: &Catalog) {
-    // Raised when the stored version was older, Same when it was this build's already: the caller's own checks say which.
-    let change = set_thumbs_version(&c.conn, THUMBS_VERSION, crate::ledger::failure::relist_thumbs_panics).unwrap();
-    tracing::debug!(?change, "fixture.start.thumbs_version");
+/// What it did to the stored version.
+pub(crate) fn start_thumbs_version(c: &Catalog) -> MarkChange {
+    set_thumbs_version(&c.conn, THUMBS_VERSION, crate::ledger::failure::relist_thumbs_panics).unwrap()
 }
 
 /// The rating the catalog holds for a file (`ratings`), unrated as `None`.

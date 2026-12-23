@@ -228,7 +228,7 @@ impl serde::Serialize for Name {
             Ok(s) => serializer.serialize_str(s),
             Err(_) => {
                 let mut st = serializer.serialize_struct("Name", 1)?;
-                st.serialize_field("b", &hex_encode(&self.0))?;
+                st.serialize_field("b", &crate::text::hex(&self.0))?;
                 st.end()
             }
         }
@@ -251,16 +251,6 @@ impl<'de> serde::Deserialize<'de> for Name {
             }
         }
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        // Each nibble is below 16, so each is a digit (lower case).
-        out.extend(char::from_digit(u32::from(b >> 4), 16));
-        out.extend(char::from_digit(u32::from(b & 0x0F), 16));
-    }
-    out
 }
 
 /// The bytes a hex text (two digits a byte, either case) holds; `None` for an odd length or any other character. Every
@@ -447,10 +437,19 @@ mod laws {
             let name = Name::from_raw(&bytes);
             prop_assert_eq!(name.as_bytes(), bytes.as_slice());
             // Every byte is in exactly one unit, and the units do not panic on any input.
-            let _ = name.display();
+            prop_assert_eq!(name.display().is_empty(), bytes.is_empty());
             let mut key = Vec::new();
             name.push_upcase(&mut key);
-            let _ = name.units().count();
+            let held: usize = name
+                .units()
+                .map(|unit| match unit {
+                    Unit::Char(c) => c.len_utf8(),
+                    // A surrogate is three bytes of WTF-8.
+                    Unit::Surrogate(_) => 3,
+                    Unit::Byte(_) => 1,
+                })
+                .sum();
+            prop_assert_eq!(held, bytes.len());
         }
 
         #[test]

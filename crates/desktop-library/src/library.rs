@@ -418,9 +418,7 @@ impl qobject::Library {
     pub fn refresh_drives(self: Pin<&mut Self>) {
         let watch = app::get().mount_watch();
         if !watch.devices_notify() {
-            // The read's ticket is the watch's to log (`mounts.event`); the window waits for nothing, so it is not kept.
-            let ticket = watch.request_read();
-            tracing::debug!(?ticket, "the drives were asked to be read again");
+            watch.refresh();
         }
     }
 

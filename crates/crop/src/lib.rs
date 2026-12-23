@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use pg_catalog::{Catalog, CropSource};
 use pg_edit::crop::{self, crop};
+use pg_model::containers::{MapExt as _, SetExt as _};
 use pg_model::location::{Location, ShowLocation};
 use pg_model::name::Name;
 use pg_model::path::{PathArena, PathRef};
@@ -264,7 +265,7 @@ impl VolumeFolders {
         let rules = catalog.rules();
         let mut labels: BTreeMap<u64, String> = catalog.volume_labels()?.into_iter().collect();
         for m in mounts.mounts() {
-            *labels.entry(m.volume).or_default() = m.label.clone();
+            labels.put(m.volume, m.label.clone());
         }
         let key = |label: &str| rules.name_key(&Name::from(label));
         let mut uses: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
@@ -477,8 +478,8 @@ pub fn save_with(
         None,
         |Sunk { index, item: job, settled, read: len }| {
             let Settled::Ran(result) = settled else { return Ok(true) };
-            let fresh = done.insert(index);
-            debug_assert!(fresh, "a job settles once");
+            // A job settles once.
+            done.put_new(index);
             let result = ran(result);
             ctl.add(len, result.is_err());
             match result {
@@ -768,8 +769,8 @@ pub fn cut_with(
         None,
         |Sunk { index, item: job, settled, read: len }| {
             let Settled::Ran(result) = settled else { return Ok(true) };
-            let fresh = done.insert(index);
-            debug_assert!(fresh, "a job settles once");
+            // A job settles once.
+            done.put_new(index);
             let result = ran(result).and_then(|written| match written {
                 CutWritten::Saved { after } => {
                     // The original is cut whatever the catalog says after this, so its thumbnails are forgotten either way.
@@ -1034,7 +1035,7 @@ mod tests {
         assert!(!temp.exists());
         let time = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
         assert_eq!(time(&out), time(&source));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A rename that fails (the copy's folder is gone) leaves no temporary, and no copy.
@@ -1045,7 +1046,7 @@ mod tests {
         assert!(publish(&temp, &out, b"cropped", &source).is_err());
         assert!(!temp.exists(), "the temporary is removed");
         assert!(!out.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A failure after the write (the source's time can't be read: it is gone) leaves no temporary; nor does a
@@ -1062,6 +1063,6 @@ mod tests {
         assert!(publish(&temp, &out, b"cropped", &source).is_err());
         assert!(!temp.exists());
         assert!(!out.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

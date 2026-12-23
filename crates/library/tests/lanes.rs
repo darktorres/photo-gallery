@@ -11,7 +11,6 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pg_catalog::{Catalog, Role};
@@ -22,6 +21,7 @@ use pg_jobs_testkit::{Quiet, RecordingSink};
 use pg_library::mask::{PassKind, PassMask};
 use pg_library::runner::{Runner, RunnerConfig};
 use pg_library::shared::{FeatureCell, HeightCell};
+use pg_model::containers::OptionExt as _;
 use pg_model::features::Features;
 use pg_model::location::Location;
 use pg_model::notice::{KeyBuf, Notice, Trigger};
@@ -137,8 +137,8 @@ fn start_sinking(
 struct HoldAtFirstBatch {
     /// Whether a batch has been stored.
     stored: Box<dyn Fn() -> bool + Send + Sync>,
-    held: AtomicBool,
-    released: AtomicBool,
+    /// Where the writer is held. Once the test has opened the gate, no later batch waits.
+    gate: pg_testkit::GateWait,
 }
 
 impl NoticeSink for HoldAtFirstBatch {
@@ -149,9 +149,8 @@ impl NoticeSink for HoldAtFirstBatch {
     fn resolve(&self, _: Trigger) {}
 
     fn poke(&self) {
-        if !self.released.load(Ordering::SeqCst) && (self.stored)() {
-            self.held.store(true, Ordering::SeqCst);
-            pg_testkit::wait_until(WAIT, || "the test to let the writer go", || self.released.load(Ordering::SeqCst));
+        if (self.stored)() {
+            self.gate.wait();
         }
     }
 }
@@ -187,18 +186,16 @@ fn pending(catalog: &Catalog, root: &Location) -> Result<u64> {
     Ok(catalog.import_cursor(&[id])?.total())
 }
 
-/// Drives whose answer for the folder `b` waits until `open` is set, as a drive that does not answer does.
-struct Gate {
+/// Drives whose answer for the folder `b` waits until the test opens the gate, as a drive that does not answer does.
+struct LateForB {
     drives: Fake,
-    open: Arc<AtomicBool>,
+    gate: pg_testkit::GateWait,
 }
 
-impl Drives for Gate {
+impl Drives for LateForB {
     fn of(&self, path: &Path) -> io::Result<Drive> {
         if path.file_name().is_some_and(|name| name == "b") {
-            while !self.open.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            self.gate.wait();
         }
         self.drives.of(path)
     }
@@ -235,10 +232,12 @@ fn a_root_whose_drive_answers_late_is_not_read_until_it_joins_the_lane() {
     pictures(&dir, &catalog_path, "a", 3).unwrap();
     pictures(&dir, &catalog_path, "b", 3).unwrap();
     let mounts = pg_platform::testing::system_mounts().0;
-    let open = Arc::new(AtomicBool::new(false));
-    let drives = Gate { drives: Fake(vec![("a", disk(1)), ("b", disk(1))]), open: open.clone() };
+    let (opener, at_gate) = pg_testkit::gate();
+    let drives = LateForB { drives: Fake(vec![("a", disk(1)), ("b", disk(1))]), gate: at_gate };
     let (runner, _quiet) =
         start_with(&dir, &catalog_path, drives, Features::ALL, mounts, one_at_a_time(&[PassKind::Import])).unwrap();
+    // Declared after the runner, so a failed assertion opens the gate before the runner's drop waits for its threads.
+    let b_answers = opener;
     runner.wake();
     let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
     pg_testkit::wait_until(WAIT, || "a's files to be imported", || pending(&catalog, &a).is_ok_and(|left| left == 0));
@@ -248,7 +247,7 @@ fn a_root_whose_drive_answers_late_is_not_read_until_it_joins_the_lane() {
     assert_eq!(rows[0].folder, b);
     assert!(matches!(rows[0].why, Unlaned::Asking { .. }), "{rows:?}");
     assert_eq!(pending(&catalog, &b).unwrap(), 3, "no file of b was read");
-    open.store(true, Ordering::SeqCst);
+    b_answers.open();
     pg_testkit::wait_until(WAIT, || "b's files to be imported", || pending(&catalog, &b).is_ok_and(|left| left == 0));
     let lanes = runner.lane_progress();
     assert_eq!(
@@ -289,16 +288,17 @@ fn a_lanes_import_goes_on_from_its_count_when_a_root_is_added_and_when_its_round
     let drives = Fake(vec![("a", disk(1)), ("b", disk(2))]);
     let config = one_at_a_time(&[PassKind::Scans, PassKind::Import]);
     let (path, folder) = (catalog_path.clone(), a.clone());
+    let (opener, at_gate) = pg_testkit::gate();
     let sink = Arc::new(HoldAtFirstBatch {
         stored: Box::new(move || {
             let catalog = Catalog::open(&path, PATH_RULES, Role::Keeper).unwrap();
             pending(&catalog, &folder).unwrap() < files
         }),
-        held: AtomicBool::new(false),
-        released: AtomicBool::new(false),
+        gate: at_gate,
     });
-    let (runner, _quiet) =
-        start_sinking(&dir, &catalog_path, drives, Features::ALL, mounts, config, sink.clone()).unwrap();
+    let (runner, _quiet) = start_sinking(&dir, &catalog_path, drives, Features::ALL, mounts, config, sink).unwrap();
+    // Declared after the runner, so a failed assertion opens the gate before the runner's drop waits for its threads.
+    let gate = opener;
     runner.wake();
     let import = |number: usize| {
         let lane = runner.lane_progress().into_iter().find(|lane| lane.number == number)?;
@@ -306,12 +306,13 @@ fn a_lanes_import_goes_on_from_its_count_when_a_root_is_added_and_when_its_round
     };
     pg_testkit::wait_until(WAIT, || "a's lane", || runner.lanes() == 1);
     let number = runner.lane_progress()[0].number;
-    pg_testkit::wait_until(WAIT, || "a batch to be stored", || sink.held.load(Ordering::SeqCst));
+    // A batch is stored, and the writer is held behind it.
+    gate.reached(1);
     // Paused in the middle of its list, so what comes next finds it there.
     assert!(runner.set_lane_paused(number, true));
     let before = import(number).expect("the import is in its list, its writer held");
     assert!(before.done > 0 && before.done < files, "the pause came in the middle of the list: {}", before.done);
-    sink.released.store(true, Ordering::SeqCst);
+    gate.open();
     assert_eq!(before.total, files, "the total is every file pending when the list was opened");
 
     assert!(catalog.add_root(&far).unwrap());
@@ -336,9 +337,7 @@ fn a_lanes_import_goes_on_from_its_count_when_a_root_is_added_and_when_its_round
                 assert!(progress.done >= most, "done went down: {} after {most}", progress.done);
                 assert_eq!(progress.total, files, "the total is what was done and what is left");
                 most = progress.done;
-                if resumed.is_none() {
-                    resumed = Some(progress.done);
-                }
+                resumed.keep_first(progress.done);
             }
             pending(&catalog, &a).is_ok_and(|left| left == 0)
         },

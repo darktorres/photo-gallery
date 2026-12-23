@@ -14,6 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use pg_model::containers::{MapExt as _, SetExt as _};
+
 use crate::backoff::Backoff;
 
 use super::types::{Event, EventKind, ReadKey, Sink, Watching};
@@ -63,8 +65,7 @@ struct Linked<L> {
 }
 
 /// Everything the helper and the callbacks share, under one lock. Every map here is keyed by a volume link, so each holds
-/// at most the volumes the system lists (a handful): the removals by key below are `retain`s over those, which cost what a
-/// keyed `remove` would for so few entries, and which need no result to be dropped.
+/// at most the volumes the system lists (a handful).
 struct State<L> {
     /// Set by [`Watch::stop`]: no registration is made after it.
     stopped: bool,
@@ -189,9 +190,9 @@ fn reconcile<R: Registrar>(shared: &Shared<R::Link>, reg: &R, sink: &Sink, hit: 
     for key in unregister {
         let gone = {
             let mut st = lock(shared);
-            st.pending.retain(|kept, _| kept != &key);
-            st.keyless.retain(|kept, _| kept != &key);
-            st.failures.retain(|kept, _| kept != &key);
+            st.pending.forget(&key);
+            st.keyless.forget(&key);
+            st.failures.forget(&key);
             st.links.remove(&key)
         };
         if let Some(linked) = gone {
@@ -211,7 +212,7 @@ fn reconcile<R: Registrar>(shared: &Shared<R::Link>, reg: &R, sink: &Sink, hit: 
             if st.denied.contains(&key) {
                 continue;
             }
-            st.pending.extend([(key.clone(), 0)]);
+            st.pending.put(key.clone(), 0);
         }
         match reg.register(&link, Arc::clone(hit)) {
             Ok(handle) => {
@@ -222,24 +223,20 @@ fn reconcile<R: Registrar>(shared: &Shared<R::Link>, reg: &R, sink: &Sink, hit: 
                     reg.unregister(handle);
                     return;
                 }
-                st.failures.retain(|kept, _| kept != &key);
+                st.failures.forget(&key);
                 if known.is_none() {
-                    st.keyless.extend([(key.clone(), 0)]);
+                    st.keyless.put(key.clone(), 0);
                 }
-                let displaced = st.links.insert(key, Linked { link, handle });
+                // New: only this thread registers, and only a key with no registration, each once in a pass.
+                st.links.put_new(key, Linked { link, handle });
                 drop(st);
-                // The key was not registered when this one was made, so nothing is displaced. If a registration was
-                // there after all, it is undone here rather than leaked when its entry is replaced.
-                if let Some(old) = displaced {
-                    reg.unregister(old.handle);
-                }
                 sink(Event { kind: EventKind::Arrival, key: known });
             }
             Err(error) => {
                 let mut st = lock(shared);
-                st.pending.retain(|kept, _| kept != &key);
+                st.pending.forget(&key);
                 if facts::is_terminal(error.raw_os_error()) {
-                    st.denied.extend([key]);
+                    st.denied.put(key);
                 } else {
                     let failures = st.failures.entry(key).or_insert(0);
                     *failures += 1;
@@ -255,19 +252,19 @@ fn reconcile<R: Registrar>(shared: &Shared<R::Link>, reg: &R, sink: &Sink, hit: 
     for (key, looks) in keyless {
         let link = lock(shared).links.get(&key).map(|linked| linked.link.clone());
         let Some(link) = link else {
-            lock(shared).keyless.retain(|kept, _| kept != &key);
+            lock(shared).keyless.forget(&key);
             continue;
         };
         if let Some(known) = reg.key_of(&link) {
-            lock(shared).keyless.retain(|kept, _| kept != &key);
+            lock(shared).keyless.forget(&key);
             sink(Event { kind: EventKind::Arrival, key: Some(known) });
         } else if facts::keyless_retry_due(looks) {
             let mut st = lock(shared);
-            st.keyless.extend([(key, looks + 1)]);
+            st.keyless.put(key, looks + 1);
             let delay = backoff.delay(looks + 1);
             st.schedule(now + delay);
         } else {
-            lock(shared).keyless.retain(|kept, _| kept != &key);
+            lock(shared).keyless.forget(&key);
         }
     }
 }
@@ -412,8 +409,9 @@ impl<R: Registrar> Drop for Watch<R> {
 mod tests {
     use std::time::Duration;
 
+    use pg_model::meter::Counter;
+
     use super::*;
-    use crate::testing::Calls;
 
     /// What the fake system holds.
     #[derive(Default)]
@@ -544,7 +542,7 @@ mod tests {
     fn a_hit_reports_its_kinds_under_the_links_volume() {
         let world = world(|w| {
             w.listed = vec![r"\\?\Vol#1".into()];
-            w.keys.extend([(r"\\?\Vol#1".into(), ReadKey::volume_guid(r"\\?\Volume{1}\"))]);
+            w.keys.put(r"\\?\Vol#1".into(), ReadKey::volume_guid(r"\\?\Volume{1}\"));
         });
         let (sink, out) = events();
         let mut watch = start(Fake(Arc::clone(&world)), sink, quick()).unwrap();
@@ -576,7 +574,7 @@ mod tests {
     fn a_failed_registration_is_retried_and_a_good_one_clears_the_degradation() {
         let world = world(|w| {
             w.listed = vec![r"\\?\Vol#1".into()];
-            w.fail_once.extend([(r"\\?\Vol#1".into(), 2)]);
+            w.fail_once.put(r"\\?\Vol#1".into(), 2);
         });
         let (sink, out) = events();
         let mut watch = start(Fake(Arc::clone(&world)), sink, quick()).unwrap();
@@ -635,7 +633,7 @@ mod tests {
         let (sink, out) = events();
         let mut watch = start(Fake(Arc::clone(&world)), sink, quick()).unwrap();
         wait_for(|| out.lock().unwrap().len() == 1);
-        world.lock().unwrap().keys.extend([(r"\\?\Vol#1".into(), ReadKey::volume_guid(r"\\?\Volume{7}\"))]);
+        world.lock().unwrap().keys.put(r"\\?\Vol#1".into(), ReadKey::volume_guid(r"\\?\Volume{7}\"));
         wait_for(|| out.lock().unwrap().len() == 2);
         assert_eq!(out.lock().unwrap()[1].key, Some(ReadKey::volume_guid(r"\\?\Volume{7}\")));
         watch.stop().expect("the watch stops");
@@ -656,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_failing_arrivals_start_is_an_error_and_starts_nothing() {
-        struct NoArrivals(Arc<Calls>);
+        struct NoArrivals(Arc<Counter>);
         impl Registrar for NoArrivals {
             type Link = ();
             type Arrivals = ();
@@ -665,7 +663,7 @@ mod tests {
             }
             fn end_arrivals(&self, _: ()) {}
             fn present(&self) -> io::Result<Vec<String>> {
-                self.0.bump();
+                self.0.add(1);
                 Ok(Vec::new())
             }
             fn register(&self, _: &str, _: Hit) -> io::Result<()> {
@@ -676,7 +674,7 @@ mod tests {
                 None
             }
         }
-        let calls = Arc::new(Calls::default());
+        let calls = Arc::new(Counter::new());
         let (sink, _out) = events();
         let result = start(NoArrivals(Arc::clone(&calls)), sink, quick());
         assert_eq!(result.err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));

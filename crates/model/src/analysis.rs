@@ -20,13 +20,7 @@ impl FileHash {
 
     /// The hash as 64 lowercase hex digits (how the preferences keep it).
     pub fn to_hex(self) -> String {
-        let mut out = String::with_capacity(64);
-        for &byte in &self.0 {
-            // Each nibble is below 16, so each is a digit.
-            out.extend(char::from_digit(u32::from(byte >> 4), 16));
-            out.extend(char::from_digit(u32::from(byte & 0x0F), 16));
-        }
-        out
+        crate::text::hex(&self.0)
     }
 
     /// The hash read back from its 64 hex digits; `None` when the text is not that.
@@ -39,6 +33,29 @@ impl FileHash {
             *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
         }
         Some(FileHash(bytes))
+    }
+}
+
+/// The [`FileHash`] of bytes that arrive in pieces: a file read in chunks, too large to load.
+#[derive(Clone, Debug, Default)]
+pub struct FileHasher(blake3::Hasher);
+
+impl FileHasher {
+    /// A hash of nothing yet.
+    pub fn new() -> FileHasher {
+        FileHasher::default()
+    }
+
+    /// Takes the next `bytes` of the file.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        /// Ends the borrow the hasher gives back for a chain of calls.
+        fn done(_: &mut blake3::Hasher) {}
+        done(self.0.update(bytes));
+    }
+
+    /// The hash of every byte taken: [`FileHash::of`] all of them.
+    pub fn finish(&self) -> FileHash {
+        FileHash(*self.0.finalize().as_bytes())
     }
 }
 
@@ -222,7 +239,17 @@ impl ThumbHash {
 mod hash_tests {
     use alloc::string::String;
 
-    use super::FileHash;
+    use super::{FileHash, FileHasher};
+
+    #[test]
+    fn a_hash_made_in_pieces_is_the_hash_of_the_whole() {
+        let mut hasher = FileHasher::new();
+        assert_eq!(hasher.finish(), FileHash::of(b""));
+        hasher.feed(b"pic");
+        hasher.feed(b"");
+        hasher.feed(b"ture");
+        assert_eq!(hasher.finish(), FileHash::of(b"picture"));
+    }
 
     #[test]
     fn a_hash_reads_back_from_its_hex() {

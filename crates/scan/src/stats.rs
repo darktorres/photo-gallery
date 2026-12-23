@@ -3,11 +3,10 @@
 
 use pg_catalog::pair::Pairing;
 use pg_model::ids::ScanId;
+use pg_model::meter::{Gauge, Share};
 use pg_model::notice::FileFailure;
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::Path as RulePath;
-
-use crate::gauge::Gauge;
 
 /// What a scan of a root did. The counts are for the report; `pairing`'s replaced rows and dropped temp files are for the
 /// caller to act on after the scan's commit (the thumbnails and the temp files of the replaced files).
@@ -17,7 +16,7 @@ pub struct ScanStats {
     pub folders: u64,
     /// The files seen in the walk.
     pub files: u64,
-    /// Files new, moved, renamed, rewritten or back from missing.
+    /// Files new, moved, renamed, rewritten, back from missing, or given the creation time their row lacked.
     pub changed: u64,
     /// Files marked missing.
     pub missing: u64,
@@ -55,34 +54,24 @@ pub struct RefusedMount {
 /// The rows the walks in flight hold in their `seen` sets, summed over the walks ([`SeenCount`] keeps it).
 pub(crate) static SEEN_ROWS: Gauge = Gauge::new();
 
-/// The rows the walks in flight hold in their `seen` sets, summed over the walks: the gauge `scan.seen_rows` reads it. A
-/// reader adds the threads' shares up under the gauge's lock, and emits nothing.
+/// The rows the walks in flight hold in their `seen` sets, summed over the walks: the gauge `scan.seen_rows` reads it.
+/// One relaxed load: no lock, and it emits nothing.
 pub fn seen_rows() -> u64 {
     SEEN_ROWS.get()
 }
 
 /// One walk's share of [`SEEN_ROWS`]: each file the walk adds to its `seen` set is counted here, and the share leaves the
 /// total when the walk ends, however it ends (a return, an error, a panic).
-pub(crate) struct SeenCount {
-    total: &'static Gauge,
-    held: u64,
-}
+pub(crate) struct SeenCount(Share<'static>);
 
 impl SeenCount {
     /// A walk's share of `total`, with nothing held yet.
     pub(crate) fn new(total: &'static Gauge) -> SeenCount {
-        SeenCount { total, held: 0 }
+        SeenCount(total.share(0))
     }
 
     /// One more row in the walk's `seen` set.
-    pub(crate) fn added(&mut self) {
-        self.held = self.held.saturating_add(1);
-        self.total.add(1);
-    }
-}
-
-impl Drop for SeenCount {
-    fn drop(&mut self) {
-        self.total.sub(self.held);
+    pub(crate) fn added(&self) {
+        self.0.set(self.0.held().saturating_add(1));
     }
 }

@@ -15,6 +15,7 @@ use std::ops::ControlFlow;
 
 use crate::{Error, Result};
 use pg_catalog::{Catalog, Driven};
+use pg_model::containers::OptionExt as _;
 use pg_model::ids::FileId;
 use pg_model::location::Location;
 use pg_model::num::count_u64;
@@ -69,7 +70,9 @@ pub fn finish(catalog: &Catalog, thumbs: &ThumbCache, progress: &mut dyn FnMut(u
     for marker in &markers {
         hidden += catalog.hide_pages(&marker.location)?;
     }
-    tracing::info!(folders = count_u64(markers.len()), hidden, "removal.hidden");
+    if hidden > 0 {
+        tracing::info!(folders = count_u64(markers.len()), hidden, "removal.hidden");
+    }
     let folders: Vec<Location> = markers.into_iter().map(|marker| marker.location).collect();
     drive(catalog, thumbs, &folders, progress)
 }
@@ -99,8 +102,9 @@ pub fn drive(
             let mut step = pg_span::tally_timer(FORGET);
             step.items(count_u64(ids.len()));
             // The first failure is kept; every batch's forget still runs.
-            let failed = thumbs.forget_many(&ids).err();
-            forget_failed = forget_failed.take().or(failed);
+            if let Err(e) = thumbs.forget_many(&ids) {
+                forget_failed.keep_first(e);
+            }
         }
         pg_span::live(&span).items(count_u64(ids.len()));
         progress(ids.len())
@@ -108,9 +112,8 @@ pub fn drive(
     // The deletes are in the WAL: this job moves them into the file at the end of its work (PASSIVE).
     {
         let _step = pg_span::tally_timer(CHECKPOINT);
-        // `catalog.checkpoint` records what it did (its frames and the log's size before and after), so the pass has no
-        // use for the row it returns.
-        catalog.checkpoint_passive_by("removal").map(|_| ())?;
+        // `catalog.checkpoint` records what it did (its frames and the log's size before and after).
+        catalog.checkpoint_passive_by("removal")?;
     }
     {
         let _step = pg_span::tally_timer(SHRINK);

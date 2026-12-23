@@ -1,5 +1,5 @@
-//! The cxx-qt bridge of [`crate::path_rows`]: the declarations alone, so that the allow the macro's output needs is on the
-//! `bridges` module (`lib.rs`), not on anything written here.
+//! The cxx-qt bridge of [`crate::path_rows`]: the declarations alone, so that the allow the macro's output needs is
+//! on this module's line in `bridges.rs`, not on anything written here.
 
 use crate::bridges::path_rows_state::PathRowsRust;
 

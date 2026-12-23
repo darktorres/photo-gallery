@@ -21,6 +21,7 @@ use pg_catalog::{Catalog, PASS_BATCH};
 use pg_import::pairs::{CACHE, Settings};
 use pg_jobs::control::Control;
 use pg_jobs::service::Service;
+use pg_model::containers::{MapExt as _, SetExt as _};
 use pg_span::Pulse;
 use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Record};
@@ -69,7 +70,7 @@ impl Subscriber for Frames {
         } else {
             span.parent().map(|parent| parent.into_u64())
         };
-        assert!(lock(&NAMES).insert(id, (span.metadata(), parent)).is_none(), "a span id is never reused");
+        lock(&NAMES).put_new(id, (span.metadata(), parent));
         Id::from_u64(id)
     }
 
@@ -84,7 +85,7 @@ impl Subscriber for Frames {
         // Past the thread's teardown there is no stack to push on, and `current_span` then reports none: nothing to do.
         STACK.try_with(|stack| stack.borrow_mut().push(id)).unwrap_or_default();
         let Some(pulse) = pg_span::current() else { return };
-        lock(&ENTERED).entry(pulse.serial()).or_default().extend([id]);
+        lock(&ENTERED).entry(pulse.serial()).or_default().put(id);
         pulse.with_frames(|frames| frames.push(id));
     }
 
@@ -121,7 +122,7 @@ impl Subscriber for Frames {
 
 /// Called once for each thread's pulse as the thread ends: its final loop progress.
 fn exited(pulse: &Pulse) {
-    *lock(&EXITED).entry(pulse.serial()).or_default() = pulse.loop_progress();
+    lock(&EXITED).put(pulse.serial(), pulse.loop_progress());
 }
 
 /// Installs the subscriber and the exit hook, once for this binary.

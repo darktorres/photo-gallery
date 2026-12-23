@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pg_model::containers::MapExt as _;
 use rusqlite::Connection;
 
 /// The last reading of each registered connection, by its handle.
@@ -29,9 +30,7 @@ impl CacheTally {
     pub(crate) fn new(conn: &Connection) -> CacheTally {
         let key = pg_dbfile::connection_id(conn);
         // The entry of a handle is removed before the handle can be reused (`Drop`), so the key is new here.
-        if lock(&CONNECTIONS).insert(key, 0).is_some() {
-            tracing::warn!(key, "catalog: a connection was registered for its cache twice");
-        }
+        lock(&CONNECTIONS).put_new(key, 0);
         CacheTally { key }
     }
 }
@@ -39,11 +38,7 @@ impl CacheTally {
 impl Drop for CacheTally {
     fn drop(&mut self) {
         let mut map = lock(&CONNECTIONS);
-        // Nothing can drop the entry but this registration, so it is there. Drop cannot return an error: a missing entry
-        // is logged.
-        if map.remove(&self.key).is_none() {
-            tracing::warn!(key = self.key, "catalog: a connection's cache tally was not registered");
-        }
+        map.forget(&self.key);
         store_total(&map);
     }
 }

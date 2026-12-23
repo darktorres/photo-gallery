@@ -22,6 +22,7 @@ use pg_client::controller::listing::Event as ListingEvent;
 use pg_client::controller::panels;
 use pg_client::controller::size;
 use pg_client::controller::{Command, CurrentAct, Event};
+use pg_client::keys::GridKey;
 use pg_client::revision::{Revisions, Ticket};
 use pg_client::sort::choice_index;
 use pg_client::tree::RowKind;
@@ -175,26 +176,18 @@ pub(crate) fn persist<'a>(command: &Command, app: &'a pg_app::App) -> Option<Box
     }
 }
 
-/// A preference's change, made now, and its write as the job: a save that fails is the preferences' to report, and the
-/// value holds for this run either way.
+/// A preference's change, made now, and its write as the job: a save that fails is the preferences' to report
+/// (`PrefSave::write` posts it), and the value holds for this run either way.
 fn prefs_write<'a>(app: &'a pg_app::App, change: impl FnOnce(&mut pg_app::Prefs)) -> Box<dyn FnOnce() + Send + 'a> {
     let save = app.prefs().change(change);
-    Box::new(move || write_prefs(save))
-}
-
-/// Writes a preference's change on the worker. A failure is posted to the inbox by the write itself (`PrefSave::write`, as
-/// `Notice::PrefsNotSaved`); the error is logged here as well, so the log has the cause.
-fn write_prefs(save: pg_app::PrefSave) {
-    if let Err(e) = save.write() {
-        tracing::warn!("the preferences were not saved: {e}");
-    }
+    Box::new(move || save.write())
 }
 
 /// Remembers `stamp` as the file the next start restores (`None`: none). The change holds for this run at once, and the write
 /// is carried out on the worker, in the order asked.
 fn remember(stamp: Option<FileStamp>) {
     let save = app::get().prefs().change(move |p| p.last_file = stamp);
-    worker::run(move || write_prefs(save));
+    worker::run(move || save.write());
 }
 
 /// Remembers the file the window shows (`SaveLastFile`). Its stamp names it in a later run, and is read on the point lane:
@@ -208,29 +201,42 @@ fn remember_shown(shown: Option<FileId>) {
     });
 }
 
-/// Selects the first item of `file`, if the list shown has it by now, and the window shows it. Returns whether it has. Carried
-/// out on the model's lane.
-fn select_file(model: &mut Pin<&mut GalleryModel>, shell: &cxx_qt::CxxQtThread<qobject::Shell>, file: FileId) -> bool {
-    let item = model.as_mut().look_for_file(file);
-    if !model.is_item(item) {
-        return false;
+/// The grid's action for a key press, or `None` when the grid leaves the key. While the viewer is open, its keys are
+/// its own: the grid leaves them all.
+fn grid_key_of(key: i32, modifiers: i32) -> Option<GridKey> {
+    if controller::with(|c| c.panels().viewer_open()) {
+        return None;
     }
+    keymap::grid_key(key, modifiers, controller::with(|c| c.has_current()))
+}
+
+/// The first item of `file`, if the list shown has it by now. Read on the model's lane.
+fn item_of_file(model: &mut Pin<&mut GalleryModel>, file: FileId) -> Option<i32> {
+    let item = model.as_mut().look_for_file(file);
+    model.is_item(item).then_some(item)
+}
+
+/// Selects `item`, and the window shows it. Carried out on the model's lane.
+fn select_item(model: &mut Pin<&mut GalleryModel>, shell: &cxx_qt::CxxQtThread<qobject::Shell>, item: i32) {
     model.as_mut().set_current_item(item);
     pg_desktop_core::pump::deliver(shell, move |s| s.select_requested(item));
-    true
 }
 
-/// A session save's outcome in `inbox`: a failure is said, and a success clears what a failure kept (`observe_in`).
+/// A session save's outcome in `inbox`: a failure is said, and a success clears what a failure kept (`say_outcome_in`).
 fn save_and_say(inbox: &pg_app::Inbox, save: impl FnOnce() -> pg_app::Result<()>) {
-    let outcome = app::observe_in(inbox, Op::Session, save(), |e| Notice::SessionNotSaved {
+    app::say_outcome_in(inbox, Op::Session, &save(), |e| Notice::SessionNotSaved {
         error: pg_model::notice::error_text(e),
     });
-    tracing::debug!(saved = outcome.is_some(), "the session save finished");
 }
 
-/// The outcome of the change `op` to the saved views: a failure is posted, and a success clears what its failure kept.
+/// The outcome of the read `op` of the saved views: a failure is posted, and a success clears what its failure kept.
 fn views_outcome<T, E: core::error::Error + 'static>(op: ViewOp, result: Result<T, E>) -> Option<T> {
-    app::observe(Op::Views(op), result, |e| Notice::ViewsFailed { op, error: pg_model::notice::error_text(e) })
+    app::observe(Op::Views(op), result, |e| views_failed(op, e))
+}
+
+/// The notice that `op` on the saved views failed.
+fn views_failed<E: core::error::Error + 'static>(op: ViewOp, e: &E) -> Notice {
+    Notice::ViewsFailed { op, error: pg_model::notice::error_text(e) }
 }
 
 /// The names of the saved views, sorted, as the app holds them; None when they can't be listed (the failure is posted).
@@ -292,27 +298,26 @@ impl qobject::Shell {
         self.dispatch(Event::CurrentChanged(usize::try_from(index).ok()));
     }
 
-    /// A grid key press. `auto_repeat` is the key's repeat (a key held down): an action that does not repeat
-    /// (`GridKey::repeats`) takes the press and does nothing with the repeat.
-    pub(crate) fn key_pressed(mut self: Pin<&mut Self>, key: i32, modifiers: i32, auto_repeat: bool) -> bool {
-        // While the viewer is open, its keys are its own: the grid leaves them.
-        if controller::with(|c| c.panels().viewer_open()) {
-            return false;
-        }
-        let has_current = controller::with(|c| c.has_current());
-        let Some(grid) = keymap::grid_key(key, modifiers, has_current) else {
-            return false;
-        };
+    /// A grid key press, and whether the grid takes the key ([`grid_key_of`]). `auto_repeat` is the key's repeat (a key
+    /// held down).
+    pub(crate) fn key_pressed(self: Pin<&mut Self>, key: i32, modifiers: i32, auto_repeat: bool) -> bool {
+        let Some(grid) = grid_key_of(key, modifiers) else { return false };
+        self.press(grid, auto_repeat);
+        true
+    }
+
+    /// Does what the grid's key `grid` asks for. An action that does not repeat (`GridKey::repeats`) does nothing with
+    /// a key's repeat (`auto_repeat`).
+    fn press(self: Pin<&mut Self>, grid: GridKey, auto_repeat: bool) {
         if auto_repeat && !grid.repeats() {
-            return true;
+            return;
         }
         // Border detection off: B and N do nothing, and the window says why (the borders' popup).
         if pg_client::features::grid_refusal(grid, app::get().prefs().get().features()) {
-            self.as_mut().borders_refused();
-            return true;
+            self.borders_refused();
+            return;
         }
         self.dispatch(Event::Key(grid));
-        true
     }
 
     /// Whether border detection is on (the preferences'): the window's borders controls act only then.
@@ -530,8 +535,8 @@ impl qobject::Shell {
         match step {
             Hook::Select(item) => self.as_mut().select(item),
             Hook::GridKey(key) => {
-                if !self.as_mut().key_pressed(key, 0, false) {
-                    tracing::trace!(key, "test hook: the grid did not take the key");
+                if let Some(grid) = grid_key_of(key, 0) {
+                    self.as_mut().press(grid, false);
                 }
             }
             Hook::FindSimilar => self.as_mut().find_similar_from_command_line(),
@@ -621,8 +626,7 @@ impl qobject::Shell {
         let shell = self.qt_thread();
         let ticket = SAVED_VIEWS.with(|views| views.borrow_mut().issue());
         worker::run(move || {
-            let outcome = views_outcome(op, change(app::get().views()));
-            tracing::debug!(?op, saved = outcome.is_some(), "a change to the saved views finished");
+            app::say_outcome(Op::Views(op), &change(app::get().views()), |e| views_failed(op, e));
             if let Some(names) = view_name_texts() {
                 pg_desktop_core::pump::deliver(&shell, move |shell| shell.apply_saved_views(ticket, names));
             }
@@ -888,8 +892,12 @@ impl qobject::Shell {
                     // A list that could not be read, or not to its end, is the failure the user was told (`ListingFailed`), not
                     // a file gone from the library. A file gone is the Reveal's message, inline in the panel that asked.
                     let whole = !model.listing_failed && !model.list_incomplete;
-                    if !select_file(&mut model, &shell, file) && whole {
-                        pg_desktop_core::pump::deliver(&shell, |s| s.reveal_failed(&Notice::FileNoLongerInLibrary));
+                    match item_of_file(&mut model, file) {
+                        Some(item) => select_item(&mut model, &shell, item),
+                        None if whole => {
+                            pg_desktop_core::pump::deliver(&shell, |s| s.reveal_failed(&Notice::FileNoLongerInLibrary));
+                        }
+                        None => {}
                     }
                 });
             }
@@ -897,8 +905,8 @@ impl qobject::Shell {
             Command::RevealInPart(file) => {
                 let shell = self.qt_thread();
                 gallery::post(move |mut model| {
-                    if !select_file(&mut model, &shell, file) {
-                        tracing::trace!("reveal in a part: the file is not in the list yet");
+                    if let Some(item) = item_of_file(&mut model, file) {
+                        select_item(&mut model, &shell, item);
                     }
                 });
             }
@@ -908,8 +916,10 @@ impl qobject::Shell {
             Command::RestoreSelection(file) => {
                 let shell = self.qt_thread();
                 gallery::post(move |mut model| {
-                    if model.current < 0 && !select_file(&mut model, &shell, file) {
-                        tracing::trace!("restore selection: the file is not in the photos shown");
+                    if model.current < 0
+                        && let Some(item) = item_of_file(&mut model, file)
+                    {
+                        select_item(&mut model, &shell, item);
                     }
                 });
             }
@@ -1109,6 +1119,14 @@ mod tests {
     use pg_client::controller::{Controller, Start};
     use pg_client::keys::Global;
 
+    /// The preferences file, `bytes`, holds each of `lines`: what a test's setup saved is in the file.
+    fn assert_saved(bytes: &[u8], lines: &[&str]) {
+        let text = std::str::from_utf8(bytes).unwrap();
+        for line in lines {
+            assert!(text.contains(line), "{line} is not saved: {text}");
+        }
+    }
+
     /// A started window shows its panels as the start has them, and saves nothing: the preferences file is, byte for byte,
     /// what it was. The user's own toggles afterwards are saved, so the check can fail.
     #[test]
@@ -1118,12 +1136,13 @@ mod tests {
         let prefs_path = config.layout.prefs().to_path_buf();
         let app = pg_app::App::open(config).unwrap();
         app.prefs()
-            .update(|p| {
+            .change(|p| {
                 p.dev_mode = false;
                 p.show_borders = true;
             })
-            .unwrap();
+            .write();
         let before = std::fs::read(&prefs_path).unwrap();
+        assert_saved(&before, &["\"dev_mode\": false", "\"show_borders\": true"]);
         // The commands as the shell carries them out: `persist` is what writes the preferences (its jobs run inline here).
         let run = |c: &mut Controller, event: Event| -> Vec<Command> {
             let commands = c.update(0, event);
@@ -1168,14 +1187,15 @@ mod tests {
         let prefs_path = config.layout.prefs().to_path_buf();
         let app = pg_app::App::open(config).unwrap();
         app.prefs()
-            .update(|p| {
+            .change(|p| {
                 p.show_borders = false;
                 p.dev_mode = false;
             })
-            .unwrap();
+            .write();
         let session = Listing { query: Query { name: "session".into(), ..Query::default() }, ..Listing::default() };
         app.views().save_listing(&session).unwrap();
         let prefs_before = std::fs::read(&prefs_path).unwrap();
+        assert_saved(&prefs_before, &["\"dev_mode\": false", "\"show_borders\": false"]);
         let session_before = app.views().listing().unwrap();
         let options = pg_desktop_shared::command_line::StartOptions {
             query: Some(Query { name: "option".into(), ..Query::default() }),

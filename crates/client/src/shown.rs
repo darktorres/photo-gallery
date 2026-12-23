@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use pg_model::containers::{MapExt as _, SetExt as _};
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::turns::Turns;
@@ -105,9 +106,7 @@ impl Tail {
     /// Puts them in the place of the last row.
     fn put(self, rows: &mut Chunks<Row>) {
         if !self.rows.is_empty() {
-            if let Some(last) = rows.len().checked_sub(1) {
-                rows.splice(last, 1, &[]);
-            }
+            rows.drop_last();
             rows.push(self.rows);
         }
     }
@@ -265,6 +264,13 @@ impl Shown {
     /// Changes the items at `at`, and keeps the counts. `true`: one changed its shape, so the rows are laid out again
     /// (`put_near`, or a whole layout).
     pub fn apply(&mut self, at: &[usize], change: impl Fn(&mut Entry)) -> bool {
+        let shaped = self.shaped;
+        self.change(at, change);
+        self.shaped != shaped
+    }
+
+    /// [`Shown::apply`], for a caller that lays the rows out by `is_stale` and not by what this change did.
+    pub(crate) fn change(&mut self, at: &[usize], change: impl Fn(&mut Entry)) {
         let mut reshaped = false;
         for &item in at {
             let Some(was) = self.items.get(item).copied() else { continue };
@@ -277,13 +283,12 @@ impl Shown {
             self.count(item, Some(&was), &now);
             if now.aspect().to_bits() != was.aspect().to_bits() {
                 reshaped = true;
-                self.unlaid.extend([item]);
+                self.unlaid.put(item);
             }
         }
         if reshaped {
             self.shaped += 1;
         }
-        reshaped
     }
 
     /// Counts an item that became `now`: it was `was`, or is new.
@@ -295,16 +300,16 @@ impl Shown {
                 if let Some(n) = all.get_mut(&now.id) {
                     *n -= 1;
                     if *n == 0 {
-                        all.retain(|file, _| *file != now.id);
+                        all.forget(&now.id);
                     }
                 }
             }
             _ => {}
         }
         if now.pending_turns != Turns::NONE {
-            *Arc::make_mut(&mut self.pending).entry(now.link).or_default() = item;
+            Arc::make_mut(&mut self.pending).put(now.link, item);
         } else if was.is_some_and(|e| e.pending_turns != Turns::NONE) {
-            Arc::make_mut(&mut self.pending).retain(|link, _| *link != now.link);
+            Arc::make_mut(&mut self.pending).forget(&now.link);
         }
     }
 
@@ -350,7 +355,7 @@ impl Shown {
         self.rows.splice(rows.near.at, rows.near.removed, &rows.rows);
         self.laid += 1;
         // It is said of this item only: another may wait for its rows, and an uneven list stays one.
-        self.unlaid.retain(|&item| item != rows.item);
+        self.unlaid.forget(&rows.item);
         self.uneven |= !rows.whole;
     }
 

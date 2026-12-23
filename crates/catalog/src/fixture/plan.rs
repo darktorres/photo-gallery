@@ -13,6 +13,8 @@
 
 use std::collections::BTreeMap;
 
+use pg_dbfile::{any_rows, expect_rows};
+use pg_model::containers::MapExt as _;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Params, params, params_from_iter};
 
@@ -87,7 +89,7 @@ pub fn steps_of(plan: &Plan) -> Vec<String> {
         .iter()
         .map(|s| {
             let d = depth.get(&s.parent).map_or(0, |p| p + 1);
-            depth.extend([(s.id, d)]);
+            depth.put(s.id, d);
             format!("{}{}", "  ".repeat(d), s.detail)
         })
         .collect()
@@ -242,17 +244,13 @@ pub fn with_billion_stats<T>(
 /// Writes `stats` into `sqlite_stat1` (creating it through an `ANALYZE` of `table`) and loads them into the planner.
 fn load_stats(conn: &Connection, table: &str, stats: &[Stat<'_>]) -> Result<()> {
     conn.execute_batch(&format!("ANALYZE {table}"))?;
-    // The ANALYZE above wrote the rows it has: a name with none left has none to clear, which is normal, so the count is logged.
-    let mut cleared = 0;
     for &(name, _, _) in stats {
-        cleared += conn.execute("DELETE FROM sqlite_stat1 WHERE tbl = ?1", params![name])?;
+        any_rows(conn.execute("DELETE FROM sqlite_stat1 WHERE tbl = ?1", params![name])?);
     }
-    tracing::debug!(cleared, "fixture.stats.cleared");
     for &(name, index, stat) in stats {
-        crate::error::changed_rows(
-            conn.execute("INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?1, ?2, ?3)", params![name, index, stat])?,
-            1,
-        )?;
+        let put =
+            conn.execute("INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?1, ?2, ?3)", params![name, index, stat])?;
+        expect_rows(put, 1, format_args!("the statistics of {name}"))?;
     }
     conn.execute_batch("ANALYZE sqlite_stat1")?;
     Ok(())

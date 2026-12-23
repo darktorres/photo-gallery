@@ -15,6 +15,7 @@ use crate::native::NativePath;
 #[cfg(windows)]
 use crate::native::SEP;
 use crate::native::Unit;
+use pg_model::containers::MapExt as _;
 use std::io;
 
 mod listing;
@@ -118,7 +119,7 @@ fn file_ids_in(folder: &std::path::Path) -> io::Result<std::collections::BTreeMa
     // The callback never breaks, so a listing that breaks is a bug: it is an error, not a partial list.
     if lister
         .each(&dir, |e| {
-            ids.extend([(crate::names::os_name(&crate::names::name_from_native(e.name)), e.file_id)]);
+            ids.put(crate::names::os_name(&crate::names::name_from_native(e.name)), e.file_id);
             std::ops::ControlFlow::Continue(())
         })?
         .is_break()
@@ -713,6 +714,8 @@ mod windows {
 mod unix {
     use super::listing::{Entry, ListCounts};
     use crate::native::Unit;
+    use pg_model::containers::{MapExt as _, VacantExt as _};
+    use std::collections::btree_map;
     use std::ffi::OsStr;
     use std::io;
     use std::ops::ControlFlow;
@@ -784,20 +787,22 @@ mod unix {
                 return *id;
             }
             let id = match volume_id(dev, probe) {
-                Some(id) if !self.claimed.contains_key(&id) => {
-                    self.claimed.extend([(id, dev)]);
-                    Some(id)
-                }
-                Some(id) => {
-                    tracing::trace!(device = dev, identity = id, "a device with another's identity is refused");
-                    None
-                }
+                Some(id) => match self.claimed.entry(id) {
+                    btree_map::Entry::Vacant(free) => {
+                        free.fill(dev);
+                        Some(id)
+                    }
+                    btree_map::Entry::Occupied(_) => {
+                        tracing::trace!(device = dev, identity = id, "a device with another's identity is refused");
+                        None
+                    }
+                },
                 None => {
                     tracing::trace!(device = dev, "a device with no stable identity is refused");
                     None
                 }
             };
-            self.volumes.extend([(dev, id)]);
+            self.volumes.put(dev, id);
             id
         }
 
@@ -1262,7 +1267,7 @@ mod listing_tests {
         // The callback never breaks, so the listing is never cut short.
         let outcome = lister
             .each(&dir, |e| {
-                found.extend([(e.name.to_vec(), (e.folder, e.reparse))]);
+                found.put(e.name.to_vec(), (e.folder, e.reparse));
                 std::ops::ControlFlow::Continue(())
             })
             .unwrap();

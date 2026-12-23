@@ -27,6 +27,7 @@ use pg_client::revision::Ticket;
 use pg_desktop_core::rows::{file_id_of, qt_int};
 use pg_desktop_shared::bridges::picker_state::Purpose;
 use pg_desktop_shared::{command_line, picker};
+use pg_model::containers::MapExt as _;
 use pg_model::ids::FileId;
 use pg_model::notice::Notice;
 use pg_model::size::RowHeight;
@@ -293,7 +294,7 @@ impl qobject::YandexSearch {
             return;
         }
         let picked: Vec<u64> = self.results.picked().map(|hit| hit.id).collect();
-        *self.as_mut().rust_mut().picks.entry(photo).or_default() = picked;
+        self.as_mut().rust_mut().picks.put(photo, picked);
     }
 
     /// The picks kept for the photo the panel shows are put back on its results, the ones with the same ids.

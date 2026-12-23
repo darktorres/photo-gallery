@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::{Error, Result, one_row};
+use crate::error::Result;
+use pg_dbfile::{any_rows, expect_rows};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::config::HEAL_INTERVAL;
@@ -42,7 +43,7 @@ pub struct Drift {
 }
 
 /// Whether the day's check is due: the last one (`meta.healed`, the Unix second it was done) is `HEAL_INTERVAL` ago or
-/// more. Read at open, which queues the check; the walk itself runs on the writer.
+/// more. Read at open, which starts the writer with the check; the walk itself runs there.
 pub(crate) fn heal_is_due(conn: &Connection) -> Result<bool> {
     let last: i64 =
         conn.query_row("SELECT coalesce((SELECT value FROM meta WHERE key = 'healed'), 0)", [], |r| r.get(0))?;
@@ -77,7 +78,8 @@ pub(crate) fn heal_chunk(conn: &mut Connection) -> Result<HealStep> {
         return finish(tx);
     }
     let fixed = check_chunk(&tx, chunk)?;
-    one_row(tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('heal_next', ?1)", [chunk + 1])?)?;
+    let moved = tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('heal_next', ?1)", [chunk + 1])?;
+    expect_rows(moved, 1, "the check's position")?;
     tx.commit()?;
     Ok(HealStep::Chunk { fixed })
 }
@@ -92,16 +94,17 @@ fn finish(tx: Transaction<'_>) -> Result<HealStep> {
         })?;
     // The schema seeds one totals row. Without it the update sets nothing, and the totals stay wrong.
     let totals = tx.execute("UPDATE totals SET bytes = ?1, count = ?2", params![actual.0, actual.1])?;
-    if totals != 1 {
-        return Err(Error::invalid("the cache's totals row is missing"));
-    }
-    tx.execute_batch("DELETE FROM height_totals;")?;
-    tx.execute_batch(
+    expect_rows(totals, 1, "the cache's totals")?;
+    any_rows(tx.execute("DELETE FROM height_totals", [])?);
+    any_rows(tx.execute(
         "INSERT INTO height_totals(height, bytes, count)
-         SELECT height, sum(bytes), sum(count) FROM chunk_heights GROUP BY height HAVING sum(count) > 0;",
-    )?;
-    tx.execute_batch("DELETE FROM meta WHERE key = 'heal_next';")?;
-    one_row(tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('healed', ?1)", [unix_now()])?)?;
+         SELECT height, sum(bytes), sum(count) FROM chunk_heights GROUP BY height HAVING sum(count) > 0",
+        [],
+    )?);
+    // A cache with no entries is done at its first step: it has no position to drop.
+    any_rows(tx.execute("DELETE FROM meta WHERE key = 'heal_next'", [])?);
+    let healed = tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('healed', ?1)", [unix_now()])?;
+    expect_rows(healed, 1, "the time of the check")?;
     tx.commit()?;
     Ok(HealStep::Done((kept != actual).then_some(Drift { kept, actual })))
 }
@@ -135,16 +138,17 @@ fn check_chunk(tx: &Transaction<'_>, chunk: i64) -> Result<bool> {
             continue;
         }
         fixed = true;
-        if sums.1 == 0 {
+        let set = if sums.1 == 0 {
             // The row is in `stored` (read in this transaction) and no entry is left: the delete takes that one row.
-            one_row(tx.execute("DELETE FROM chunk_heights WHERE chunk = ?1 AND height = ?2", params![chunk, height])?)?;
+            tx.execute("DELETE FROM chunk_heights WHERE chunk = ?1 AND height = ?2", params![chunk, height])?
         } else {
-            one_row(tx.execute(
+            tx.execute(
                 "INSERT INTO chunk_heights(chunk, height, bytes, count) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(chunk, height) DO UPDATE SET bytes = excluded.bytes, count = excluded.count",
                 params![chunk, height, sums.0, sums.1],
-            )?)?;
-        }
+            )?
+        };
+        expect_rows(set, 1, format_args!("the totals of chunk {chunk} at height {height}"))?;
     }
     Ok(fixed)
 }

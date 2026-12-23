@@ -35,13 +35,9 @@ fn or_stop<T, E: std::fmt::Display>(result: Result<T, E>, what: impl std::fmt::D
     }
 }
 
-/// [`or_stop`] for a step whose value the bench does not use: a failure stops the run the same way, and the value is dropped
-/// by the match (no `drop` call, which clippy rejects for `Copy` values).
-#[expect(clippy::panic, reason = "a benchmark whose step fails has nothing to measure: the run stops with the error")]
+/// [`or_stop`] for a step whose value the bench does not use.
 fn or_stop_unit<T, E: std::fmt::Display>(result: Result<T, E>, what: impl std::fmt::Display) {
-    if let Err(e) = result {
-        panic!("{what}: {e}");
-    }
+    or_stop(result.map(|_value| ()), what);
 }
 
 fn read_sample() -> Vec<u8> {

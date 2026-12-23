@@ -78,20 +78,11 @@ impl Frame {
     pub(crate) fn text(&self) -> String {
         let mut sums: Vec<StepSum> = self.steps.iter().copied().filter(|s| s.code != 0).collect();
         sums.sort_by_key(|s| std::cmp::Reverse(s.ns));
-        let mut text = String::new();
-        for sum in &sums {
-            if !text.is_empty() {
-                text.push(',');
-            }
-            text.push_str(&format!("{}={:.1}", names::name(sum.code).unwrap_or("?"), clock::ms_of_ns(sum.ns)));
-        }
-        if self.other.count > 0 {
-            if !text.is_empty() {
-                text.push(',');
-            }
-            text.push_str(&format!("other={:.1}", clock::ms_of_ns(self.other.ns)));
-        }
-        text
+        let named = sums.iter().map(|sum| (names::name(sum.code).unwrap_or("?"), sum.ns));
+        let other = (self.other.count > 0).then_some(("other", self.other.ns));
+        let parts: Vec<String> =
+            named.chain(other).map(|(name, ns)| format!("{name}={:.1}", clock::ms_of_ns(ns))).collect();
+        parts.join(",")
     }
 }
 

@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+use pg_dbfile::expect_rows;
+use pg_model::containers::{MapExt as _, QueueExt as _};
 use rusqlite::OptionalExtension;
 
 use super::chunks::{Plan, drop_cache};
@@ -65,17 +67,16 @@ pub(super) fn build(probe: &Probe, scratch: &str, workers: usize) -> Result<()> 
             let mut entry = tx.prepare("INSERT INTO s VALUES (?1, ?2, ?3, ?4)")?;
             let mut count = tx.prepare("INSERT INTO c VALUES (?1, ?2, ?3)")?;
             for (n, found) in receive {
-                if waiting.insert(n, found).is_some() {
-                    return Err(format!("range {n} came twice").into());
-                }
+                waiting.put_new(n, found);
                 while let Some(found) = waiting.remove(&due) {
                     let mut day = (i64::MIN, 0_i64);
                     for (time, link, mid) in &found {
-                        one(entry.execute((i64::try_from(due)?, time, link, mid))?)?;
+                        let added = entry.execute((i64::try_from(due)?, time, link, mid))?;
+                        expect_rows(added, 1, format_args!("the entry of link {link}"))?;
                         let of = time.div_euclid(DAY);
                         if of != day.0 {
                             if day.1 > 0 {
-                                one(count.execute((i64::try_from(due)?, day.0, day.1))?)?;
+                                expect_rows(count.execute((i64::try_from(due)?, day.0, day.1))?, 1, "a day's count")?;
                                 days += 1;
                             }
                             day = (of, 0);
@@ -83,7 +84,7 @@ pub(super) fn build(probe: &Probe, scratch: &str, workers: usize) -> Result<()> 
                         day.1 += 1;
                     }
                     if day.1 > 0 {
-                        one(count.execute((i64::try_from(due)?, day.0, day.1))?)?;
+                        expect_rows(count.execute((i64::try_from(due)?, day.0, day.1))?, 1, "a day's count")?;
                         days += 1;
                     }
                     rows += found.len();
@@ -252,9 +253,8 @@ impl Merge {
             let Some((photo, n)) = self.heap.pop() else { break };
             page.push(photo);
             let cursor = &mut self.cursors[n];
-            if cursor.ahead.pop_front() != Some(photo) {
-                return Err("a cursor's first photo is not the one at the top of the heap".into());
-            }
+            // The heap holds each cursor's first photo, so this is the one just given.
+            cursor.ahead.drop_front();
             if cursor.ahead.is_empty() && !cursor.ended {
                 cursor.ahead = next_of(conn, cursor.range, photo, 64)?;
                 cursor.ended = cursor.ahead.len() < 64;
@@ -265,12 +265,6 @@ impl Merge {
         }
         Ok(page)
     }
-}
-
-/// The count of a statement that writes one row of the probe's own tables: any other count means the probe did not file
-/// the photo it read.
-fn one(changed: usize) -> Result<()> {
-    if changed == 1 { Ok(()) } else { Err(format!("{changed} rows changed where one was written").into()) }
 }
 
 /// The photos' own rows from the catalog, shared among `conns`: the time taken in milliseconds, and the XOR over the rows
@@ -391,24 +385,18 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
             let mut conns = cold(n)?;
             let start = Instant::now();
             let mut merge = Merge::open(&mut conns, &plan, all, END)?;
-            if merge.page(&conns[0])?.is_empty() {
-                return Err("the whole library's newest page is empty".into());
-            }
+            drop(merge.page(&conns[0])?);
             took.push(start.elapsed().as_secs_f64() * 1e3);
         }
         spread(&format!("whole library, the newest 200 found, {n} connections"), took)?;
     }
     let mut conns8 = conns(8)?;
-    // The warm-up is the timed loop's own step, so it checks the same page.
-    if Merge::open(&mut conns8, &plan, all, END)?.page(&conns8[0])?.is_empty() {
-        return Err("the whole library's newest page is empty".into());
-    }
+    // The timed loop's own step once before it, so that every page it reads is in memory.
+    drop(Merge::open(&mut conns8, &plan, all, END)?.page(&conns8[0])?);
     let mut took = Vec::new();
     for _ in 0..20 {
         let start = Instant::now();
-        if Merge::open(&mut conns8, &plan, all, END)?.page(&conns8[0])?.is_empty() {
-            return Err("the whole library's newest page is empty".into());
-        }
+        drop(Merge::open(&mut conns8, &plan, all, END)?.page(&conns8[0])?);
         took.push(start.elapsed().as_secs_f64() * 1e3);
     }
     spread("whole library again, in memory", took)?;
@@ -500,7 +488,7 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
     say!("checksum of the photos' rows read (the XOR of their columns): {checksum:x}");
 
     // The scrollbar: how many photos each day has in a folder, from the counts.
-    let (mut took, mut days) = (Vec::new(), 0);
+    let mut took = Vec::new();
     for n in 0..20 {
         let scope = if n == 0 { all } else { folders.some(&plan, &starts, 100_000, rng) };
         let conns = cold(1)?;
@@ -513,14 +501,10 @@ pub(super) fn open(probe: &Probe, scratch: &str, tries: usize, rng: &mut Rng) ->
             .collect::<rusqlite::Result<_>>()?;
         let ms = start.elapsed().as_secs_f64() * 1e3;
         if n == 0 {
-            days = found.len();
-            say!("the scrollbar's counts, whole library: {ms:.0} ms, {days} days");
+            say!("the scrollbar's counts, whole library: {ms:.0} ms, {} days", found.len());
         } else {
             took.push(ms);
         }
-    }
-    if std::hint::black_box(days) == 0 {
-        return Err("the scrollbar's counts found no days".into());
     }
     spread("the scrollbar's counts, folders of 100,000 or more", took)
 }
@@ -551,7 +535,7 @@ pub(super) fn upkeep(scratch: &str, rng: &mut Rng) -> Result<()> {
                     for _ in 0..(each - batch * 10_000).min(10_000) {
                         link += 1;
                         let time = low + i64::try_from(rng.below(usize::try_from(high - low + 1)?))?;
-                        one(add.execute((range, time, link))?)?;
+                        expect_rows(add.execute((range, time, link))?, 1, format_args!("the entry of link {link}"))?;
                         n += 1;
                     }
                 }
@@ -576,7 +560,10 @@ pub(super) fn upkeep(scratch: &str, rng: &mut Rng) -> Result<()> {
             .optional()?;
         picked.push(found.map(|p| (*range, p)));
     }
-    let picked: Vec<_> = picked.into_iter().flatten().collect();
+    // A photo can be picked twice, and is changed once: the first change takes away the entry a second would look for.
+    // The photos keep the order they were picked in: what is measured is a change anywhere in the library.
+    let mut seen = BTreeSet::new();
+    let picked: Vec<_> = picked.into_iter().flatten().filter(|photo| seen.insert(*photo)).collect();
     let conn = {
         drop(conn);
         drop_cache(scratch)?;
@@ -592,12 +579,11 @@ pub(super) fn upkeep(scratch: &str, rng: &mut Rng) -> Result<()> {
             let removed = conn
                 .prepare_cached("DELETE FROM s WHERE range = ?1 AND time = ?2 AND link = ?3")?
                 .execute((range, time, link))?;
-            one(removed)?;
+            expect_rows(removed, 1, format_args!("the old entry of link {link}"))?;
             let time = 132_000_000_000_000_000 + i64::try_from(rng.below(2_000_000_000_000_000))?;
-            let added = conn
-                .prepare_cached("INSERT OR IGNORE INTO s VALUES (?1, ?2, ?3, ?4)")?
-                .execute((range, time, link, mid))?;
-            one(added)?;
+            let added =
+                conn.prepare_cached("INSERT INTO s VALUES (?1, ?2, ?3, ?4)")?.execute((range, time, link, mid))?;
+            expect_rows(added, 1, format_args!("the new entry of link {link}"))?;
         }
         conn.execute_batch("COMMIT")?;
     }

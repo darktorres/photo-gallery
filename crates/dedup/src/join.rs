@@ -55,6 +55,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::OptionExt as _;
+#[cfg(test)]
+use pg_model::meter::Counter;
 use pg_model::num::index;
 use pg_model::pdq::{Hash, MATCH_DISTANCE, ORIENTATIONS, transpose_rows};
 
@@ -454,32 +457,9 @@ pub struct Joiner<'a> {
     checks_start: bool,
     /// The tests' counts of the tasks begun, by kind: each task calls [`Joiner::fault`] as it begins.
     #[cfg(test)]
-    begun: Mutex<Begun>,
-}
-
-/// The tests' counts of the tasks begun, one per kind (`Joiner::begun`).
-#[cfg(test)]
-#[derive(Default)]
-struct Begun {
-    sort: usize,
-    scan: usize,
-}
-
-#[cfg(test)]
-impl Begun {
-    fn bump(&mut self, kind: Kind) {
-        match kind {
-            Kind::Sort => self.sort += 1,
-            Kind::Scan => self.scan += 1,
-        }
-    }
-
-    fn of(&self, kind: Kind) -> usize {
-        match kind {
-            Kind::Sort => self.sort,
-            Kind::Scan => self.scan,
-        }
-    }
+    sort_tasks: Counter,
+    #[cfg(test)]
+    scan_tasks: Counter,
 }
 
 #[cfg(test)]
@@ -590,7 +570,9 @@ impl<'a> Joiner<'a> {
             #[cfg(test)]
             checks_start,
             #[cfg(test)]
-            begun: Mutex::new(Begun::default()),
+            sort_tasks: Counter::new(),
+            #[cfg(test)]
+            scan_tasks: Counter::new(),
         })
     }
 
@@ -768,7 +750,7 @@ impl<'a> Joiner<'a> {
     #[cfg(test)]
     fn fault(&self, kind: Kind) {
         assert!(!self.checks_start || STARTED.get(), "a {kind:?} task on a thread that did not run start");
-        self.begun.lock().unwrap_or_else(PoisonError::into_inner).bump(kind);
+        self.begun(kind).add(1);
         if let Some((at, nth)) = &self.fault
             && *at == kind
             && nth.fetch_sub(1, Relaxed) == 1
@@ -780,7 +762,16 @@ impl<'a> Joiner<'a> {
     /// The tests': the tasks of `kind` that this joiner's joins have begun.
     #[cfg(test)]
     fn tasks_begun(&self, kind: Kind) -> usize {
-        self.begun.lock().unwrap_or_else(PoisonError::into_inner).of(kind)
+        usize::try_from(self.begun(kind).get()).unwrap_or(usize::MAX)
+    }
+
+    /// The tests': the count of the tasks of `kind`.
+    #[cfg(test)]
+    fn begun(&self, kind: Kind) -> &Counter {
+        match kind {
+            Kind::Sort => &self.sort_tasks,
+            Kind::Scan => &self.scan_tasks,
+        }
     }
 }
 
@@ -1872,12 +1863,8 @@ fn run_team<S: Schedule>(
         for member in members {
             match member.join() {
                 Ok(result) => done.push(result),
-                Err(payload) => {
-                    // The first panic is the one that is resumed.
-                    if panic.is_none() {
-                        panic = Some(payload);
-                    }
-                }
+                // The first panic is the one that is resumed.
+                Err(payload) => panic.keep_first(payload),
             }
         }
         drop(idle);
@@ -3101,10 +3088,10 @@ mod tests {
             for _ in 0..20 {
                 // Each thread of a team is new, so its flag is set only by its own `start`.
                 thread_local!(static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-                let started = AtomicUsize::new(0);
+                let started = Counter::new();
                 let start = || {
                     STARTED.set(true);
-                    assert!(started.fetch_add(1, Relaxed) < 16, "{tuning:?}: start on more threads than the team has");
+                    started.add(1);
                 };
                 let control = || {
                     assert!(STARTED.get(), "control before start");
@@ -3113,7 +3100,7 @@ mod tests {
                 let joiner = Joiner::new(&lib.hashes, &lib.owed).unwrap().tuned(tuning);
                 let joined = joiner.join(0..40, 16, &start, &control, &|| {}).unwrap();
                 assert_eq!(joined.pairs, want, "{tuning:?}");
-                assert_eq!(started.load(Relaxed), 16, "{tuning:?}: start on every thread");
+                assert_eq!(started.get(), 16, "{tuning:?}: start once on every thread");
             }
         }
     }

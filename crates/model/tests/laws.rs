@@ -93,9 +93,11 @@ proptest! {
         prop_assert_eq!(ImageKey::parse(&key.to_string()), Some(key));
     }
 
-    // Any text is read or refused, never a panic.
+    // Any text is read or refused, never a panic; a key read from it is the one its own text gives.
     #[test]
     fn image_key_parse_never_panics(text in ".*") {
-        let _ = ImageKey::parse(&text);
+        if let Some(key) = ImageKey::parse(&text) {
+            prop_assert_eq!(ImageKey::parse(&key.to_string()), Some(key));
+        }
     }
 }

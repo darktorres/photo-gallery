@@ -1,5 +1,5 @@
 //! The cxx-qt bridge of [`crate::gui_app`]: the declarations alone, so that the allow the macro's output needs is
-//! on the `bridges` module (`lib.rs`), not on anything written here.
+//! on this module's line in `bridges.rs`, not on anything written here.
 
 /// The GUI application's C++ call (cpp/gui_app.cpp).
 #[cxx_qt::bridge]

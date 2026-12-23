@@ -7,38 +7,26 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, Result, one_row};
-use pg_dbfile::WriteHolder;
+use crate::error::{Error, Result};
+use pg_dbfile::{WriteHolder, any_rows, expect_rows};
 use pg_jobs::events::Bus;
 use pg_jobs::service::{Service, Waker, Woke};
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::{OptionExt as _, SetExt as _};
 use pg_model::ids::FileId;
+use pg_model::meter::{Gauge, Share};
 use pg_model::num::count_u64;
 use pg_model::size::ThumbHeight;
 use pg_span::Class as Step;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-/// The ops queued for every cache's writer in this process, not yet taken: the `thumbcache.queue` gauge. One count for
-/// the process (a process has one cache open, two at most while it changes its home), kept by the queues' pushes (on the
-/// callers' threads) and pops (on the writer's), so it is behind a lock, not a single-writer atomic.
-static QUEUED: Mutex<QueueCount> = Mutex::new(QueueCount { ops: 0 });
-
-/// The gauge's count, behind [`QUEUED`]'s lock.
-struct QueueCount {
-    ops: u64,
-}
+/// The ops queued for every cache's writer in this process, not yet taken: the `thumbcache.queue` gauge. One sum for
+/// the process (a process has one cache open, two at most while it changes its home); each queue holds its share of it.
+static QUEUED: Gauge = Gauge::new();
 
 /// The ops queued for the writers now (the `thumbcache.queue` gauge's reader).
 pub(crate) fn queued() -> u64 {
-    QUEUED.lock().unwrap_or_else(PoisonError::into_inner).ops
-}
-
-/// `n` ops left a queue (taken, shed, or dropped at its close).
-fn dequeued(n: usize) {
-    let n = count_u64(n);
-    // A count that would go below zero is clamped: the gauge is a reading, not an invariant.
-    let mut queued = QUEUED.lock().unwrap_or_else(PoisonError::into_inner);
-    queued.ops = queued.ops.saturating_sub(n);
+    QUEUED.get()
 }
 
 /// The writer's steps, each a tally of its span (`thumbcache.writer`, the resident span its service runs in, the writer
@@ -68,8 +56,6 @@ const OP_RECORD_FULL: Step = Step::step("thumbcache.op.record_full");
 const OP_SHRINK: Step = Step::step("thumbcache.op.shrink");
 /// A flush of the touches a caller waits for.
 const OP_FLUSH: Step = Step::step("thumbcache.op.flush");
-/// The day's check queued (no work of its own: its chunks are [`HEAL_CHUNK`]).
-const OP_HEAL_IF_DUE: Step = Step::step("thumbcache.op.heal_if_due");
 /// The touches written when they fall due, between the ops.
 const TOUCHES: Step = Step::step("thumbcache.touches");
 /// One chunk of the day's check of the totals (`maintenance::heal_chunk`), between the ops.
@@ -99,7 +85,6 @@ fn op_step(op: &Op) -> (Step, &'static str) {
         Op::RecordFull { .. } => (OP_RECORD_FULL, "thumbcache.record_full"),
         Op::Shrink(_) => (OP_SHRINK, "thumbcache.shrink"),
         Op::Flush(_) => (OP_FLUSH, "thumbcache.flush"),
-        Op::HealIfDue => (OP_HEAL_IF_DUE, "thumbcache.heal_if_due"),
     }
 }
 
@@ -147,6 +132,8 @@ pub(crate) struct Inbox {
 
 struct Queue {
     ops: VecDeque<Op>,
+    /// This queue's part of the process's gauge ([`QUEUED`]): as many as `ops` holds, after each change of it.
+    queued: Share<'static>,
     /// The payload bytes of the `PutOne`s queued (kept to `PUT_ONE_BYTES_MAX`).
     put_one_bytes: usize,
     /// False once the cache is closed or its writer has ended: nothing more is queued.
@@ -154,10 +141,15 @@ struct Queue {
 }
 
 impl Queue {
+    /// Brings the gauge in line with the ops held now.
+    fn count(&self) {
+        self.queued.set(count_u64(self.ops.len()));
+    }
+
     /// Takes the front op. A `PutOne` leaves the byte count with it.
     fn pop(&mut self) -> Option<Op> {
         let op = self.ops.pop_front()?;
-        dequeued(1);
+        self.count();
         if let Op::PutOne(thumb) = &op {
             self.put_one_bytes = self.put_one_bytes.saturating_sub(thumb.data.len());
         }
@@ -169,7 +161,6 @@ impl Queue {
         while self.put_one_bytes > PUT_ONE_BYTES_MAX {
             let Some(at) = self.ops.iter().position(|op| matches!(op, Op::PutOne(_))) else { break };
             if let Some(Op::PutOne(thumb)) = self.ops.remove(at) {
-                dequeued(1);
                 self.put_one_bytes = self.put_one_bytes.saturating_sub(thumb.data.len());
             }
             tracing::debug!("thumbcache.put_one_shed");
@@ -179,7 +170,8 @@ impl Queue {
 
 impl Inbox {
     pub(crate) fn new() -> Inbox {
-        Inbox { state: Mutex::new(Queue { ops: VecDeque::new(), put_one_bytes: 0, open: true }) }
+        let queue = Queue { ops: VecDeque::new(), queued: QUEUED.share(0), put_one_bytes: 0, open: true };
+        Inbox { state: Mutex::new(queue) }
     }
 
     /// Queues `op`; false, queuing nothing, once the queue is closed. Queuing thumbnails made on demand may drop the oldest of
@@ -193,8 +185,8 @@ impl Inbox {
             queue.put_one_bytes += thumb.data.len();
         }
         queue.ops.push_back(op);
-        QUEUED.lock().unwrap_or_else(PoisonError::into_inner).ops += 1;
         queue.shed_put_ones();
+        queue.count();
         true
     }
 
@@ -230,7 +222,7 @@ impl Drop for Closing<'_> {
         queue.open = false;
         let dropped = queue.ops.len();
         queue.ops.clear();
-        dequeued(dropped);
+        queue.count();
         queue.put_one_bytes = 0;
         drop(queue);
         if dropped > 0 {
@@ -299,9 +291,6 @@ pub(crate) enum Op {
     Shrink(Sender<Result<i64>>),
     /// Write what's waiting (touches), then answer.
     Flush(Sender<()>),
-    /// The day's check of the totals is due (an open found it so): the writer runs its chunks between the ops, from the
-    /// walk's position, until the walk is done (`maintenance::heal_chunk`). Queued by the open, never by a caller.
-    HealIfDue,
 }
 
 /// Entries shown, waiting to have their `last_used` written.
@@ -319,15 +308,9 @@ impl Touches {
     /// Write them in `tx`; they stay queued until `clear` (after the commit).
     fn write(&self, tx: &Transaction) -> Result<()> {
         let mut touch = tx.prepare_cached("UPDATE entries SET last_used = unixepoch() WHERE id = ?1")?;
-        let mut gone = 0usize;
         for id in &self.ids {
-            // An entry shown since may have been evicted or forgotten since: no row to touch is a normal outcome.
-            if touch.execute([id])? == 0 {
-                gone += 1;
-            }
-        }
-        if gone > 0 {
-            tracing::debug!(gone, "thumbcache.touches_gone");
+            // The entry may have been evicted or forgotten since it was shown: no row to touch is a normal outcome.
+            any_rows(touch.execute([id])?);
         }
         Ok(())
     }
@@ -420,46 +403,20 @@ impl Failing {
 }
 
 /// The writer's body: each queued op in order, and the touches flushed when they are due, until the queue is closed
-/// and empty. The day's check runs between the ops (one chunk after each, and in the idle time until it is done). Then the
-/// touches are flushed and the WAL merged.
-pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event>, waker: &Waker<'_>) {
+/// and empty. With `heal_due` (the open found the day's check of the totals due) the check runs between the ops, from
+/// the walk's position: one chunk before each, and in the idle time until it is done (`maintenance::heal_chunk`). Then
+/// the touches are flushed and the WAL merged. The ops done are the items of the thread's span (`thumbcache.writer`),
+/// counted as each is done, so a snapshot shows them while the cache is open.
+pub(crate) fn write_loop(mut conn: Connection, heal_due: bool, inbox: &Inbox, events: &Bus<Event>, waker: &Waker<'_>) {
     // However the loop ends, the queue closes: no caller is left waiting for an answer that won't come.
     let _closing = Closing(inbox);
+    let live = pg_span::live(&tracing::Span::current());
     let mut touches = Touches::default();
     let mut failing = Failing::default();
     // Whether the day's check is running. While it runs the loop does not wait for ops: its chunks are the work then.
-    let mut healing = false;
-    let mut ops: u64 = 0;
+    let mut healing = heal_due;
     loop {
-        // Read before the queue: `close` closes the queue before it quits, so a quit seen here means nothing more
-        // will be queued, and an empty queue after it is the end.
-        let quitting = waker.quitting();
-        match inbox.next() {
-            // The thumbnails made on demand queued behind this one are stored with it, in one transaction.
-            Some(Op::PutOne(thumb)) => {
-                let mut thumbs = vec![thumb];
-                thumbs.extend(inbox.next_puts(PUT_ONES_MAX - 1));
-                ops += 1;
-                let mut step = pg_span::tally_timer(OP_PUT_ONES);
-                step.items(count_u64(thumbs.len()));
-                let _named = pg_span::in_statement("thumbcache.put_ones");
-                put_ones(&mut conn, &thumbs, &mut touches, &mut failing, events);
-            }
-            Some(op) => {
-                ops += 1;
-                apply(op, &mut conn, &mut touches, &mut failing, &mut healing, events);
-            }
-            None if quitting => break,
-            // The check's next chunk is the work when the queue is empty (below); the loop does not wait.
-            None if healing => {}
-            None => {
-                if waker.wait_for(touches.due(), "thumbcache.ops") == Woke::Idle {
-                    let mut step = pg_span::tally_timer(TOUCHES);
-                    step.items(count_u64(touches.ids.len()));
-                    failing.touches(touches.flush(&mut conn), events);
-                }
-            }
-        }
+        // Before the queue is read, so a check that is due makes a step even when the cache is closed at once.
         if healing {
             heal_step(&mut conn, &mut healing, events);
             // The loop does not wait while the check runs, so the touches are flushed when they fall due here.
@@ -469,10 +426,37 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
                 failing.touches(touches.flush(&mut conn), events);
             }
         }
+        // Read before the queue: `close` closes the queue before it quits, so a quit seen here means nothing more
+        // will be queued, and an empty queue after it is the end.
+        let quitting = waker.quitting();
+        match inbox.next() {
+            // The thumbnails made on demand queued behind this one are stored with it, in one transaction.
+            Some(Op::PutOne(thumb)) => {
+                let mut thumbs = vec![thumb];
+                thumbs.extend(inbox.next_puts(PUT_ONES_MAX - 1));
+                let stored_together = count_u64(thumbs.len());
+                let mut step = pg_span::tally_timer(OP_PUT_ONES);
+                step.items(stored_together);
+                let _named = pg_span::in_statement("thumbcache.put_ones");
+                put_ones(&mut conn, &thumbs, &mut touches, &mut failing, events);
+                live.items(stored_together);
+            }
+            Some(op) => {
+                apply(op, &mut conn, &mut touches, &mut failing, events);
+                live.items(1);
+            }
+            None if quitting => break,
+            // The check's next chunk is the work when the queue is empty (above); the loop does not wait.
+            None if healing => {}
+            None => {
+                if waker.wait_for(touches.due(), "thumbcache.ops") == Woke::Idle {
+                    let mut step = pg_span::tally_timer(TOUCHES);
+                    step.items(count_u64(touches.ids.len()));
+                    failing.touches(touches.flush(&mut conn), events);
+                }
+            }
+        }
     }
-    // The writer's span (`thumbcache.writer`, resident, the thread's current span) takes its items from the ops counted
-    // here: they are known only now, so the run's count is an event inside the span.
-    tracing::info!(ops, "thumbcache.writer.ops");
     failing.touches(touches.flush(&mut conn), events);
     // The writer's last act: the WAL merged into the file, so the file is whole even if the process ends before the
     // readers close (the last connection to close deletes the WAL, and a reader may still be open). A merge that a reader
@@ -554,14 +538,7 @@ fn write_touches(tx: &Transaction, touches: &Touches, failing: &mut Failing, eve
 }
 
 /// Does one op of the writer's queue.
-fn apply(
-    op: Op,
-    conn: &mut Connection,
-    touches: &mut Touches,
-    failing: &mut Failing,
-    healing: &mut bool,
-    events: &Bus<Event>,
-) {
+fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Failing, events: &Bus<Event>) {
     // The op is one step of the writer's thread, and the statement it is in, whatever it writes.
     let (step, name) = op_step(&op);
     let _step = pg_span::tally_timer(step);
@@ -581,10 +558,8 @@ fn apply(
     .then(|| WriteHolder::begin(conn));
     match op {
         Op::Touch(id) => {
-            touches.ids.extend([id]);
-            if touches.since.is_none() {
-                touches.since = Some(Instant::now());
-            }
+            touches.ids.put(id);
+            touches.since.keep_first(Instant::now());
         }
         Op::Put { thumbs, keep_height, reply } => {
             let stored = put(conn, &thumbs, keep_height, touches, failing, events);
@@ -600,15 +575,15 @@ fn apply(
                     "UPDATE entries SET mtime = ?4, content_gen = ?5 WHERE file_id = ?1 AND mtime = ?2 AND content_gen = ?3",
                     params![file_id.get(), old.mtime, old.content_gen, new.mtime, new.content_gen],
                 )
-                // Zero rows: the entries changed since the retag was asked for, so none matched (normal, and counted).
-                .map(|retagged| tracing::debug!(retagged, "thumbcache.retag"))
+                // Zero rows: the entries changed since the retag was asked for, so none matched (normal).
+                .map(any_rows)
                 .map_err(Error::from);
             answered(reply.send(done));
         }
         Op::Forget { file_id, reply } => {
             let done = conn
                 .execute("DELETE FROM entries WHERE file_id = ?1", params![file_id.get()])
-                .map(|removed| tracing::debug!(removed, "thumbcache.forget"))
+                .map(any_rows)
                 .map_err(Error::from);
             answered(reply.send(done));
         }
@@ -625,22 +600,20 @@ fn apply(
             let done = snapshot
                 .volumes
                 .iter()
-                .try_fold(0usize, |stored, &volume| -> rusqlite::Result<usize> {
+                .try_for_each(|&volume| {
                     let values = params![snapshot.height.get(), volume, through, snapshot.evictions];
-                    Ok(stored + conn.execute(CHECKPOINT, values)?)
+                    conn.execute(CHECKPOINT, values).map(any_rows)
                 })
-                .map(|stored| tracing::debug!(stored, of = snapshot.volumes.len(), "thumbcache.checkpoints"))
                 .map_err(Error::from);
             answered(reply.send(done));
         }
         Op::Walks { height, seq, evictions, walks, reply } => {
             let done = walks
                 .iter()
-                .try_fold(0usize, |stored, (volume, after)| -> rusqlite::Result<usize> {
+                .try_for_each(|(volume, after)| {
                     let values = params![height.get(), volume, seq, after.as_slice(), evictions];
-                    Ok(stored + conn.execute(WALK, values)?)
+                    conn.execute(WALK, values).map(any_rows)
                 })
-                .map(|stored| tracing::debug!(stored, of = walks.len(), "thumbcache.walks"))
                 .map_err(Error::from);
             answered(reply.send(done));
         }
@@ -655,7 +628,6 @@ fn apply(
             failing.touches(touches.flush(conn), events);
             answered(reply.send(()));
         }
-        Op::HealIfDue => *healing = true,
     }
 }
 
@@ -727,13 +699,9 @@ fn put(
     }
     {
         let mut replaced = tx.prepare_cached("DELETE FROM entries WHERE file_id = ?1 AND height = ?2")?;
-        let mut replaced_rows = 0usize;
         for t in thumbs {
-            // Zero rows is a thumbnail not stored before (the normal case); the rows counted are the ones overwritten.
-            replaced_rows += replaced.execute(params![t.file_id.get(), t.height.get()])?;
-        }
-        if replaced_rows > 0 {
-            tracing::debug!(replaced = replaced_rows, "thumbcache.put.replaced");
+            // Zero rows is a thumbnail not stored before (the normal case).
+            any_rows(replaced.execute(params![t.file_id.get(), t.height.get()])?);
         }
     }
     let (total, cap_bytes) = total_and_cap(&tx)?;
@@ -781,7 +749,7 @@ fn put(
                 ],
                 |r| r.get(0),
             )?;
-            one_row(data.execute(params![id, jpeg])?)?;
+            expect_rows(data.execute(params![id, jpeg])?, 1, format_args!("the JPEG of entry {id}"))?;
             tracing::trace!(file = file_id.get(), height = height.get(), outcome = "stored", "thumbcache.put");
         }
     }
@@ -830,11 +798,11 @@ const WALK: &str = "INSERT INTO checkpoints(height, volume, seq, walk)
 /// state now.
 fn record_full(conn: &Connection, digest: u64) -> Result<()> {
     let state = reader::cache_state(conn)?;
-    one_row(conn.execute(
+    let stored = conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('full_memo', ?1)",
         [reader::memo_text(state, digest)],
-    )?)?;
-    Ok(())
+    )?;
+    Ok(expect_rows(stored, 1, "the memo of a rejected batch")?)
 }
 
 /// A height (`?1`) counts an eviction, so a pass that read its work before doesn't store its watermark (what an eviction
@@ -927,25 +895,16 @@ fn evict(tx: &Transaction, target: i64, must: i64, keep_height: Option<ThumbHeig
         for v in &victims {
             // The victim was read in this transaction, so its delete must take that row: the bytes counted as freed
             // are only freed then.
-            let deleted = delete.execute([v.id])?;
-            if deleted != 1 {
-                return Err(Error::invalid(format!(
-                    "an entry chosen for eviction is missing ({deleted} rows deleted)"
-                )));
-            }
+            expect_rows(delete.execute([v.id])?, 1, format_args!("entry {}, chosen for eviction", v.id))?;
+            evicted_heights.put(v.height);
         }
-        evicted_heights.extend(victims.iter().map(|v| v.height));
     }
     let mut forget = tx.prepare_cached(FORGET_COUNT)?;
     let mut unchecked = tx.prepare_cached(FORGET_CHECKPOINTS)?;
-    let mut checkpoints = 0usize;
     for height in evicted_heights {
-        one_row(forget.execute([height])?)?;
-        // A height with no checkpoints has none to forget: zero rows is normal; the rows counted are those forgotten.
-        checkpoints += unchecked.execute([height])?;
-    }
-    if checkpoints > 0 {
-        tracing::debug!(checkpoints, "thumbcache.evict.checkpoints");
+        expect_rows(forget.execute([height])?, 1, format_args!("the evictions counted at height {height}"))?;
+        // A height with no checkpoints has none to forget: zero rows is normal.
+        any_rows(unchecked.execute([height])?);
     }
     Ok(freed)
 }
@@ -979,16 +938,14 @@ fn forget_many_entries(conn: &mut Connection, file_ids: &[FileId]) -> Result<()>
         step.items(count_u64(chunk.len()));
         let tx = conn.transaction()?;
         let _holder = WriteHolder::begin(&tx);
-        let mut removed = 0usize;
         {
             let mut delete = tx.prepare_cached("DELETE FROM entries WHERE file_id = ?1")?;
             for id in chunk {
-                // A file with no thumbnails has no entry to delete: zero rows is normal, and is counted.
-                removed += delete.execute(params![id.get()])?;
+                // A file with no thumbnails has no entry to delete: zero rows is normal.
+                any_rows(delete.execute(params![id.get()])?);
             }
         }
         tx.commit()?;
-        tracing::debug!(files = chunk.len(), removed, "thumbcache.forget_chunk");
     }
     Ok(())
 }
@@ -997,13 +954,14 @@ fn forget_many_entries(conn: &mut Connection, file_ids: &[FileId]) -> Result<()>
 /// ([`crate::ThumbCache::forget_height`]). The entry's JPEG goes with it (the trigger on `entries`).
 fn forget_height_entry(conn: &mut Connection, file_id: FileId, height: ThumbHeight) -> Result<()> {
     let tx = conn.transaction()?;
-    // Either may find nothing to delete (never stored, or evicted already): zero rows is normal, and is counted.
-    let entries =
-        tx.execute("DELETE FROM entries WHERE file_id = ?1 AND height = ?2", params![file_id.get(), height.get()])?;
-    one_row(tx.execute(FORGET_COUNT, [height.get()])?)?;
-    let checkpoints = tx.execute(FORGET_CHECKPOINTS, [height.get()])?;
+    // Either delete may find nothing (never stored, or evicted already): zero rows is normal.
+    any_rows(
+        tx.execute("DELETE FROM entries WHERE file_id = ?1 AND height = ?2", params![file_id.get(), height.get()])?,
+    );
+    let counted = tx.execute(FORGET_COUNT, [height.get()])?;
+    expect_rows(counted, 1, format_args!("the evictions counted at height {height}"))?;
+    any_rows(tx.execute(FORGET_CHECKPOINTS, [height.get()])?);
     tx.commit()?;
-    tracing::debug!(entries, checkpoints, "thumbcache.forget_height");
     Ok(())
 }
 
@@ -1169,6 +1127,69 @@ mod tests {
         assert!(ops.iter().any(|op| matches!(op, Op::Touch(7))), "the other ops are kept");
     }
 
+    /// The writer's span counts each op as it is done, while the writer runs: thumbnails stored together are each one.
+    #[test]
+    fn the_writers_span_counts_the_ops_done() {
+        let dir = pg_testkit::run_folder("scratch_thumbcache", "writer-items").unwrap();
+        let path = dir.join("thumbs.sqlite");
+        let version = pg_model::versions::THUMBS_VERSION;
+        let opened = crate::schema::open_writer(&path, "test-catalog", None, version, &|| true).unwrap();
+        // The span has counters only under a subscriber, which the capture installs.
+        let (items, _) = pg_testkit::capture(|| {
+            let inbox = Arc::new(Inbox::new());
+            for file in 0..3 {
+                assert!(inbox.push(Op::PutOne(thumb_of(file, 10))));
+            }
+            assert!(inbox.push(Op::Touch(1)));
+            let (reply, answer) = channel();
+            assert!(inbox.push(Op::Flush(reply)));
+            let span = pg_span::resident!("thumbcache.writer");
+            let live = pg_span::live(&span);
+            let body = inbox.clone();
+            let writer = Service::start("thumbnail cache", span, move |waker| {
+                write_loop(opened.conn, opened.heal_due, &body, &Bus::new(8), waker);
+            })
+            .unwrap();
+            answer.recv().unwrap();
+            // The flush answers from inside its step, just before it is counted.
+            pg_testkit::wait_until(
+                Duration::from_secs(10),
+                || "the five ops to be counted",
+                || live.snapshot().unwrap().items >= 5,
+            );
+            assert!(writer.is_running(), "the count shows before the writer ends");
+            inbox.close();
+            writer.stop();
+            live.snapshot().unwrap().items
+        });
+        assert_eq!(items, 5);
+        drop(opened.live);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A queue's part of the process's gauge is the ops it holds: through pushes, a shed, pops, and the writer's end,
+    /// which drops what is left. (The part is read, not the gauge: the other tests' queues are in the sum.)
+    #[test]
+    fn a_queues_part_of_the_gauge_is_the_ops_it_holds() {
+        let inbox = Inbox::new();
+        let counted = || {
+            let queue = inbox.state.lock().unwrap();
+            (queue.queued.held(), count_u64(queue.ops.len()))
+        };
+        assert!(inbox.push(Op::Touch(1)));
+        // The second of these is over the bytes the queue may hold, so the first is shed.
+        assert!(inbox.push(Op::PutOne(thumb_of(1, PUT_ONE_BYTES_MAX))));
+        assert!(inbox.push(Op::PutOne(thumb_of(2, 1))));
+        assert_eq!(counted(), (2, 2));
+        assert!(matches!(inbox.next(), Some(Op::Touch(1))));
+        assert_eq!(counted(), (1, 1));
+        assert!(inbox.push(Op::Touch(2)));
+        drop(Closing(&inbox));
+        assert_eq!(counted(), (0, 0));
+        assert!(!inbox.push(Op::Touch(3)), "the queue is closed");
+        assert_eq!(counted(), (0, 0));
+    }
+
     fn thumb_of(file: i64, bytes: usize) -> Thumb {
         Thumb {
             file_id: FileId::new(file),
@@ -1210,16 +1231,15 @@ mod tests {
         let sub = events.subscribe();
         let mut conn = Connection::open_in_memory().unwrap();
         let (mut touches, mut failing) = (Touches::default(), Failing::default());
-        let mut healing = false;
-        let flush = |conn: &mut Connection, touches: &mut Touches, failing: &mut Failing, healing: &mut bool| {
+        let flush = |conn: &mut Connection, touches: &mut Touches, failing: &mut Failing| {
             let (reply, answer) = channel();
-            apply(Op::Flush(reply), conn, touches, failing, healing, &events);
+            apply(Op::Flush(reply), conn, touches, failing, &events);
             answer.recv().unwrap();
         };
-        apply(Op::Touch(1), &mut conn, &mut touches, &mut failing, &mut healing, &events);
-        flush(&mut conn, &mut touches, &mut failing, &mut healing);
+        apply(Op::Touch(1), &mut conn, &mut touches, &mut failing, &events);
+        flush(&mut conn, &mut touches, &mut failing);
         conn.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, last_used INTEGER);").unwrap();
-        flush(&mut conn, &mut touches, &mut failing, &mut healing);
+        flush(&mut conn, &mut touches, &mut failing);
         let items = sub.take().items;
         assert_eq!(items.len(), 2, "{items:?}");
         assert!(matches!(items[0], Event::TouchesNotWritten { .. }), "{items:?}");

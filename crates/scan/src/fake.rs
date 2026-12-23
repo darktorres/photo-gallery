@@ -9,6 +9,8 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use pg_model::containers::{MapExt as _, SetExt as _};
+use pg_model::meter::Counter;
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::PathRules;
 use pg_platform::dir::Entry;
@@ -34,6 +36,8 @@ pub struct TreeEntry {
     pub mtime: i64,
     /// The device the entry is on, when it is not the folder's own (`Entry::device`).
     pub device: Option<u64>,
+    /// The creation time, or `None` when the file system gives none.
+    pub created: Option<i64>,
 }
 
 /// What a hook runs: a test's closure, behind a lock, so that a listing and its forks (`fresh`) can run it from any
@@ -67,7 +71,7 @@ pub struct TreeListing {
     /// How long each open takes (a disk's seek): none by default.
     open_delay: Duration,
     /// The entries given by every listing so far (shared by the forks).
-    given: Arc<Mutex<u64>>,
+    given: Arc<Counter>,
 }
 
 impl TreeListing {
@@ -94,7 +98,7 @@ impl TreeListing {
     /// error part-way through a directory's read).
     pub fn failing_after_entries(mut self, rel: &str, entries: usize) -> TreeListing {
         let folder = at(self.rules, rel);
-        Arc::make_mut(&mut self.failing_at).extend([(folder, entries)]);
+        Arc::make_mut(&mut self.failing_at).put(folder, entries);
         self
     }
 
@@ -106,14 +110,14 @@ impl TreeListing {
 
     /// The entries every listing of the tree has given so far, the forks' included.
     pub fn entries_given(&self) -> u64 {
-        *self.given.lock().unwrap_or_else(PoisonError::into_inner)
+        self.given.get()
     }
 
     /// The same tree, with the `nth` listing of the folder at `rel` failing after it gave all its entries (an error at
     /// the end of a directory's read): the walk has decided them all, and pushed its subfolders, when it fails.
     pub fn failing_after(mut self, rel: &str, nth: usize) -> TreeListing {
         let folder = at(self.rules, rel);
-        Arc::make_mut(&mut self.failing_after).extend([(folder, nth)]);
+        Arc::make_mut(&mut self.failing_after).put(folder, nth);
         self
     }
 
@@ -121,23 +125,24 @@ impl TreeListing {
     /// walk's relist of a folder it has validated).
     pub fn failing_listing(mut self, rel: &str, nth: usize) -> TreeListing {
         let folder = at(self.rules, rel);
-        Arc::make_mut(&mut self.failing).extend([(folder, nth)]);
+        Arc::make_mut(&mut self.failing).put(folder, nth);
         self
     }
 
     /// The tree of `tree`: each folder with its entries, by its path relative to the fake root (see [`path_of`]).
     /// A folder named twice keeps its first entries.
     pub fn under<S: AsRef<str>>(rules: PathRules, root_volume: u64, tree: &[(S, Vec<TreeEntry>)]) -> TreeListing {
-        // Reversed, so the collect (which keeps the last value of a key) keeps each folder's first entries.
-        let folders: BTreeMap<Vec<Unit>, Vec<TreeEntry>> =
-            tree.iter().rev().map(|(rel, entries)| (at(rules, rel.as_ref()), entries.clone())).collect();
+        let mut folders = BTreeMap::new();
+        for (rel, entries) in tree {
+            folders.keep_first(at(rules, rel.as_ref()), entries.clone());
+        }
         TreeListing::new(rules, root_volume, folders)
     }
 
     /// The same tree, with the mount of the folder at `rel` refused by its file system.
     pub fn refusing(mut self, rel: &str) -> TreeListing {
         let folder = at(self.rules, rel);
-        Arc::make_mut(&mut self.refused).extend([folder]);
+        Arc::make_mut(&mut self.refused).put(folder);
         self
     }
 
@@ -259,7 +264,7 @@ impl Listing for TreeListing {
             if fails_at == Some(i) {
                 return Err(io::Error::other("the fake listing fails part-way"));
             }
-            *self.given.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            self.given.add(1);
             let flow = each(Entry {
                 name: &e.name,
                 folder: e.folder,
@@ -268,7 +273,7 @@ impl Listing for TreeListing {
                 size: e.size,
                 mtime: e.mtime,
                 device: e.device,
-                created: None,
+                created: e.created,
                 attributes: 0,
                 reparse_tag: None,
             });

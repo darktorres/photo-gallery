@@ -93,6 +93,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use pg_dbfile::any_rows;
 use pg_model::ids::{FileId, RootId};
 use pg_model::location::Location;
 use pg_model::notice::{FilePass, LedgerCounts, LedgerKind, Notice};
@@ -224,7 +225,7 @@ impl Catalog {
     pub fn retry_failures(&self, pass: FilePass) -> Result<()> {
         let tx = durable_transaction(&self.conn)?;
         if pass == FilePass::Import {
-            tx.execute_batch(IMPORT_RETRY)?;
+            any_rows(tx.execute(IMPORT_RETRY, [])?);
             tx.commit()?;
             return Ok(());
         }
@@ -519,10 +520,12 @@ mod tests {
     use super::*;
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::{self, File, Plan, assert_bounded, assert_temps, raw, steps_of};
+    use crate::lifecycle::MarkChange;
     use crate::queue;
     use crate::role::Role;
-    use crate::test_support::versions;
+    use crate::test_support::{ChangeRows as _, versions};
     use pg_model::ids::FolderId;
+    use pg_model::meter::Counter;
     use pg_model::rules::PathRules;
     use pg_model::turns::Turns;
 
@@ -634,11 +637,11 @@ mod tests {
         raw::set_missing(&c, FileId::new(3));
         assert_eq!(serials(&c, "thumbs").len(), 1);
         assert!(!state(&c, THUMBS).live);
-        c.conn.execute_batch("DELETE FROM files WHERE id = 3").unwrap();
+        c.conn.change(1, "DELETE FROM files WHERE id = 3").unwrap();
         assert!(serials(&c, "thumbs").is_empty());
         // The import's ledger is its analyses'.
         assert!(c.record_failures(FilePass::Import, &[failure(1, "x")], 50).is_err());
-        assert!(c.clear_failures(FilePass::Import, &[FileId::new(1)]).is_ok(), "nothing held: no write to refuse");
+        assert!(!c.clear_failures(FilePass::Import, &[FileId::new(1)]).unwrap(), "nothing held: no write to refuse");
         drop((c, other));
         pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
     }
@@ -736,7 +739,7 @@ mod tests {
         assert!(serials(&c, "import").is_empty());
         analysis(&c, 2, 10, 100, Some("no"));
         assert_eq!(serials(&c, "import").len(), 1);
-        c.conn.execute_batch("DELETE FROM analysis WHERE file_id = 2").unwrap();
+        c.conn.change(1, "DELETE FROM analysis WHERE file_id = 2").unwrap();
         assert!(serials(&c, "import").is_empty());
         // Its Retry leaves the rows: it marks the files pending, and the rows are hidden while they wait.
         analysis(&c, 3, 10, 100, Some("no"));
@@ -858,9 +861,9 @@ mod tests {
         let rewrite = queue::Rewrite { before: None, after: (10, 100), metadata_only: None };
         // The file's content generation steps up by one for the rewrite, and the write returns the two.
         let generations = c
-            .write_done(
+            .rewrite_done(
                 &job,
-                queue::WriteEffect::TurnedBack {
+                queue::RewriteEffect::TurnedBack {
                     rewrite,
                     turns: Turns::new(1),
                     exif: pg_model::orientation::Orientation::UPRIGHT,
@@ -897,14 +900,14 @@ mod tests {
             c.conn.query_row("SELECT hidden FROM file_failures WHERE file_id = 1", [], |r| r.get(0)).unwrap()
         };
         assert_eq!(hidden(&c), 0);
-        c.conn.execute_batch("UPDATE file_failures SET hidden = 7 WHERE file_id = 1").unwrap();
-        c.conn.execute_batch("UPDATE files SET pending = pending WHERE id = 1").unwrap();
+        c.conn.change(1, "UPDATE file_failures SET hidden = 7 WHERE file_id = 1").unwrap();
+        c.conn.change(1, "UPDATE files SET pending = pending WHERE id = 1").unwrap();
         assert_eq!(hidden(&c), 7, "neither pending nor missing changed: the row is not rewritten");
-        c.conn.execute_batch("UPDATE files SET pending = 1 - pending WHERE id = 1").unwrap();
+        c.conn.change(1, "UPDATE files SET pending = 1 - pending WHERE id = 1").unwrap();
         assert_eq!(hidden(&c), 1, "pending now: hidden");
-        c.conn.execute_batch("UPDATE files SET pending = 0 WHERE id = 1").unwrap();
+        c.conn.change(1, "UPDATE files SET pending = 0 WHERE id = 1").unwrap();
         assert_eq!(hidden(&c), 0, "not pending: listed");
-        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 1").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 1 WHERE file_id = 1").unwrap();
         assert_eq!(hidden(&c), 1, "missing: hidden");
     }
 
@@ -916,7 +919,7 @@ mod tests {
         analysis(&c, 1, 10, 100, Some("no"));
         analysis(&c, 2, 10, 100, Some("no"));
         raw::set_size(&c, FileId::new(2), 11);
-        c.conn.execute_batch("UPDATE file_failures SET hidden = 7 WHERE file_id = 2").unwrap();
+        c.conn.change(1, "UPDATE file_failures SET hidden = 7 WHERE file_id = 2").unwrap();
         assert_eq!(
             crate::lifecycle::set_import_version(&c.conn, versions().import + 1).unwrap(),
             crate::lifecycle::MarkChange::Raised
@@ -948,11 +951,11 @@ mod tests {
         raw::set_missing(&c, FileId::new(1));
         assert!(!state(&c, IMPORT).live);
         assert!(c.failed_files(FilePass::Import, 10).unwrap().is_empty());
-        c.conn.execute_batch("UPDATE links SET missing = 0 WHERE file_id = 1").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 0 WHERE file_id = 1").unwrap();
         quiet(&c, "back from missing");
         // A new IMPORT_VERSION: pending, so not listed; failing again on the same bytes, listed as it was.
         raw::older_import_version(&c);
-        raw::start_import_version(&c);
+        assert_eq!(raw::start_import_version(&c), MarkChange::Raised);
         assert!(!state(&c, IMPORT).live, "a pending file is not listed");
         assert!(c.failed_files(FilePass::Import, 10).unwrap().is_empty());
         analysis(&c, 1, 10, 100, Some("no"));
@@ -972,7 +975,8 @@ mod tests {
             metadata_only: Some(pg_model::analysis::FileHash([0; 32])),
         };
         // The file's content generation steps up by one for the rewrite, and the write returns the two.
-        let generations = c.write_done(&job, queue::WriteEffect::FileRating { rewrite, rating: Some(rating) }).unwrap();
+        let effect = queue::RewriteEffect::FileRating { rewrite, rating: Some(rating) };
+        let generations = c.rewrite_done(&job, effect).unwrap();
         assert!(generations.as_ref().is_some_and(|g| g.after == g.before + 1), "one generation up: {generations:?}");
         let moved = raw::rows_of(&c, "SELECT size, mtime FROM file_failures WHERE pass = 'import'", [], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
@@ -1011,7 +1015,7 @@ mod tests {
         assert!(c.mark_ledger_read(THUMBS, newest(&c, THUMBS), 11).unwrap());
         raw::set_missing(&c, FileId::new(1));
         assert!(!state(&c, THUMBS).shown);
-        c.conn.execute_batch("UPDATE links SET missing = 0 WHERE file_id = 1").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 0 WHERE file_id = 1").unwrap();
         assert_eq!(serials(&c, "thumbs"), before);
         let back = state(&c, THUMBS);
         assert!(back.shown && !back.new && !back.unread, "{back:?}");
@@ -1032,16 +1036,16 @@ mod tests {
         );
         assert!(c.record_failures(FilePass::Borders, &[failure(3, "c")], 1).unwrap());
         let (one, two) = (raw::file_seq(&c, FileId::new(1)), raw::file_seq(&c, FileId::new(2)));
-        raw::start_thumbs_version(&c);
+        assert_eq!(raw::start_thumbs_version(&c), MarkChange::Same);
         assert_eq!(serials(&c, "thumbs").len(), 2, "the same version changes nothing");
         assert_eq!(raw::file_seq(&c, FileId::new(1)), one, "and lists nothing again");
         raw::older_thumbs_version(&c);
-        raw::start_thumbs_version(&c);
+        assert_eq!(raw::start_thumbs_version(&c), MarkChange::Raised);
         assert!(raw::file_seq(&c, FileId::new(1)) > one, "the panicked file is listed again");
         assert_eq!(raw::file_seq(&c, FileId::new(2)), two);
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
         // A later version is a raised mark, which starts its failures anew (a lower one is refused, not reset).
-        assert_eq!(crate::lifecycle::set_borders_version(&c.conn, 2).unwrap(), crate::lifecycle::MarkChange::Raised);
+        assert_eq!(crate::lifecycle::set_borders_version(&c.conn, 2).unwrap(), MarkChange::Raised);
         assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
     }
 
@@ -1172,7 +1176,7 @@ mod tests {
 
     /// Statement executions the trace of [`a_record_and_a_retry_run_the_same_statements_for_any_number_of_failures`] saw
     /// on a `file_failures` statement.
-    static TRACED_FAILURE_STATEMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static TRACED_FAILURE_STATEMENTS: Counter = Counter::new();
 
     /// The trace callback: counts each statement that runs on `file_failures` that the code itself issues. SQLite reports
     /// a trigger's body statements too, and `file_failures_stamp` runs two per inserted row (it names the row as `new.`):
@@ -1183,10 +1187,7 @@ mod tests {
             && !sql.contains("new.")
             && !sql.starts_with("-- TRIGGER")
         {
-            // Only the one test that installs this callback writes the counter, on its own thread: a load and a store
-            // make the step, with no other writer to lose it.
-            let count = TRACED_FAILURE_STATEMENTS.load(std::sync::atomic::Ordering::SeqCst);
-            TRACED_FAILURE_STATEMENTS.store(count + 1, std::sync::atomic::Ordering::SeqCst);
+            TRACED_FAILURE_STATEMENTS.add(1);
         }
     }
 
@@ -1195,23 +1196,23 @@ mod tests {
     /// the retry of 10 failures run the same number of statements as those of 1,000.
     #[test]
     fn a_record_and_a_retry_run_the_same_statements_for_any_number_of_failures() {
-        fn statements(n: i64) -> (usize, usize) {
+        fn statements(n: i64) -> (u64, u64) {
             let mut c = catalog_of(PathRules::Posix, n);
             c.conn
                 .trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(count_failure_statement))
                 .unwrap();
-            TRACED_FAILURE_STATEMENTS.store(0, std::sync::atomic::Ordering::SeqCst);
+            let start = TRACED_FAILURE_STATEMENTS.get();
             let failures: Vec<Failure> = (1..=n).map(|i| failure(i, "no")).collect();
             assert!(c.record_failures(FilePass::Thumbs, &failures, 1).unwrap());
             assert_eq!(c.recorded_failures(FilePass::Thumbs).unwrap().len(), usize::try_from(n).unwrap());
-            let recorded = TRACED_FAILURE_STATEMENTS.swap(0, std::sync::atomic::Ordering::SeqCst);
+            let recorded = TRACED_FAILURE_STATEMENTS.get();
             c.retry_failures(FilePass::Thumbs).unwrap();
-            let retried = TRACED_FAILURE_STATEMENTS.load(std::sync::atomic::Ordering::SeqCst);
+            let retried = TRACED_FAILURE_STATEMENTS.get();
             assert!(!c.any_failures(FilePass::Thumbs).unwrap());
             c.conn
                 .trace_v2(rusqlite::trace::TraceEventCodes::empty(), None::<fn(rusqlite::trace::TraceEvent<'_>)>)
                 .unwrap();
-            (recorded, retried)
+            (recorded - start, retried - recorded)
         }
         let (few, many) = (statements(10), statements(1_000));
         assert_eq!(few, many, "10 failures and 1,000 run the same statements");

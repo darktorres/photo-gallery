@@ -3,6 +3,7 @@
 //! owner that writes a database file of its own (the thumbnail cache's writer), so a thread that waits on the lock is
 //! shown what it waits for.
 
+use pg_model::text::Text;
 use rusqlite::Connection;
 
 /// The holder mark of one write transaction ([`WriteHolder::begin`]): the file's entry in the holder registry while the
@@ -37,17 +38,18 @@ impl Drop for WriteHolder {
 
 /// The holder text of the thread whose pulse is `pulse`, whose hold began at `since` (`pg_span::mono_ms`).
 fn holder_text(pulse: &pg_span::Pulse, since: u64) -> String {
-    let mut text = format!("held by pulse {} since {since} ms", pulse.serial());
+    let mut text = Text::new();
+    text.add(format_args!("held by pulse {} since {since} ms", pulse.serial()));
     if let Some(name) = pulse.name() {
-        text.push_str(&format!(", thread {name}"));
+        text.add(format_args!(", thread {name}"));
     }
     if let Some(meta) = tracing::Span::current().metadata() {
-        text.push_str(&format!(", span {}", meta.name()));
+        text.add(format_args!(", span {}", meta.name()));
     }
     if let Some(step) = pulse.open_steps().last() {
-        text.push_str(&format!(", step {}", step.name));
+        text.add(format_args!(", step {}", step.name));
     }
-    text
+    text.finish()
 }
 
 #[cfg(test)]

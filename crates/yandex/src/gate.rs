@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use pg_model::containers::MapExt as _;
+
 use crate::result_url::Server;
 
 /// How many requests are in flight to one server at once.
@@ -44,13 +46,12 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Gives back one slot of `server`, and forgets the server once it has none in flight.
-fn release_slot(counts: &mut BTreeMap<Server, usize>, server: &Server) {
+/// Takes one from `server`'s count, and forgets the server once its count is 0.
+fn count_down(counts: &mut BTreeMap<Server, usize>, server: &Server) {
     if let Some(n) = counts.get_mut(server) {
         *n = n.saturating_sub(1);
         if *n == 0 {
-            let removed = counts.remove(server);
-            debug_assert_eq!(removed, Some(0), "the count that was 0 is the one removed");
+            counts.forget(server);
         }
     }
 }
@@ -156,13 +157,7 @@ impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let free_and_unwaited = {
             let mut s = lock(&self.gate.state);
-            if let Some(n) = s.waiters.get_mut(self.server) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    let removed = s.waiters.remove(self.server);
-                    debug_assert_eq!(removed, Some(0), "the count that was 0 is the one removed");
-                }
-            }
+            count_down(&mut s.waiters, self.server);
             !s.waiters.contains_key(self.server) && self.gate.has_room(&s, self.server)
         };
         if free_and_unwaited {
@@ -199,7 +194,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         {
             let mut s = lock(&self.gate.state);
-            release_slot(&mut s.counts, &self.server);
+            count_down(&mut s.counts, &self.server);
         }
         self.gate.freed.notify_all();
         self.gate.kick_wakers();

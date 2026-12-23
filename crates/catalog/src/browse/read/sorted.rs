@@ -147,16 +147,13 @@ impl Sorter {
 
     /// Sorts the list, and hands it on in parts of `split`'s sizes: the first at once, the rest once every entry is in its place,
     /// each a chunk as it is (made with `split.rest`, so none is copied). A list with no entry hands on nothing. `examined`
-    /// goes with each part. False when `emit` asks to stop.
-    pub(super) fn hand_on(mut self, split: GridSplit, examined: usize, emit: &mut dyn FnMut(GridPart) -> bool) -> bool {
+    /// goes with each part. It ends early when `emit` returns false, which asks to stop.
+    pub(super) fn hand_on(mut self, split: GridSplit, examined: usize, emit: &mut dyn FnMut(GridPart) -> bool) {
         self.sort();
         let first = self.first(split.first.max(1));
         let mut skip = first.len();
-        if skip == 0 {
-            return true;
-        }
-        if !emit(GridPart { entries: first, examined, totals: None }) {
-            return false;
+        if skip == 0 || !emit(GridPart { entries: first, examined, totals: None }) {
+            return;
         }
         // The entries handed on first are skipped: the chunks they are in give only what comes after them.
         for chunk in self.finish() {
@@ -169,10 +166,9 @@ impl Sorter {
             };
             skip = skip.saturating_sub(len);
             if !entries.is_empty() && !emit(GridPart { entries, examined, totals: None }) {
-                return false;
+                return;
             }
         }
-        true
     }
 }
 
@@ -271,17 +267,16 @@ mod tests {
             let mut parts = Vec::new();
             // The part at which `emit` asks to stop, if the list has that many.
             let stop = 1 + rng.below(6);
-            let went_on = sorter(&keys, descending, split.rest).hand_on(split, 40, &mut |part| {
+            sorter(&keys, descending, split.rest).hand_on(split, 40, &mut |part| {
                 parts.push(part);
                 parts.len() != stop
             });
             let at = format!("{keys:?} {descending} {split:?}, stopped at {stop}");
-            assert_eq!(went_on, parts.len() != stop, "{at}");
             let joined: Vec<Entry> = parts.iter().flat_map(|p| p.entries.clone()).collect();
-            if went_on {
+            assert!(parts.len() <= stop, "no part after the stop: {at}");
+            if parts.len() < stop {
                 assert_eq!(joined, meant, "{at}");
             } else {
-                assert_eq!(parts.len(), stop, "{at}");
                 assert_eq!(joined, &meant[..joined.len()], "{at}");
             }
             if let Some(first) = parts.first() {

@@ -27,6 +27,7 @@ use std::path::Path;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use pg_model::containers::{MapExt as _, SetExt as _};
 use pg_platform::sampler::{Frame, Module, Sampler};
 use serde_json::{Value, json};
 
@@ -60,20 +61,22 @@ static WAKE: Condvar = Condvar::new();
 /// that already has one pending replaces it.
 pub(crate) fn request(req: SampleRequest) {
     start();
-    // A request for a thread that has one pending replaces it (documented above), so the old value is not needed.
-    file::lock(&PENDING).extend([(req.serial, req)]);
+    file::lock(&PENDING).put(req.serial, req);
     WAKE.notify_one();
 }
 
 /// Starts the sampler thread, once per process. A thread that can't be started leaves the requests pending (bounded by
-/// the threads).
+/// the threads), and the run says so.
 fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("pg-sampler".to_string()).spawn(|| {
+        if let Err(error) = std::thread::Builder::new().name("pg-sampler".to_string()).spawn(|| {
             sampler_loop();
         }) {
-            file::post_failure(format!("the sampler thread could not start: {e}"));
+            let mut record =
+                Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "the sampler thread could not start");
+            record.set("error", json!(error.to_string()));
+            install::submit_within(record, SUBMIT_WAIT);
         }
     });
 }
@@ -121,9 +124,9 @@ fn serve(sampler: &mut Sampler, req: &SampleRequest) -> Record {
     );
     let mut record = Record::new(Kind::Stacks, Level::Info, "pg_log::watchdog", "stacks");
     put_request(&mut record, req);
-    record.fields.extend([("samples".to_string(), json!(folded.taken))]);
+    record.set("samples", json!(folded.taken));
     if let Some(error) = &folded.last_error {
-        record.fields.extend([("error".to_string(), json!(error))]);
+        record.set("error", json!(error));
     }
     if folded.taken == 0 {
         return record;
@@ -132,7 +135,8 @@ fn serve(sampler: &mut Sampler, req: &SampleRequest) -> Record {
         match append(&path, &header, &folded, sampler.modules()) {
             Ok(offset) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                record.fields.extend([("file".to_string(), json!(name)), ("offset".to_string(), json!(offset))]);
+                record.set("file", json!(name));
+                record.set("offset", json!(offset));
             }
             Err(e) => file::post_failure(format!("stacks file: {e}")),
         }
@@ -143,7 +147,7 @@ fn serve(sampler: &mut Sampler, req: &SampleRequest) -> Record {
         .take(RECORD_TOP)
         .map(|(stack, count)| json!({ "count": count, "stack": innermost(stack, RECORD_FRAMES) }))
         .collect();
-    record.fields.extend([("top".to_string(), Value::Array(top))]);
+    record.set("top", Value::Array(top));
     record
 }
 
@@ -151,17 +155,18 @@ fn serve(sampler: &mut Sampler, req: &SampleRequest) -> Record {
 fn failed_record(req: &SampleRequest, error: &str) -> Record {
     let mut record = Record::new(Kind::Stacks, Level::Info, "pg_log::watchdog", "stacks");
     put_request(&mut record, req);
-    record.fields.extend([("error".to_string(), json!(error))]);
+    record.set("error", json!(error));
     record
 }
 
 /// The request's thread and reason, as the record's fields.
 fn put_request(record: &mut Record, req: &SampleRequest) {
-    record.fields.extend([("tid".to_string(), json!(req.tid)), ("serial".to_string(), json!(req.serial))]);
+    record.set("tid", json!(req.tid));
+    record.set("serial", json!(req.serial));
     if let Some(name) = &req.name {
-        record.fields.extend([("name".to_string(), json!(name))]);
+        record.set("name", json!(name));
     }
-    record.fields.extend([("reason".to_string(), json!(req.reason))]);
+    record.set("reason", json!(req.reason));
 }
 
 /// The innermost `frames` frames of a folded stack (root first), with `...;` in front when some were cut.
@@ -206,7 +211,7 @@ impl Folded {
             }
             text.push_str(&frame_text(*frame, modules));
             if frame.module != Frame::NO_MODULE {
-                self.modules.extend([frame.module]);
+                self.modules.put(frame.module);
             }
         }
         *self.stacks.entry(text).or_default() += 1;

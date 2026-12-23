@@ -9,17 +9,21 @@
 //! Each answer has one owner: the read that waits for it takes it, or (once the read has stopped taking answers) the
 //! hooks are called. The two are one step under the read's [`Handoff`] lock, so an answer is never both, or neither.
 //!
+//! A listing or an identity read that panics is a failed one ([`caught`]): it is answered like any other, so the read
+//! that waits for it hears of it at once.
+//!
 //! Detached threads cannot be scoped (a scope joins its threads, and a hung one would hold the read): they are `'static`
 //! closures, and what they write is shared through an `Arc<ReaderShared>`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pg_model::containers::{MapExt as _, SetExt as _, VacantExt as _};
 use pg_model::rules::Path as RulePath;
 
 use crate::backoff::Backoff;
@@ -146,47 +150,111 @@ impl<T> Handoff<T> {
     }
 }
 
-/// State the reader's threads share with the reader. Every lock is taken in this order where two are held: `inflight`,
-/// then `redo`; `listings`, then a listing's handoff.
+/// What the identity reads have answered, under one lock: an answer is compared with the epoch and written in one step,
+/// so a volume that leaves meanwhile is not put back by a read that began before it left.
 #[derive(Default)]
-struct ReaderShared {
-    cache: Mutex<BTreeMap<ReadKey, Entry>>,
-    /// Bumped on each eviction: a read that started before it does not write its answer (the volume may have changed).
-    epoch: AtomicU64,
-    /// The keys with an identity read outstanding. Eviction does not clear it: a hung read holds its key until it returns.
-    inflight: Mutex<BTreeSet<ReadKey>>,
-    /// The keys asked for while their read was outstanding: that read runs again when it returns.
-    redo: Mutex<BTreeSet<ReadKey>>,
+struct Known {
+    /// The answer of each volume instance.
+    entries: BTreeMap<ReadKey, Entry>,
+    /// Raised when a volume leaves: a read that started before it does not write its answer (the volume may have
+    /// changed).
+    epoch: u64,
     /// The failures of unready keys: how many in a row, and when the next retry is due.
-    retries: Mutex<BTreeMap<ReadKey, (u32, Instant)>>,
-    /// Detached threads alive now (identity reads and listings), against [`CEILING`].
-    outstanding: AtomicUsize,
-    listings: Mutex<Listings>,
-    /// The hooks a late answer calls.
-    wake: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
+    retries: BTreeMap<ReadKey, (u32, Instant)>,
 }
 
-impl ReaderShared {
-    /// Claims one of the `ceiling` slots for a detached thread, or `false` when all of them are taken.
-    fn claim(&self, ceiling: usize) -> bool {
-        let mut taken = self.outstanding.load(Ordering::SeqCst);
-        loop {
-            if taken >= ceiling {
-                return false;
+impl Known {
+    /// Takes the answer of a read of `key` that began at `epoch`. An answer of an earlier epoch is not written, and the
+    /// key is owed another read instead (one the listing lacks by then is forgotten, by the next read).
+    fn answer(&mut self, key: &ReadKey, entry: &Entry, epoch: u64) {
+        let current = self.epoch == epoch;
+        if current {
+            self.entries.put(key.clone(), entry.clone());
+        }
+        if current && !matches!(entry, Entry::Unready) {
+            self.retries.forget(key);
+        } else {
+            self.owe_retry(key);
+        }
+    }
+
+    /// Owes `key` another identity read, after the backoff of its failures so far and this one.
+    fn owe_retry(&mut self, key: &ReadKey) {
+        let failures = self.retries.get(key).map_or(0, |(failures, _)| *failures).saturating_add(1);
+        self.retries.put(key.clone(), (failures, Instant::now() + UNREADY_RETRY.delay(failures)));
+    }
+
+    /// Forgets the volumes that are not in `listed`. When one leaves, the reads in flight for the table before it are
+    /// not written when they return.
+    fn keep_only(&mut self, listed: &BTreeSet<&ReadKey>) {
+        let before = self.entries.len();
+        self.entries.retain(|key, _| listed.contains(key));
+        self.retries.retain(|key, _| listed.contains(key));
+        if self.entries.len() != before {
+            self.epoch += 1;
+        }
+    }
+}
+
+/// The detached threads, under one lock: a read takes its thread's slot and marks its key in one step, and gives both
+/// back in one.
+#[derive(Default)]
+struct Threads {
+    /// How many are alive now (identity reads and listings), against [`CEILING`].
+    alive: usize,
+    /// The keys with an identity read outstanding, each with whether it was asked for again meanwhile: the read then
+    /// runs again when it returns. A volume that leaves does not clear its key: a hung read holds it until it returns.
+    reads: BTreeMap<ReadKey, bool>,
+}
+
+impl Threads {
+    /// Takes one of the `ceiling` slots, or `false` when all of them are taken.
+    fn claim(&mut self, ceiling: usize) -> bool {
+        let free = self.alive < ceiling;
+        if free {
+            self.alive += 1;
+        }
+        free
+    }
+
+    /// Gives back a slot that was taken.
+    fn release(&mut self) {
+        self.alive = self.alive.saturating_sub(1);
+    }
+
+    /// Takes a slot for an identity read of `key` and marks the key in flight. With a read of it outstanding nothing is
+    /// taken, and with `again` that read runs again when it returns.
+    fn begin_read(&mut self, key: &ReadKey, again: bool, ceiling: usize) -> Result<(), NotStarted> {
+        match self.reads.entry(key.clone()) {
+            btree_map::Entry::Occupied(mut asked_again) => {
+                *asked_again.get_mut() |= again;
+                Err(NotStarted::Busy)
             }
-            match self.outstanding.compare_exchange_weak(taken, taken + 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return true,
-                Err(now) => taken = now,
+            btree_map::Entry::Vacant(_) if self.alive >= ceiling => Err(NotStarted::Full),
+            btree_map::Entry::Vacant(free) => {
+                self.alive += 1;
+                free.fill(false);
+                Ok(())
             }
         }
     }
 
-    /// Gives back a slot that [`ReaderShared::claim`] took. Each release pairs with a claim, so the count before it is
-    /// at least one.
-    fn release(&self) {
-        let before = self.outstanding.fetch_sub(1, Ordering::SeqCst);
-        debug_assert!(before > 0, "a slot is released only after it was claimed");
+    /// Ends the read of `key`: its slot is free, and the key is no longer in flight.
+    fn end_read(&mut self, key: &ReadKey) {
+        self.reads.forget(key);
+        self.release();
     }
+}
+
+/// State the reader's threads share with the reader. Where two locks are held, `listings` is taken first, then
+/// `threads` or a listing's handoff.
+#[derive(Default)]
+struct ReaderShared {
+    known: Mutex<Known>,
+    threads: Mutex<Threads>,
+    listings: Mutex<Listings>,
+    /// The hooks a late answer calls.
+    wake: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -255,7 +323,8 @@ impl SystemReader {
     /// The unready keys whose retry is due at `now`: a read that names them identifies them again. Each is put off by its
     /// next delay, so it is due once, however long its read then takes.
     pub fn due(&self, now: Instant) -> BTreeSet<ReadKey> {
-        lock(&self.shared.retries)
+        lock(&self.shared.known)
+            .retries
             .iter_mut()
             .filter_map(|(key, (failures, at))| {
                 (*at <= now).then(|| {
@@ -268,7 +337,7 @@ impl SystemReader {
 
     /// When the next of those retries is due; `None` while no volume is unready.
     pub fn next_due(&self) -> Option<Instant> {
-        lock(&self.shared.retries).values().map(|(_, at)| *at).min()
+        lock(&self.shared.known).retries.values().map(|(_, at)| *at).min()
     }
 
     /// The table of the system's volumes now. With `relist`, the listing is read again; without it, the last listing is
@@ -282,8 +351,10 @@ impl SystemReader {
         let until = Instant::now() + self.deadline;
         let listing = if relist { self.list(until)? } else { self.last()? };
         let (handoff, rx) = Handoff::<(ReadKey, Entry)>::open();
-        let epoch = self.shared.epoch.load(Ordering::SeqCst);
-        let cache = lock(&self.shared.cache).clone();
+        let (epoch, cache) = {
+            let known = lock(&self.shared.known);
+            (known.epoch, known.entries.clone())
+        };
         let mut settled: BTreeMap<ReadKey, Entry> = BTreeMap::new();
         let mut waiting: BTreeSet<ReadKey> = BTreeSet::new();
         for listed in listing.iter().filter(|l| l.preset.is_none()) {
@@ -291,7 +362,7 @@ impl SystemReader {
             let cached = cache.get(key).cloned();
             let named = identify.contains(key);
             if !named && cached.is_some() {
-                settled.extend([(key.clone(), cached.unwrap_or(Entry::Unready))]);
+                settled.put(key.clone(), cached.unwrap_or(Entry::Unready));
                 continue;
             }
             // A key listed twice is one read, started above.
@@ -301,20 +372,18 @@ impl SystemReader {
             // A read from the kept listing asks for what was never asked (a late listing's volumes). One that is being
             // read is left to its answer: that answer wakes the hooks, whose read this may be.
             match self.start(listed, epoch, named || relist, &handoff) {
-                Start::Spawned => {
-                    waiting.extend([key.clone()]);
-                }
-                Start::Busy => {
-                    // Its read is outstanding: the cached answer serves this read, and the read runs again when it returns.
-                    settled.extend([(key.clone(), cached.unwrap_or(Entry::Unready))]);
-                }
-                Start::Full => {
+                Ok(()) => waiting.put(key.clone()),
+                // Its read is outstanding: the cached answer serves this read, and the read runs again when it returns.
+                Err(NotStarted::Busy) => settled.put(key.clone(), cached.unwrap_or(Entry::Unready)),
+                Err(NotStarted::Full) => {
                     // Not asked for want of a thread: tried again on the backoff, as a failed one is.
-                    owe_retry(&self.shared, key);
-                    settled.extend([(key.clone(), Entry::Unready)]);
+                    tracing::trace!("mounts.over_ceiling");
+                    lock(&self.shared.known).owe_retry(key);
+                    settled.put(key.clone(), Entry::Unready);
                 }
-                Start::Failed => {
-                    settled.extend([(key.clone(), Entry::Unready)]);
+                Err(NotStarted::Failed) => {
+                    lock(&self.shared.known).answer(key, &Entry::Unready, epoch);
+                    settled.put(key.clone(), Entry::Unready);
                 }
             }
         }
@@ -323,7 +392,7 @@ impl SystemReader {
             match rx.recv_timeout(left) {
                 Ok((key, entry)) => {
                     if waiting.remove(&key) {
-                        settled.extend([(key, entry)]);
+                        settled.put(key, entry);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -345,23 +414,12 @@ impl SystemReader {
             );
         }
         for key in waiting {
-            settled.extend([(key, Entry::Unready)]);
+            settled.put(key, Entry::Unready);
         }
         // What the listing lacks is forgotten, whichever read brought the listing (a late one is first used by a read of the
         // kept listing).
         let listed_keys: BTreeSet<&ReadKey> = listing.iter().map(|l| &l.key).collect();
-        let mut shared_cache = lock(&self.shared.cache);
-        let before = shared_cache.len();
-        shared_cache.retain(|key, _| listed_keys.contains(key));
-        lock(&self.shared.retries).retain(|key, _| listed_keys.contains(key));
-        if shared_cache.len() != before {
-            // A volume left: the reads in flight for the table before it are not written when they return. Only a read
-            // bumps the epoch, and it does so under the cache lock, so this load and store cannot interleave with
-            // another.
-            let next = self.shared.epoch.load(Ordering::SeqCst) + 1;
-            self.shared.epoch.store(next, Ordering::SeqCst);
-        }
-        drop(shared_cache);
+        lock(&self.shared.known).keep_only(&listed_keys);
         Ok(self.table(&listing, &settled))
     }
 
@@ -409,29 +467,29 @@ impl SystemReader {
 
     /// The listing, read now on a detached thread, waited for `until`. At most one listing is outstanding.
     fn list(&self, until: Instant) -> Result<Arc<[Listed]>, ReadError> {
-        {
+        let slot = {
             let mut listings = lock(&self.shared.listings);
             if listings.running {
                 return Err(ReadError::Busy);
             }
-            if !self.shared.claim(self.ceiling) {
+            if !lock(&self.shared.threads).claim(self.ceiling) {
                 let full = io::Error::new(io::ErrorKind::ResourceBusy, "too many reads are still running");
                 return Err(ReadError::Failed(full));
             }
             listings.running = true;
-        }
+            ListingSlot { shared: Arc::clone(&self.shared), held: true }
+        };
         let (handoff, rx) = Handoff::open();
         let listing = Arc::clone(&self.listing);
-        let shared = Arc::clone(&self.shared);
         let answers = Arc::clone(&handoff);
         let spawned = thread::Builder::new().name("mounts-listing".into()).spawn(move || {
             super::threads::thread_started("listing the mounts");
-            let mut run = ListingRun { shared, handoff: answers, began: Instant::now(), ended: false };
-            run.end(listing().map(Arc::<[Listed]>::from));
+            let began = Instant::now();
+            let listed = caught("the listing of the mounts", || listing()).map(Arc::<[Listed]>::from);
+            slot.end(listed, &answers, began);
         });
         if spawned.is_err() {
-            lock(&self.shared.listings).running = false;
-            self.shared.release();
+            // The slot went with the thread that did not start, so another listing may be tried.
             return Err(ReadError::Failed(io::Error::other("the listing thread could not start")));
         }
         while let Some(left) = (self.expiry)(until, Waiting::Listing) {
@@ -462,39 +520,29 @@ impl SystemReader {
 
     /// Starts the identity read of `listed` on a detached thread, unless one is outstanding for its key (then, with
     /// `again`, the key is asked for again when that read returns), or the ceiling is reached.
-    fn start(&self, listed: &Listed, epoch: u64, again: bool, handoff: &Arc<Handoff<(ReadKey, Entry)>>) -> Start {
-        {
-            let mut inflight = lock(&self.shared.inflight);
-            if !inflight.insert(listed.key.clone()) {
-                if again {
-                    lock(&self.shared.redo).extend([listed.key.clone()]);
-                }
-                return Start::Busy;
-            }
-        }
-        if !self.shared.claim(self.ceiling) {
-            // The key just inserted is taken back. The set holds one key per live thread, so the scan is over at most the
-            // ceiling.
-            lock(&self.shared.inflight).retain(|key| *key != listed.key);
-            tracing::trace!("mounts.over_ceiling");
-            return Start::Full;
-        }
+    fn start(
+        &self,
+        listed: &Listed,
+        epoch: u64,
+        again: bool,
+        handoff: &Arc<Handoff<(ReadKey, Entry)>>,
+    ) -> Result<(), NotStarted> {
+        lock(&self.shared.threads).begin_read(&listed.key, again, self.ceiling)?;
+        let mut slot = IdentitySlot { shared: Arc::clone(&self.shared), key: listed.key.clone(), held: true };
         let shared = Arc::clone(&self.shared);
         let identify = Arc::clone(&self.identify);
         let listed = listed.clone();
         let handoff = Arc::clone(handoff);
-        let key = listed.key.clone();
         let spawned = thread::Builder::new().name("mounts-identify".into()).spawn(move || {
             let volume = shown(&listed);
             super::threads::thread_started(&format!("identifying {volume}"));
-            let mut slot = IdentitySlot { shared: Arc::clone(&shared), key: listed.key.clone(), panicking: true };
             let mut epoch = epoch;
-            // Only the first answer is the starting read's. A later round is one a later read asked for (`redo`): that read
-            // did not wait, so its answer goes to the hooks.
+            // Only the first answer is the starting read's. A later round is one a later read asked for: that read did
+            // not wait, so its answer goes to the hooks.
             let mut first = true;
             loop {
                 let began = Instant::now();
-                let answer = identify(&listed);
+                let answer = caught("the identity read", || identify(&listed));
                 let ms = super::threads::millis(began.elapsed());
                 let entry = match answer {
                     Ok(Probe::Identified(identity)) => Entry::Ready(identity),
@@ -503,12 +551,7 @@ impl SystemReader {
                     Err(_) => Entry::Unready,
                 };
                 // Recorded before it is offered, so the read or the hook that gets it finds it in the cache.
-                if shared.epoch.load(Ordering::SeqCst) == epoch {
-                    record(&shared, &listed.key, &entry);
-                } else {
-                    // Not written, so the key is asked again (a key the listing lacks by then is forgotten instead).
-                    owe_retry(&shared, &listed.key);
-                }
+                lock(&shared.known).answer(&listed.key, &entry, epoch);
                 let outcome = entry.name();
                 let late = !(first && handoff.offer((listed.key.clone(), entry)));
                 // Each identity read is a record (debug; info when it is slow or late): the volume, how it ended, its time.
@@ -527,24 +570,22 @@ impl SystemReader {
                     );
                     call_hooks(&shared);
                 }
-                if !finish_or_again(&shared, &listed.key) {
+                if !slot.asked_again_or_free() {
                     break;
                 }
                 first = false;
-                epoch = shared.epoch.load(Ordering::SeqCst);
+                epoch = lock(&shared.known).epoch;
             }
-            slot.panicking = false;
         });
-        match spawned {
-            Ok(_) => Start::Spawned,
-            Err(_) => {
-                self.shared.release();
-                lock(&self.shared.inflight).retain(|inflight| *inflight != key);
-                record(&self.shared, &key, &Entry::Unready);
-                Start::Failed
-            }
-        }
+        // A thread that did not start has dropped the slot it was given, so the key is free.
+        if spawned.is_err() { Err(NotStarted::Failed) } else { Ok(()) }
     }
+}
+
+/// Runs `work`, the listing or the identity read this reader was given. A panic in it is an error that names `what`:
+/// the read then ends as a failed one does, and the panic itself was told by the panic hook.
+fn caught<T>(what: &str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(io::Error::other(format!("{what} panicked"))))
 }
 
 /// An identity read this slow is an info record (`mounts.identify`), not a debug one.
@@ -570,11 +611,10 @@ impl Entry {
     }
 }
 
-/// How a read started an identity read for a key.
-enum Start {
-    /// The read runs on its own thread: wait for its answer.
-    Spawned,
-    /// A read of the key is outstanding: it runs again when that one returns.
+/// Why no identity read was started for a key.
+#[derive(Debug, PartialEq, Eq)]
+enum NotStarted {
+    /// A read of the key is outstanding: it runs again when it returns, if it was asked to.
     Busy,
     /// The ceiling of threads is reached: the volume is unready for this read.
     Full,
@@ -586,43 +626,13 @@ enum Start {
 fn drain(rx: &Receiver<(ReadKey, Entry)>, waiting: &mut BTreeSet<ReadKey>, settled: &mut BTreeMap<ReadKey, Entry>) {
     while let Ok((key, entry)) = rx.try_recv() {
         if waiting.remove(&key) {
-            settled.extend([(key, entry)]);
+            settled.put(key, entry);
         }
     }
 }
 
-/// Writes an answer to the cache, and keeps the retry count of an unready key. The retry counts are the unready keys
-/// only, one per volume that failed, so forgetting a key is a scan of a few entries.
-fn record(shared: &ReaderShared, key: &ReadKey, entry: &Entry) {
-    lock(&shared.cache).extend([(key.clone(), entry.clone())]);
-    match entry {
-        Entry::Unready => owe_retry(shared, key),
-        _ => {
-            lock(&shared.retries).retain(|kept, _| kept != key);
-        }
-    }
-}
-
-/// Owes `key` another identity read, after the backoff of its failures so far and this one.
-fn owe_retry(shared: &ReaderShared, key: &ReadKey) {
-    let mut retries = lock(&shared.retries);
-    let failures = retries.get(key).map_or(0, |(failures, _)| *failures).saturating_add(1);
-    retries.extend([(key.clone(), (failures, Instant::now() + UNREADY_RETRY.delay(failures)))]);
-}
-
-/// Ends the identity read of `key`: `true` when a read asked for it meanwhile (the caller runs it again), else the key is no
-/// longer in flight. The check and the removal are one step under both locks, so no request is lost. The in-flight set
-/// holds at most one key per detached thread (see [`CEILING`]), so forgetting a key is a scan of at most that many.
-fn finish_or_again(shared: &ReaderShared, key: &ReadKey) -> bool {
-    let mut inflight = lock(&shared.inflight);
-    if lock(&shared.redo).remove(key) {
-        return true;
-    }
-    inflight.retain(|flying| flying != key);
-    false
-}
-
-/// Calls the live late-answer hooks, and forgets the dropped ones.
+/// Calls the live late-answer hooks, and forgets the dropped ones. A hook that panics is counted: the others are still
+/// called, and the read whose answer it was told of goes on to its end.
 fn call_hooks(shared: &ReaderShared) {
     let hooks: Vec<Arc<dyn Fn() + Send + Sync>> = {
         let mut wake = lock(&shared.wake);
@@ -630,23 +640,32 @@ fn call_hooks(shared: &ReaderShared) {
         wake.iter().filter_map(Weak::upgrade).collect()
     };
     for hook in hooks {
-        hook();
+        if catch_unwind(AssertUnwindSafe(|| hook())).is_err() {
+            crate::diag::failure("mount_hook_panicked", "a hook for a late answer of the mounts panicked");
+        }
     }
 }
 
-/// One listing on its thread. Ending it keeps what it read, frees the listing and gives the answer its one owner; a
-/// listing that unwinds (a panic) ends as a failed one, so its read, or the hooks, hear of it.
-struct ListingRun {
+/// The one listing that may run, and its thread's slot, from the claim to the listing's end. A drop before the end (the
+/// thread did not start, or it unwinds) only frees the two.
+struct ListingSlot {
     shared: Arc<ReaderShared>,
-    handoff: Arc<Handoff<io::Result<Arc<[Listed]>>>>,
-    began: Instant,
-    ended: bool,
+    held: bool,
 }
 
-impl ListingRun {
-    fn end(&mut self, listed: io::Result<Arc<[Listed]>>) {
-        self.ended = true;
-        let ms = super::threads::millis(self.began.elapsed());
+impl ListingSlot {
+    /// Frees the listing and the slot, in the locked `listings`; `failed` is whether this listing gave nothing.
+    fn free(&mut self, listings: &mut Listings, failed: bool) {
+        self.held = false;
+        listings.running = false;
+        listings.failed = failed;
+        lock(&self.shared.threads).release();
+    }
+
+    /// Ends the listing that began at `began`: keeps what it read, frees it, and gives the answer its one owner.
+    fn end(mut self, listed: io::Result<Arc<[Listed]>>, handoff: &Handoff<io::Result<Arc<[Listed]>>>, began: Instant) {
+        let shared = Arc::clone(&self.shared);
+        let ms = super::threads::millis(began.elapsed());
         match &listed {
             Ok(list) => tracing::debug!(mounts = list.len(), ms, "mounts.list"),
             Err(e) => tracing::debug!(error = %e, ms, "mounts.list: the listing failed"),
@@ -655,15 +674,13 @@ impl ListingRun {
         let failed = why.is_some();
         let late = {
             // One step under the lock: a read that takes the answer finds the listing free and its state written.
-            let mut listings = lock(&self.shared.listings);
-            listings.running = false;
-            listings.failed = failed;
+            let mut listings = lock(&shared.listings);
             if let Ok(list) = &listed {
                 listings.kept = Some(Arc::clone(list));
             }
             // The slot is free before the answer goes: the read that takes it starts its identity reads at once.
-            self.shared.release();
-            let late = !self.handoff.offer(listed);
+            self.free(&mut listings, failed);
+            let late = !handoff.offer(listed);
             // A failure nobody took is told by the next read of the kept listing; anything newer replaces it.
             listings.untold = why.filter(|_| late);
             late
@@ -675,46 +692,61 @@ impl ListingRun {
                 failed,
                 "mounts.late: the mounts' listing answered after its read's deadline"
             );
-            call_hooks(&self.shared);
+            call_hooks(&shared);
         }
     }
 }
 
-impl Drop for ListingRun {
+impl Drop for ListingSlot {
     fn drop(&mut self) {
-        if !self.ended {
-            self.end(Err(io::Error::other("the listing of the mounts panicked")));
+        if self.held {
+            let shared = Arc::clone(&self.shared);
+            self.free(&mut lock(&shared.listings), true);
         }
     }
 }
 
-/// Releases an identity read's key and slot when its thread unwinds (a panic in the read): the key is then unready, so it
-/// is tried again at its retry.
+/// An identity read's key in flight and its thread's slot, from the claim to the read's end. A drop before the end (the
+/// thread did not start, or it unwinds) only frees the two, and what was asked for again goes with them.
 struct IdentitySlot {
     shared: Arc<ReaderShared>,
     key: ReadKey,
-    panicking: bool,
+    held: bool,
+}
+
+impl IdentitySlot {
+    /// Ends the read, whose answer has been offered: `true` when the key was asked for again meanwhile (the caller
+    /// reads it again), else the key and the slot are free. The question and the freeing are one step, so no request is
+    /// lost.
+    fn asked_again_or_free(&mut self) -> bool {
+        let mut threads = lock(&self.shared.threads);
+        let again = threads.reads.get_mut(&self.key).is_some_and(std::mem::take);
+        if !again {
+            threads.end_read(&self.key);
+        }
+        self.held = again;
+        again
+    }
 }
 
 impl Drop for IdentitySlot {
     fn drop(&mut self) {
-        if self.panicking {
-            record(&self.shared, &self.key, &Entry::Unready);
-            lock(&self.shared.inflight).retain(|flying| *flying != self.key);
+        if self.held {
+            lock(&self.shared.threads).end_read(&self.key);
         }
-        self.shared.release();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
+    use pg_model::meter::Counter;
     use pg_model::rules::PathRules;
 
     use super::super::{Held, Holds, MountPoint};
     use super::*;
-    use crate::testing::Calls;
 
     /// A Windows path of the test's text.
     fn rule(text: &str) -> RulePath {
@@ -759,12 +791,10 @@ mod tests {
     const BACKSTOP: Duration = Duration::from_secs(60);
 
     /// A hook counting its calls, registered on `r`, which holds it weakly: keep the hook alive.
-    fn counted_hook(r: &SystemReader) -> (Arc<Calls>, Arc<dyn Fn() + Send + Sync>) {
-        let calls = Arc::new(Calls::default());
+    fn counted_hook(r: &SystemReader) -> (Arc<Counter>, Arc<dyn Fn() + Send + Sync>) {
+        let calls = Arc::new(Counter::new());
         let counted = calls.clone();
-        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            counted.bump();
-        });
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || counted.add(1));
         r.on_late(Arc::downgrade(&hook));
         (calls, hook)
     }
@@ -775,7 +805,7 @@ mod tests {
 
     /// Waits until no detached thread is left.
     fn wait_for_threads(r: &SystemReader) {
-        wait_for(|| r.shared.outstanding.load(Ordering::SeqCst) == 0);
+        wait_for(|| lock(&r.shared.threads).alive == 0);
     }
 
     fn volumes(table: &MountTable) -> Vec<u64> {
@@ -784,21 +814,21 @@ mod tests {
 
     #[test]
     fn a_read_identifies_each_volume_once_and_an_unchanged_one_is_not_read_again() {
-        let calls = Arc::new(Calls::default());
+        let calls = Arc::new(Counter::new());
         let counted = calls.clone();
         let listing = vec![listed(1, "C:"), listed(2, "D:")];
-        let listing2 = listing;
         let r = reader(
-            move || Ok(listing2.clone()),
+            move || Ok(listing.clone()),
             move |l| {
-                counted.bump();
+                counted.add(1);
                 Ok(identity(volume_of(l)))
             },
         );
         let first = r.read(&BTreeSet::new(), true).unwrap();
         assert_eq!(calls.get(), 2, "both are cache misses");
-        assert_eq!(volumes(&first).len(), 2);
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the second read is served");
+        assert_eq!(volumes(&first), [1, 2]);
+        let second = r.read(&BTreeSet::new(), true).unwrap();
+        assert_eq!(volumes(&second), [1, 2], "the second read has the same volumes");
         assert_eq!(calls.get(), 2, "an unchanged volume is not re-identified");
     }
 
@@ -811,15 +841,15 @@ mod tests {
         let r = reader(
             move || Ok(l2.clone()),
             move |l| {
-                seen.lock().unwrap().push(u64::try_from(l.points[0].at.parts.len()).unwrap_or(u64::MAX));
-                Ok(identity(1))
+                seen.lock().unwrap().push(volume_of(l));
+                Ok(identity(volume_of(l)))
             },
         );
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the first read is served");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1, 2]);
         calls.lock().unwrap().clear();
         let only_second: BTreeSet<ReadKey> = std::iter::once(listing[1].key.clone()).collect();
-        assert!(r.read(&only_second, true).is_ok(), "the read of the named volume is served");
-        assert_eq!(calls.lock().unwrap().len(), 1, "one volume named, one read");
+        assert_eq!(volumes(&r.read(&only_second, true).unwrap()), [1, 2]);
+        assert_eq!(*calls.lock().unwrap(), [2], "one volume named, one read");
     }
 
     #[test]
@@ -847,7 +877,7 @@ mod tests {
     #[test]
     fn reads_of_different_volumes_run_in_parallel() {
         let barrier = Arc::new(Barrier::new(3));
-        let leaders = Arc::new(Calls::default());
+        let leaders = Arc::new(Counter::new());
         let listing = vec![listed(1, "A:"), listed(2, "B:"), listed(3, "C:")];
         let l = listing;
         let gate = barrier;
@@ -856,7 +886,7 @@ mod tests {
         let identify_fn: Identify = Arc::new(move |l: &Listed| {
             // The wait is the rendezvous the test checks: of the three that wait on the barrier, one is its leader.
             if gate.wait().is_leader() {
-                counted.bump();
+                counted.add(1);
             }
             Ok(identity(volume_of(l)))
         });
@@ -869,14 +899,14 @@ mod tests {
     #[test]
     fn a_volume_read_twice_while_its_read_is_outstanding_is_read_again_once_it_returns() {
         let holds = Arc::new(Holds::default());
-        let calls = Arc::new(Calls::default());
+        let calls = Arc::new(AtomicU64::new(0));
         let listing = vec![listed(1, "C:")];
         let l = listing.clone();
         let (h, c) = (holds.clone(), calls.clone());
         let r = reader(
             move || Ok(l.clone()),
             move |_| {
-                if c.bump_and_get() == 1 {
+                if c.fetch_add(1, Ordering::SeqCst) == 0 {
                     h.hold(key(1));
                 }
                 Ok(identity(1))
@@ -890,17 +920,17 @@ mod tests {
         // The first read is hung: a second request for the key is asked for again, not started a second time.
         let second = r.read(&named, true).unwrap();
         assert_eq!(second.unready().len(), 1, "a read that finds the key outstanding is unready too");
-        assert_eq!(calls.get(), 1, "one outstanding read per key");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one outstanding read per key");
         holds.release(key(1));
         wait_for_threads(&r);
-        assert_eq!(calls.get(), 2, "the dirty mark re-ran the read once");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the dirty mark re-ran the read once");
         assert_eq!(late.get(), 2, "neither answer had a read waiting: each calls the hooks");
     }
 
     #[test]
     fn eviction_never_clears_the_in_flight_set_so_a_returning_volume_is_one_thread() {
         let holds = Arc::new(Holds::default());
-        let calls = Arc::new(Calls::default());
+        let calls = Arc::new(Counter::new());
         let with = vec![listed(1, "C:")];
         let without: Vec<Listed> = Vec::new();
         let (h, c) = (holds.clone(), calls.clone());
@@ -909,7 +939,7 @@ mod tests {
         let r = reader(
             move || Ok(cur.lock().unwrap().clone()),
             move |_| {
-                c.bump();
+                c.add(1);
                 h.hold(key(1));
                 Ok(identity(1))
             },
@@ -929,14 +959,14 @@ mod tests {
 
     #[test]
     fn an_unready_entry_is_not_identified_on_a_relist_but_its_backoff_retries_it() {
-        let calls = Arc::new(Calls::default());
+        let calls = Arc::new(Counter::new());
         let c = calls.clone();
         let listing = vec![listed(1, "C:")];
         let l = listing.clone();
         let r = reader(
             move || Ok(l.clone()),
             move |_| {
-                c.bump();
+                c.add(1);
                 Err(io::Error::other("the name is bad"))
             },
         );
@@ -945,52 +975,51 @@ mod tests {
         assert!(table.mount_of(1).is_none(), "a failed identity is unready, not a failed read");
         assert_eq!(table.unready().len(), 1);
         assert_eq!(calls.get(), 1);
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the relist is served");
+        assert_eq!(r.read(&BTreeSet::new(), true).unwrap().unready().len(), 1);
         assert_eq!(calls.get(), 1, "a relist makes no identify call for an unready entry");
         // Asked at a time before the failure, so a slow run cannot make the retry due.
         assert!(r.due(before).is_empty(), "the first retry is not due yet");
         let due = r.due(Instant::now() + Duration::from_secs(6));
         assert_eq!(due, keys(&listing), "its backoff came due");
-        assert!(r.read(&due, true).is_ok(), "the retry is served");
+        assert_eq!(r.read(&due, true).unwrap().unready().len(), 1);
         assert_eq!(calls.get(), 2, "the backoff's retry identifies it");
     }
 
     #[test]
     fn a_resume_or_an_unmapped_event_identifies_nothing_that_is_cached() {
-        let calls = Arc::new(Calls::default());
+        let calls = Arc::new(Counter::new());
         let c = calls.clone();
         let listing = vec![listed(1, "C:"), listed(2, "D:")];
-        let l = listing;
         let r = reader(
-            move || Ok(l.clone()),
+            move || Ok(listing.clone()),
             move |l| {
-                c.bump();
+                c.add(1);
                 Ok(identity(volume_of(l)))
             },
         );
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the first read is served");
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the second read is served");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1, 2]);
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1, 2]);
         assert_eq!(calls.get(), 2);
     }
 
     #[test]
     fn an_entry_the_listing_lacks_is_evicted_so_a_returning_volume_is_identified_again() {
-        let calls = Arc::new(Calls::default());
+        let calls = Arc::new(Counter::new());
         let c = calls.clone();
         let current = Arc::new(Mutex::new(vec![listed(1, "C:")]));
         let cur = current.clone();
         let r = reader(
             move || Ok(cur.lock().unwrap().clone()),
             move |_| {
-                c.bump();
+                c.add(1);
                 Ok(identity(1))
             },
         );
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the first read is served");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1]);
         *current.lock().unwrap() = Vec::new();
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the read without the volume is served");
+        assert!(volumes(&r.read(&BTreeSet::new(), true).unwrap()).is_empty(), "the volume has left");
         *current.lock().unwrap() = vec![listed(1, "C:")];
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the read with the volume again is served");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1], "the volume is back");
         assert_eq!(calls.get(), 2, "the returning volume is a miss");
     }
 
@@ -1078,11 +1107,11 @@ mod tests {
 
     /// A reader whose first listing lists volume 1, whose second is held and then fails, and whose later ones succeed.
     fn failing_second_listing(holds: &Arc<Holds>) -> SystemReader {
-        let calls = Arc::new(Calls::default());
+        let calls = AtomicU64::new(0);
         let h = holds.clone();
         reader(
             move || {
-                if calls.bump_and_get() == 2 {
+                if calls.fetch_add(1, Ordering::SeqCst) == 1 {
                     h.hold(Held::Listing);
                     return Err(io::Error::other("the drive list is unreadable"));
                 }
@@ -1100,7 +1129,7 @@ mod tests {
         let holds = Arc::new(Holds::default());
         let r = failing_second_listing(&holds);
         let (late, _hook) = counted_hook(&r);
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the first read is served");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1]);
         assert!(matches!(r.read(&BTreeSet::new(), true), Err(ReadError::Late)));
         holds.release(Held::Listing);
         wait_for(|| late.get() == 1);
@@ -1113,12 +1142,12 @@ mod tests {
     fn a_newer_listing_replaces_a_failure_no_read_was_told() {
         let holds = Arc::new(Holds::default());
         let r = failing_second_listing(&holds);
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the first read is served");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1]);
         assert!(matches!(r.read(&BTreeSet::new(), true), Err(ReadError::Late)));
         holds.release(Held::Listing);
         wait_for_threads(&r);
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "a newer listing succeeds");
-        assert!(r.read(&BTreeSet::new(), false).is_ok(), "the older failure is not told after it");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1], "a newer listing succeeds");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), false).unwrap()), [1], "the older failure is not told after it");
     }
 
     #[test]
@@ -1126,7 +1155,7 @@ mod tests {
         let holds = Arc::new(Holds::default());
         let mut r = failing_second_listing(&holds);
         let (told, _hook) = counted_hook(&r);
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the first read is served");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1]);
         // The read gives up just after the listing has answered.
         let (h, shared) = (holds, r.shared.clone());
         r = r.with_expiry(Arc::new(move |_: Instant, waiting: Waiting<'_>| {
@@ -1141,7 +1170,7 @@ mod tests {
         assert!(matches!(read, Err(ReadError::Failed(_))), "the read takes the answer: {read:?}");
         wait_for_threads(&r);
         assert_eq!(told.get(), 0, "so no hook is called");
-        assert!(r.read(&BTreeSet::new(), false).is_ok(), "and no later read is told it again");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), false).unwrap()), [1], "and no later read is told it again");
     }
 
     #[test]
@@ -1162,7 +1191,7 @@ mod tests {
                 return Some(Duration::from_millis(1));
             }
             h.release(key(1));
-            wait_for(|| lock(&shared.inflight).is_empty());
+            wait_for(|| lock(&shared.threads).reads.is_empty());
             None
         }));
         let table = r.read(&BTreeSet::new(), true).unwrap();
@@ -1175,9 +1204,138 @@ mod tests {
     fn answers_in_time_call_no_hook() {
         let r = reader(|| Ok(vec![listed(1, "C:"), listed(2, "D:")]), |l| Ok(identity(volume_of(l))));
         let (told, _hook) = counted_hook(&r);
-        assert!(r.read(&BTreeSet::new(), true).is_ok(), "the read is served");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), true).unwrap()), [1, 2]);
         wait_for_threads(&r);
         assert_eq!(told.get(), 0);
+    }
+
+    /// An identity read that panics is answered as a failed one: the read that waits for it does not wait out its
+    /// deadline, and the key is free to be read again.
+    #[test]
+    fn an_identity_that_panics_is_unready_at_once() {
+        let calls = AtomicU64::new(0);
+        let r = reader(
+            || Ok(vec![listed(1, "C:")]),
+            move |_| {
+                assert!(calls.fetch_add(1, Ordering::SeqCst) > 0, "the first identity read panics");
+                Ok(identity(1))
+            },
+        );
+        let (told, _hook) = counted_hook(&r);
+        let began = Instant::now();
+        let table = r.read(&BTreeSet::new(), true).unwrap();
+        assert!(began.elapsed() < BACKSTOP, "the read was told, and did not wait for its deadline");
+        assert_eq!(table.unready().len(), 1);
+        wait_for_threads(&r);
+        assert_eq!(told.get(), 0, "the read had the answer, so no hook is called");
+        let due = r.due(Instant::now() + Duration::from_secs(6));
+        assert_eq!(due, keys(&[listed(1, "C:")]), "it is owed a retry, as a failed read is");
+        assert_eq!(volumes(&r.read(&due, true).unwrap()), [1], "the retry reads it");
+    }
+
+    /// A reader of volume 1 whose first identity read is held and then panics, and whose later ones succeed.
+    fn panicking_first_identity(holds: &Arc<Holds>) -> (SystemReader, Arc<AtomicU64>) {
+        let calls = Arc::new(AtomicU64::new(0));
+        let (h, c) = (holds.clone(), calls.clone());
+        let r = reader(
+            || Ok(vec![listed(1, "C:")]),
+            move |_| {
+                if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    h.hold(key(1));
+                    panic!("the identity read panics");
+                }
+                Ok(identity(1))
+            },
+        )
+        .with_expiry(holds.expiry());
+        (r, calls)
+    }
+
+    #[test]
+    fn a_late_identity_that_panics_calls_the_hook_and_is_unready() {
+        let holds = Arc::new(Holds::default());
+        let (r, calls) = panicking_first_identity(&holds);
+        let (late, _hook) = counted_hook(&r);
+        assert_eq!(r.read(&BTreeSet::new(), true).unwrap().unready().len(), 1);
+        holds.release(key(1));
+        wait_for_threads(&r);
+        assert_eq!(late.get(), 1);
+        let table = r.read(&BTreeSet::new(), false).unwrap();
+        assert_eq!(table.unready().len(), 1, "the failure is the key's answer");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "which is not asked for again before its retry");
+    }
+
+    #[test]
+    fn an_identity_asked_for_again_runs_again_after_a_panic() {
+        let holds = Arc::new(Holds::default());
+        let (r, calls) = panicking_first_identity(&holds);
+        let (late, _hook) = counted_hook(&r);
+        let named = keys(&[listed(1, "C:")]);
+        assert_eq!(r.read(&named, true).unwrap().unready().len(), 1);
+        assert_eq!(r.read(&named, true).unwrap().unready().len(), 1, "asked for again while the first is held");
+        holds.release(key(1));
+        wait_for_threads(&r);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the read asked for meanwhile ran");
+        assert_eq!(late.get(), 2, "neither answer had a read waiting");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), false).unwrap()), [1], "the second answer is the key's");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "and nothing is left to run twice");
+    }
+
+    #[test]
+    fn a_hook_that_panics_costs_neither_the_answer_nor_the_other_hooks() {
+        let holds = Arc::new(Holds::default());
+        let h = holds.clone();
+        let r = reader(
+            || Ok(vec![listed(1, "C:")]),
+            move |_| {
+                h.hold(key(1));
+                Ok(identity(1))
+            },
+        )
+        .with_expiry(holds.expiry());
+        let bad: Arc<dyn Fn() + Send + Sync> = Arc::new(|| panic!("the hook panics"));
+        r.on_late(Arc::downgrade(&bad));
+        let (late, _hook) = counted_hook(&r);
+        assert_eq!(r.read(&BTreeSet::new(), true).unwrap().unready().len(), 1);
+        holds.release(key(1));
+        wait_for_threads(&r);
+        assert_eq!(late.get(), 1, "the hook after it is called");
+        assert_eq!(volumes(&r.read(&BTreeSet::new(), false).unwrap()), [1], "the answer is kept");
+    }
+
+    /// An answer whose read began before a volume left is not written, and its key is owed another read.
+    #[test]
+    fn an_answer_from_before_a_volume_left_is_not_written() {
+        let (one, two) = (listed(1, "C:").key, listed(2, "D:").key);
+        let ready = Entry::Ready(Identity { volume: 1, device: Some(1), label: None });
+        let mut known = Known::default();
+        let began = known.epoch;
+        known.answer(&one, &ready, began);
+        known.answer(&two, &ready, began);
+        assert!(known.retries.is_empty());
+        known.keep_only(&BTreeSet::from([&two]));
+        known.answer(&one, &ready, began);
+        assert!(!known.entries.contains_key(&one), "the volume that left is not put back");
+        assert!(known.retries.contains_key(&one));
+        known.answer(&one, &ready, known.epoch);
+        assert_eq!(known.entries.get(&one), Some(&ready), "a read that began since is written");
+        assert!(known.retries.is_empty());
+    }
+
+    #[test]
+    fn a_read_that_does_not_start_leaves_its_key_free() {
+        let (one, two) = (listed(1, "C:").key, listed(2, "D:").key);
+        let shared = Arc::new(ReaderShared::default());
+        assert_eq!(lock(&shared.threads).begin_read(&one, true, 1), Ok(()));
+        let slot = IdentitySlot { shared: Arc::clone(&shared), key: one.clone(), held: true };
+        assert_eq!(lock(&shared.threads).begin_read(&two, true, 1), Err(NotStarted::Full));
+        assert_eq!(lock(&shared.threads).begin_read(&one, true, 1), Err(NotStarted::Busy));
+        assert_eq!(lock(&shared.threads).reads, BTreeMap::from([(one.clone(), true)]), "the full one left no key");
+        // The slot of a thread that did not start is dropped with it.
+        drop(slot);
+        assert_eq!(lock(&shared.threads).alive, 0);
+        assert_eq!(lock(&shared.threads).begin_read(&one, false, 1), Ok(()), "and the key's next read starts");
+        assert_eq!(lock(&shared.threads).reads, BTreeMap::from([(one, false)]), "which is not asked for again");
     }
 
     #[test]

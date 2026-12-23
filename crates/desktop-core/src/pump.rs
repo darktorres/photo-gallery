@@ -5,11 +5,11 @@
 use core::pin::Pin;
 use std::io;
 use std::panic::Location;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtThread, Threading};
+use pg_model::meter::Peak;
 
 /// The changes the pump has taken and the Qt thread hasn't handled (gathered into `P`), and whether a run is queued
 /// for them.
@@ -80,11 +80,7 @@ fn dispatched<T: 'static>(
     span.in_scope(|| f(object));
     let ran = began.elapsed();
     let ran_ms = millis(ran);
-    // Only the Qt thread writes this mark (`dispatched` runs there alone), so no other write can come between this load
-    // and the store: the mark is raised exactly as `fetch_max` raises it.
-    if ran_ms > LONGEST_HELD_MS.load(Ordering::Relaxed) {
-        LONGEST_HELD_MS.store(ran_ms, Ordering::Relaxed);
-    }
+    LONGEST_HELD_MS.raise(ran_ms);
     if ran >= SLOW_DISPATCH {
         tracing::info!(object = object_name, call = %call, queued_ms, ran_ms, "ui.dispatch_slow");
     }
@@ -94,7 +90,7 @@ fn dispatched<T: 'static>(
 pub const SLOW_DISPATCH: Duration = Duration::from_millis(100);
 
 /// The longest one handler held the Qt thread since the last [`take_longest_held_ms`], in milliseconds.
-static LONGEST_HELD_MS: AtomicU64 = AtomicU64::new(0);
+static LONGEST_HELD_MS: Peak = Peak::new();
 
 /// The longest one handler ([`deliver`]'s or a pump's) held the Qt thread since the last take, in milliseconds; the take
 /// starts the next period. For the window's lag gauge (`ui.lag_ms`), which folds it in: its heartbeat (a one-second
@@ -102,7 +98,7 @@ static LONGEST_HELD_MS: AtomicU64 = AtomicU64::new(0);
 /// that held the thread between two beats left the gauge at 0-1 ms (the 823 and 144 ms stalls on `Library`). The time a
 /// handler runs is the time the thread could do nothing else, which is the lag those beats could not see.
 pub fn take_longest_held_ms() -> u64 {
-    LONGEST_HELD_MS.swap(0, Ordering::Relaxed)
+    LONGEST_HELD_MS.take()
 }
 
 /// The last segment of `T`'s path (`GalleryModel`, not the module path), for the records.
@@ -234,8 +230,7 @@ mod tests {
         let mut model = Model;
         tracing::subscriber::with_default(recorder, || {
             // The take starts this test's period; what held the thread before it is not this test's.
-            let before = take_longest_held_ms();
-            tracing::debug!(before_ms = before, "the period before this test's");
+            let _before = take_longest_held_ms();
             dispatched(Instant::now(), call, Pin::new(&mut model), |_| {
                 std::thread::sleep(SLOW_DISPATCH + Duration::from_millis(20));
             });

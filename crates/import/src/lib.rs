@@ -60,7 +60,7 @@ use pg_jobs::control::Control;
 use pg_jobs::failure::{Class, Failed};
 use pg_jobs::pipeline::{self, Batch, Feed, FeedError, Halt, ItemError, Kept, Options, Order, Read, Settled};
 use pg_model::progress::PassPhase;
-use pg_span::Counts as _;
+use pg_span::{Counts as _, set_field};
 
 /// The level of a pass's own span and its records: the lane's round's (a lane whose rounds keep failing runs its rounds at
 /// debug, so a repeated failure does not flood the log at info).
@@ -301,7 +301,19 @@ pub fn import_at(
 ) -> Result<ImportStats> {
     // The pass's span: the pending query before its phase, the phase, and the store's share (the `import.store` tally it
     // owns). Its transactions' time is rolled up into it at each child's close.
-    let pass = run_span!(level, "import.run", pass = "import", tally_scope = true);
+    let pass = run_span!(
+        level,
+        "import.run",
+        pass = "import",
+        tally_scope = true,
+        pending = tracing::field::Empty,
+        analysed = tracing::field::Empty,
+        changed = tracing::field::Empty,
+        guard_rejected = tracing::field::Empty,
+        unreadable = tracing::field::Empty,
+        stopped = tracing::field::Empty,
+        complete = tracing::field::Empty
+    );
     let _pass = pass.enter();
     at_level!(
         level,
@@ -417,18 +429,13 @@ pub fn import_at(
     }
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
-    // The totals are known only now, so they are events in the pass's span (a span's fields are set when it is made).
-    at_level!(
-        level,
-        pending = count_u64(stats.pending),
-        analysed = count_u64(counts.analysed),
-        changed = count_u64(stats.changed),
-        guard_rejected = count_u64(stats.guard_rejected),
-        unreadable = count_u64(stats.unreadable),
-        stopped = count_u64(stats.stopped),
-        complete = complete,
-        "import.totals"
-    );
+    set_field(&pass, "pending", count_u64(stats.pending));
+    set_field(&pass, "analysed", count_u64(counts.analysed));
+    set_field(&pass, "changed", count_u64(stats.changed));
+    set_field(&pass, "guard_rejected", count_u64(stats.guard_rejected));
+    set_field(&pass, "unreadable", count_u64(stats.unreadable));
+    set_field(&pass, "stopped", count_u64(stats.stopped));
+    set_field(&pass, "complete", complete);
     Ok(stats)
 }
 

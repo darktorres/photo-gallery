@@ -17,7 +17,8 @@
 //!   stack (saved frame pointers, the registers' stack addresses) are moved to point into the copy first, so the unwinder
 //!   reads only the copy. A thread whose stack pointer sits in its stack's guard page (it is growing its stack) is not
 //!   copied, since reading a guard page from another thread would take the guard away; that sample fails, and the next
-//!   one usually succeeds.
+//!   one usually succeeds. A thread the system refuses to resume stays suspended: that sample fails with the system's
+//!   error, and the sampler does not suspend the thread again (`ResourceBusy`).
 //! - Windows, another process: dbghelp's `StackWalkEx`, with the process's own unwind tables (`SymFunctionTableAccess64`,
 //!   `SymGetModuleBase64`), while the thread is suspended. dbghelp is single-threaded, so its calls take one lock in this
 //!   process; the other process's locks are not this one's, so the walk may allocate while the thread is held.
@@ -134,7 +135,8 @@ impl Sampler {
     /// One sample of thread `tid`'s stack: its innermost frame first. The first frame is where the thread was; each later
     /// one is a return address, so a symboliser looks up the address one byte before it to name the call. Fails when the
     /// thread has ended, when it is the calling thread (`InvalidInput`), when it does not answer in time (Linux,
-    /// `TimedOut`), or when its stack can't be read at that moment (it is growing its stack; Windows).
+    /// `TimedOut`), when its stack can't be read at that moment (it is growing its stack; Windows), or when an earlier
+    /// sample could not resume it (`ResourceBusy`; Windows).
     pub fn sample(&mut self, tid: u64) -> io::Result<Stack> {
         self.inner.sample(tid)
     }

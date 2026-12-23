@@ -1,26 +1,7 @@
 //! The cxx-qt bridge of [`crate::picker`]: the declarations alone, so that the allow the macro's output needs is
-//! on the `bridges` module (`lib.rs`), not on anything written here.
+//! on this module's line in `bridges.rs`, not on anything written here.
 
-use crate::bridges::picker_state::{PickerRust, Purpose};
-
-impl Purpose {
-    /// The bridge's value for this purpose, as the signals pass it to QML.
-    pub fn to_qml(self) -> qobject::Purpose {
-        match self {
-            Purpose::AddFolder => qobject::Purpose::AddFolder,
-            Purpose::SaveCrops => qobject::Purpose::SaveCrops,
-            Purpose::YandexSave => qobject::Purpose::YandexSave,
-        }
-    }
-
-    /// The purpose of the number QML passed (`pick`, `chooseCommandLine`: the `Purpose` value's number); `None` for a
-    /// number that names none.
-    pub fn from_qml(repr: i32) -> Option<Purpose> {
-        [Purpose::AddFolder, Purpose::SaveCrops, Purpose::YandexSave]
-            .into_iter()
-            .find(|purpose| purpose.to_qml().repr == repr)
-    }
-}
+use crate::bridges::picker_state::PickerRust;
 
 /// The `FolderPicker` QObject: the folder dialogs' properties, signals and invokables.
 #[cxx_qt::bridge]

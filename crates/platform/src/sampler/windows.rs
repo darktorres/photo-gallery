@@ -124,9 +124,16 @@ impl Drop for Owned {
     }
 }
 
-/// A thread held suspended, resumed when this drops, whatever way the scope is left. Resuming allocates nothing and takes
-/// no lock, so the drop is safe at any point of a hold.
-struct Suspended<'a>(&'a Owned);
+/// Resumes `thread`, which was suspended once. The error is the system's code alone, so this allocates nothing and
+/// takes no lock: a thread that is still suspended may hold the heap's lock.
+fn resume_thread(thread: &Owned) -> io::Result<()> {
+    // SAFETY: the call reads no memory of this process; a handle without THREAD_SUSPEND_RESUME is an error.
+    if unsafe { ResumeThread(thread.0) } == u32::MAX { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// A thread held suspended, until [`Suspended::resume`]. The drop is for a panic in between: it resumes the thread, and
+/// says nothing when that fails, since the text of a report needs the heap.
+struct Suspended<'a>(Option<&'a Owned>);
 
 impl<'a> Suspended<'a> {
     /// Suspends `thread` (opened with `THREAD_SUSPEND_RESUME`). Suspension is asynchronous: the next `GetThreadContext`
@@ -136,15 +143,50 @@ impl<'a> Suspended<'a> {
         if unsafe { SuspendThread(thread.0) } == u32::MAX {
             return Err(io::Error::last_os_error());
         }
-        Ok(Suspended(thread))
+        Ok(Suspended(Some(thread)))
+    }
+
+    /// Resumes the thread, once. After an error the thread is still suspended: the caller must not allocate before it
+    /// has returned that error, and must not suspend the thread again ([`NotResumed`]).
+    fn resume(mut self) -> io::Result<()> {
+        self.0.take().map_or(Ok(()), resume_thread)
     }
 }
 
 impl Drop for Suspended<'_> {
     fn drop(&mut self) {
-        // SAFETY: the thread was suspended once by this value; this resumes it once.
-        if unsafe { ResumeThread(self.0.0) } == u32::MAX {
-            crate::diag::failure("resume_thread", &io::Error::last_os_error().to_string());
+        if let Some(thread) = self.0.take() {
+            drop(resume_thread(thread));
+        }
+    }
+}
+
+/// The threads that a sampler suspended and could not resume. They stay suspended, and are not suspended again. The
+/// list is written while such a thread may hold the heap's lock, so its room is taken when the sampler is made and
+/// never grows: once it is full, the sampler suspends no thread at all.
+struct NotResumed(Vec<u32>);
+
+impl NotResumed {
+    /// The most threads kept.
+    const MOST: usize = 16;
+
+    /// An empty list, with its room.
+    fn new() -> NotResumed {
+        NotResumed(Vec::with_capacity(Self::MOST))
+    }
+
+    /// An error (`ResourceBusy`) when thread `tid` must not be suspended.
+    fn check(&self, tid: u32) -> io::Result<()> {
+        if self.0.len() >= Self::MOST || self.0.contains(&tid) {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        Ok(())
+    }
+
+    /// Keeps thread `tid`, which [`NotResumed::check`] let through, so there is room for it.
+    fn keep(&mut self, tid: u32) {
+        if self.0.len() < Self::MOST {
+            self.0.push(tid);
         }
     }
 }
@@ -175,6 +217,8 @@ enum Held {
     Unreadable(&'static str),
     /// A call failed.
     Failed(io::Error),
+    /// The thread could not be resumed, and is still suspended, whatever the hold gave.
+    NotResumed(io::Error),
 }
 
 /// The sampler of this process's threads: the module table, and the buffers a sample reuses.
@@ -188,6 +232,8 @@ pub(super) struct Local {
     context: Box<Context>,
     /// The walk's addresses, innermost first; never more than `MAX_FRAMES`, its capacity.
     addresses: Vec<u64>,
+    /// The threads left suspended.
+    not_resumed: NotResumed,
 }
 
 impl Local {
@@ -195,7 +241,13 @@ impl Local {
     fn new() -> Local {
         let mut table = ModuleTable::default();
         table.merge(located_modules());
-        Local { table, copy: Vec::new(), context: Context::boxed(), addresses: Vec::with_capacity(MAX_FRAMES) }
+        Local {
+            table,
+            copy: Vec::new(),
+            context: Context::boxed(),
+            addresses: Vec::with_capacity(MAX_FRAMES),
+            not_resumed: NotResumed::new(),
+        }
     }
 
     /// One sample of thread `tid`: copy its stack while it is held, then unwind the copy.
@@ -203,9 +255,10 @@ impl Local {
         if u64::from(tid) == crate::process::current_thread_id() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a thread does not sample itself"));
         }
+        self.not_resumed.check(tid)?;
         // SAFETY: OpenThread reads no memory; the handle is closed by Owned.
         let thread = Owned::new(unsafe { OpenThread(THREAD_RIGHTS, 0, tid) })?;
-        let (sp, length) = self.copy_stack(&thread)?;
+        let (sp, length) = self.copy_stack(tid, &thread)?;
         drop(thread);
         self.unwind(sp, length);
         let frames = self.table.resolve(&self.addresses, located_modules);
@@ -213,8 +266,9 @@ impl Local {
     }
 
     /// Copies the thread's registers and stack, growing the buffer (while the thread runs) and holding the thread again
-    /// when its stack is longer than the buffer. The stack pointer and the bytes copied.
-    fn copy_stack(&mut self, thread: &Owned) -> io::Result<(u64, usize)> {
+    /// when its stack is longer than the buffer. The stack pointer and the bytes copied. A thread that could not be
+    /// resumed ends this at once, with nothing allocated.
+    fn copy_stack(&mut self, tid: u32, thread: &Owned) -> io::Result<(u64, usize)> {
         for _ in 0..COPY_TRIES {
             match self.hold_and_copy(thread) {
                 Held::Copied { sp, length } => return Ok((sp, length)),
@@ -224,56 +278,62 @@ impl Local {
                 }
                 Held::Unreadable(why) => return Err(io::Error::other(why)),
                 Held::Failed(error) => return Err(error),
+                Held::NotResumed(error) => {
+                    self.not_resumed.keep(tid);
+                    return Err(error);
+                }
             }
         }
         Err(io::Error::other("the thread's stack kept outgrowing the copy buffer"))
     }
 
-    /// Holds the thread for as long as it takes to read its registers and copy its stack, from its stack pointer to the top
-    /// of the committed region that holds it, into the buffer.
+    /// Holds the thread for as long as [`Local::copy_held`] takes, and resumes it here, whatever that gave.
+    fn hold_and_copy(&mut self, thread: &Owned) -> Held {
+        let suspended = match Suspended::new(thread) {
+            Ok(suspended) => suspended,
+            Err(error) => return Held::Failed(error),
+        };
+        let held = self.copy_held(thread);
+        match suspended.resume() {
+            Ok(()) => held,
+            Err(error) => Held::NotResumed(error),
+        }
+    }
+
+    /// Reads the registers of the held `thread` and copies its stack, from its stack pointer to the top of the
+    /// committed region that holds it, into the buffer.
     ///
     /// While the thread is held nothing here allocates, takes a lock or logs: the held thread may own the heap's lock or
     /// the loader's. The calls made are system calls (`GetThreadContext`, `VirtualQuery`, `ReadProcessMemory`), the
     /// errors are OS error codes (which allocate nothing), and the buffer is only written, never grown.
-    fn hold_and_copy(&mut self, thread: &Owned) -> Held {
-        let held = match Suspended::new(thread) {
-            Ok(held) => held,
-            Err(error) => return Held::Failed(error),
-        };
+    fn copy_held(&mut self, thread: &Owned) -> Held {
         let context = &mut self.context.0;
         context.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
         // SAFETY: the context is 16-byte aligned, as the call requires, and its flags say which registers to fill; the
         // handle is open with THREAD_GET_CONTEXT.
         if unsafe { GetThreadContext(thread.0, context) } == 0 {
-            let error = io::Error::last_os_error();
-            drop(held);
-            return Held::Failed(error);
+            return Held::Failed(io::Error::last_os_error());
         }
         let sp = context.Rsp;
         if !sp.is_multiple_of(8) {
-            drop(held);
             return Held::Unreadable("the thread's stack pointer is not 8-byte aligned");
         }
         let Some(length) = committed_top(sp).and_then(|top| top.checked_sub(sp)).and_then(|n| usize::try_from(n).ok())
         else {
-            drop(held);
             return Held::Unreadable(
                 "the thread's stack pointer is not in readable committed memory (growing its stack?)",
             );
         };
         if length > self.copy.len().saturating_mul(8) {
-            drop(held);
             return Held::Grow(length);
         }
         // SAFETY: a byte view of the buffer's own initialised words, as long as the buffer; it ends before the buffer is
         // used again as words.
         let bytes = unsafe { std::slice::from_raw_parts_mut(self.copy.as_mut_ptr().cast::<u8>(), self.copy.len() * 8) };
-        let copied = bytes.get_mut(..length).is_some_and(|into| read_memory(current_process(), sp, into));
-        let error = (!copied).then(io::Error::last_os_error);
-        drop(held);
-        match error {
-            None => Held::Copied { sp, length },
-            Some(error) => Held::Failed(error),
+        if bytes.get_mut(..length).is_some_and(|into| read_memory(current_process(), sp, into)) {
+            Held::Copied { sp, length }
+        } else {
+            Held::Failed(io::Error::last_os_error())
         }
     }
 
@@ -505,6 +565,8 @@ pub(super) struct Remote {
     table: ModuleTable,
     /// The sampled thread's registers, which the walk updates.
     context: Box<Context>,
+    /// The threads left suspended.
+    not_resumed: NotResumed,
 }
 
 impl Remote {
@@ -535,65 +597,77 @@ impl Remote {
         }
         let mut table = ModuleTable::default();
         table.merge(located_modules_of(process.0));
-        Ok(Remote { pid, process, table, context: Context::boxed() })
+        Ok(Remote { pid, process, table, context: Context::boxed(), not_resumed: NotResumed::new() })
     }
 
     /// One sample of thread `tid`: hold it, walk its stack with dbghelp, resume it.
     fn sample(&mut self, tid: u32) -> io::Result<Stack> {
-        /// The low byte of an inline frame's `InlineFrameContext` (`STACK_FRAME_TYPE_INLINE`).
-        const INLINE_FRAME: u32 = 2;
+        self.not_resumed.check(tid)?;
         // SAFETY: OpenThread reads no memory; the handle is closed by Owned.
         let thread = Owned::new(unsafe { OpenThread(THREAD_RIGHTS, 0, tid) })?;
-        let mut addresses = Vec::with_capacity(MAX_FRAMES);
-        {
-            let _dbghelp = dbghelp();
-            let held = Suspended::new(&thread)?;
-            let context = &mut self.context.0;
-            context.ContextFlags = CONTEXT_FULL_AMD64;
-            // SAFETY: the context is 16-byte aligned and its flags say which registers to fill; the handle is open with
-            // THREAD_GET_CONTEXT.
-            if unsafe { GetThreadContext(thread.0, context) } == 0 {
-                return Err(io::Error::last_os_error());
+        let walked = {
+            let dbghelp = dbghelp();
+            let suspended = Suspended::new(&thread)?;
+            let walked = self.walk_held(&thread, &dbghelp);
+            if let Err(error) = suspended.resume() {
+                self.not_resumed.keep(tid);
+                return Err(error);
             }
-            let flat = |offset: u64| ADDRESS64 { Offset: offset, Segment: 0, Mode: AddrModeFlat };
-            let mut frame = STACKFRAME_EX {
-                AddrPC: flat(context.Rip),
-                AddrFrame: flat(context.Rbp),
-                AddrStack: flat(context.Rsp),
-                StackFrameSize: u32::try_from(std::mem::size_of::<STACKFRAME_EX>()).unwrap_or(0),
-                ..STACKFRAME_EX::default()
-            };
-            // Inline frames are skipped, so the walk is bounded by its calls, not by the frames kept.
-            for _ in 0..MAX_FRAMES.saturating_mul(4) {
-                // SAFETY: the process and thread handles are open with the rights the walk needs; the frame and the AMD64
-                // context are this sampler's own; the callbacks are dbghelp's, for the session `attach` began; dbghelp's
-                // lock is held.
-                let more = unsafe {
-                    StackWalkEx(
-                        u32::from(IMAGE_FILE_MACHINE_AMD64),
-                        self.process.0,
-                        thread.0,
-                        &mut frame,
-                        std::ptr::from_mut(context).cast::<c_void>(),
-                        None,
-                        Some(SymFunctionTableAccess64),
-                        Some(SymGetModuleBase64),
-                        None,
-                        SYM_STKWALK_DEFAULT,
-                    )
-                } != 0;
-                if !more || frame.AddrPC.Offset == 0 || addresses.len() >= MAX_FRAMES {
-                    break;
-                }
-                if frame.InlineFrameContext & 0xff != INLINE_FRAME {
-                    addresses.push(frame.AddrPC.Offset);
-                }
-            }
-            drop(held);
-        }
+            walked
+        };
+        let addresses = walked?;
         let process = self.process.0;
         let frames = self.table.resolve(&addresses, || located_modules_of(process));
         Ok(Stack { frames })
+    }
+
+    /// The addresses of the held `thread`'s stack, innermost first, at most [`MAX_FRAMES`]. dbghelp's lock is held.
+    fn walk_held(&mut self, thread: &Owned, _dbghelp: &MutexGuard<'static, ()>) -> io::Result<Vec<u64>> {
+        /// The low byte of an inline frame's `InlineFrameContext` (`STACK_FRAME_TYPE_INLINE`).
+        const INLINE_FRAME: u32 = 2;
+        let mut addresses = Vec::with_capacity(MAX_FRAMES);
+        let context = &mut self.context.0;
+        context.ContextFlags = CONTEXT_FULL_AMD64;
+        // SAFETY: the context is 16-byte aligned and its flags say which registers to fill; the handle is open with
+        // THREAD_GET_CONTEXT.
+        if unsafe { GetThreadContext(thread.0, context) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let flat = |offset: u64| ADDRESS64 { Offset: offset, Segment: 0, Mode: AddrModeFlat };
+        let mut frame = STACKFRAME_EX {
+            AddrPC: flat(context.Rip),
+            AddrFrame: flat(context.Rbp),
+            AddrStack: flat(context.Rsp),
+            StackFrameSize: u32::try_from(std::mem::size_of::<STACKFRAME_EX>()).unwrap_or(0),
+            ..STACKFRAME_EX::default()
+        };
+        // Inline frames are skipped, so the walk is bounded by its calls, not by the frames kept.
+        for _ in 0..MAX_FRAMES.saturating_mul(4) {
+            // SAFETY: the process and thread handles are open with the rights the walk needs; the frame and the AMD64
+            // context are this sampler's own; the callbacks are dbghelp's, for the session `attach` began; dbghelp's
+            // lock is held.
+            let more = unsafe {
+                StackWalkEx(
+                    u32::from(IMAGE_FILE_MACHINE_AMD64),
+                    self.process.0,
+                    thread.0,
+                    &mut frame,
+                    std::ptr::from_mut(context).cast::<c_void>(),
+                    None,
+                    Some(SymFunctionTableAccess64),
+                    Some(SymGetModuleBase64),
+                    None,
+                    SYM_STKWALK_DEFAULT,
+                )
+            } != 0;
+            if !more || frame.AddrPC.Offset == 0 || addresses.len() >= MAX_FRAMES {
+                break;
+            }
+            if frame.InlineFrameContext & 0xff != INLINE_FRAME {
+                addresses.push(frame.AddrPC.Offset);
+            }
+        }
+        Ok(addresses)
     }
 }
 
@@ -663,4 +737,36 @@ fn located_module(process: HANDLE, module: HMODULE, name: &mut [u16]) -> Option<
     });
     let end = base.checked_add(size)?;
     Some(Located { module: Module { path, base, size, debug_id }, start: base, end })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    /// A resume that the system refuses gives the system's own code. (The handle has no right to resume, and the thread
+    /// was not suspended.)
+    #[test]
+    fn a_refused_resume_is_the_systems_error() {
+        let tid = u32::try_from(crate::process::current_thread_id()).unwrap();
+        // SAFETY: OpenThread reads no memory; the handle is closed by Owned.
+        let thread = Owned::new(unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, tid) }).unwrap();
+        let error = Suspended(Some(&thread)).resume().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED.cast_signed()));
+    }
+
+    #[test]
+    fn a_thread_left_suspended_is_not_suspended_again() {
+        let mut left = NotResumed::new();
+        left.check(7).unwrap();
+        left.keep(7);
+        assert_eq!(left.check(7).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        left.check(8).unwrap();
+        let room = left.0.capacity();
+        for tid in 8..100 {
+            left.keep(tid);
+        }
+        assert_eq!(left.0.capacity(), room, "the list never grows");
+        assert_eq!(left.check(200).unwrap_err().kind(), io::ErrorKind::ResourceBusy, "a full list lets no thread in");
+    }
 }

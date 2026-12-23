@@ -4,8 +4,7 @@
 //! folder; the area crates (gallery, search, library, media) and the App name it and add their own.
 
 // The cxx-qt and cxx bridges and the state they hold, one module: cxx-qt-build takes one directory per QML module
-// (src/bridges/). Its generated code writes `unsafe` on every item.
-#[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
+// (src/bridges/).
 pub mod bridges;
 pub mod command_line;
 pub mod controller;

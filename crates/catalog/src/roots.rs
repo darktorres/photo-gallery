@@ -36,6 +36,7 @@
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::bytes::ByteUnits;
 use pg_model::ids::{FileIdentity, RootId, ScanId};
 use pg_model::location::Location;
@@ -107,12 +108,10 @@ impl Catalog {
     /// ([`Catalog::finish_scan_request`]), so a scan asked for before the app quits runs at the next start
     /// ([`Catalog::pending_scans`]). A location that is not a library folder asks for nothing.
     pub fn request_scan(&self, root: &Location) -> Result<()> {
-        // Zero rows is a location that asks for nothing (not a library folder) or one already asked for: both are routine.
-        let asked = self.conn.execute(
-            &format!("INSERT OR IGNORE INTO scan_requests(root) {ROOT_AT}"),
+        any_rows(self.conn.execute(
+            &format!("INSERT INTO scan_requests(root) {ROOT_AT} ON CONFLICT(root) DO NOTHING"),
             [self.rules.location_key(root)],
-        )?;
-        tracing::debug!(asked, "scan requests made: none when not a library folder, or already asked for");
+        )?);
         Ok(())
     }
 
@@ -134,11 +133,10 @@ impl Catalog {
 
     /// The scan request of library folder `root` is done: its complete walk ended. A folder with no request is no change.
     pub fn finish_scan_request(&self, root: &Location) -> Result<()> {
-        // Zero rows is a folder with no request: no change, and routine.
-        let finished = self
-            .conn
-            .execute(&format!("DELETE FROM scan_requests WHERE root = ({ROOT_AT})"), [self.rules.location_key(root)])?;
-        tracing::debug!(finished, "scan requests finished");
+        any_rows(self.conn.execute(
+            &format!("DELETE FROM scan_requests WHERE root = ({ROOT_AT})"),
+            [self.rules.location_key(root)],
+        )?);
         Ok(())
     }
 
@@ -161,11 +159,8 @@ impl Catalog {
         for r in roots.iter().filter(|r| self.rules.location_under(&r.location, root)) {
             let folder: i64 =
                 tx.query_row("SELECT folder_id FROM roots WHERE id = ?1", [r.id.get()], |row| row.get(0))?;
-            // The row was read above in this transaction: removing it changes exactly that one row.
             let deleted = tx.execute("DELETE FROM roots WHERE id = ?1", [r.id.get()])?;
-            if deleted != 1 {
-                return Err(rusqlite::Error::StatementChangedRows(deleted).into());
-            }
+            expect_rows(deleted, 1, format_args!("the replaced library folder {}", r.id.get()))?;
             replaced.push(folder);
             replaced_roots.push(r.id.get());
         }
@@ -173,17 +168,15 @@ impl Catalog {
         // roots it replaced go unless something else names them (their files, and the rows above the new root).
         let (folder, _) = tree::ensure_place(&tx, self.rules, root)?;
         let made = tx.execute("INSERT INTO roots(folder_id, added) VALUES (?1, unixepoch())", [folder])?;
-        crate::error::one_row(made, "the new library folder's row")?;
+        expect_rows(made, 1, format_args!("the new library folder at folder {folder}"))?;
         // The sets that named a replaced root now name the new one (`root_sets::remap`): the files under the replaced roots
         // are the files whose sets change, and no other file has a present link under a root (a removal in progress refuses
         // an overlapping add above).
         let new_root = tx.last_insert_rowid();
         crate::root_sets::remap(&tx, &replaced_roots, Some(new_root))?;
-        let mut pruned = 0_u64;
         for replaced in replaced {
-            pruned += tree::prune_chain(&tx, replaced)?;
+            tree::prune_chain(&tx, replaced)?;
         }
-        tracing::debug!(replaced = replaced_roots.len(), pruned, "library folders replaced by the new one");
         tx.commit()?;
         Ok(true)
     }
@@ -246,10 +239,10 @@ impl Catalog {
         };
         match self.begin_removal(root, &location)? {
             Begun::Started { location, .. } => {
-                // The files this call hides; the drive below counts the removal as a whole.
-                let hidden = self.hide_pages(&location)?;
-                tracing::debug!(hidden, "files hidden for a library folder's removal");
-                Ok(Some(self.drive_removal(&location, &mut |_| true)?.files))
+                // The answer is the files the drive deletes, not the ones hidden for it.
+                let driven =
+                    self.hide_pages(&location).and_then(|_hidden| self.drive_removal(&location, &mut |_| true))?;
+                Ok(Some(driven.files))
             }
             Begun::NotFound | Begun::Changed | Begun::Pending(_) => Ok(None),
         }
@@ -275,15 +268,13 @@ impl Catalog {
         if covering_root(&tx, rules, root)?.is_none() {
             return Err(Error::RootRemoved { root: root.clone() });
         }
-        {
+        // The kind and the holder of each lease with no heartbeat for `SCAN_LEASE_SECS`, which a crash left: they go.
+        let expired: Vec<(String, String)> = {
             let _statement = pg_span::in_statement("DELETE FROM scan_leases (expired)");
-            let expired =
-                tx.execute("DELETE FROM scan_leases WHERE heartbeat < unixepoch() - ?1", [SCAN_LEASE_SECS])?;
-            // A lease with no heartbeat for SCAN_LEASE_SECS is a crashed walk's: removing one is the anomaly.
-            if expired > 0 {
-                tracing::warn!(expired, "scan leases of walks that stopped without giving them back were removed");
-            }
-        }
+            tx.prepare("DELETE FROM scan_leases WHERE heartbeat < unixepoch() - ?1 RETURNING kind, holder")?
+                .query_map([SCAN_LEASE_SECS], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
         let held: Vec<(i64, Vec<u8>, String)> = tx
             .prepare(
                 "SELECT v.serial, l.root, l.holder FROM scan_leases l JOIN volumes v ON v.id = l.volume
@@ -310,11 +301,19 @@ impl Catalog {
             "DELETE FROM temp.pair_cursor",
         ] {
             let _statement = pg_span::in_statement(clear);
-            tx.execute_batch(clear)?;
+            any_rows(tx.execute(clear, [])?);
         }
         {
             let _statement = pg_span::in_statement("begin_scan commit");
             tx.commit()?;
+        }
+        // Said once the commit has removed them: a walk refused above leaves them as they were.
+        for (kind, holder) in expired {
+            if kind == "upgrade" {
+                tracing::warn!(holder, "the lease of an upgrade that stopped without giving it back is removed");
+            } else {
+                tracing::warn!(holder, "the lease of a walk that stopped without giving it back is removed");
+            }
         }
         self.seen.reset();
         self.seen.begin_settling(settling);
@@ -325,12 +324,11 @@ impl Catalog {
     /// the walks of that folder that were cut short before it (their rows still open) are finished with it: a resumed walk
     /// opens its own row, and the earlier one would otherwise stay open. Walks of one folder never overlap (`begin_scan`).
     pub fn finish_scan(&self, scan: ScanId) -> Result<()> {
-        let finished = self.conn.execute(
+        any_rows(self.conn.execute(
             "UPDATE scans SET finished = unixepoch()
              WHERE finished IS NULL AND folder_id = (SELECT folder_id FROM scans WHERE id = ?1)",
             [scan.get()],
-        )?;
-        tracing::debug!(finished, "scans finished: this walk's, and any cut short before it");
+        )?);
         Ok(())
     }
 
@@ -388,14 +386,14 @@ impl ScanLease<'_> {
         held.hold(&tx)?;
         // `hold` has just found the lease and written its heartbeat: the one row is this walk's.
         let released = tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()])?;
-        crate::error::one_row(released, "the walk's lease")?;
+        expect_rows(released, 1, format_args!("the lease of walk {}", scan.get()))?;
         {
             // A clear of the whole set, which the progress handler does not step through: named for the watchdog.
             let _statement = pg_span::in_statement("DELETE FROM temp.scan_seen");
-            tx.execute_batch("DELETE FROM temp.scan_seen")?;
-            tx.execute_batch("DELETE FROM temp.scan_seen_links")?;
+            any_rows(tx.execute("DELETE FROM temp.scan_seen", [])?);
+            any_rows(tx.execute("DELETE FROM temp.scan_seen_links", [])?);
         }
-        tx.execute_batch("DELETE FROM temp.scan_skips")?;
+        any_rows(tx.execute("DELETE FROM temp.scan_skips", [])?);
         tx.commit()?;
         self.seen.reset();
         drop(sweeping);
@@ -604,14 +602,12 @@ impl ScanLease<'_> {
         let marks = Marks::default();
         {
             let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?;
-            let mut insert_link = tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
-            // A link the set has is ignored, as a file the set has is: zero new links is a batch seen again.
-            let mut links_new = 0_usize;
+            let mut insert_link =
+                tx.prepare_cached("INSERT INTO temp.scan_seen_links(id) VALUES (?1) ON CONFLICT(id) DO NOTHING")?;
             for row in rows {
                 marks.count(insert.execute(params![row.file, row.unpaired])?, row.unpaired);
-                links_new += insert_link.execute([row.link])?;
+                any_rows(insert_link.execute([row.link])?);
             }
-            tracing::debug!(rows = rows.len(), links_new, "rows marked seen");
         }
         tx.commit()?;
         self.seen.add(&marks);
@@ -670,13 +666,13 @@ pub(crate) fn open_walk(conn: &Connection, rules: PathRules, root: &Location, ho
     let place = rules.join_parts(root.parts());
     let (folder, _) = tree::ensure_place(conn, rules, root)?;
     let made = conn.execute("INSERT INTO scans(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
-    crate::error::one_row(made, "the walk's scan row")?;
+    expect_rows(made, 1, format_args!("the scan of folder {folder}"))?;
     let scan = ScanId::new(conn.last_insert_rowid());
-    let made = conn.execute(
+    let leased = conn.execute(
         "INSERT INTO scan_leases(id, volume, root, holder, heartbeat) VALUES (?1, ?2, ?3, ?4, unixepoch())",
         params![scan.get(), volume, place, holder],
     )?;
-    crate::error::one_row(made, "the walk's lease")?;
+    expect_rows(leased, 1, format_args!("the lease of walk {}", scan.get()))?;
     Ok(scan)
 }
 
@@ -863,15 +859,13 @@ fn sweep_ledger(
         held.hold(&tx)?;
         {
             let mut delete = tx.prepare_cached("DELETE FROM folder_failures WHERE id = ?1")?;
-            let mut pruned = 0_u64;
             for (_, (path_key, id, folder)) in rows {
                 if !unseen.skipped(&path_key)? {
                     // The row was read a moment ago, under this walk's lease: it is there to be deleted.
-                    crate::error::one_row(delete.execute([id])?, "the folder failure's row")?;
-                    pruned += tree::prune_chain(&tx, folder)?;
+                    expect_rows(delete.execute([id])?, 1, format_args!("the folder failure {id}"))?;
+                    tree::prune_chain(&tx, folder)?;
                 }
             }
-            tracing::debug!(pruned, "rows pruned with the folder failures a sweep resolved");
         }
         tx.commit()?;
     }
@@ -885,13 +879,14 @@ mod tests {
     use crate::fixture::{self, WriteHolds, raw};
     use crate::fixture::{File, state};
     use crate::ledger::Failure;
-    use crate::test_support::{begin, fixture_seen, lease, listed, p, rooted, versions};
+    use crate::test_support::{ChangeRows as _, begin, fixture_seen, lease, listed, p, rooted, versions};
     use crate::transaction::write_transaction;
     use crate::types::rules_name;
     use crate::types::{
         FOLDER_FAILED, SWEEP_BATCH, Subtree, covering_root, folders_under, skipped_folders, under_params,
     };
     use crate::{Catalog, Error, Prior, Recorded, SCAN_LEASE_SECS, ScanLease, ScannedFile, Skip, SkipReason};
+    use pg_dbfile::any_rows;
     use pg_model::ids::{FileId, FolderId};
     use pg_model::ids::{FileIdentity, ScanId};
     use pg_model::ledger::FolderFailure;
@@ -1315,6 +1310,60 @@ mod tests {
         a_walk_holds_its_folders_until_it_ends_posix
     );
 
+    /// The expired leases a walk's begin removes are said once they are gone, a walk's and the upgrade's apart: a begin that
+    /// is refused removes none, and says nothing.
+    #[test]
+    fn expired_leases_are_said_only_when_they_are_removed() {
+        let mut c = rooted(PathRules::Windows);
+        let root = p(PathRules::Windows, r"D:\r");
+        let live = begin(&mut c, &root);
+        c.conn
+            .change(
+                1,
+                "INSERT INTO scan_leases(id, volume, root, holder, heartbeat)
+                 SELECT id + 1, volume, root, 'a crashed walk', 0 FROM scan_leases",
+            )
+            .unwrap();
+        c.conn
+            .change(
+                1,
+                "INSERT INTO scan_leases(id, root, holder, heartbeat, kind)
+                 VALUES (-1, x'', 'a crashed upgrade', 0, 'upgrade')",
+            )
+            .unwrap();
+        let leases =
+            |c: &Catalog| raw::rows_of(c, "SELECT count(*) FROM scan_leases", [], |r| r.get::<_, i64>(0)).remove(0);
+        // The warnings that name a crashed holder's lease, each as its holder and its words.
+        let said = |records: &[pg_testkit::Captured]| -> Vec<(String, String)> {
+            let mut said: Vec<(String, String)> = records
+                .iter()
+                .filter(|r| r.kind == pg_testkit::Kind::Event && r.level == tracing::Level::WARN)
+                .filter_map(|r| Some((r.field("holder")?.to_string(), r.field("message")?.to_string())))
+                .filter(|(holder, _)| holder.starts_with("a crashed "))
+                .collect();
+            said.sort();
+            said
+        };
+
+        let (refused, records) =
+            pg_testkit::capture(|| matches!(c.begin_scan(&root).err(), Some(Error::ScanBusy { .. })));
+        assert!(refused, "the live walk holds the folder");
+        assert_eq!(leases(&c), 3, "the refused begin removed nothing");
+        assert!(said(&records).is_empty(), "and says nothing: {:?}", said(&records));
+
+        assert_eq!(c.conn.execute("DELETE FROM scan_leases WHERE id = ?1", [live.get()]).unwrap(), 1);
+        let ((), records) = pg_testkit::capture(|| c.begin_scan(&root).unwrap().release().unwrap());
+        assert_eq!(leases(&c), 0, "the expired leases went, and the walk gave its own back");
+        assert_eq!(
+            said(&records),
+            [
+                ("a crashed upgrade", "the lease of an upgrade that stopped without giving it back is removed"),
+                ("a crashed walk", "the lease of a walk that stopped without giving it back is removed"),
+            ]
+            .map(|(holder, words)| (holder.to_string(), words.to_string()))
+        );
+    }
+
     // A walk's batch changes a row only as the walk listed it: a write-back between the listing and the batch, or one
     // in progress, survives it (the row is only seen); an import, a retry or a new import version, which change nothing
     // on disk, don't keep a real change out.
@@ -1374,7 +1423,7 @@ mod tests {
         assert!(c.record_failures(FilePass::Thumbs, &[failure], 1).unwrap(), "a new failure is recorded");
         c.retry_failures(FilePass::Thumbs).unwrap();
         raw::older_import_version(&c);
-        raw::start_import_version(&c);
+        assert_eq!(raw::start_import_version(&c), crate::lifecycle::MarkChange::Raised);
         assert_eq!(found(&mut c, scan, 20, 200, prior), Recorded::Changed);
         assert_eq!(raw::file_size(&c, id), 20);
         // A write into the file in progress: its temp is beside it, and the row is the writer's to change.
@@ -1404,7 +1453,9 @@ mod tests {
             fixture::state::add_folder(&c, id, &format!("/r/f{id}")).unwrap();
         }
         // Volume 1 (serial 1): the POSIX test root's, which the library folder interned first.
-        c.conn.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)").unwrap();
+        any_rows(
+            c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1) ON CONFLICT(serial) DO NOTHING", []).unwrap(),
+        );
         fixture::raw::bulk_files(&c, 1, FILES, &format!("(i % {FOLDERS} + 1)"), "CAST(i || '.jpg' AS BLOB)", 1);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);
@@ -1562,7 +1613,7 @@ mod tests {
         crate::fixture::state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
         assert!(c.add_root(&p(rules, r"D:\r")).unwrap());
         let root = p(rules, r"D:\r");
-        // The ceiling spans of one ceiling (one no other test uses: the capture takes every thread's records).
+        // The ceiling spans of one ceiling.
         let held_at = |ceiling: u64, records: &[pg_testkit::Captured]| -> usize {
             let ceiling = ceiling.to_string();
             records
@@ -1825,7 +1876,7 @@ mod tests {
         }
         let released = tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()]).unwrap();
         assert_eq!(released, 1, "the walk's lease");
-        tx.execute_batch("DELETE FROM temp.scan_seen").unwrap();
+        any_rows(tx.execute("DELETE FROM temp.scan_seen", []).unwrap());
         tx.commit().unwrap();
         lease.seen.reset();
         marked
@@ -1988,7 +2039,9 @@ mod tests {
         let mut c = rooted(rules);
         state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
         // Volume 1 (serial 1): the POSIX test root's, which the library folder interned first.
-        c.conn.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)").unwrap();
+        any_rows(
+            c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1) ON CONFLICT(serial) DO NOTHING", []).unwrap(),
+        );
         crate::fixture::raw::bulk_files(&c, 1, FILES, "1", "CAST(i || '.jpg' AS BLOB)", 1);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);

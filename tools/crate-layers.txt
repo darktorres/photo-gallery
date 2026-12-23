@@ -13,8 +13,9 @@ model:
 sqlite: model
 # The operating system behind portable functions, and the failure classes every crate counts (`pg_platform::diag`).
 platform: env model
-# The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
-span: platform
+# The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform and the model
+# (its counters and the changes to its maps).
+span: model platform
 # The disk-backed working storage of the passes (the sorts, the spill queues and stacks, the codec, the scratch root): on the
 # model and the platform alone, below the catalog and the jobs.
 spill: model platform
@@ -39,10 +40,10 @@ yandex: model platform
 dbfile: model platform span
 log: env model platform span
 # The tests' capture runs the real file layer (`capture_records`), so the test kit sits above the log.
-testkit: env log platform span spill
+testkit: env log model platform span spill
 catalog: dbfile model platform query span spill sqlite
 edit: codec metadata model platform
-exiftool: env platform
+exiftool: env model platform
 jobs: model platform span spill
 trace: platform
 video: codec model platform

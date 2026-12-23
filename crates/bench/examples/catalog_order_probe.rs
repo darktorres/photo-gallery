@@ -39,6 +39,7 @@ mod probe {
 
     use pg_catalog::{Catalog, Role};
     use pg_model::bytes::ByteUnits;
+    use pg_model::containers::MapExt as _;
     use pg_model::name::Name;
     use pg_model::num::{count, count_u64, index, signed, size};
     use pg_model::query::{Query, Sort};
@@ -428,9 +429,7 @@ mod probe {
             while order.get(j).and_then(|&k| parent_of(&rows, index(k))) == Some(parent) {
                 j += 1;
             }
-            if runs.insert(parent, (i, j)).is_some() {
-                return Err("a folder's rows are not in one run of the order".into());
-            }
+            runs.put_new(parent, (i, j));
             i = j;
         }
         let widest = runs.values().map(|&(a, b)| b - a).max().unwrap_or(0);

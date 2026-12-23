@@ -13,14 +13,14 @@
 //! 100M rows outlasts the app's close; cut off by the process's end it would be lost all the same, and hold the close
 //! meanwhile (FAST_FIRST_IMPORT_PLAN row R6).
 
-use std::time::Instant;
-
+use pg_dbfile::expect_rows;
 use pg_model::location::Location;
 use pg_model::rules::PathRules;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
+use crate::held_setting::HeldSetting;
 use crate::interrupt::interruptible;
 use crate::transaction::{checkpoint_truncate_by, write_transaction};
 use crate::types::{SCAN_LEASE_SECS, stored_location, under_params};
@@ -122,8 +122,8 @@ fn owed(conn: &Connection, scan: Option<i64>) -> Result<Vec<String>> {
 
 /// Makes the [`owed`] indexes of `scan`, one per transaction: the row read again in it, the index made when the file lacks
 /// it, the row deleted. A TRUNCATE checkpoint follows each build (the WAL held the whole index, past the ceiling: the
-/// module's docs); a busy one is said and left to the next checkpoint. Each build is the span `scan.index`, with its name
-/// and its time.
+/// module's docs); a busy one is said and left to the next checkpoint. Each build is the span `scan.index`, with the
+/// index's name, and `stopped` when a stop interrupted it.
 ///
 /// `stop` is asked before each build and while one runs ([`interruptible`]): a stop interrupts the running build (its
 /// transaction rolls back, and its row stays owed) and makes no other. The names made, those before a stop included.
@@ -142,15 +142,10 @@ fn build_told(
     if names.is_empty() || stop() {
         return Ok(Vec::new());
     }
-    // The builds' sorts run on [`BUILD_THREADS`] helper threads of SQLite's (`PRAGMA threads`), and the connection is set
-    // back to what it had however the builds end.
-    let before: i64 = conn.query_row("PRAGMA threads", [], |r| r.get(0))?;
-    conn.pragma_update(None, "threads", BUILD_THREADS)?;
-    let built = build_each(conn, names, stop, told);
-    let restored = conn.pragma_update(None, "threads", before);
-    let built = built?;
-    restored?;
-    Ok(built)
+    // The builds' sorts run on [`BUILD_THREADS`] helper threads of SQLite's (`PRAGMA threads`), and the connection has what
+    // it had again however the builds end.
+    let _threads = HeldSetting::sort_threads(conn, BUILD_THREADS)?;
+    build_each(conn, names, stop, told)
 }
 
 /// The helper threads an index build's sort may use (`PRAGMA threads`): a build sorts every row of its table, which on a
@@ -175,9 +170,9 @@ fn build_each(
         if stop() {
             return Ok(built);
         }
-        let span = pg_span::pg_span!(tracing::Level::INFO, "scan.index", index = %name);
+        let span =
+            pg_span::pg_span!(tracing::Level::INFO, "scan.index", index = %name, stopped = tracing::field::Empty);
         let _entered = span.enter();
-        let began = Instant::now();
         let tx = write_transaction(conn)?;
         let sql: Option<String> =
             tx.query_row("SELECT sql FROM deferred_ddl WHERE name = ?1", [&name], |r| r.get(0)).optional()?;
@@ -189,22 +184,19 @@ fn build_each(
             match interruptible(&tx, stop, || Ok(tx.execute_batch(&sql)?)) {
                 // Interrupted by the stop: the transaction (dropped here) rolls back, and the row stays owed.
                 Err(Error::Interrupted) if stop() => {
-                    tracing::info!(
-                        index = %name,
-                        stopped = true,
-                        "an index build was stopped with its walk; it stays owed"
-                    );
+                    pg_span::set_field(&span, "stopped", true);
+                    tracing::info!(index = %name, "an index build was stopped with its walk; it stays owed");
                     return Ok(built);
                 }
                 ran => ran?,
             }
         }
-        let owed_row = tx.execute("DELETE FROM deferred_ddl WHERE name = ?1", [&name])?;
-        crate::error::one_row(owed_row, "the built index's owed row")?;
+        expect_rows(
+            tx.execute("DELETE FROM deferred_ddl WHERE name = ?1", [&name])?,
+            1,
+            format_args!("the owed row of the index {name}"),
+        )?;
         tx.commit()?;
-        // The build's time is known only now, so it is the span's event rather than a field of the span.
-        let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-        tracing::info!(index = %name, ms, "scan.index.built");
         if let Err(error) = checkpoint_truncate_by(conn, "scan.index") {
             tracing::info!(index = %name, error = %error, "the WAL after an index build was not emptied; the next checkpoint merges it");
         }

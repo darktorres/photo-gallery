@@ -1,7 +1,7 @@
 //! The cxx-qt bridge of [`crate::command_line`]: the declarations alone, so that the allow the macro's output needs is
-//! on the `bridges` module (`lib.rs`), not on anything written here. The `CommandLine` object's properties are the test hooks that
-//! TestHooks.qml still reads, each typed as its option is (the "not given" values are documented on the reader). The
-//! other hooks are run in Rust (`test_hooks`).
+//! on this module's line in `bridges.rs`, not on anything written here. The `CommandLine` object's properties
+//! are the test hooks that TestHooks.qml still reads, each typed as its option is (the "not given" values are
+//! documented on the reader). The other hooks are run in Rust (`test_hooks`).
 
 use crate::bridges::command_line_state::CommandLineRust;
 

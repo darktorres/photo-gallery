@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use pg_model::containers::MapExt as _;
 use pg_span::Pulse;
 use pg_span::{Balance, Class, LiveCounts, Scope, StepKind, TallyData, Totals};
 use serde_json::{Map, Value, json};
@@ -45,7 +46,7 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 
 use super::file::lock;
-use super::record::{End, Kind, Level, Record, num, unit_text};
+use super::record::{End, Kind, Level, Record, num, set, unit_text};
 
 /// Where the layer's records are routed: the install's routing (the run file, the buffer, or the fallback), or a test
 /// capture's. Set once, before the subscriber takes its first record, so the layer does not depend on the install; a
@@ -173,6 +174,9 @@ struct Live {
     rolled: BTreeMap<&'static str, Arc<TallyData>>,
     /// The span was exited on a thread that had not entered it (an entered context that moved between threads).
     unattributed: bool,
+    /// The fields set after the span began (`pg_span::set_field`), but for the [`COUNTED`] ones: the last value of each,
+    /// written into the end record.
+    late: Map<String, Value>,
 }
 
 impl Live {
@@ -187,6 +191,29 @@ impl Live {
         self.active_ms += charge.active_ms;
         if let Some(cpu) = charge.cpu_ms {
             self.cpu_ms = Some(self.cpu_ms.unwrap_or(0.0) + cpu);
+        }
+    }
+
+    /// Takes the counters and markers set after the span began: each one given replaces the one kept (the last set wins).
+    fn count(&mut self, counters: Counters) {
+        if let Some(items) = counters.items {
+            self.items = items;
+        }
+        if let Some(bytes) = counters.bytes {
+            self.bytes = bytes;
+        }
+        if let Some(failed) = counters.failed {
+            self.failed = failed;
+        }
+        if let Some(paused) = counters.paused_ms {
+            self.paused_ms = paused;
+        }
+        self.total = counters.total.or(self.total);
+        if counters.lane.is_some() {
+            self.lane = counters.lane;
+        }
+        if counters.pass.is_some() {
+            self.pass = counters.pass;
         }
     }
 
@@ -330,13 +357,13 @@ impl Fields {
         if field.name() == "message" {
             self.message = Some(text);
         } else {
-            self.map.extend([(field.name().to_string(), Value::String(text))]);
+            set(&mut self.map, field.name(), Value::String(text));
         }
     }
 
     /// Stores a typed field.
     fn typed(&mut self, field: &Field, value: Value) {
-        self.map.extend([(field.name().to_string(), value)]);
+        set(&mut self.map, field.name(), value);
     }
 }
 
@@ -432,32 +459,9 @@ impl Visit for Counters {
     }
 }
 
-/// Sets the counters and markers `counters` carries on span `sid`'s entry: each one it has replaces the entry's (the last set
-/// wins). A span not in the table (it has closed) is left alone.
-fn apply_counters(spans: &mut BTreeMap<u64, Live>, sid: u64, counters: Counters) {
-    let Some(live) = spans.get_mut(&sid) else { return };
-    if let Some(items) = counters.items {
-        live.items = items;
-    }
-    if let Some(bytes) = counters.bytes {
-        live.bytes = bytes;
-    }
-    if let Some(failed) = counters.failed {
-        live.failed = failed;
-    }
-    if let Some(paused) = counters.paused_ms {
-        live.paused_ms = paused;
-    }
-    if let Some(total) = counters.total {
-        live.total = Some(total);
-    }
-    if let Some(lane) = counters.lane {
-        live.lane = Some(lane);
-    }
-    if let Some(pass) = counters.pass {
-        live.pass = Some(pass);
-    }
-}
+/// The fields of a span that [`Counters`] reads and [`Live::count`] keeps in places of their own. Every other field set
+/// after the span began is kept in [`Live::late`].
+const COUNTED: [&str; 7] = ["items", "bytes", "failed", "paused_ms", "total", "lane", "pass"];
 
 /// A tally's totals as the layer adds them up (the fields of `pg_span::Totals`, which the layer only reads).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -508,7 +512,6 @@ pub(crate) fn kind_name(kind: StepKind) -> &'static str {
 /// A tally of a class with its totals, as an `end` record's `own` or `rolled` entry: the totals, the kind, `timed: false`
 /// for a count-only tally and `rollup: true` for a tally its ancestors also total. The defaults are left out.
 fn tally_json(class: &Class, agg: Agg) -> Value {
-    // Each key is set once on a map made here, so the entries are added as a batch and no old value is returned.
     let mut entry = Map::new();
     entry.extend([
         ("count".to_string(), json!(agg.count)),
@@ -518,13 +521,13 @@ fn tally_json(class: &Class, agg: Agg) -> Value {
         ("kind".to_string(), json!(kind_name(class.kind))),
     ]);
     if agg.cpu_ms > 0.0 {
-        entry.extend([("cpu_ms".to_string(), num(agg.cpu_ms))]);
+        set(&mut entry, "cpu_ms", num(agg.cpu_ms));
     }
     if !class.timed {
-        entry.extend([("timed".to_string(), Value::Bool(false))]);
+        set(&mut entry, "timed", Value::Bool(false));
     }
     if class.rollup {
-        entry.extend([("rollup".to_string(), Value::Bool(true))]);
+        set(&mut entry, "rollup", Value::Bool(true));
     }
     Value::Object(entry)
 }
@@ -552,12 +555,12 @@ fn sections(own: &[(Class, Agg)], rolled: &[(Class, Agg)]) -> Sections {
             } else {
                 let map = if into_rolled { &mut out.rolled } else { &mut out.own };
                 // A name is one tally in its scope, so it is new in its section.
-                map.extend([(class.name.to_string(), tally_json(class, *agg))]);
+                set(map, class.name, tally_json(class, *agg));
             }
         }
     }
     for (name, agg) in &out.flow_totals {
-        out.flows.extend([((*name).to_string(), json!({ "count": agg.count, "items": agg.items }))]);
+        set(&mut out.flows, *name, json!({ "count": agg.count, "items": agg.items }));
     }
     out
 }
@@ -578,7 +581,7 @@ fn imbalances(balances: &[Balance], flows: &BTreeMap<&'static str, Agg>) -> Vec<
         for part in *parts {
             let n = flow_amount(flows.get(part));
             sum = sum.saturating_add(n);
-            part_map.extend([((*part).to_string(), json!(n))]);
+            set(&mut part_map, *part, json!(n));
         }
         if sum != whole_n {
             let diff = i128::from(whole_n) - i128::from(sum);
@@ -830,10 +833,10 @@ where
                 scope,
                 rolled: BTreeMap::new(),
                 unattributed: false,
+                late: Map::new(),
             };
-            // The sid comes from the process-wide counter, so the key is new. `extend` stores it as `insert` would,
-            // and returns `()`.
-            table.spans.extend([(sid, live)]);
+            // The number comes from the process-wide counter.
+            table.spans.put_new(sid, live);
             lane
         };
         let mut record = Record::new(Kind::Begin, level, meta.target(), meta.name());
@@ -851,7 +854,17 @@ where
         let Some(sid) = sid_of(&ctx, id) else { return };
         let mut counters = Counters::default();
         values.record(&mut counters);
-        apply_counters(&mut lock(&TABLE).spans, sid, counters);
+        let mut fields = Fields::default();
+        values.record(&mut fields);
+        let mut table = lock(&TABLE);
+        // A span not in the table has closed.
+        let Some(live) = table.spans.get_mut(&sid) else { return };
+        live.count(counters);
+        for (name, value) in fields.map {
+            if !COUNTED.contains(&name.as_str()) {
+                set(&mut live.late, &name, value);
+            }
+        }
     }
 
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
@@ -993,12 +1006,12 @@ where
             rolled: parts.rolled,
             flows: parts.flows,
         });
-        // The record's fields are only these, each set once: they are added as a batch.
+        record.fields = live.late;
         if live.unattributed {
-            record.fields.extend([("unattributed".to_string(), Value::Bool(true))]);
+            record.set("unattributed", Value::Bool(true));
         }
         if let Some(total) = counts.total {
-            record.fields.extend([("total".to_string(), json!(total))]);
+            record.set("total", json!(total));
         }
         submit(record);
         for fields in imbalances(&balances, &parts.flow_totals) {
@@ -1007,26 +1020,13 @@ where
             warn.lane = live.lane.clone();
             warn.span = path.clone();
             warn.fields = fields;
-            warn.fields.extend([("span_name".to_string(), json!(live.name))]);
+            warn.set("span_name", json!(live.name));
             submit(warn);
         }
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let _guard = Reentry::enter();
-        if event.metadata().target() == pg_span::COUNT_TARGET {
-            // A counter `pg_span::Counts` set on its span: the span's counter is set, and no record is written.
-            let sid = ctx.event_span(event).and_then(|span| {
-                let ext = span.extensions();
-                ext.get::<SpanTag>().map(|tag| tag.sid)
-            });
-            if let Some(sid) = sid {
-                let mut counters = Counters::default();
-                event.record(&mut counters);
-                apply_counters(&mut lock(&TABLE).spans, sid, counters);
-            }
-            return;
-        }
         // A bridged `log` record is written under its own target and level, not the bridge's.
         let (target, level): (String, Level) = match event.normalized_metadata() {
             Some(meta) => (meta.target().to_string(), Level::from_tracing(meta.level())),
@@ -1249,6 +1249,39 @@ mod tests {
         lock(&KEPT).iter().rev().find(|r| r.kind == Kind::End && r.msg == name).cloned()
     }
 
+    /// A field set after the span began is in its end record, with the last value set, and a counter is among the end's own
+    /// figures and not repeated in the fields. The begin record has neither: they had no value yet.
+    #[test]
+    fn a_field_set_after_the_span_began_is_in_its_end_record() {
+        use pg_span::Counts as _;
+
+        set_submit(keep);
+        let subscriber = tracing_subscriber::registry().with(FileLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let span = pg_span::pg_span!(
+                tracing::Level::INFO,
+                "test.late.span",
+                given = 1u64,
+                pages = tracing::field::Empty,
+                stopped = tracing::field::Empty,
+                why = tracing::field::Empty,
+                unset = tracing::field::Empty,
+            );
+            pg_span::set_field(&span, "pages", 3u64);
+            pg_span::set_field(&span, "pages", 4u64);
+            pg_span::set_field(&span, "stopped", true);
+            pg_span::set_field(&span, "why", "asked");
+            span.items(9);
+            span.total(12);
+        });
+        let end = end_of("test.late.span").expect("the span closed");
+        let fields = json!({ "pages": 4, "stopped": true, "why": "asked", "total": 12 });
+        assert_eq!(Value::Object(end.fields), fields);
+        assert_eq!(end.end.map(|figures| figures.items), Some(9));
+        let begin = lock(&KEPT).iter().rev().find(|r| r.kind == Kind::Begin && r.msg == "test.late.span").cloned();
+        assert_eq!(begin.map(|r| Value::Object(r.fields)), Some(json!({ "given": 1 })));
+    }
+
     /// Each child's rollup-flagged tally reaches every span above it exactly once: two steps under a batch under a
     /// `pass.scan` total two occurrences at the pass, not four (the batch passes the steps' totals up, and does not
     /// re-add its own). The steps' own tallies stay in `own`, the ancestors' copies in `rolled`.
@@ -1277,6 +1310,27 @@ mod tests {
         let step = end_of("test.rollup.step").and_then(|r| r.end).expect("a step closed");
         assert!(step.rolled.is_empty(), "a step has no children to roll up");
         assert_eq!(step.own["test.rollup.wait"]["kind"], json!("nested"), "its own tally, with its kind");
+    }
+
+    /// A span a thread adopted and never released closes while that thread's thread-locals are being torn down. Its tallies
+    /// still reach the span above it.
+    #[test]
+    fn a_span_that_closes_in_its_threads_teardown_still_rolls_up() {
+        set_submit(keep);
+        global_file_layer();
+        let class = Class::nested("test.teardown.wait").rollup();
+        let parent = tracing::info_span!("test.teardown.parent", tally_scope = true);
+        let above = parent.clone();
+        std::thread::spawn(move || {
+            let child = tracing::info_span!(parent: &above, "test.teardown.child", tally_scope = true);
+            pg_span::adopt(&child);
+            pg_span::tally_here(class, None, 3);
+        })
+        .join()
+        .expect("the worker ends normally");
+        drop(parent);
+        let rolled = end_of("test.teardown.parent").and_then(|r| r.end).map(|e| e.rolled).expect("the parent closed");
+        assert_eq!(rolled["test.teardown.wait"]["items"], json!(3));
     }
 
     /// A span's self time is its active time: a thread that waits (idle) inside it adds its wall to `thread_ms` but not to
@@ -1336,6 +1390,7 @@ mod tests {
             scope: None,
             rolled: BTreeMap::new(),
             unattributed: false,
+            late: Map::new(),
         }
     }
 }

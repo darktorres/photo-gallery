@@ -20,6 +20,7 @@ use pg_catalog::fixture::state;
 use pg_codec::decode::{Decoder, MinSize};
 use pg_codec::fixtures::Encoding;
 use pg_jobs::control::Control;
+use pg_model::containers::MapExt as _;
 use pg_model::format::Format;
 use pg_model::ids::FileId;
 use pg_model::path::PathArena;
@@ -113,7 +114,7 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
             "{name}: {:?}",
             source.cut
         );
-        assert!(cuts.insert(name.clone(), source.cut).is_none(), "{name} is listed once");
+        cuts.put_new(name.clone(), source.cut);
     }
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
     let all: Vec<FileId> = files_ids.iter().map(|(id, _)| FileId::new(*id)).collect();
@@ -276,7 +277,7 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() {
     let mut cuts = std::collections::BTreeMap::new();
     for (id, name) in &found {
         if let Some(source) = c.crop_source(FileId::new(*id), &mut PathArena::default()).unwrap() {
-            assert!(cuts.insert(name.clone(), source.cut).is_none(), "{name} is listed once");
+            cuts.put_new(name.clone(), source.cut);
         }
     }
 
@@ -547,7 +548,7 @@ fn a_cut_is_covered_by_its_steps_and_its_flows_balance() {
     let s = cut.unwrap();
     assert_eq!((s.saved, s.failed), (all.len(), 0), "{:?}", s.failures);
     pg_testkit::assert_coverage(&records, "pass.cut", 0.8);
-    let text: Vec<String> = records.iter().map(ToString::to_string).collect();
+    let text: Vec<String> = pg_testkit::own_records(&records).iter().map(ToString::to_string).collect();
     assert!(!text.iter().any(|r| r.contains("flow imbalance")), "the cut's flows balance");
     assert!(text.iter().any(|r| r.contains("crop.finished")), "the cut says what it did");
     assert!(text.iter().any(|r| r.contains("crop.exiftool.copy") || r.contains("crop.cut")), "its steps are tallied");

@@ -1,5 +1,5 @@
 //! The cxx-qt bridge of [`crate::gpu_device`]: the declarations alone, so that the allow the macro's output needs is
-//! on the `bridges` module (`lib.rs`), not on anything written here.
+//! on this module's line in `bridges.rs`, not on anything written here.
 
 /// The GPU device's C++ type and calls, and the window's show (cpp/gpu_device.h). No QObject.
 #[cxx_qt::bridge]

@@ -74,10 +74,10 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry as MapEntry;
 use std::io;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::Ordering;
 use std::sync::{Once, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,7 @@ use pg_catalog::{
 use pg_jobs::control::{Checkpoint, Control};
 use pg_jobs::failure::{FAILURES_KEPT, keep_failure};
 use pg_jobs::panics;
+use pg_model::containers::VacantExt as _;
 use pg_model::ids::FileIdentity;
 use pg_model::ledger::FolderFailure;
 use pg_model::media::Ext;
@@ -98,7 +99,7 @@ use pg_model::rules::{Path as RulePath, PathRules};
 use pg_platform::dir::{Entry, ListCounts};
 use pg_platform::names::{name_from_native, units_of};
 use pg_platform::priority::{self, Priority};
-use pg_span::{Class, Counts, TallyHandle, Unit};
+use pg_span::{Class, Counts, TallyHandle, Unit, set_field};
 
 use crate::error::{Error, Result};
 use crate::frames::{Child, FrameTallies, Frames, RelistMark};
@@ -486,11 +487,11 @@ fn take(
     let mut st = pool.lock();
     // The trace's look-ahead event (F19): how the walk found the folder as it came to it, before the pool's state moves.
     if pg_span::trace_enabled() {
-        let need = if st.results.contains_key(key) {
+        let need = if st.folders.held().contains_key(key) {
             Need::Ready
-        } else if st.taken.contains_key(key) {
+        } else if st.folders.taken().contains_key(key) {
             Need::Listing
-        } else if st.pending.contains_key(key) || st.found.contains_key(key) {
+        } else if st.folders.contains(key) {
             Need::Offered
         } else {
             Need::Absent
@@ -684,15 +685,8 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
             let _idle = tallies.idle.timer();
             pool.claim(ctl)
         };
-        let (job, progress) = match claimed {
-            Ok(Some(claimed)) => claimed,
-            Ok(None) => break,
-            Err(e) => {
-                // The pool's bookkeeping failed: the walk raises it (`Pool::take_failure`), and this worker takes no more.
-                pool.fail(e);
-                break;
-            }
-        };
+        let Some(claim) = claimed else { break };
+        let job = &claim.job;
         listed = listed.saturating_add(1);
         pg_span::note(&format!("scan.worker_list {}", rules.display(&job.path)));
         let outcome = {
@@ -705,8 +699,7 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
             };
             let mut beat = || -> ControlFlow<()> {
                 pg_span::tick();
-                // This worker is the progress counter's only writer, so a load and a store add up.
-                progress.store(progress.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+                claim.progress.add(1);
                 // D-8: the walk has stopped (its end, an error, a stop): it will not take this listing.
                 if pool.is_stopped() || ctl.stop_requested() {
                     return ControlFlow::Break(());
@@ -714,9 +707,9 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
                 ControlFlow::Continue(())
             };
             let run = panics::catch(AssertUnwindSafe(|| {
-                unit(lister, rules, &job, None, inline, &rows, &mut beat, &tallies.listing)
+                unit(lister, rules, job, None, inline, &rows, &mut beat, &tallies.listing)
             }));
-            let entries = progress.load(Ordering::Relaxed);
+            let entries = claim.progress.get();
             step.items(entries);
             let outcome = match run {
                 Ok(outcome) => outcome,
@@ -732,13 +725,10 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
         tallies.flows.publish(&flow, &mut published);
         // The listing offers its folder's nearest subfolders, so the workers list ahead down the tree (`pool`).
         let found = match &outcome {
-            Outcome::Inline(listed) => children_ahead(rules, &job, &listed.entries, CHILDREN_AHEAD),
+            Outcome::Inline(listed) => children_ahead(rules, job, &listed.entries, CHILDREN_AHEAD),
             _ => Vec::new(),
         };
-        if let Err(e) = pool.deliver(job, outcome, found) {
-            pool.fail(e);
-            break;
-        }
+        pool.deliver(claim, outcome, found);
     }
     tracing::debug!(worker = index, folders = listed, "scan worker ended");
 }
@@ -1651,9 +1641,9 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                 return Ok(None);
             }
             if other {
-                let verdict = match self.mounts.get(&volume) {
-                    Some(verdict) => verdict.clone(),
-                    None => {
+                let verdict = match self.mounts.entry(volume) {
+                    MapEntry::Occupied(known) => known.get().clone(),
+                    MapEntry::Vacant(slot) => {
                         let Some(lister) = lister else {
                             return Err(Error::invalid(
                                 "a mount on another device was met without the lister that checks it",
@@ -1663,7 +1653,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                             let _check = self.tallies.check_mount.timer();
                             lister.check_mount(&units_of(&rules.join(&child)))
                         };
-                        self.mounts.entry(volume).or_insert(verdict).clone()
+                        slot.fill(verdict.clone());
+                        verdict
                     }
                 };
                 if let Err(reason) = verdict {
@@ -1925,7 +1916,16 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         let rules = self.lease.rules();
         let tallies = self.tallies;
         let shown = rules.display(&job.path);
-        let span = pg_span::pg_span!(tracing::Level::DEBUG, "scan.relist", folder = %shown);
+        let span = pg_span::pg_span!(
+            tracing::Level::DEBUG,
+            "scan.relist",
+            folder = %shown,
+            entries = tracing::field::Empty,
+            files = tracing::field::Empty,
+            changed = tracing::field::Empty,
+            unchanged = tracing::field::Empty,
+            restarts = tracing::field::Empty
+        );
         let entered = span.enter();
         let before = self.flow;
         let files_before = self.stats.files;
@@ -2027,11 +2027,11 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         // The relist is over: a failure truncated to its mark already, and the children it pushed otherwise stay.
         self.frames.end_relist();
         drop(step);
-        // The relist's counts are known only now: they are said inside its span.
-        let files = self.stats.files.saturating_sub(files_before);
-        let changed = self.flow.to_batch.saturating_sub(before.to_batch);
-        let unchanged = self.flow.unchanged.saturating_sub(before.unchanged);
-        tracing::debug!(entries, files, changed, unchanged, restarts, "scan.relist: its counts");
+        set_field(&span, "entries", entries);
+        set_field(&span, "files", self.stats.files.saturating_sub(files_before));
+        set_field(&span, "changed", self.flow.to_batch.saturating_sub(before.to_batch));
+        set_field(&span, "unchanged", self.flow.unchanged.saturating_sub(before.unchanged));
+        set_field(&span, "restarts", restarts);
         drop(entered);
         Ok((ended, entries))
     }
@@ -2181,6 +2181,16 @@ pub(crate) fn walk_leased<L: Listing>(
             workers = count(pacing.workers),
             frames_ram = count(pacing.frames_ram),
             inline_entries = count(pacing.inline_entries),
+            unaccounted_ms = tracing::field::Empty,
+            folders = tracing::field::Empty,
+            changed = tracing::field::Empty,
+            unreadable = tracing::field::Empty,
+            refused_mounts = tracing::field::Empty,
+            loops = tracing::field::Empty,
+            skipped_reparse = tracing::field::Empty,
+            batches = tracing::field::Empty,
+            lock_waits = tracing::field::Empty,
+            complete = tracing::field::Empty
         )
         .entered();
         log_config(scan_id.get(), pacing);
@@ -2197,8 +2207,6 @@ pub(crate) fn walk_leased<L: Listing>(
         let mut spawned = 0usize;
         let mut ordinal: u64 = 0;
         loop {
-            // A failure of the pool's bookkeeping ends the walk with it (the workers stopped at it).
-            pool.take_failure()?;
             let popped = {
                 let _step = tallies.pop.timer();
                 walker.frames.pop(&pool)?
@@ -2326,30 +2334,23 @@ pub(crate) fn walk_leased<L: Listing>(
                 spawn_worker(scope, cx, lister.fresh(), &mut joiner);
             }
         }
-        pool.take_failure()?;
         let WalkEnd { mut stats, skipped, batches, paused } = walker.finish(lister.counts())?;
         walk.items(stats.files);
         walk.paused(paused);
+        set_field(&walk, "folders", stats.folders);
+        set_field(&walk, "changed", stats.changed);
+        set_field(&walk, "unreadable", stats.errors);
+        set_field(&walk, "refused_mounts", stats.refused_mounts);
+        set_field(&walk, "loops", stats.loops);
+        set_field(&walk, "skipped_reparse", stats.skipped_reparse);
+        set_field(&walk, "batches", batches);
+        set_field(&walk, "lock_waits", tallies.lock_waits.get());
+        set_field(&walk, "complete", complete);
         declare_balances(&walk);
         // The walk's time that no step covers: the walk's wall time less the steps that sum to it.
         let covered_ms: f64 = tallies.steps().iter().filter_map(|step| step.totals()).map(|t| t.total_ms).sum();
         let wall_ms = walk_began.elapsed().as_secs_f64() * 1e3;
-        let unaccounted_ms = (wall_ms - covered_ms).max(0.0);
-        // The walk's counts are known only now, so they are said here, inside its span (its fields are the pacing).
-        let lock_waits = tallies.lock_waits.get();
-        tracing::info!(
-            folders = stats.folders,
-            changed = stats.changed,
-            unreadable = stats.errors,
-            refused_mounts = stats.refused_mounts,
-            loops = stats.loops,
-            skipped_reparse = stats.skipped_reparse,
-            batches,
-            lock_waits,
-            complete,
-            unaccounted_ms,
-            "scan.walk: its counts"
-        );
+        set_field(&walk, "unaccounted_ms", (wall_ms - covered_ms).max(0.0));
         drop(walk);
         // The pairing needs the tree looked through for tiers 2 and replacement, so it runs them only on a complete walk,
         // and outside the folders it skipped. Each of its transactions, and the missing marks', holds the lease first, as
@@ -2389,6 +2390,7 @@ mod look_ahead_tracing {
 
     use pg_catalog::{Catalog, Role};
     use pg_jobs::control::Control;
+    use pg_model::containers::SetExt as _;
     use pg_model::location::Location;
     use pg_platform::names::units_of;
     use pg_platform::native::PATH_RULES;
@@ -2401,7 +2403,16 @@ mod look_ahead_tracing {
     use crate::stats::ScanStats;
 
     fn entry(name: &str, folder: bool, file_id: u64) -> TreeEntry {
-        TreeEntry { name: units_of(name.as_bytes()), folder, reparse: false, file_id, size: 1, mtime: 1, device: None }
+        TreeEntry {
+            name: units_of(name.as_bytes()),
+            folder,
+            reparse: false,
+            file_id,
+            size: 1,
+            mtime: 1,
+            device: None,
+            created: None,
+        }
     }
 
     /// `siblings` folders under the root, each with six files and four subfolders (`c0`..`c3`); each subfolder with three
@@ -2575,13 +2586,13 @@ mod look_ahead_tracing {
     fn a_walk_with_workers_traces_their_listings_from_their_threads() {
         let tree = tree(12);
         // The threads that listed a folder as workers, by their OS ids (the trace's).
-        let workers: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let workers: Arc<Mutex<BTreeSet<u64>>> = Arc::default();
         let mut lister = TreeListing::under(PATH_RULES, 1, &tree);
         for (rel, _) in &tree {
             let workers = Arc::clone(&workers);
             lister = lister.on_listing(rel, move || {
                 if std::thread::current().name().is_some_and(|name| name.contains("scan-worker")) {
-                    workers.lock().unwrap().push(pg_platform::process::current_thread_id());
+                    workers.lock().unwrap().put(pg_platform::process::current_thread_id());
                     // A listing that takes a moment, so the folders spread over the workers.
                     std::thread::sleep(Duration::from_millis(3));
                 }
@@ -2624,13 +2635,13 @@ mod look_ahead_tracing {
         let workers = workers.lock().unwrap().clone();
         let (records, workers) = (&records, &workers);
         let by_workers = move || records.iter().filter(move |(tid, _)| workers.contains(tid)).map(|(tid, r)| (*tid, r));
-        let mut steps: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+        let mut steps: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
         for (tid, r) in by_workers().filter(|(_, r)| r.op == TraceOp::Step) {
-            steps.entry(tid).or_default().push(name(r.name));
+            steps.entry(tid).or_default().put(name(r.name));
         }
         assert!(steps.len() >= 2, "worker steps from two threads at least: {steps:?}");
         assert!(
-            steps.values().all(|names| names.contains(&"scan.list") && names.contains(&"scan.folder_rows")),
+            steps.values().all(|names| names.contains("scan.list") && names.contains("scan.folder_rows")),
             "each worker's listings have their steps: {steps:?}"
         );
         let count =

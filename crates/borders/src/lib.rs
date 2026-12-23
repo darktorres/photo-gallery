@@ -328,7 +328,13 @@ pub fn find_while(
     // The pass's work in the run's log: `borders.find`, inside the caller's `pass.borders` (one span per pass name). It
     // owns the pass's tallies: its steps, its flows, and the write transactions made inside it (`pg_catalog` credits the
     // nearest scope).
-    let find = pg_span::pg_span!(tracing::Level::INFO, "borders.find", pass = "borders", tally_scope = true);
+    let find = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "borders.find",
+        pass = "borders",
+        tally_scope = true,
+        jpeg_fallbacks = tracing::field::Empty
+    );
     let _find = find.enter();
     let tallies = Tallies::new(&find);
     let setup = pg_span::tally_handle(&find, SETUP);
@@ -593,6 +599,7 @@ pub fn find_while(
     );
     find.items(count_u64(stats.stored));
     find.failed(count_u64(stats.failed));
+    pg_span::set_field(&find, "jpeg_fallbacks", count_u64(stats.jpeg_fallbacks));
     for (class, count) in &failed_by_class {
         tracing::warn!(class = *class, count = count_u64(*count), "borders.failed");
     }

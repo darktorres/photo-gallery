@@ -1,17 +1,19 @@
 //! Reading a run file: its lines as records, the tail of a file, the newest snapshot, and the verdict `log open` prints.
 //!
 //! It reads bytes and paths and nothing else: the only file access is in [`tail_records`], [`last_snapshot`], the windows
-//! ([`window_from`], [`window_before`]) and the head and listing readers, which read through `std::fs`. The liveness of a run (its sidecar lock) is the caller's to ask, and comes in as `live`, so
-//! [`open_report`] stays pure. It does not decide what a record means to the watchdog (that is `watch`) and does not
-//! build the summary table (that is `summary`). A line that is not a JSON object is kept as `{"text": ...}`, so a torn or
-//! foreign line still shows.
+//! ([`window_from`], [`window_before`]) and the head and listing readers, which open the file through `std::fs`. The
+//! liveness of a run (its sidecar lock) is the caller's to ask, and comes in as `live`, so [`open_report`] stays pure.
+//! It does not decide what a record means to the watchdog (that is `watch`) and does not build the summary table (that
+//! is `summary`). A line that is not a JSON object is kept as `{"text": ...}`, so a torn or foreign line still shows.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
 
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::QueueExt as _;
+use pg_platform::file::range;
 use serde_json::{Value, json};
 
 use super::watch::Config;
@@ -52,9 +54,8 @@ pub fn tail_records(path: &Path, max_records: usize, max_bytes: u64) -> io::Resu
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let start = len.saturating_sub(max_bytes);
-    seek_to(&mut file, start)?;
-    let mut bytes = Vec::new();
-    read_measured(&mut file, len - start, &mut bytes)?;
+    // Up to the length it had: what a live run writes meanwhile is left out.
+    let bytes = range(&mut file, start, len - start)?;
     let from = if start > 0 { bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| i + 1) } else { 0 };
     let body = bytes.get(from..).unwrap_or_default();
     let mut records = parse_lines(body);
@@ -97,7 +98,7 @@ pub fn window_from(path: &Path, anchor: u64, max_records: usize, max_bytes: u64)
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let start = line_start(&mut file, len, anchor)?;
-    let bytes = bytes_from(&mut file, start, max_bytes)?;
+    let bytes = range(&mut file, start, max_bytes)?;
     let (records, end) = entries_of(&bytes, start, max_records);
     Ok(Window { records, start, end, len })
 }
@@ -110,7 +111,7 @@ pub fn window_before(path: &Path, end: u64, max_records: usize, max_bytes: u64) 
     let len = file.metadata()?.len();
     let end = end.min(len);
     let from = line_start(&mut file, len, end.saturating_sub(max_bytes))?.min(end);
-    let bytes = bytes_from(&mut file, from, end - from)?;
+    let bytes = range(&mut file, from, end - from)?;
     let mut records: VecDeque<Entry> = VecDeque::new();
     let mut at = from;
     for piece in bytes.split_inclusive(|&b| b == b'\n') {
@@ -118,11 +119,7 @@ pub fn window_before(path: &Path, end: u64, max_records: usize, max_bytes: u64) 
             break;
         }
         if let Some(value) = line_record(piece) {
-            records.push_back(Entry { offset: at, value });
-            if records.len() > max_records {
-                // The oldest record is dropped to keep the newest `max_records`: dropping it is the point.
-                drop(records.pop_front());
-            }
+            records.push_last(Entry { offset: at, value }, max_records);
         }
         at = at.saturating_add(u64::try_from(piece.len()).unwrap_or(0));
     }
@@ -162,55 +159,25 @@ fn line_start(file: &mut File, len: u64, at: u64) -> io::Result<u64> {
         return Ok(len);
     }
     let from = at.saturating_sub(RESYNC);
-    let behind = bytes_from(file, from, at - from)?;
+    let behind = range(file, from, at - from)?;
     if let Some(i) = behind.iter().rposition(|&b| b == b'\n') {
         return Ok(from + u64::try_from(i + 1).unwrap_or(0));
     }
     if from == 0 {
         return Ok(0);
     }
-    let ahead = bytes_from(file, at, RESYNC.min(len - at))?;
+    let ahead = range(file, at, RESYNC.min(len - at))?;
     Ok(match ahead.iter().position(|&b| b == b'\n') {
         Some(i) => at + u64::try_from(i + 1).unwrap_or(0),
         None => len,
     })
 }
 
-/// Seeks `file` to byte `at`. A seek lands where it was asked, so any other position is an error.
-fn seek_to(file: &mut File, at: u64) -> io::Result<()> {
-    let landed = file.seek(SeekFrom::Start(at))?;
-    if landed == at { Ok(()) } else { Err(io::Error::other(format!("seek to byte {at} landed at byte {landed}"))) }
-}
-
-/// The bytes of `file` from byte `from`: at most `max_bytes` of them, fewer at the file's end.
-fn bytes_from(file: &mut File, from: u64, max_bytes: u64) -> io::Result<Vec<u8>> {
-    seek_to(file, from)?;
-    let len = file.metadata()?.len();
-    let mut bytes = Vec::new();
-    read_measured(file, max_bytes.min(len.saturating_sub(from)), &mut bytes)?;
-    Ok(bytes)
-}
-
-/// Reads `want` bytes from `file`'s position into `bytes`, where `want` is what the file's length said is there. A read
-/// that gets fewer means the file shrank while it was read: that is an error, not a shorter record set. (A file that grows
-/// is no error: the read stops at `want`.)
-fn read_measured(file: &mut File, want: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
-    let read = file.by_ref().take(want).read_to_end(bytes)?;
-    let read = u64::try_from(read).unwrap_or(u64::MAX);
-    if read == want {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "read {read} of the {want} bytes the file's length gave: the file shrank while it was read"
-        )))
-    }
-}
-
 /// The local UTC offset, in minutes, that a run's session record carries (`fields.utc_offset_min`), read from the first
 /// session record in the file's first 64 KiB. `None` when there is none there (a file with no session record).
 pub fn session_offset_minutes(path: &Path) -> io::Result<Option<i64>> {
     let mut file = File::open(path)?;
-    let head = bytes_from(&mut file, 0, HEAD)?;
+    let head = range(&mut file, 0, HEAD)?;
     let (entries, _) = entries_of(&head, 0, usize::MAX);
     Ok(entries
         .iter()
@@ -237,9 +204,7 @@ pub fn last_snapshot(path: &Path, budget: u64) -> io::Result<Option<Value>> {
     while pos > floor {
         let n = (pos - floor).min(CHUNK);
         let start = pos - n;
-        let mut buf: Vec<u8> = vec![0; usize::try_from(n).unwrap_or(0)];
-        seek_to(&mut file, start)?;
-        file.read_exact(&mut buf)?;
+        let mut buf = range(&mut file, start, n)?;
         pos = start;
         buf.extend_from_slice(&carry);
         let pieces: Vec<&[u8]> = buf.split(|&b| b == b'\n').collect();
@@ -311,9 +276,11 @@ pub struct OpenReport {
     pub open_spans: usize,
     /// Whether a `session_end` record is present.
     pub session_end_present: bool,
-    /// `end` records for a span that was not open (no `begin` came before them): the file is torn or foreign there.
+    /// `end` records with no `begin` before them. A healthy file has some when the log was attached late and its first
+    /// records were dropped, so they do not say on their own that the file is damaged.
     pub unmatched_ends: usize,
-    /// `begin` records for a span that was already open: the file is torn or foreign there.
+    /// `begin` records for a span that was already open: a span's number is unique in a run, so the file is damaged, or
+    /// holds more than one run.
     pub repeated_begins: usize,
 }
 
@@ -348,9 +315,9 @@ struct OpenScan {
     last_t: Option<u64>,
     /// The spans begun and not yet ended.
     open: BTreeSet<u64>,
-    /// `end` records whose span was not open: an anomaly (a torn or foreign file), counted and reported.
+    /// `end` records whose span was not open (see [`OpenReport::unmatched_ends`]).
     unmatched_ends: usize,
-    /// `begin` records for a span already open: an anomaly, counted and reported.
+    /// `begin` records for a span already open (see [`OpenReport::repeated_begins`]).
     repeated_begins: usize,
 }
 
@@ -455,6 +422,8 @@ fn kind(record: &Value) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use pg_model::text::Text;
+
     use super::*;
 
     /// A scratch file with `text` written to it, in a folder of its own.
@@ -512,10 +481,7 @@ mod tests {
 
     #[test]
     fn the_tail_is_bounded_by_bytes_and_records_and_starts_on_a_whole_line() {
-        let mut text = String::new();
-        for i in 0..2_000 {
-            text.push_str(&format!("{{\"kind\":\"event\",\"msg\":\"n{i}\"}}\n"));
-        }
+        let (text, _) = numbered(2_000);
         let path = file_with("tail", text.as_bytes());
         let records = tail_records(&path, 5, 4_096).unwrap();
         assert_eq!(records.len(), 5, "at most the newest five");
@@ -629,13 +595,13 @@ mod tests {
 
     /// `count` event records, `msg` "n<i>" each, and the byte offset each line starts at.
     fn numbered(count: usize) -> (String, Vec<u64>) {
-        let mut text = String::new();
+        let mut text = Text::new();
         let mut offsets = Vec::new();
         for i in 0..count {
-            offsets.push(u64::try_from(text.len()).unwrap_or(0));
-            text.push_str(&format!("{{\"kind\":\"event\",\"msg\":\"n{i}\"}}\n"));
+            offsets.push(u64::try_from(text.as_str().len()).unwrap());
+            text.line(format_args!("{{\"kind\":\"event\",\"msg\":\"n{i}\"}}"));
         }
-        (text, offsets)
+        (text.finish(), offsets)
     }
 
     /// The `msg` of each record, in order.

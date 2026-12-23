@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use pg_model::meter::Counter;
+
 pub mod analyze;
 pub mod borders;
 pub mod pdq;
@@ -83,37 +85,32 @@ pub(crate) fn count_failure(class: &'static str, error: &dyn std::fmt::Display) 
 /// own count (`pg_platform::diag`) is of every pass since the start; this is of one pass. Fixed counters: no growth.
 #[derive(Debug, Default)]
 pub struct Failures {
-    counts: std::sync::Mutex<Counts>,
-}
-
-/// A pass's failures by class: one `u64` each, the fixed set of `Error::class`.
-#[derive(Debug, Default, Clone, Copy)]
-struct Counts {
-    codec: u64,
-    read: u64,
-    video: u64,
-    invalid: u64,
-    size: u64,
+    codec: Counter,
+    read: Counter,
+    video: Counter,
+    invalid: Counter,
+    size: Counter,
 }
 
 impl Failures {
     /// Counts one failure of `error`'s class.
     pub(crate) fn add(&self, error: &Error) {
-        let mut counts = self.counts();
         let counter = match error.class() {
-            "analysis_codec" => &mut counts.codec,
-            "analysis_read" => &mut counts.read,
-            "analysis_video" => &mut counts.video,
-            "analysis_invalid" => &mut counts.invalid,
-            _ => &mut counts.size,
+            "analysis_codec" => &self.codec,
+            "analysis_read" => &self.read,
+            "analysis_video" => &self.video,
+            "analysis_invalid" => &self.invalid,
+            _ => &self.size,
         };
-        *counter += 1;
+        counter.add(1);
     }
 
     /// The failures counted so far, in all.
     pub fn total(&self) -> u64 {
-        let c = *self.counts();
-        [c.codec, c.read, c.video, c.invalid, c.size].into_iter().fold(0, u64::saturating_add)
+        [&self.codec, &self.read, &self.video, &self.invalid, &self.size]
+            .into_iter()
+            .map(Counter::get)
+            .fold(0, u64::saturating_add)
     }
 
     /// Logs the totals by class as one `info` event, `analysis.failures`, with the pass's name (`import`, `hashes`,
@@ -122,20 +119,14 @@ impl Failures {
         if self.total() == 0 {
             return;
         }
-        let c = *self.counts();
         tracing::info!(
             pass,
-            analysis_codec = c.codec,
-            analysis_read = c.read,
-            analysis_video = c.video,
-            analysis_invalid = c.invalid,
-            analysis_size = c.size,
+            analysis_codec = self.codec.get(),
+            analysis_read = self.read.get(),
+            analysis_video = self.video.get(),
+            analysis_invalid = self.invalid.get(),
+            analysis_size = self.size.get(),
             "analysis.failures"
         );
-    }
-
-    /// The counts, locked. A poisoned lock is read anyway: the counts are plain numbers, whatever a panic left.
-    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
-        self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

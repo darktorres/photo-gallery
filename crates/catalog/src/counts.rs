@@ -10,8 +10,10 @@
 //! The SQL here and in the triggers names the queue's limit as 5 (`queue::MAX_ATTEMPTS`): a trigger can't take a
 //! parameter, and a test pins the two together.
 
+use pg_dbfile::expect_rows;
 use rusqlite::{Connection, params, params_from_iter};
 
+use crate::error::Result;
 use crate::transaction::write_transaction;
 
 /// The cursor of a family whose every key is counted.
@@ -140,27 +142,25 @@ impl Family {
 
 /// Counts the rows of `family` with keys in `[lo, hi)` into the counts row, and sets the family's cursor to `hi`. The
 /// caller's transaction makes the counts and the cursor one change.
-fn step(conn: &Connection, family: Family, lo: i64, hi: i64) -> rusqlite::Result<()> {
+fn step(conn: &Connection, family: Family, lo: i64, hi: i64) -> Result<()> {
     let spec = family.spec();
     let totals = conn.query_row(spec.totals, params![lo, hi], |r| {
         (0..spec.width).map(|i| r.get::<_, i64>(i)).collect::<rusqlite::Result<Vec<i64>>>()
     })?;
     let changed = conn.execute(spec.add, params_from_iter(totals.into_iter().chain([hi])))?;
-    if changed != 1 {
-        return Err(rusqlite::Error::StatementChangedRows(changed));
-    }
-    Ok(())
+    Ok(expect_rows(changed, 1, format_args!("the counts row, for {family:?}"))?)
 }
 
 /// Clears `family`'s counts and sets its cursor to 0: no key counted, so the triggers leave the family alone until steps
 /// count it.
-fn reset(conn: &Connection, family: Family) -> rusqlite::Result<()> {
-    conn.execute_batch(family.spec().reset)
+fn reset(conn: &Connection, family: Family) -> Result<()> {
+    let changed = conn.execute(family.spec().reset, [])?;
+    Ok(expect_rows(changed, 1, format_args!("the counts row, for {family:?}"))?)
 }
 
 /// Makes every family's counts exact from the rows, in one step over all keys each, and leaves every cursor idle. The
 /// rebuild's Derive uses it: its copy runs with the triggers off (`rebuild.rs`).
-pub(crate) fn derive(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn derive(conn: &Connection) -> Result<()> {
     for family in FAMILIES {
         reset(conn, family)?;
         step(conn, family, 0, IDLE)?;
@@ -172,7 +172,7 @@ pub(crate) fn derive(conn: &Connection) -> rusqlite::Result<()> {
 /// Between the steps the triggers keep the counted part exact, so other writes go on. The Upgrade's recount step (2.5)
 /// is this loop, with its own batches.
 #[cfg_attr(not(test), expect(dead_code, reason = "wired by the Upgrade's recount step (2.5); see the ledger"))]
-pub(crate) fn recount_family_in_steps(conn: &Connection, family: Family, keys: i64) -> crate::error::Result<()> {
+pub(crate) fn recount_family_in_steps(conn: &Connection, family: Family, keys: i64) -> Result<()> {
     let spec = family.spec();
     let tx = write_transaction(conn)?;
     reset(&tx, family)?;
@@ -192,7 +192,7 @@ pub(crate) fn recount_family_in_steps(conn: &Connection, family: Family, keys: i
 
 /// [`recount_family_in_steps`] at the default step size.
 #[cfg_attr(not(test), expect(dead_code, reason = "wired by the Upgrade's recount step (2.5); see the ledger"))]
-pub(crate) fn recount_family(conn: &Connection, family: Family) -> crate::error::Result<()> {
+pub(crate) fn recount_family(conn: &Connection, family: Family) -> Result<()> {
     recount_family_in_steps(conn, family, 65_536)
 }
 
@@ -202,7 +202,7 @@ mod tests {
     use crate::core::Catalog;
     use crate::fixture::{self, File};
     use crate::queue::MAX_ATTEMPTS;
-    use crate::test_support::{one_file, versions};
+    use crate::test_support::{ChangeRows as _, one_file, versions};
     use pg_model::ids::{FileId, FolderId};
     use pg_model::rules::PathRules;
     use std::path::Path;
@@ -314,33 +314,32 @@ mod tests {
         analyze(&c, 1, None);
         assert_exact(&c, "a REPLACE that makes it an analysis again");
 
-        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
         assert_exact(&c, "a file goes missing");
-        c.conn.execute_batch("UPDATE links SET missing = 0 WHERE file_id = 2").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 0 WHERE file_id = 2").unwrap();
         assert_exact(&c, "the file is back");
-        c.conn.execute_batch("UPDATE files SET pending = 0 WHERE id = 3").unwrap();
+        c.conn.change(1, "UPDATE files SET pending = 0 WHERE id = 3").unwrap();
         assert_exact(&c, "a file's import is done");
-        c.conn.execute_batch("UPDATE files SET borders_due = 1 WHERE id = 3").unwrap();
+        c.conn.change(1, "UPDATE files SET borders_due = 1 WHERE id = 3").unwrap();
         assert_exact(&c, "its borders are due");
-        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 3").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 1 WHERE file_id = 3").unwrap();
         assert_exact(&c, "a file with borders due goes missing");
 
         queue(&c, 1, "rating", 3, 0, None, None);
         queue(&c, 2, "rotation", 1, MAX_ATTEMPTS, Some("denied"), None);
         queue(&c, 3, "rating", 4, MAX_ATTEMPTS, Some("denied"), Some(&[0u8][..]));
         assert_exact(&c, "three queued writes");
-        c.conn
-            .execute_batch("UPDATE file_writes SET attempts = attempts + 1, error = 'denied' WHERE file_id = 1")
-            .unwrap();
+        c.conn.change(1, "UPDATE file_writes SET attempts = attempts + 1, error = 'denied' WHERE file_id = 1").unwrap();
         assert_exact(&c, "a write fails");
-        c.conn.execute_batch("DELETE FROM file_writes WHERE file_id = 2").unwrap();
+        c.conn.change(1, "DELETE FROM file_writes WHERE file_id = 2").unwrap();
         assert_exact(&c, "a queued write is dropped");
 
         // The import's failure row, as the analysis trigger writes it, then an upsert of it (the pass's retry marks it).
         analyze(&c, 4, Some("undecodable"));
         assert_exact(&c, "a failed analysis of a pending file");
         c.conn
-            .execute_batch(
+            .change(
+                1,
                 "INSERT INTO file_failures(file_id, pass, mtime, size, rotation, error, retry, first_seen, hidden)
                  VALUES (4, 'import', 100, 10, 0, 'undecodable', 1, 0, 0)
                  ON CONFLICT(file_id, pass) DO UPDATE SET retry = excluded.retry, hidden = excluded.hidden",
@@ -349,9 +348,9 @@ mod tests {
         assert_exact(&c, "an upsert makes the failure retryable and live");
 
         // Cascades: a present file with an analysis and a write; a missing file with a write.
-        c.conn.execute_batch("DELETE FROM files WHERE id = 1").unwrap();
+        c.conn.change(1, "DELETE FROM files WHERE id = 1").unwrap();
         assert_exact(&c, "a present file with an analysis and a write is deleted");
-        c.conn.execute_batch("DELETE FROM files WHERE id = 3").unwrap();
+        c.conn.change(1, "DELETE FROM files WHERE id = 3").unwrap();
         assert_exact(&c, "a missing file with a queued write is deleted");
     }
 
@@ -385,10 +384,10 @@ mod tests {
         analyze(&c, 2, Some("x"));
         queue(&c, 1, "rating", 2, 0, None, None);
         assert_exact(&c, "the start");
-        c.conn.execute_batch("DELETE FROM files WHERE id = 2").unwrap();
+        c.conn.change(1, "DELETE FROM files WHERE id = 2").unwrap();
         let t = read(&c.conn).unwrap();
         assert_eq!((t.failed, t.files, t.present), (0, 3, 3), "the failed analysis of the deleted file is gone once");
-        c.conn.execute_batch("DELETE FROM files WHERE id = 1").unwrap();
+        c.conn.change(1, "DELETE FROM files WHERE id = 1").unwrap();
         let t = read(&c.conn).unwrap();
         assert_eq!((t.analyzed, t.writes, t.writes_left), (0, 0, 0), "the analysis and the write went with the file");
         assert_exact(&c, "both deletes");
@@ -424,8 +423,8 @@ mod tests {
         step(&c.conn, Family::Files, 0, 3).unwrap();
         reset(&c.conn, Family::Analysis).unwrap();
         step(&c.conn, Family::Analysis, 0, 3).unwrap();
-        c.conn.execute_batch("UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
-        c.conn.execute_batch("UPDATE files SET pending = 0 WHERE id = 5").unwrap();
+        c.conn.change(1, "UPDATE links SET missing = 1 WHERE file_id = 2").unwrap();
+        c.conn.change(1, "UPDATE files SET pending = 0 WHERE id = 5").unwrap();
         fixture::insert(&c, &[File::new(FileId::new(6), FolderId::new(1), "f.jpg", 10, 100)]).unwrap();
         analyze(&c, 2, None);
         analyze(&c, 4, Some("y"));
@@ -446,14 +445,14 @@ mod tests {
         three_more(&c);
         analyze(&c, 1, Some("x"));
         queue(&c, 2, "rating", 1, 0, None, None);
-        c.conn.execute_batch("UPDATE counts SET files = 99, analyzed = 7, writes = 5, failed_retryable = 3").unwrap();
+        c.conn.change(1, "UPDATE counts SET files = 99, analyzed = 7, writes = 5, failed_retryable = 3").unwrap();
         recount_family(&c.conn, Family::Files).unwrap();
         recount_family(&c.conn, Family::Analysis).unwrap();
         recount_family(&c.conn, Family::Writes).unwrap();
         recount_family(&c.conn, Family::Retries).unwrap();
         assert_exact(&c, "each family recounted");
 
-        c.conn.execute_batch("UPDATE counts SET files = 0, present = 0, writes_left = 9").unwrap();
+        c.conn.change(1, "UPDATE counts SET files = 0, present = 0, writes_left = 9").unwrap();
         derive(&c.conn).unwrap();
         assert_exact(&c, "derive from the rows");
     }

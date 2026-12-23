@@ -6,9 +6,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use pg_model::analysis::FileHash;
+use pg_model::analysis::{FileHash, FileHasher};
 use pg_model::bytes::ByteUnits;
 use pg_model::location::{Location, ShowLocation};
+use pg_model::num::count_u64;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_model::write::WriteKind;
 use pg_platform::mounts::MountTable;
@@ -22,16 +23,17 @@ pub(crate) const SNIFF_BYTES: usize = 4096;
 
 /// The first [`SNIFF_BYTES`] of the file at `path` (its disk path), for [`pg_model::format::Format::sniff`].
 pub(crate) fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
-    let file = pg_platform::file::open_path_keep_times(path, None, None)?;
-    // Read through a buffer, a byte at a time: the head's length is the head's own, so no count of the read is kept.
-    std::io::BufReader::new(file.take(u64::try_from(SNIFF_BYTES).unwrap_or(u64::MAX))).bytes().collect()
+    let mut file = pg_platform::file::open_path_keep_times(path, None, None)?;
+    let mut head = Vec::with_capacity(SNIFF_BYTES);
+    pg_platform::file::append_up_to(&mut file, &mut head, count_u64(SNIFF_BYTES))?;
+    Ok(head)
 }
 
 /// The BLAKE3 of the file at `path` (its disk path), streamed through a [`STREAM_BUF`] buffer. The file is closed on
 /// return, before anything removes it. The same as `FileHash::of` on its bytes.
 pub(crate) fn hash_file(path: &Path) -> std::io::Result<FileHash> {
     let mut file = pg_platform::file::open_path_keep_times(path, Some(pg_platform::file::ReadHint::Sequential), None)?;
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = FileHasher::new();
     let mut buf = vec![0u8; STREAM_BUF];
     loop {
         let n = read_some(&mut file, &mut buf)?;
@@ -44,10 +46,9 @@ pub(crate) fn hash_file(path: &Path) -> std::io::Result<FileHash> {
                 "a read reported more bytes than its buffer holds",
             ));
         };
-        // blake3's `Write` is its `update` (it takes every byte, and never fails).
-        hasher.write_all(chunk)?;
+        hasher.feed(chunk);
     }
-    Ok(FileHash(*hasher.finalize().as_bytes()))
+    Ok(hasher.finish())
 }
 
 /// Copies the complete temp at `source` into `target`, the original open for the copy, from its start, through a
@@ -199,7 +200,7 @@ mod tests {
 
     #[test]
     fn a_file_changed_since_it_was_read_is_not_copied_into() {
-        assert!(unchanged("a.jpg", (10, 100), (10, 100)).is_ok());
+        unchanged("a.jpg", (10, 100), (10, 100)).unwrap();
         let changed = unchanged("a.jpg", (10, 100), (12, 100)).unwrap_err().to_string();
         assert!(changed.contains("a.jpg changed while its change was being prepared"), "{changed}");
         assert!(unchanged("a.jpg", (10, 100), (10, 101)).is_err(), "a save of the same size");
@@ -269,9 +270,9 @@ mod tests {
             }
         }
         std::fs::write(&original, b"old").unwrap();
-        // The whole-file digest, streamed by the test's own hasher, to compare with the writer's.
+        // The whole-file digest, streamed by the test's own reads, to compare with the writer's.
         let expected = {
-            let mut hasher = blake3::Hasher::new();
+            let mut hasher = FileHasher::new();
             let mut input = File::open(&temp).unwrap();
             let mut buf = vec![0u8; STREAM_BUF];
             loop {
@@ -279,9 +280,9 @@ mod tests {
                 if n == 0 {
                     break;
                 }
-                hasher.write_all(&buf[..n]).unwrap();
+                hasher.feed(&buf[..n]);
             }
-            FileHash(*hasher.finalize().as_bytes())
+            hasher.finish()
         };
         let before = pg_platform::process::stats().working_set;
         let stop = Arc::new(AtomicBool::new(false));

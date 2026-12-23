@@ -238,14 +238,8 @@ impl PrefStore {
         self.store.get()
     }
 
-    /// Change the preferences and save them. The change is kept in memory even when the save fails; the error says why
-    /// it wasn't written.
-    pub fn update(&self, change: impl FnOnce(&mut Prefs)) -> std::io::Result<()> {
-        self.change(change).write()
-    }
-
     /// Change the preferences now, and return the save of the file: `PrefSave::write` writes it, on any thread, so the
-    /// disk is not waited for where the change is made.
+    /// disk is not waited for where the change is made. The change is kept in memory even when the save fails.
     pub fn change(&self, change: impl FnOnce(&mut Prefs)) -> PrefSave {
         let save = self.store.change(|prefs| {
             change(prefs);
@@ -255,8 +249,9 @@ impl PrefStore {
     }
 }
 
-/// A change to the preferences, whose file is not written yet (`PrefStore::change`). `write` writes it and reports the
-/// outcome as `PrefStore::update` does.
+/// A change to the preferences, whose file is not written yet (`PrefStore::change`): `write` writes it and reports the
+/// outcome.
+#[must_use = "the change is in memory only until its save is written"]
 pub struct PrefSave {
     save: Save<Prefs>,
     path: PathBuf,
@@ -264,18 +259,16 @@ pub struct PrefSave {
 }
 
 impl PrefSave {
-    /// Write the preferences with this change. A failure is posted as a notice; a success clears the notice an earlier
-    /// failure kept.
-    pub fn write(self) -> std::io::Result<()> {
-        let result = self.save.write();
-        match &result {
+    /// Write the preferences with this change. A failure is posted as a notice, which the inbox logs with its error, so
+    /// there is nothing left for the caller to report; a success clears the notice an earlier failure kept.
+    pub fn write(self) {
+        match self.save.write() {
             Ok(()) => self.inbox.resolve(Trigger::Save),
             Err(e) => self.inbox.post(Notice::PrefsNotSaved {
                 path: self.path.display().to_string(),
                 error: tidy(&e.to_string(), ERROR_CAP),
             }),
         }
-        result
     }
 }
 

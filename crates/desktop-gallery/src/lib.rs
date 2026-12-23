@@ -3,12 +3,7 @@
 //! reaches the grid model through `gallery::post`.
 
 // The cxx-qt bridges and the state they hold, one module: cxx-qt-build takes one directory per QML module
-// (src/bridges/). Its generated code writes `unsafe`, so the allow sits on the module, not on anything written there.
-#[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
-#[expect(
-    clippy::float_cmp,
-    reason = "cxx-qt's generated setters compare each f64 property exactly, to skip a set that changes nothing"
-)]
+// (src/bridges/).
 pub mod bridges;
 pub mod gallery;
 pub mod viewport;

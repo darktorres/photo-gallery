@@ -17,9 +17,13 @@
 //! Its memory is bounded by the live spans, their tally classes and the live threads, never by the run's length.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::{MapExt as _, VacantExt as _};
 use serde_json::{Map, Value, json};
+
+use super::record::set;
 
 /// The target of every record this module emits.
 const TARGET: &str = "pg_log::watchdog";
@@ -636,7 +640,7 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Value) {
         Value::Object(o) => o.is_empty(),
     };
     if !default {
-        map.extend([(key.to_string(), value)]);
+        set(map, key, value);
     }
 }
 
@@ -793,9 +797,9 @@ fn thread_ticks(state: &mut State, threads: &[ThreadInput], now: u64, warm: bool
             unaccounted_ms: memo.map_or(0, |m| m.unaccounted_ms),
             ever_moved: memo.is_some_and(|m| m.ever_moved) || progress_moved,
         };
-        // `extend` stores each entry as `insert` would, and returns `()`.
-        next.extend([(t.serial, kept)]);
-        ticks.extend([(t.serial, ThreadTick { cpu_delta, sql_moved, moved_at, active_since, parked_since })]);
+        // A pulse's serial is its own, so each is new here.
+        next.put_new(t.serial, kept);
+        ticks.put_new(t.serial, ThreadTick { cpu_delta, sql_moved, moved_at, active_since, parked_since });
     }
     state.threads = next;
     ticks
@@ -997,21 +1001,24 @@ fn ask_samples(state: &mut State, cfg: &Config, threads: &[ThreadInput], view: &
 /// Adds a sampling of `t`, unless it was sampled within [`Config::sample_every_ms`], it has no OS id, or the tick has
 /// asked for its most already.
 fn request_sample(state: &mut State, t: &ThreadInput, now: u64, reason: String) {
-    if t.tid == 0 || state.samples.len() >= SAMPLES_PER_TICK || state.sampled.contains_key(&t.serial) {
+    if t.tid == 0 || state.samples.len() >= SAMPLES_PER_TICK {
         return;
     }
-    // Absent, by the check above: the entry is set as `insert` would set it, through an assignment (which is `()`).
-    *state.sampled.entry(t.serial).or_default() = now;
+    let Entry::Vacant(slot) = state.sampled.entry(t.serial) else { return };
+    slot.fill(now);
     state.samples.push(SampleRequest { serial: t.serial, tid: t.tid, name: t.name.clone(), reason });
 }
 
 /// Whether a verdict may be written now: not while the same one was written within the repeat limit (the caller has
 /// already pruned the entries older than that). The key includes the level, so a promotion is written at once.
 fn due(repeats: &mut BTreeMap<(u64, Rule, bool), u64>, key: (u64, Rule, bool), now: u64) -> bool {
-    if repeats.contains_key(&key) {
-        return false;
+    match repeats.entry(key) {
+        Entry::Occupied(_) => false,
+        Entry::Vacant(slot) => {
+            slot.fill(now);
+            true
+        }
     }
-    repeats.insert(key, now).is_none()
 }
 
 /// The verdict a snapshot carries: the worst stall judged this tick, else the state of the process.
@@ -1154,7 +1161,7 @@ fn snapshot(
             put(&mut outside, &name, json!(round(cpu)));
         } else {
             let other = outside.get("other").and_then(Value::as_f64).unwrap_or(0.0);
-            outside.extend([("other".to_string(), json!(round(other + cpu)))]);
+            set(&mut outside, "other", json!(round(other + cpu)));
         }
     }
     put(&mut fields, "unspanned_cpu_ms", Value::Object(outside));
@@ -1200,7 +1207,7 @@ fn snapshot(
                 put(&mut delta, "kind", json!(tally.kind));
                 put(&mut tallies, &tally.name, Value::Object(delta));
             }
-            next_tallies.extend([(tally.name.clone(), (tally.count, tally.items, tally.total_ms))]);
+            next_tallies.put(tally.name.clone(), (tally.count, tally.items, tally.total_ms));
         }
         put(&mut row, "tallies", Value::Object(tallies));
         put(&mut row, "active_ms", json!(memo.active_ms));

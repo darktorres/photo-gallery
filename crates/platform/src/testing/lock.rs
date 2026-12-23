@@ -126,7 +126,7 @@ pub(crate) fn create_held(path: &Path) -> io::Result<HeldLock> {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         };
-        seam(Step::ClaimHidden(&hidden));
+        seam(Step::ClaimHidden);
         let linked = match file.lock() {
             Ok(()) => fs::hard_link(&hidden, path),
             Err(err) => Err(err),
@@ -165,7 +165,7 @@ pub(crate) fn take_for_delete(path: &Path) -> io::Result<Option<HeldLock>> {
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(err)) => return Err(err),
     }
-    seam(Step::TakeLocked(path));
+    seam(Step::TakeLocked);
     let named = fs::symlink_metadata(path)?;
     let opened = file.metadata()?;
     if named.dev() != opened.dev() || named.ino() != opened.ino() {
@@ -180,7 +180,7 @@ impl HeldLock {
     /// under it), then closes the file.
     pub(crate) fn delete(self) -> io::Result<()> {
         let removed = fs::remove_file(&self.path);
-        seam(Step::BeforeClose(&self.path));
+        seam(Step::BeforeClose);
         drop(self.file);
         removed
     }

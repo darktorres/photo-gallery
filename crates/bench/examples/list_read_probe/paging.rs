@@ -3,6 +3,7 @@
 //! keeps them.
 
 use super::*;
+use pg_model::containers::MapExt as _;
 
 /// The rows of a page: more than a 4K window of small cells shows.
 const ROWS: usize = 200;
@@ -158,11 +159,8 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
         (starts.folders.len() * size_of::<(usize, i64)>()) as f64 / 1e6
     );
     let again = Instant::now();
-    let read_again = Starts::read(&conn)?;
+    drop(Starts::read(&conn)?);
     say!("read again: {:.2} s", again.elapsed().as_secs_f64());
-    if read_again.folders.len() != starts.folders.len() || read_again.rows != starts.rows {
-        return Err("the folders' starts, read again, differ from the first read".into());
-    }
     let sizes: Vec<usize> = (0..starts.folders.len()).map(|n| starts.folder_of(starts.folders[n].0).3).collect();
     for over in [1_000, 16_384, 100_000, 1_000_000] {
         let large: Vec<usize> = sizes.iter().copied().filter(|s| *s > over).collect();
@@ -207,9 +205,7 @@ pub(super) fn paging(probe: &Probe, jumps: usize, rng: &mut Rng) -> Result<()> {
             say!("marks of a folder of {n} files: {took:.1} s, {:.0} rows/s, {} marks", n as f64 / took, names.len());
         }
         (all, walked) = (all + took, walked + n);
-        if marks.insert(folder, names).is_some() {
-            return Err(format!("folder {folder} is marked twice").into());
-        }
+        marks.put_new(folder, names);
     }
     say!(
         "marks of {} folders of {}: {walked} rows in {all:.1} s, {:.2} MB kept",

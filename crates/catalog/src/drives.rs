@@ -76,8 +76,9 @@ impl Drives<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
+    use pg_model::meter::Counter;
     use pg_model::rules::PathRules;
 
     use super::*;
@@ -87,7 +88,8 @@ mod tests {
     /// Drives that are read while they are waited for, when `comes`.
     struct Late {
         comes: bool,
-        waits: AtomicUsize,
+        /// The times they were waited for.
+        waits: Counter,
     }
 
     impl DriveSource for Late {
@@ -95,22 +97,22 @@ mod tests {
             Arc::new(MountTable::unknown(PathRules::Windows))
         }
         fn wait(&self, _stopped: &dyn Fn() -> bool) -> Arc<MountTable> {
-            assert_eq!(self.waits.fetch_add(1, Ordering::SeqCst), 0, "the drives are waited for once");
+            self.waits.add(1);
             if self.comes { Arc::new(MountTable::empty(PathRules::Windows)) } else { self.now() }
         }
     }
 
     #[test]
     fn drives_not_read_yet_are_waited_for_and_told() {
-        let late = Late { comes: true, waits: AtomicUsize::new(0) };
+        let late = Late { comes: true, waits: Counter::new() };
         let recorder = Recorder::default();
         let table = Drives::Source(&late).known(&recorder, PreparePhase::Carry).unwrap();
         assert!(table.is_some_and(|t| t.known()));
         assert_eq!(*recorder.phases.lock().unwrap(), [PreparePhase::Drives, PreparePhase::Carry]);
 
-        let never = Late { comes: false, waits: AtomicUsize::new(0) };
+        let never = Late { comes: false, waits: Counter::new() };
         assert!(Drives::Source(&never).known(&recorder, PreparePhase::Carry).unwrap().is_none(), "they can't be read");
-        assert_eq!(never.waits.load(Ordering::SeqCst), 1);
+        assert_eq!((late.waits.get(), never.waits.get()), (1, 1), "the drives are waited for once");
     }
 
     #[test]
@@ -122,7 +124,7 @@ mod tests {
         assert!(recorder.phases.lock().unwrap().is_empty(), "nothing is told without a wait");
 
         recorder.stop.store(true, Ordering::SeqCst);
-        let never = Late { comes: false, waits: AtomicUsize::new(0) };
+        let never = Late { comes: false, waits: Counter::new() };
         let stopped = Drives::Source(&never).known(&recorder, PreparePhase::Check);
         assert!(matches!(stopped, Err(Error::Cancelled)));
     }

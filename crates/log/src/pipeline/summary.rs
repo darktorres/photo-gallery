@@ -37,6 +37,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
+use pg_model::containers::{MapExt as _, SetExt as _};
+use pg_model::text::Text;
 use serde_json::{Map, Value};
 
 use super::read::for_each_record;
@@ -174,7 +176,7 @@ impl Summary {
         let Some(sid) = v.get("sid").and_then(Value::as_u64) else { return };
         let parent = v.get("parent_sid").and_then(Value::as_u64);
         if let Some(parent) = parent {
-            self.open_children.entry(parent).or_default().extend([(int(v, "mono_ms"), sid)]);
+            self.open_children.entry(parent).or_default().put((int(v, "mono_ms"), sid));
         }
         // The later begin replaces the earlier one; the count shows the file is corrupt.
         if self.open.insert(sid, Open { name: name_of(v).to_string(), parent }).is_some() {
@@ -206,11 +208,10 @@ impl Summary {
             Some(coverage) => coverage.covered(opened, closed),
             None => 0.0,
         };
-        // A span whose begin was not read is normal (a partial file), so a missing entry is not an anomaly. The removals
-        // are the effect: the open spans and their children stay bounded by the spans open now.
+        // A span whose begin was not read is normal (a partial file), so either entry may be missing.
         if let Some(sid) = sid {
-            drop(self.open.remove(&sid));
-            drop(self.open_children.remove(&sid));
+            self.open.forget(&sid);
+            self.open_children.forget(&sid);
         }
         if let Some(parent) = parent {
             // The earliest begin of the parent's children still open: no interval still to come starts before it.
@@ -269,23 +270,24 @@ impl Summary {
         rows.sort_by(|a, b| b.1.dur_ms.total_cmp(&a.1.dur_ms));
 
         let pid = self.pid.unwrap_or(0);
-        let mut out = format!("run (pid {pid}): {} records, wall {:.1} s\n", self.records, top_ms / 1e3);
+        let mut out = Text::new();
+        out.line(format_args!("run (pid {pid}): {} records, wall {:.1} s", self.records, top_ms / 1e3));
         if self.repeated_begins > 0 {
-            out.push_str(&format!(
-                "{} repeated begin records (a span number seen twice: a corrupt run file)\n",
+            out.line(format_args!(
+                "{} repeated begin records (a span number seen twice: a corrupt run file)",
                 self.repeated_begins
             ));
         }
-        out.push_str(&format!(
-            "{:<28} {:>6} {:>12} {:>12} {:>7} {:>10} {:>10} {:>12} {:>8}\n",
+        out.line(format_args!(
+            "{:<28} {:>6} {:>12} {:>12} {:>7} {:>10} {:>10} {:>12} {:>8}",
             "step", "count", "total s", "self s", "share", "items", "items/s", "bytes/s", "failed"
         ));
         for (name, agg) in &rows {
             let share = if top_ms > 0.0 { 100.0 * agg.dur_ms / top_ms } else { 0.0 };
             let secs = agg.dur_ms / 1e3;
             let per = |n: u64| if secs > 0.0 { pg_model::num::size(n) / secs } else { 0.0 };
-            out.push_str(&format!(
-                "{:<28} {:>6} {:>12.3} {:>12.3} {:>6.1}% {:>10} {:>10.0} {:>12.0} {:>8}\n",
+            out.line(format_args!(
+                "{:<28} {:>6} {:>12.3} {:>12.3} {:>6.1}% {:>10} {:>10.0} {:>12.0} {:>8}",
                 name,
                 agg.count,
                 secs,
@@ -300,17 +302,17 @@ impl Summary {
         let wall = |name: &str| self.wall_by_name.get(name).copied().unwrap_or(0.0);
         let (phase, walk) = (wall("phase.scan"), wall("scan.walk"));
         if phase > 0.0 {
-            out.push_str(&format!(
-                "scan: {:.3} s of its phase is outside the walk loop (post-walk: pairing, missing marks, finish)\n",
+            out.line(format_args!(
+                "scan: {:.3} s of its phase is outside the walk loop (post-walk: pairing, missing marks, finish)",
                 (phase - walk).max(0.0) / 1e3
             ));
         }
-        let mut tallies = String::new();
+        let mut tallies = Text::new();
         for (name, agg) in &rows {
             for ((tally, rolled), t) in &agg.tallies {
                 let label = if *rolled { format!("{tally} (rolled)") } else { tally.clone() };
-                tallies.push_str(&format!(
-                    "{:<28} {:<26} {:>6} {:>10} {:>12.3} {:>12.3}\n",
+                tallies.line(format_args!(
+                    "{:<28} {:<26} {:>6} {:>10} {:>12.3} {:>12.3}",
                     name,
                     label,
                     t.count,
@@ -321,23 +323,23 @@ impl Summary {
             }
         }
         if !tallies.is_empty() {
-            out.push_str(&format!(
-                "{:<28} {:<26} {:>6} {:>10} {:>12} {:>12}\n",
+            out.line(format_args!(
+                "{:<28} {:<26} {:>6} {:>10} {:>12} {:>12}",
                 "span", "tally", "count", "items", "total s", "max s"
             ));
-            out.push_str(&tallies);
+            out.add(format_args!("{}", tallies.as_str()));
         }
-        let mut flows = String::new();
+        let mut flows = Text::new();
         for (name, agg) in &rows {
             for (flow, items) in &agg.flows {
-                flows.push_str(&format!("{name:<28} {flow:<26} {items:>12}\n"));
+                flows.line(format_args!("{name:<28} {flow:<26} {items:>12}"));
             }
         }
         if !flows.is_empty() {
-            out.push_str(&format!("{:<28} {:<26} {:>12}\n", "span", "flow", "items"));
-            out.push_str(&flows);
+            out.line(format_args!("{:<28} {:<26} {:>12}", "span", "flow", "items"));
+            out.add(format_args!("{}", flows.as_str()));
         }
-        out
+        out.finish()
     }
 }
 

@@ -63,8 +63,8 @@
 mod error;
 #[cfg(any(test, feature = "bench"))]
 pub mod fake;
+mod folders;
 mod frames;
-mod gauge;
 mod holds;
 mod job;
 mod listing;

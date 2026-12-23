@@ -4,6 +4,7 @@
 use super::*;
 use crate::browse::fixtures::library;
 use crate::fixture::{Plan, assert_temps, steps_of};
+use crate::test_support::ChangeRows as _;
 use pg_model::ids::FileId;
 use pg_model::rating::Rating;
 use pg_model::rules::PathRules;
@@ -209,10 +210,10 @@ fn a_finite_recheck_beyond_the_horizon_is_due() {
     let (c, _) = two_queued();
     let root = RootId::new(1);
     c.root_answer(root, Answer::Present, 100).unwrap();
-    c.conn.execute_batch("UPDATE write_parked_folders SET recheck_at = 10100").unwrap();
+    c.conn.change(1, "UPDATE write_parked_folders SET recheck_at = 10100").unwrap();
     assert!(c.parked_folders_due(root, 100, 16).unwrap().len() == 1, "10100 is past the horizon from 100");
     assert_eq!(c.next_probe().unwrap(), Some(10_100), "the earliest time is the row's own; the writer clamps it");
-    c.conn.execute_batch("UPDATE write_parked_folders SET recheck_at = 130").unwrap();
+    c.conn.change(1, "UPDATE write_parked_folders SET recheck_at = 130").unwrap();
     assert!(c.parked_folders_due(root, 100, 16).unwrap().is_empty(), "a legitimate retry is not due early");
 }
 
@@ -222,7 +223,7 @@ fn a_finite_recheck_beyond_the_horizon_is_due() {
 fn next_probe_ignores_folders_under_absent_roots_and_rows_parked_until_released() {
     let (c, _) = two_queued();
     let root = RootId::new(1);
-    c.conn.execute_batch("UPDATE write_parked_folders SET recheck_at = 135").unwrap();
+    c.conn.change(1, "UPDATE write_parked_folders SET recheck_at = 135").unwrap();
     c.root_answer(root, Answer::Away, 100).unwrap();
     assert_eq!(c.next_probe().unwrap(), Some(130), "the away root's time; the folder's 135 is not counted under it");
     c.root_answer(root, Answer::Offline, 100).unwrap();
@@ -252,7 +253,7 @@ fn the_next_probe_query_is_index_seeks() {
 #[test]
 fn an_orphan_park_is_released_at_start() {
     let (c, _) = two_queued();
-    c.conn.execute_batch("DELETE FROM write_parked_folders").unwrap();
+    c.conn.change(1, "DELETE FROM write_parked_folders").unwrap();
     assert_eq!(c.release_orphan_parks().unwrap(), 1);
     assert_eq!(c.next_write(0).unwrap().unwrap().file_id, FileId::new(1));
     assert_eq!(c.release_orphan_parks().unwrap(), 0);

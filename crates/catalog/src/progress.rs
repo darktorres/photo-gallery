@@ -79,6 +79,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::role::Role;
+    use crate::test_support::ChangeRows as _;
 
     /// Records the phases, and the counts with the phase each was made in, in the order reported. It stops the work once
     /// `stop` is set.
@@ -353,7 +354,7 @@ pub(crate) mod tests {
         drop(Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
         rusqlite::Connection::open(&path)
             .unwrap()
-            .execute_batch("UPDATE meta SET value = 1 WHERE key = 'vacuum_owed'")
+            .change(1, "UPDATE meta SET value = 1 WHERE key = 'vacuum_owed'")
             .unwrap();
         let recorder = Recorder::default();
         let catalog = Catalog::preparing(&path, versions(), PATH_RULES).watch(&recorder).run().unwrap();
@@ -417,7 +418,7 @@ pub(crate) mod tests {
                 let path = dir.join("catalog.sqlite");
                 drop(Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
                 let conn = rusqlite::Connection::open(&path).unwrap();
-                conn.execute_batch("INSERT INTO volumes(serial) VALUES (7), (9)").unwrap();
+                conn.change(2, "INSERT INTO volumes(serial) VALUES (7), (9)").unwrap();
                 conn.execute_batch(change).unwrap();
                 drop(conn);
                 let watch = StopIn::stopping_at(at);

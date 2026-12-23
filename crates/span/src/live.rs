@@ -1,33 +1,30 @@
 //! Live span counters (F5): `items`, `bytes`, `failed` and `total` a span's workers add to while it runs, which the
-//! watchdog reads in every snapshot. [`Counts`](crate::Counts) sets a span's counters at the end of a step, as events
-//! the subscriber reads at close; a [`Live`] add is visible while the span runs, which is why the rates show during it.
+//! watchdog reads in every snapshot. [`Counts`](crate::Counts) sets a span's counters through the subscriber's table,
+//! which is too costly to do often, so it is for a value known at the end of a step; a [`Live`] add is one atomic add,
+//! so the rates show while the span runs.
 //!
 //! The counters live in the span's extensions as an `Arc` of [`LiveCounts`]. The subscriber inserts one at each span's
 //! creation and keeps a clone, so its watchdog reads them by span number with [`LiveCounts::snapshot`]; [`live`] finds
 //! that one (or, under a subscriber that inserts none, inserts one itself). At close the subscriber takes, for each
 //! counter, the larger of the live value and the one set through `Counts`.
 //!
-//! The threads of a span add to its counters under one lock: an add is per folder or per batch, not per entry, and a
-//! per-entry loop sums locally and adds once per batch, so the lock is taken rarely and held for an add of a few words.
+//! Each add is an atomic add on a cache line the span's threads share: right for per-folder and per-batch adds. A
+//! per-entry loop sums locally and adds once per batch.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pg_model::meter::Counter;
 use tracing_subscriber::registry::{LookupSpan, Registry};
 
 /// A span's live counters, shared by the span's extensions, the subscriber's table and every [`Live`] handle.
 #[derive(Debug, Default)]
 pub struct LiveCounts {
-    totals: Mutex<LiveTotals>,
-}
-
-/// The values behind a [`LiveCounts`]' lock.
-#[derive(Debug, Default)]
-struct LiveTotals {
-    items: u64,
-    bytes: u64,
-    failed: u64,
-    /// `None` until a total is added (a total of 0 is a real total).
-    total: Option<u64>,
+    items: Counter,
+    bytes: Counter,
+    failed: Counter,
+    /// `None` until a total is added (a total of 0 is a real total). One value under a lock, so no reader sees that there
+    /// is a total without seeing the total.
+    total: Mutex<Option<u64>>,
 }
 
 /// A reading of a span's live counters.
@@ -46,17 +43,16 @@ pub struct LiveSnapshot {
 impl LiveCounts {
     /// The counters now.
     pub fn snapshot(&self) -> LiveSnapshot {
-        let totals = self.lock();
-        LiveSnapshot { items: totals.items, bytes: totals.bytes, failed: totals.failed, total: totals.total }
+        LiveSnapshot {
+            items: self.items.get(),
+            bytes: self.bytes.get(),
+            failed: self.failed.get(),
+            total: *self.total(),
+        }
     }
 
-    /// Runs `add` on the counters under the lock.
-    fn update(&self, add: impl FnOnce(&mut LiveTotals)) {
-        add(&mut self.lock());
-    }
-
-    fn lock(&self) -> MutexGuard<'_, LiveTotals> {
-        self.totals.lock().unwrap_or_else(PoisonError::into_inner)
+    fn total(&self) -> MutexGuard<'_, Option<u64>> {
+        self.total.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -88,21 +84,21 @@ impl Live {
     /// Adds `n` items processed.
     pub fn items(&self, n: u64) {
         if let Some(counts) = &self.counts {
-            counts.update(|totals| totals.items = totals.items.saturating_add(n));
+            counts.items.add(n);
         }
     }
 
     /// Adds `n` bytes processed.
     pub fn bytes(&self, n: u64) {
         if let Some(counts) = &self.counts {
-            counts.update(|totals| totals.bytes = totals.bytes.saturating_add(n));
+            counts.bytes.add(n);
         }
     }
 
     /// Adds `n` items failed.
     pub fn failed(&self, n: u64) {
         if let Some(counts) = &self.counts {
-            counts.update(|totals| totals.failed = totals.failed.saturating_add(n));
+            counts.failed.add(n);
         }
     }
 
@@ -110,7 +106,8 @@ impl Live {
     /// each part.
     pub fn total(&self, n: u64) {
         if let Some(counts) = &self.counts {
-            counts.update(|totals| totals.total = Some(totals.total.unwrap_or(0).saturating_add(n)));
+            let mut total = counts.total();
+            *total = Some(total.unwrap_or(0).saturating_add(n));
         }
     }
 

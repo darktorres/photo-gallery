@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pg_model::containers::MapExt as _;
+
 use crate::owner::Owner;
 
 /// The bytes each owner holds in this process's claims. Its size is the number of owners, which is fixed.
@@ -23,8 +25,7 @@ impl Drop for Claim {
         if let Some(held) = ledger.get_mut(&self.owner) {
             *held = held.saturating_sub(self.bytes);
             if *held == 0 {
-                let removed = ledger.remove(&self.owner);
-                debug_assert_eq!(removed, Some(0), "the count that was 0 is the one removed");
+                ledger.forget(&self.owner);
             }
         }
     }

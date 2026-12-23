@@ -1588,7 +1588,7 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
     height's checkpoints, so the pass's final checkpoint write is refused and it walks the whole library again every
     round. What remains: a thumbnail made on demand (`put_ones`, no kept height) can evict the visible height and reset
     it, which D35's paged walk of a reset height covers.
-  - **Heal:** `open` only queues `HealIfDue`. The writer heals one chunk of 65,536 ids per step between ops, then fixes
+  - **Heal:** `open` only tells the writer that the check is due. The writer heals one chunk of 65,536 ids per step between ops, then fixes
     the totals and `height_totals`, and publishes `TotalsFixed`. It steps only through chunks that hold entries: the
     next chunk is the lesser of `(SELECT min(id) FROM entries WHERE id >= ?lo) >> 16` and
     `(SELECT min(chunk) FROM chunk_heights WHERE chunk >= ?c)`. Entry ids are `max(rowid) + 1`, and LRU removes the

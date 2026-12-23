@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pg_model::containers::MapExt as _;
+
 /// A gauge's reader, shared so the registry's lock is not held while it runs.
 type Reader = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -14,12 +16,7 @@ static GAUGES: Mutex<BTreeMap<&'static str, Reader>> = Mutex::new(BTreeMap::new(
 /// Registers the gauge `name`, read by `read`. Idempotent: the first registration of a name stays, so a runner that
 /// starts twice registers once.
 pub fn gauge(name: &'static str, read: impl Fn() -> u64 + Send + Sync + 'static) {
-    let mut gauges = lock(&GAUGES);
-    if !gauges.contains_key(name) {
-        // Stored as `insert` would store it, since the name is absent; `extend` returns `()`.
-        let reader: Reader = Arc::new(read);
-        gauges.extend([(name, reader)]);
-    }
+    lock(&GAUGES).keep_first(name, Arc::new(read));
 }
 
 /// Every gauge's value now, by name. The readers run after the registry's lock is released.

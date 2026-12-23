@@ -10,6 +10,7 @@
 //! - the progress handler every connection installs, with the cancel check, the statement ticks, the statement profile
 //!   (each finished statement's time and rows, for `pg_span::sql_stat`) and the log marks ([`install_progress`],
 //!   [`wal_lag_frames`]);
+//! - what a statement's row count means to its caller: a number it must be, or any ([`expect_rows`], [`any_rows`]);
 //! - the write-lock holder a write transaction names for the watchdog ([`WriteHolder`]);
 //! - a connection's page cache: its size, in bytes ([`set_cache_size`], [`cache_size`]), and what it holds, read through
 //!   SQLite's C API ([`cache_used`]);
@@ -27,14 +28,13 @@ mod lock;
 mod profile;
 mod progress;
 mod remove;
+mod rows;
 mod schema;
 mod wal;
 mod write_tag;
 
 pub use cache::{cache_size, cache_used, connection_id, set_attached_cache_size, set_cache_size};
-pub use config::{
-    ConfigError, SQLITE_SETTINGS, STMT_JOURNAL_MEMORY, SqliteSettings, configure_sqlite, try_configure_sqlite,
-};
+pub use config::{STMT_JOURNAL_MEMORY, configure_sqlite, sqlite_configured};
 pub use copy::open_copy_wal;
 pub use holder::WriteHolder;
 pub use judge::{Damage, Expected, Found, judge_conn};
@@ -43,6 +43,7 @@ pub use progress::{
     DEFAULT_WAL_AUTOCHECKPOINT, install_progress, set_wal_autocheckpoint, wal_high_water, wal_lag_frames,
 };
 pub use remove::{aside_files, move_aside, remove_database, replace_database};
+pub use rows::{WrongRowCount, any_rows, expect_rows};
 pub use schema::{Difference, Schema, application_id, canonical, user_version};
 pub use wal::{Checkpoint, CheckpointMode, Merge, checkpoint, merge_wal, wal_bytes};
 #[cfg(feature = "instrumented")]

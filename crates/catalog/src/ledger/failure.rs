@@ -1,6 +1,7 @@
 //! A file a pass couldn't make its result of, and how its error is kept. A leaf below `core` and the writers (the rule is
 //! in the crate's docs).
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::ids::FileId;
 use pg_model::turns::Turns;
 
@@ -49,12 +50,12 @@ pub(crate) fn relist_failures(
     pass_code: &str,
     list: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<usize>,
 ) -> Result<()> {
-    tx.execute_batch(next_seq!())?;
+    crate::sql::take_seq(tx)?;
     // A failure a pass found before this retry is not recorded after it: the pass's buffered ones are refused by the count.
-    tx.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'failure_retries';")?;
-    // A pass with no failures has none to list or clear: zero is normal, so both counts are logged.
-    let listed = list(tx)?;
-    let cleared = tx.execute("DELETE FROM file_failures WHERE pass = ?1", [pass_code])?;
-    tracing::debug!(pass = pass_code, listed, cleared, "failures.relisted");
+    let counted = tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'failure_retries'", [])?;
+    expect_rows(counted, 1, "the meta row failure_retries")?;
+    // A pass with no failures has none to list or clear.
+    any_rows(list(tx)?);
+    any_rows(tx.execute("DELETE FROM file_failures WHERE pass = ?1", [pass_code])?);
     Ok(())
 }

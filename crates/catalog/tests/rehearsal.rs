@@ -52,10 +52,9 @@ fn sequences(path: &Path) -> rusqlite::Result<Vec<(String, i64)>> {
     stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }
 
-/// The catalog's integrity after the upgrade or the removal: the whole file (`integrity_check`, with the catalog's
-/// functions, which its name index is on), foreign keys, sequences and the auto-vacuum.
-/// Every integrity failure of the file at `path`, each named with `label`: none when the file is whole. Read without
-/// changing the file.
+/// What is wrong with the file at `path` after the upgrade or the removal, each failure named with `label` (none when the
+/// file is whole): the whole file (`integrity_check`, with the catalog's functions, which its name index is on), the
+/// foreign keys, the sequences, the auto-vacuum and the one-time VACUUM. Read without changing the file.
 fn failures(path: &Path, label: &str) -> rusqlite::Result<Vec<String>> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     pg_query::register_functions(&conn, pg_platform::native::PATH_RULES)?;
@@ -101,10 +100,12 @@ fn kept_copies(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(paths
         .into_iter()
         .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                let ext = |want: &str| n.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case(want));
-                (n.contains(".pre-v") && ext("bak")) || ext("replaced")
-            })
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            match p.extension().and_then(|e| e.to_str()) {
+                Some("bak") => name.contains(".pre-v"),
+                Some("replaced") => true,
+                _ => false,
+            }
         })
         .collect())
 }

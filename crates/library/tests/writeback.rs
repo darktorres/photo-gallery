@@ -370,7 +370,7 @@ fn a_file_whose_name_is_not_utf8_is_imported_and_rated_in_place() {
     assert_eq!(before.len(), 2, "both imported: {before:?}");
     let jpeg_id = before
         .iter()
-        .find(|(_, name)| name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jpg")))
+        .find(|(_, name)| Path::new(name).extension().is_some_and(|ext| ext == "jpg"))
         .expect("the JPEG")
         .0;
 

@@ -5,6 +5,7 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
+use pg_model::containers::MapExt as _;
 use pg_model::grid::Entry;
 use pg_model::ids::{FileId, LinkId};
 use pg_model::verdict::Verdict;
@@ -58,7 +59,7 @@ impl Stream {
     /// A file was edited and its write is committed, whether the list shows the file yet or not.
     pub fn edited(&mut self, file: FileId) {
         self.edit += 1;
-        *self.edits.entry(file).or_default() = self.edit;
+        self.edits.put(file, self.edit);
     }
 
     /// A part came in.

@@ -4,17 +4,18 @@
 //! `scan_lease`. Every other concern's methods are in its own module's `impl Catalog` (`roots`, `lookup`, `work`,
 //! `borders`, `browse`, `queue`, `dups`, `inbox`, `ledger`, `lifecycle`'s and the rest); this module calls none of them.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use std::path::{Path, PathBuf};
 
-use pg_dbfile::CheckpointMode;
 use rusqlite::{Connection, OpenFlags};
 
+use pg_model::containers::SetExt as _;
 use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
 
@@ -23,7 +24,7 @@ use crate::error::{Error, Result};
 use crate::role::Role;
 use crate::schema::register;
 use crate::seen_count::SeenCount;
-use crate::transaction::{caller_here, checkpoint, checkpoint_truncate_by};
+use crate::transaction::{caller_here, checkpoint_passive, checkpoint_truncate_by};
 use crate::types::Rebuilt;
 
 /// An open catalog: its connection, the path rules its paths are stored under, and the hold on the file while it is open.
@@ -45,12 +46,12 @@ pub struct Catalog {
     /// it stays valid for every connection that took it. `None` for `:memory:`.
     pub(crate) temp: Option<PathBuf>,
     /// How many PASSIVE checkpoints this catalog has run ([`Catalog::checkpoint_passive`]).
-    pub(crate) passive: AtomicU64,
+    pub(crate) passive: Cell<u64>,
     /// The rows this connection's walk has marked in its set (`temp.scan_seen`), and the fresh ones: the pairing's total,
     /// and the gauges' share of the process ([`SeenCount`]).
     pub(crate) seen: SeenCount,
     /// The set-aside indexes this connection has made again (`Catalog::indexes_built`).
-    pub(crate) indexes_built: std::cell::Cell<u64>,
+    pub(crate) indexes_built: Cell<u64>,
 }
 
 impl Catalog {
@@ -76,25 +77,23 @@ impl Catalog {
     /// Recorded as [`Catalog::checkpoint_passive_by`] records it, with the current span's name as the caller (`unnamed`
     /// outside every span). A caller that can name itself calls that instead.
     pub fn checkpoint_passive(&self) -> Result<()> {
-        self.checkpoint_passive_by(caller_here()).map(|_| ())
+        self.checkpoint_passive_by(caller_here())
     }
 
     /// [`Catalog::checkpoint_passive`], run as the named statement `wal_checkpoint(passive)` and recorded as the event
     /// `catalog.checkpoint` with `caller` (the code that asked for it: `lane.round`, `removal`, `writeback.drain`), the
     /// mode, SQLite's result row (`busy`, `log_frames`, `ckpt_frames`), the frames it left, the WAL file's bytes before and
-    /// after, and its time. Returns what it did.
-    pub fn checkpoint_passive_by(&self, caller: &str) -> Result<pg_dbfile::Checkpoint> {
-        let done = checkpoint(&self.conn, CheckpointMode::Passive, caller)?;
-        // The one writer is the thread that holds this catalog: `Catalog` is `!Sync` (its connection and its `Cell`), so no
-        // other thread can reach the counter. A load and a store are therefore the count.
-        self.passive.store(self.passive.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
-        Ok(done)
+    /// after, and its time. The caller goes on the same whatever it moved, so what it did is in the record alone.
+    pub fn checkpoint_passive_by(&self, caller: &str) -> Result<()> {
+        checkpoint_passive(&self.conn, caller)?;
+        self.passive.set(self.passive.get() + 1);
+        Ok(())
     }
 
     /// How many PASSIVE checkpoints this catalog has run. The writers' call sites are checked through it: a lane's round,
     /// a removal's deletes and a writeback drain each run one.
     pub fn passive_checkpoints(&self) -> u64 {
-        self.passive.load(Ordering::SeqCst)
+        self.passive.get()
     }
 
     /// The WAL file's size in bytes: `0` for an in-memory catalog, which has none (`pg_dbfile::wal_bytes`).
@@ -115,7 +114,8 @@ impl Catalog {
         if self.wal_bytes()? <= bytes {
             return Ok(false);
         }
-        self.checkpoint_passive_by(caller).map(|_| true)
+        self.checkpoint_passive_by(caller)?;
+        Ok(true)
     }
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn register_wal_gauge(file: Option<&str>) {
     if let Some(file) = file.filter(|f| !f.is_empty()) {
         let mut files = CATALOG_FILES.lock().unwrap_or_else(PoisonError::into_inner);
         if !files.contains(file) {
-            files.extend([file.to_owned()]);
+            files.put(file.to_owned());
         }
     }
     pg_span::gauge("catalog.wal_ckpt_lag_frames", || {
@@ -469,9 +469,9 @@ mod tests {
             let job = queue::Job { file_id: id, write, temp: None, attempts: 0 };
             let rewrite = queue::Rewrite { before: Some(before), after, metadata_only };
             let generations = c
-                .write_done(
+                .rewrite_done(
                     &job,
-                    queue::WriteEffect::TurnedBack {
+                    queue::RewriteEffect::TurnedBack {
                         rewrite,
                         turns: Turns::NONE,
                         exif: pg_model::orientation::Orientation::UPRIGHT,
@@ -526,13 +526,13 @@ mod tests {
             recorded
         };
         let first = begin(&mut c, &p(rules, r"D:\x"));
-        assert!(put(&mut c, first, r"D:\x\ok", "a.jpg", 1) == Recorded::Changed);
-        assert!(put(&mut c, first, r"D:\x\locked", "b.jpg", 2) == Recorded::Changed);
-        assert!(put(&mut c, first, r"D:\x\locked\deep", "c.jpg", 3) == Recorded::Changed);
+        assert_eq!(put(&mut c, first, r"D:\x\ok", "a.jpg", 1), Recorded::Changed);
+        assert_eq!(put(&mut c, first, r"D:\x\locked", "b.jpg", 2), Recorded::Changed);
+        assert_eq!(put(&mut c, first, r"D:\x\locked\deep", "c.jpg", 3), Recorded::Changed);
 
         // The next scan lists only D:\x\ok: D:\x\locked couldn't be read, so its files weren't seen, and aren't missing.
         let next = begin(&mut c, &p(rules, r"D:\x"));
-        assert!(put(&mut c, next, r"D:\x\ok", "a.jpg", 1) == Recorded::Same);
+        assert_eq!(put(&mut c, next, r"D:\x\ok", "a.jpg", 1), Recorded::Same);
         let locked =
             crate::types::Skip { location: p(rules, r"D:\x\locked"), reason: crate::types::SkipReason::Unreadable };
         assert_eq!(lease(&mut c, next, &p(rules, r"D:\x")).mark_missing(&[locked]).unwrap(), 0);
@@ -540,7 +540,7 @@ mod tests {
 
         // Once it can be listed again, a scan that doesn't see its files marks them.
         let later = begin(&mut c, &p(rules, r"D:\x"));
-        assert!(put(&mut c, later, r"D:\x\ok", "a.jpg", 1) == Recorded::Same);
+        assert_eq!(put(&mut c, later, r"D:\x\ok", "a.jpg", 1), Recorded::Same);
         assert_eq!(lease(&mut c, later, &p(rules, r"D:\x")).mark_missing(&[]).unwrap(), 2);
         assert_eq!(raw::missing_count(&c), 2);
     }
@@ -719,10 +719,10 @@ mod tests {
         pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
-    /// A named PASSIVE checkpoint returns SQLite's row, and the WAL lag the commits made (the gauge
-    /// `catalog.wal_ckpt_lag_frames`'s share of this file) is gone once it moved every frame.
+    /// A named PASSIVE checkpoint is counted, and the WAL lag the commits made (the gauge `catalog.wal_ckpt_lag_frames`'s
+    /// share of this file) is gone once it moved every frame.
     #[test]
-    fn a_passive_checkpoint_returns_its_row_and_the_lag_follows_it() {
+    fn a_passive_checkpoint_is_counted_and_the_lag_follows_it() {
         let dir = pg_testkit::run_folder("scratch_catalog", "passive-row").unwrap();
         let path = dir.join("catalog.sqlite");
         let c = Catalog::prepare(&path, versions(), pg_platform::native::PATH_RULES).unwrap();
@@ -734,10 +734,7 @@ mod tests {
         }
         let file = c.file().unwrap().to_owned();
         assert!(pg_dbfile::wal_lag_frames(&file) > 0, "the commits left frames no checkpoint moved");
-        let done = c.checkpoint_passive_by("test.passive-row").unwrap();
-        assert!(!done.busy, "{done:?}");
-        assert!(done.log_frames > 0 && done.frames_left() == 0, "every frame moved: {done:?}");
-        assert!(done.wal_bytes_before > 0, "{done:?}");
+        c.checkpoint_passive_by("test.passive-row").unwrap();
         assert_eq!(c.passive_checkpoints(), 1, "a named checkpoint is counted as the others are");
         assert_eq!(pg_dbfile::wal_lag_frames(&file), 0);
         assert!(pg_span::read_gauges().iter().any(|(name, _)| *name == "catalog.wal_ckpt_lag_frames"));

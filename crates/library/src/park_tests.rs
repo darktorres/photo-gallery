@@ -10,22 +10,29 @@
 //!
 //! A test that checks that something does NOT happen waits `SETTLE` first: a lane that could start its round has had that
 //! long to do it. Such a check is bounded, not a proof, and the step after it shows the thing happens once allowed.
+//!
+//! The hooks hold a thread at a gate (`pg_testkit::gate`), which is made before the runner. Each test binds the gate's
+//! opening side (`opener`) again after its runner, so it drops first: a failed assertion then leaves no thread held at the
+//! gate, which the runner's shutdown would wait for.
 
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
+use pg_model::containers::OptionExt as _;
 use pg_model::features::Features;
 use pg_model::location::Location;
+use pg_model::meter::Counter;
 use pg_model::removal::{Begun, Volumes};
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::{DiskId, Drive, DriveKey, Drives, Kind};
 use pg_platform::native::PATH_RULES;
+use pg_testkit::{GateWait, gate};
 use pg_thumbcache::ThumbCache;
 
 use crate::runner::Runner;
@@ -110,20 +117,12 @@ fn start(
     Ok((runner, quiet))
 }
 
-/// Records the lanes' rounds as they start: the volumes each reads, one entry a round. Set before the runner starts, so no
-/// round is missed.
-fn counted(hooks: &TestHooks) -> Arc<Mutex<Vec<pg_catalog::VolumeSet>>> {
-    let rounds = Arc::new(Mutex::new(Vec::new()));
-    let record = rounds.clone();
-    hooks.on_round(move |volumes| {
-        record.lock().unwrap_or_else(PoisonError::into_inner).push(volumes.clone());
-    });
+/// Counts the lanes' rounds as they start. Set before the runner starts, so no round is missed.
+fn counted(hooks: &TestHooks) -> Arc<Counter> {
+    let rounds = Arc::new(Counter::default());
+    let counter = rounds.clone();
+    hooks.on_round(move |_| counter.add(1));
     rounds
-}
-
-/// How many rounds [`counted`] has recorded so far.
-fn count_of(rounds: &Mutex<Vec<pg_catalog::VolumeSet>>) -> usize {
-    rounds.lock().unwrap_or_else(PoisonError::into_inner).len()
 }
 
 /// The removal's hide over 100,000 files, timed with no lane to wait for: the lower bound of the park window, which the cost
@@ -160,58 +159,14 @@ fn hide_window_for_100k_files() {
     std::fs::remove_dir_all(&dir).expect("the test's folder is removed");
 }
 
-/// The held round of a lane's start: `hooks` holds the first round at its start, until `held` is opened.
-fn hold_first_round(hooks: &TestHooks, held: &Arc<Gate>) {
-    let first = Arc::new(AtomicBool::new(true));
-    let held = held.clone();
+/// Holds the lanes' first round at its start, until the test opens the gate of `at_gate`.
+fn hold_first_round(hooks: &TestHooks, at_gate: GateWait) {
+    let first = AtomicBool::new(true);
     hooks.on_round(move |_| {
         if first.swap(false, Ordering::SeqCst) {
-            held.enter();
+            at_gate.wait();
         }
     });
-}
-
-/// A one-shot gate: the hook that `enter`s it waits until the test `open`s it. `entered` says the hook was reached.
-#[derive(Default)]
-struct Gate {
-    state: Mutex<GateState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct GateState {
-    entered: bool,
-    open: bool,
-}
-
-impl Gate {
-    fn enter(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.entered = true;
-        self.changed.notify_all();
-        while !state.open {
-            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    fn entered(&self) -> bool {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).entered
-    }
-
-    fn open(&self) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).open = true;
-        self.changed.notify_all();
-    }
-}
-
-/// Opens `gate` when it is dropped. A test declares it after its runner, so it drops first: a failed assertion then does not
-/// leave a lane held in the gate, which the runner's shutdown would wait for.
-struct Release(Arc<Gate>);
-
-impl Drop for Release {
-    fn drop(&mut self) {
-        self.0.open();
-    }
 }
 
 /// Begins the removal of `folder` as the app does (`Catalog::begin_removal`), and returns its parks.
@@ -222,14 +177,6 @@ fn begin(catalog_path: &Path, folder: &Location) -> (Location, Volumes) {
         Begun::Started { location, volumes } => (location, volumes),
         other => panic!("the removal did not start: {other:?}"),
     }
-}
-
-/// Begins the removal of `folder` as [`begin`] does, for a test that needs none of its parks.
-fn begin_only(catalog_path: &Path, folder: &Location) {
-    let catalog = Catalog::open(catalog_path, PATH_RULES, Role::Keeper).unwrap();
-    let root = catalog.root_id(folder).unwrap().expect("the folder is a root");
-    let begun = catalog.begin_removal(root, folder).unwrap();
-    assert!(matches!(begun, Begun::Started { .. }), "the removal did not start: {begun:?}");
 }
 
 /// How many removal markers the catalog holds.
@@ -281,12 +228,13 @@ fn a_removal_waits_for_the_round_its_lanes_are_in() {
     // A second folder on `a`'s drive keeps the lane alive through the removal.
     add_folder(&dir, &catalog_path, "c");
     let hooks = Arc::new(TestHooks::default());
-    let held = Arc::new(Gate::default());
-    hold_first_round(&hooks, &held);
+    let (opener, at_gate) = gate();
+    hold_first_round(&hooks, at_gate);
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("c", disk(1))]), hooks).unwrap();
-    let _release = Release(held.clone());
+    let held = opener;
     runner.scan(vec![a.clone()]);
-    pg_testkit::wait_until(WAIT, || "the lane is in its round", || held.entered());
+    // The lane is in its round.
+    held.reached(1);
     let (path, volumes) = begin(&catalog_path, &a);
     runner.park_removal(&path, &volumes);
     runner.wake_removals();
@@ -303,22 +251,21 @@ fn a_removal_waits_for_the_round_its_lanes_are_in() {
 fn a_removal_an_earlier_run_left_holds_the_lanes_until_its_folder_is_hidden() {
     let (dir, catalog_path, a, b) = two_folders("earlier_removal");
     // The earlier run began the removal and stopped before it hid the folder: the marker is kept.
-    begin_only(&catalog_path, &a);
+    let (left, _) = begin(&catalog_path, &a);
+    assert_eq!(left, a, "the folder that left the library");
     let hooks = Arc::new(TestHooks::default());
-    let held = Arc::new(Gate::default());
-    {
-        let held = held.clone();
-        hooks.on_hide(move |_| held.enter());
-    }
+    let (opener, at_gate) = gate();
+    hooks.on_hide(move |_| at_gate.wait());
     let rounds = counted(&hooks);
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("b", disk(2))]), hooks).unwrap();
-    let _release = Release(held.clone());
-    pg_testkit::wait_until(WAIT, || "the removal is held", || held.entered());
+    let held = opener;
+    // The removal is held.
+    held.reached(1);
     runner.scan(vec![b]);
     std::thread::sleep(SETTLE);
-    assert_eq!(count_of(&rounds), 0, "no lane starts a round before the folder is hidden");
+    assert_eq!(rounds.get(), 0, "no lane starts a round before the folder is hidden");
     held.open();
-    pg_testkit::wait_until(WAIT, || "a round once the folder is hidden", || count_of(&rounds) > 0);
+    pg_testkit::wait_until(WAIT, || "a round once the folder is hidden", || rounds.get() > 0);
     pg_testkit::wait_until(WAIT, || "the removal finished", || markers(&catalog_path).is_ok_and(|n| n == 0));
     assert!(runner.stop(WAIT));
 }
@@ -329,26 +276,24 @@ fn a_removal_an_earlier_run_left_holds_the_lanes_until_its_folder_is_hidden() {
 fn a_lane_spawned_during_a_removal_waits_for_it() {
     let (dir, catalog_path, a, b) = two_folders("spawned_during");
     let hooks = Arc::new(TestHooks::default());
-    let held = Arc::new(Gate::default());
-    {
-        let held = held.clone();
-        hooks.on_hide(move |_| held.enter());
-    }
+    let (opener, at_gate) = gate();
+    hooks.on_hide(move |_| at_gate.wait());
     let rounds = counted(&hooks);
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("b", disk(2))]), hooks).unwrap();
-    let _release = Release(held.clone());
+    let held = opener;
     let (path, volumes) = begin(&catalog_path, &a);
     runner.park_removal(&path, &volumes);
     runner.wake_removals();
-    pg_testkit::wait_until(WAIT, || "the removal is held", || held.entered());
+    // The removal is held.
+    held.reached(1);
     // The lanes the library starts run their own first rounds, before any of this: the count is taken after them.
     std::thread::sleep(SETTLE);
-    let before = count_of(&rounds);
+    let before = rounds.get();
     runner.scan(vec![b]);
     std::thread::sleep(SETTLE);
-    assert_eq!(count_of(&rounds), before, "a lane spawned during the removal starts no round before it");
+    assert_eq!(rounds.get(), before, "a lane spawned during the removal starts no round before it");
     held.open();
-    pg_testkit::wait_until(WAIT, || "a round after the hide", || count_of(&rounds) > before);
+    pg_testkit::wait_until(WAIT, || "a round after the hide", || rounds.get() > before);
     pg_testkit::wait_until(WAIT, || "the removal finished", || markers(&catalog_path).is_ok_and(|n| n == 0));
     assert!(runner.stop(WAIT));
 }
@@ -361,26 +306,27 @@ fn a_stop_while_the_removal_waits_keeps_the_folder_parked() {
     add_folder(&dir, &catalog_path, "c");
     let c = location(&dir.join("c")).unwrap();
     let hooks = Arc::new(TestHooks::default());
-    let held = Arc::new(Gate::default());
-    hold_first_round(&hooks, &held);
+    let (opener, at_gate) = gate();
+    hold_first_round(&hooks, at_gate);
     // The removal is held at its hide, which comes after its try is admitted. A stop asked before the admission is
     // cleared by it (`Control::begin_round`), so the stop is asked once the try is known to be running, not after a
     // sleep.
-    let hiding = Arc::new(Gate::default());
-    let at_hide = hiding.clone();
-    hooks.on_hide(move |_| at_hide.enter());
+    let (hide_opener, at_hide) = gate();
+    hooks.on_hide(move |_| at_hide.wait());
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("c", disk(1))]), hooks).unwrap();
-    let _release = Release(held.clone());
-    let _hide_release = Release(hiding.clone());
+    let held = opener;
+    let hiding = hide_opener;
     // The hide job's first pass runs at its start. The removal begins only after it: a first pass that came late would take
     // the removal as its own try, and the wake's would be a second one, which clears the stop and finishes the removal.
     pg_testkit::wait_until(WAIT, || "the hide job's first pass", || runner.hide_passes() >= 1);
     runner.scan(vec![a.clone()]);
-    pg_testkit::wait_until(WAIT, || "the lane is in its round", || held.entered());
+    // The lane is in its round.
+    held.reached(1);
     let (path, volumes) = begin(&catalog_path, &a);
     runner.park_removal(&path, &volumes);
     runner.wake_removals();
-    pg_testkit::wait_until(WAIT, || "the removal is hiding", || hiding.entered());
+    // The removal is hiding.
+    hiding.reached(1);
     // The stop reaches the removal while it waits for the round: its wait ends, and it leaves the marker parked.
     runner.lanes.removal_ctl.request_stop();
     hiding.open();
@@ -490,11 +436,12 @@ fn a_crop_park_and_a_removal_park_on_one_volume_both_hold_the_lane() {
 fn a_lane_in_a_round_is_not_quiescent_until_the_round_ends() {
     let (dir, catalog_path, _a) = folder_with_pictures("quiescent_round", 3, false);
     let hooks = Arc::new(TestHooks::default());
-    let held = Arc::new(Gate::default());
-    hold_first_round(&hooks, &held);
+    let (opener, at_gate) = gate();
+    hold_first_round(&hooks, at_gate);
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1))]), hooks).unwrap();
-    let _release = Release(held.clone());
-    pg_testkit::wait_until(WAIT, || "the lane's first round is held", || held.entered());
+    let held = opener;
+    // The lane's first round is held.
+    held.reached(1);
     assert!(!runner.quiescent(), "a lane in a round is not quiet");
     held.open();
     pg_testkit::wait_until(WAIT, || "the round ends and the job is quiet", || runner.quiescent());
@@ -511,13 +458,10 @@ fn a_round_held_when_its_folder_is_removed_imports_none_of_it() {
     add_folder(&dir, &catalog_path, "c");
     let c = location(&dir.join("c")).unwrap();
     let hooks = Arc::new(TestHooks::default());
-    let hide = Arc::new(Gate::default());
-    {
-        let hide = hide.clone();
-        hooks.on_hide(move |_| hide.enter());
-    }
+    let (opener, at_gate) = gate();
+    hooks.on_hide(move |_| at_gate.wait());
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("c", disk(1))]), hooks).unwrap();
-    let _hide_release = Release(hide.clone());
+    let hide = opener;
     pg_testkit::wait_until(WAIT, || "the lane has run its first round", || runner.rounds() >= 1 && runner.idle());
     let imports_before = runner.generation().imports;
     scan_into(&catalog_path, &a);
@@ -526,7 +470,8 @@ fn a_round_held_when_its_folder_is_removed_imports_none_of_it() {
     let (path, volumes) = begin(&catalog_path, &a);
     runner.park_removal(&path, &volumes);
     runner.wake_removals();
-    pg_testkit::wait_until(WAIT, || "the removal is held", || hide.entered());
+    // The removal is held.
+    hide.reached(1);
     // A round of the lane now would import the pictures before they are hidden: the scan asks for one.
     runner.scan(vec![c]);
     std::thread::sleep(SETTLE);
@@ -547,12 +492,13 @@ fn a_round_held_when_its_folder_is_removed_imports_none_of_it() {
 fn a_removal_begun_during_a_scan_leaves_no_file_of_the_folder() {
     let (dir, catalog_path, a) = folder_with_pictures("remove_during_scan", 30, false);
     let hooks = Arc::new(TestHooks::default());
-    let held = Arc::new(Gate::default());
-    hold_first_round(&hooks, &held);
+    let (opener, at_gate) = gate();
+    hold_first_round(&hooks, at_gate);
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1))]), hooks).unwrap();
-    let _release = Release(held.clone());
+    let held = opener;
     runner.scan(vec![a.clone()]);
-    pg_testkit::wait_until(WAIT, || "the scan's round is held", || held.entered());
+    // The scan's round is held.
+    held.reached(1);
     let (path, volumes) = begin(&catalog_path, &a);
     runner.park_removal(&path, &volumes);
     runner.wake_removals();
@@ -608,14 +554,11 @@ fn a_park_on_one_volume_leaves_a_lane_on_another_running() {
             seen.lock().unwrap_or_else(PoisonError::into_inner).push(volumes.contains(volume_a));
         });
     }
-    let held = Arc::new(Gate::default());
-    {
-        let held = held.clone();
-        hooks.on_hide(move |_| held.enter());
-    }
+    let (opener, at_gate) = gate();
+    hooks.on_hide(move |_| at_gate.wait());
     let (runner, _quiet) =
         start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("c", disk(1)), ("b", disk(2))]), hooks).unwrap();
-    let _release = Release(held.clone());
+    let held = opener;
     // The lanes are idle before the park: a round admitted before it records its start after it, so only rounds the park
     // admits may be in the record.
     pg_testkit::wait_until(WAIT, || "the lanes have run", || runner.rounds() >= 1 && runner.idle());
@@ -623,7 +566,8 @@ fn a_park_on_one_volume_leaves_a_lane_on_another_running() {
     let (path, volumes) = begin(&catalog_path, &a);
     runner.park_removal(&path, &volumes);
     runner.wake_removals();
-    pg_testkit::wait_until(WAIT, || "the removal is held", || held.entered());
+    // The removal is held.
+    held.reached(1);
     runner.scan(vec![b]);
     pg_testkit::wait_until(
         WAIT,
@@ -659,23 +603,21 @@ fn a_removal_begun_during_a_delete_pass_is_hidden_before_that_pass_ends() {
     // A third folder on the same drive keeps the lane alive through both removals.
     add_folder(&dir, &catalog_path, "c");
     let hooks = Arc::new(TestHooks::default());
-    let held = Arc::new(Gate::default());
-    {
-        let held = held.clone();
-        let first = AtomicBool::new(true);
-        hooks.on_delete(move || {
-            if first.swap(false, Ordering::SeqCst) {
-                held.enter();
-            }
-        });
-    }
+    let (opener, at_gate) = gate();
+    let first = AtomicBool::new(true);
+    hooks.on_delete(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            at_gate.wait();
+        }
+    });
     let drives = Fake(vec![("a", disk(1)), ("b", disk(1)), ("c", disk(1))]);
     let (runner, _quiet) = start(&dir, &catalog_path, drives, hooks).unwrap();
-    let _release = Release(held.clone());
+    let held = opener;
     let (path_a, volumes_a) = begin(&catalog_path, &a);
     runner.park_removal(&path_a, &volumes_a);
     runner.wake_removals();
-    pg_testkit::wait_until(WAIT, || "a's delete pass is held", || held.entered());
+    // `a`'s delete pass is held.
+    held.reached(1);
     let (path_b, volumes_b) = begin(&catalog_path, &b);
     runner.park_removal(&path_b, &volumes_b);
     runner.wake_removals();
@@ -706,10 +648,7 @@ fn park_wait_under_an_import() {
         let parked_at = parked_at.clone();
         hooks.on_parked(move |_| {
             // The first park is the one timed: a later park of the same removal keeps it.
-            let mut first = parked_at.lock().unwrap_or_else(PoisonError::into_inner);
-            if first.is_none() {
-                *first = Some(Instant::now());
-            }
+            parked_at.lock().unwrap_or_else(PoisonError::into_inner).keep_first(Instant::now());
             Ok(())
         });
     }

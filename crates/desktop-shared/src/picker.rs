@@ -16,6 +16,26 @@ use cxx_qt_lib::{QString, QStringList};
 use pg_model::notice::Notice;
 use pg_wording::Message;
 
+// Here and not beside `Purpose`: the bridge uses that module (`picker_state`), so a use of the bridge there is a cycle.
+impl Purpose {
+    /// The bridge's value for this purpose, as the signals pass it to QML.
+    fn to_qml(self) -> qobject::Purpose {
+        match self {
+            Purpose::AddFolder => qobject::Purpose::AddFolder,
+            Purpose::SaveCrops => qobject::Purpose::SaveCrops,
+            Purpose::YandexSave => qobject::Purpose::YandexSave,
+        }
+    }
+
+    /// The purpose of the number QML passed (`pick`, `chooseCommandLine`: the `Purpose` value's number); `None` for a
+    /// number that names none.
+    fn from_qml(repr: i32) -> Option<Purpose> {
+        [Purpose::AddFolder, Purpose::SaveCrops, Purpose::YandexSave]
+            .into_iter()
+            .find(|purpose| purpose.to_qml().repr == repr)
+    }
+}
+
 /// The folder chosen and not yet taken, with its purpose.
 type Chosen = (Purpose, PathBuf);
 
@@ -238,7 +258,16 @@ impl qobject::FolderPicker {
 mod tests {
     use std::path::Path;
 
-    use super::row_of;
+    use super::{Purpose, row_of};
+
+    /// Every purpose goes to the bridge's value and comes back as itself: the mapping is one-to-one, so no purpose is lost
+    /// on its way to QML and back.
+    #[test]
+    fn a_purpose_goes_to_qml_and_back() {
+        for purpose in [Purpose::AddFolder, Purpose::SaveCrops, Purpose::YandexSave] {
+            assert_eq!(Purpose::from_qml(purpose.to_qml().repr), Some(purpose));
+        }
+    }
 
     /// The folder the dialog went up from is the row the keys go to: its name finds its row in the listing above.
     #[test]

@@ -6,53 +6,54 @@
 use std::path::Path;
 
 use crate::core::Catalog;
-use crate::error::{Error, Result, at_most_one_row};
+use crate::error::{Error, Result};
 use crate::queue::MAX_ATTEMPTS;
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::turns::Turns;
 use pg_model::verdict::Verdict;
 use rusqlite::{OptionalExtension, params};
 
-use crate::error::changed_rows;
-
 /// Lowers the import version mark of the catalog file at `path` by one, as an older build would have left it: this build's
 /// open then finds the import step due. For the driver's tests of the upgrade's status.
-pub fn lower_import_version_on_disk(path: &Path) -> rusqlite::Result<()> {
-    rusqlite::Connection::open(path)?
-        .execute("UPDATE meta SET value = value - 1 WHERE key = 'import_version'", [])
-        .map(|_| ())
+pub fn lower_import_version_on_disk(path: &Path) -> Result<()> {
+    let lowered = rusqlite::Connection::open(path)?
+        .execute("UPDATE meta SET value = value - 1 WHERE key = 'import_version'", [])?;
+    Ok(expect_rows(lowered, 1, "the import version mark")?)
 }
 
 /// Writes the parked rows of the write-back's prober tests into the catalog file at `path` (made by `Catalog::prepare`):
 /// library root 1, the whole test drive `D:` ([`super::location`]: its volume's root), in state `root_state`; the folder
 /// `p` (id 1); and `folders` folders under it (ids 2 and up, `p\f2` on), each parked at `recheck`. The keys are the
 /// tests' own, unique to each folder (no lookup by key reads them).
-pub fn park_tree_on_disk(path: &Path, folders: i64, root_state: i64, recheck: i64) -> rusqlite::Result<()> {
+pub fn park_tree_on_disk(path: &Path, folders: i64, root_state: i64, recheck: i64) -> Result<()> {
     let raw = rusqlite::Connection::open(path)?;
     let serial = i64::from(b'D');
     // The volume root's folder takes the id after the test's folders (`p` is 1, the folders under it 2 and up).
     let root_folder = folders + 2;
-    changed_rows(raw.execute("INSERT INTO volumes(id, serial) VALUES (1, ?1)", [serial])?, 1)?;
-    changed_rows(raw.execute("INSERT INTO mfolders(id, key) VALUES (1, X'01')", [])?, 1)?;
-    changed_rows(
+    expect_rows(raw.execute("INSERT INTO volumes(id, serial) VALUES (1, ?1)", [serial])?, 1, "the test drive")?;
+    expect_rows(raw.execute("INSERT INTO mfolders(id, key) VALUES (1, X'01')", [])?, 1, "the merged folder")?;
+    expect_rows(
         raw.execute(
             "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
              VALUES (?1, NULL, X'', X'', 1, X'', X'', 1)",
             [root_folder],
         )?,
         1,
+        "the volume root's folder",
     )?;
-    changed_rows(
+    expect_rows(
         raw.execute(
             "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
              VALUES (1, ?1, CAST('p' AS BLOB), CAST('p' AS BLOB), 1, CAST('p' AS BLOB), CAST('p' AS BLOB), 1)",
             [root_folder],
         )?,
         1,
+        "the folder `p`",
     )?;
-    // The ids 2 to `folders + 1`: `folders` rows. A negative count is no count of rows, so it is the error.
-    let rows = usize::try_from(folders).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, folders))?;
-    changed_rows(
+    // The ids 2 to `folders + 1`: `folders` rows.
+    let rows = usize::try_from(folders).map_err(|_| Error::Invalid(format!("{folders} folders to park")))?;
+    expect_rows(
         raw.execute(
             "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
              INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
@@ -61,24 +62,24 @@ pub fn park_tree_on_disk(path: &Path, folders: i64, root_state: i64, recheck: i6
             [folders + 1],
         )?,
         rows,
+        "the folders under `p`",
     )?;
-    changed_rows(raw.execute("INSERT INTO roots(id, folder_id, added) VALUES (1, ?1, 0)", [root_folder])?, 1)?;
-    changed_rows(
+    let root = raw.execute("INSERT INTO roots(id, folder_id, added) VALUES (1, ?1, 0)", [root_folder])?;
+    expect_rows(root, 1, "the library folder")?;
+    expect_rows(
         raw.execute(
             "INSERT INTO write_parked_folders(folder_id, root_id, recheck_at)
              SELECT id, 1, ?1 FROM folders WHERE id BETWEEN 2 AND ?2",
             params![recheck, folders + 1],
         )?,
         rows,
+        "the parked folders",
     )?;
-    changed_rows(
-        raw.execute(
-            "INSERT INTO write_parked_roots(root_id, folder_id, recheck_at, state) VALUES (1, ?1, 0, ?2)",
-            params![root_folder, root_state],
-        )?,
-        1,
+    let parked = raw.execute(
+        "INSERT INTO write_parked_roots(root_id, folder_id, recheck_at, state) VALUES (1, ?1, 0, ?2)",
+        params![root_folder, root_state],
     )?;
-    Ok(())
+    Ok(expect_rows(parked, 1, "the parked library folder")?)
 }
 
 /// A scan row. Ids are the test's own: [`super::insert`] needs scan 1, and the folders its files name. The scan's folder is
@@ -86,8 +87,7 @@ pub fn park_tree_on_disk(path: &Path, folders: i64, root_state: i64, recheck: i6
 pub fn add_scan(c: &Catalog, id: i64, root: &str) -> Result<()> {
     let folder = super::fixture_folder(c, None, root)?;
     let scans = c.conn.execute("INSERT INTO scans(id, folder_id, started) VALUES (?1, ?2, 0)", params![id, folder])?;
-    changed_rows(scans, 1)?;
-    Ok(())
+    Ok(expect_rows(scans, 1, format_args!("the scan {id}"))?)
 }
 
 /// A folder row with the test's id (see [`add_scan`]); its path is a test's ([`super::location`]).
@@ -102,10 +102,11 @@ pub fn add_folder(c: &Catalog, id: i64, path: &str) -> Result<()> {
 /// Puts every file on its folder's volume, where a scan records it. [`super::insert`] puts each on volume 1, whatever the
 /// drive of its folder, so a test of a list that reads the volumes its roots are on (`Catalog::root_volumes`) calls this.
 pub fn files_on_their_folders_volume(c: &Catalog) -> Result<()> {
-    c.conn.execute_batch(
+    any_rows(c.conn.execute(
         "UPDATE files SET volume = (SELECT fo.volume FROM links l JOIN folders fo ON fo.id = l.folder_id
                                     WHERE l.file_id = files.id ORDER BY l.id LIMIT 1)",
-    )?;
+        [],
+    )?);
     Ok(())
 }
 
@@ -113,13 +114,14 @@ pub fn files_on_their_folders_volume(c: &Catalog) -> Result<()> {
 /// the row (the thumbnail pass reads its size, mtime, rotation and kind). At the registry's version, so the import doesn't
 /// find it owed.
 pub fn stub_analysis_of_all(c: &Catalog) -> Result<()> {
-    c.conn.execute_batch(&format!(
-        "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
-             SELECT id, {}, size, mtime, turns, kind, 0, content_gen FROM files;",
-        pg_model::versions::IMPORT_VERSION
-    ))?;
     let ids: Vec<i64> =
         c.conn.prepare("SELECT id FROM files")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let made = c.conn.execute(
+        "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
+             SELECT id, ?1, size, mtime, turns, kind, 0, content_gen FROM files",
+        [pg_model::versions::IMPORT_VERSION],
+    )?;
+    expect_rows(made, ids.len(), "an analysis for each file")?;
     for id in ids {
         crate::writers::touch_analysis(&c.conn, id)?;
     }
@@ -128,16 +130,14 @@ pub fn stub_analysis_of_all(c: &Catalog) -> Result<()> {
 
 /// The catalog's own change number, as a restored copy of an older catalog would have it.
 pub fn set_meta_seq(c: &Catalog, value: i64) -> Result<()> {
-    changed_rows(c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'seq'", [value])?, 1)?;
-    Ok(())
+    let set = c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'seq'", [value])?;
+    Ok(expect_rows(set, 1, "the change number")?)
 }
 
 /// Time passes for every scan lease: each heartbeat is `secs` older (a walk that has not renewed since, as a listing that
 /// outlasts the lease does not). Past `SCAN_LEASE_SECS`, the lease is one a crashed walk left, and the next walk takes it.
 pub fn age_leases(c: &Catalog, secs: i64) -> Result<()> {
-    // Zero leases is a normal state (no walk has taken one), so the count is logged rather than required.
-    let aged = c.conn.execute("UPDATE scan_leases SET heartbeat = heartbeat - ?1", [secs])?;
-    tracing::debug!(secs, aged, "fixture.leases.aged");
+    any_rows(c.conn.execute("UPDATE scan_leases SET heartbeat = heartbeat - ?1", [secs])?);
     Ok(())
 }
 
@@ -148,15 +148,11 @@ pub fn change_mtime(c: &Catalog, id: FileId, mtime: i64) -> Result<()> {
     if c.conn.execute("UPDATE links SET mtime = ?2 WHERE file_id = ?1", params![id.get(), mtime])? == 0 {
         return Err(Error::NotInCatalog { id: id.get() });
     }
-    // A file has an analysis row once it is analysed: one the scan only listed has none, which is not a change to make. A
-    // second row would be the error (the table keys one row per file).
-    at_most_one_row(
-        c.conn.execute(
-            "UPDATE analysis SET mtime = ?2, content_gen = (SELECT content_gen FROM files WHERE id = ?1) WHERE file_id = ?1",
-            params![id.get(), mtime],
-        )?,
-        "a file's analysis row",
-    )?;
+    // A file the scan only listed has no analysis row yet.
+    any_rows(c.conn.execute(
+        "UPDATE analysis SET mtime = ?2, content_gen = (SELECT content_gen FROM files WHERE id = ?1) WHERE file_id = ?1",
+        params![id.get(), mtime],
+    )?);
     Ok(())
 }
 
@@ -275,30 +271,21 @@ pub fn shown_pairs(c: &Catalog) -> Result<Vec<(i64, i64, i64)>> {
 /// The file's volume went away and came back renumbered, and it was not there meanwhile: its row is missing, on the
 /// volume `volume` (one no scan sees), under the name `name`, as a scan of the old volume left it.
 pub fn on_lost_volume(c: &Catalog, id: FileId, volume: i64, name: &str) -> Result<()> {
-    // The volume's serial, interned as a writer interns it: a serial the catalog has already is not inserted again.
-    let interned = c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (?1)", [volume])?;
-    tracing::debug!(volume, interned, "fixture.volume.interned");
+    let volume = crate::types::volume_id(&c.conn, volume.cast_unsigned())?;
     if c.conn
         .execute("UPDATE links SET name = ?2, missing = 1 WHERE file_id = ?1", params![id.get(), name.as_bytes()])?
         == 0
     {
         return Err(Error::NotInCatalog { id: id.get() });
     }
-    changed_rows(
-        c.conn.execute(
-            "UPDATE files SET volume = (SELECT id FROM volumes WHERE serial = ?2) WHERE id = ?1",
-            params![id.get(), volume],
-        )?,
-        1,
-    )?;
-    Ok(())
+    let moved = c.conn.execute("UPDATE files SET volume = ?2 WHERE id = ?1", params![id.get(), volume])?;
+    Ok(expect_rows(moved, 1, format_args!("the file {}", id.get()))?)
 }
 
 /// The file's analysis was made by a build of import version `version` (an older one, say).
 pub fn set_analysis_version(c: &Catalog, id: FileId, version: i64) -> Result<()> {
     let changed = c.conn.execute("UPDATE analysis SET version = ?2 WHERE file_id = ?1", params![id.get(), version])?;
-    changed_rows(changed, 1)?;
-    Ok(())
+    Ok(expect_rows(changed, 1, format_args!("the analysis of file {}", id.get()))?)
 }
 
 /// Makes every pair write fail, until [`allow_pair_writes`]: a pass that writes a pair then fails as a write does.
@@ -376,9 +363,10 @@ pub fn let_walks_end(c: &Catalog) -> Result<()> {
 
 /// The catalog has given out file ids up to `high`, as if the files that had them were gone for good.
 pub fn file_ids_given_to(c: &Catalog, high: i64) -> Result<()> {
-    c.conn.execute_batch("DELETE FROM sqlite_sequence WHERE name = 'files'")?;
-    changed_rows(c.conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('files', ?1)", [high])?, 1)?;
-    Ok(())
+    // A catalog that never held a file has no row for them.
+    any_rows(c.conn.execute("DELETE FROM sqlite_sequence WHERE name = 'files'", [])?);
+    let given = c.conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('files', ?1)", [high])?;
+    Ok(expect_rows(given, 1, "the highest file id given out")?)
 }
 
 /// The eight directions of the file's PDQ hash are of a length no build writes: a blob the pairing's load can't read.
@@ -393,8 +381,8 @@ pub fn malform_hashes(c: &Catalog, id: FileId) -> Result<()> {
 /// Make the borders of the file called `name` due again, its file unchanged (as an analysis made again does).
 pub fn make_borders_due(c: &Catalog, name: &str) -> Result<()> {
     let id = file_id(c, name)?;
-    changed_rows(c.conn.execute("UPDATE files SET borders_due = 1 WHERE id = ?1", [id.get()])?, 1)?;
-    Ok(())
+    let due = c.conn.execute("UPDATE files SET borders_due = 1 WHERE id = ?1", [id.get()])?;
+    Ok(expect_rows(due, 1, format_args!("the file {name}"))?)
 }
 
 /// The width and height the analysis holds for each present file, by name.
@@ -416,8 +404,7 @@ pub fn analysis_rotation(c: &Catalog, id: FileId) -> Result<Turns> {
 pub fn set_analysis_rotation(c: &Catalog, id: FileId, turns: Turns) -> Result<()> {
     let changed =
         c.conn.execute("UPDATE analysis SET rotation = ?2 WHERE file_id = ?1", params![id.get(), turns.get()])?;
-    changed_rows(changed, 1)?;
-    Ok(())
+    Ok(expect_rows(changed, 1, format_args!("the analysis of file {}", id.get()))?)
 }
 
 /// One row per present file that has a video analysis, by name: the name, the kind, the width, the height, the
@@ -522,14 +509,11 @@ fn write_row_on(c: &Catalog, sql: &str, params: impl rusqlite::Params) -> Result
 
 /// Queues a write of `kind` (`rating` or `rotation`) with `value` for the file, as a change made by hand.
 pub fn queue_write(c: &Catalog, id: FileId, kind: &str, value: i64) -> Result<()> {
-    changed_rows(
-        c.conn.execute(
-            "INSERT INTO file_writes(file_id, kind, value, queued) VALUES (?1, ?2, ?3, 0)",
-            params![id.get(), kind, value],
-        )?,
-        1,
+    let queued = c.conn.execute(
+        "INSERT INTO file_writes(file_id, kind, value, queued) VALUES (?1, ?2, ?3, 0)",
+        params![id.get(), kind, value],
     )?;
-    Ok(())
+    Ok(expect_rows(queued, 1, format_args!("the {kind} write of file {}", id.get()))?)
 }
 
 /// Queues a write whose copy was finished when the app stopped: its temp file `temp` is beside the original. The record
@@ -550,16 +534,13 @@ pub fn queue_finished_copy(
         mounts.full(temp).and_then(|full| std::fs::read(pg_platform::names::disk_path(c.rules(), &full)).ok());
     let hash = on_disk.map_or([0; 32], |bytes| pg_model::analysis::FileHash::of(&bytes).0);
     let volume = crate::types::volume_id(&c.conn, temp.volume())?;
-    changed_rows(
-        c.conn.execute(
-            "INSERT INTO file_writes(file_id, kind, value, queued, temp_volume, temp, temp_value, temp_hash, before_size,
-                                     before_mtime)
-             VALUES (?1, ?2, ?3, 0, ?8, ?4, ?3, ?5, ?6, ?7)",
-            params![id.get(), kind, value, c.rules().join(temp.place()), &hash[..], size, mtime, volume],
-        )?,
-        1,
+    let queued = c.conn.execute(
+        "INSERT INTO file_writes(file_id, kind, value, queued, temp_volume, temp, temp_value, temp_hash, before_size,
+                                 before_mtime)
+         VALUES (?1, ?2, ?3, 0, ?8, ?4, ?3, ?5, ?6, ?7)",
+        params![id.get(), kind, value, c.rules().join(temp.place()), &hash[..], size, mtime, volume],
     )?;
-    Ok(())
+    Ok(expect_rows(queued, 1, format_args!("the {kind} write of file {}", id.get()))?)
 }
 
 /// The stored notice rows of kind `kind` are rewritten to kind `to_kind` with `data` as their payload: a row that won't

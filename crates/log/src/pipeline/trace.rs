@@ -28,6 +28,7 @@
 //! stops at. Memory: the drain's buffer is one block; the reader's is one block, the name table, for `--unit` the set
 //! of units linked to the one asked about, and for `--summary` the scan's folders in its look-ahead at once.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -38,6 +39,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::{MapExt as _, SetExt as _, VacantExt as _};
 use pg_model::versions;
 use pg_span::{TraceOp, Unit};
 
@@ -335,15 +337,15 @@ fn read_names(raw: &[u8], names: &mut BTreeMap<u32, String>) -> io::Result<()> {
         let end = start.saturating_add(usize::from(len));
         let Some(bytes) = raw.get(start..end) else { return Ok(()) };
         let name = String::from_utf8_lossy(bytes).into_owned();
-        match names.get(&code) {
-            Some(named) if *named != name => {
+        match names.entry(code) {
+            Entry::Vacant(slot) => slot.fill(name),
+            Entry::Occupied(named) if *named.get() == name => {}
+            Entry::Occupied(named) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("trace name code {code} is named twice, as {named:?} and {name:?}"),
+                    format!("trace name code {code} is named twice, as {:?} and {name:?}", named.get()),
                 ));
             }
-            Some(_) => {}
-            None => names.extend([(code, name)]),
         }
         at = end;
     }
@@ -413,14 +415,15 @@ pub fn linked_units(path: &Path, unit: Unit) -> io::Result<Vec<Unit>> {
         for_each_trace(path, &mut |line| match line.record.op {
             TraceOp::LinkFrom => {
                 if let Some(u) = line.record.unit {
-                    from.extend([(line.thread, u)]);
+                    from.put(line.thread, u);
                 }
             }
             TraceOp::LinkTo => {
                 if let (Some(a), Some(b)) = (from.remove(&line.thread), line.record.unit)
                     && (set.contains(&UnitKey(a)) || set.contains(&UnitKey(b)))
                 {
-                    set.extend([UnitKey(a), UnitKey(b)]);
+                    set.put(UnitKey(a));
+                    set.put(UnitKey(b));
                 }
             }
             _ => {}
@@ -656,8 +659,8 @@ struct LookAhead {
     drops: u64,
     flights: BTreeMap<u64, Flight>,
     needs: [NeedTally; 7],
-    /// Per thread, the class of its last need whose wait step is still to come (none for a folder never offered).
-    awaiting: BTreeMap<u64, Option<usize>>,
+    /// Per thread, the class of its last need whose wait step is still to come.
+    awaiting: BTreeMap<u64, usize>,
 }
 
 impl LookAhead {
@@ -672,7 +675,7 @@ impl LookAhead {
         let [offer, dropped, need, wait] = self.codes;
         let is = |code: Option<u32>| code == Some(r.name);
         if r.op == TraceOp::Step && is(wait) {
-            if let Some(Some(class)) = self.awaiting.remove(&tid)
+            if let Some(class) = self.awaiting.remove(&tid)
                 && let Some(tally) = self.needs.get_mut(class)
             {
                 tally.waits += 1;
@@ -698,8 +701,12 @@ impl LookAhead {
                     tally.age_us = tally.age_us.saturating_add(r.mono_us.saturating_sub(offered));
                 }
             }
-            // A folder never offered has no wait; another's wait step closes next on this thread, and takes its class.
-            self.awaiting.extend([(tid, (r.value != 0).then_some(class))]);
+            // A folder never offered has no wait; any other's wait step closes next on this thread.
+            if r.value == 0 {
+                self.awaiting.forget(&tid);
+            } else {
+                self.awaiting.put(tid, class);
+            }
         }
     }
 
@@ -776,7 +783,7 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
         last = last.max(r.mono_us);
         tallies.entry((r.op.as_str(), r.name)).or_insert_with(Tally::new).add(timed(r.op), r.value);
         ahead.add(line.tid, r);
-        all_threads.extend([line.tid]);
+        all_threads.put(line.tid);
         if r.op == TraceOp::Step {
             let slot = per_thread.entry((line.tid, r.name)).or_insert((0, 0));
             slot.0 += 1;

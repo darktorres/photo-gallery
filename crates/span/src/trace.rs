@@ -198,15 +198,12 @@ impl Ring {
                 }
                 self.head.store(head.wrapping_add(1), Ordering::Release);
                 if used.saturating_add(1) == CAPACITY / 2 {
-                    want_drain();
+                    ask_drain(false);
                 }
                 return true;
             }
-            if !counted {
-                counted = true;
-                lock(&DEMAND).waits += 1;
-            }
-            want_drain();
+            ask_drain(!counted);
+            counted = true;
             if !self.wait_for_space() {
                 return false;
             }
@@ -401,9 +398,13 @@ pub fn wait_traces(timeout: Duration) {
     demand.wanted = false;
 }
 
-/// Asks the drain to run now.
-fn want_drain() {
-    lock(&DEMAND).wanted = true;
+/// Asks the drain to run now, and counts a writer that begins to wait for it (`waits`).
+fn ask_drain(waits: bool) {
+    {
+        let mut demand = lock(&DEMAND);
+        demand.wanted = true;
+        demand.waits += u64::from(waits);
+    }
     WANTED_SIGNAL.notify_all();
 }
 

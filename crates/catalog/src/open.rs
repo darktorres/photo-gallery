@@ -2,8 +2,8 @@
 //! path, rebuilds or migrates it when it must, and makes the [`Catalog`] on it; [`Catalog::open`] opens a catalog that a
 //! preparation has brought to this build's schema, for every connection after the first.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, OpenFlags};
@@ -170,9 +170,9 @@ impl Catalog {
             rebuilt: None,
             _live: live,
             temp,
-            passive: AtomicU64::new(0),
+            passive: Cell::new(0),
             seen: SeenCount::default(),
-            indexes_built: std::cell::Cell::new(0),
+            indexes_built: Cell::new(0),
         })
     }
 }
@@ -485,10 +485,10 @@ impl<'a> Prepare<'a> {
             watch.phase(PreparePhase::Index);
             pg_span::note("making the indexes a walk set aside");
             let told = |made: usize, of: usize| watch.count(count_u64(made), count_u64(of), PrepareUnit::Parts);
-            let made = crate::deferred_ddl::build_orphaned(&conn, &|| watch.stopped(), &told).map_err(|e| {
+            // The names made are in the builds' own spans (`scan.index`).
+            drop(crate::deferred_ddl::build_orphaned(&conn, &|| watch.stopped(), &told).map_err(|e| {
                 Error::step(format!("catalog {}: making the indexes a walk set aside", path.display()), e)
-            })?;
-            pg_span::note(&format!("made {} of the indexes a walk set aside", made.len()));
+            })?);
             // A stop leaves the indexes that are not made owed, and returns the others as made.
             go_on(watch)?;
         }
@@ -534,9 +534,9 @@ impl<'a> Prepare<'a> {
             rebuilt,
             _live: live,
             temp,
-            passive: AtomicU64::new(0),
+            passive: Cell::new(0),
             seen: SeenCount::default(),
-            indexes_built: std::cell::Cell::new(0),
+            indexes_built: Cell::new(0),
         })
     }
 }

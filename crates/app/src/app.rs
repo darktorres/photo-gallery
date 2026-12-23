@@ -760,13 +760,9 @@ mod tests {
 
         for answers in [true, false] {
             let dir = pg_testkit::run_folder("scratch_app", "drives-late").unwrap();
-            let (release, hold) = std::sync::mpsc::channel::<()>();
-            let hold = Mutex::new(hold);
+            let (release, held) = pg_testkit::gate();
             let listing: Listing = Arc::new(move || {
-                let held = hold.lock().unwrap();
-                match held.recv() {
-                    Ok(()) | Err(_) => {}
-                }
+                held.wait();
                 Ok(Vec::new())
             });
             let reader = SystemReader::new(
@@ -782,8 +778,8 @@ mod tests {
             assert!(began.elapsed() < LIMIT, "the open waited: {:?}", began.elapsed());
             assert!(!app.library().mounts().table().known(), "the drives are not read yet");
             if answers {
-                // The listings after this one answer at once: a closed channel does not block.
-                drop(release);
+                // The listings after this one answer at once: the gate stays open.
+                release.open();
                 let soon = Instant::now() + Duration::from_secs(20);
                 assert!(app.mount_watch().known(Some(soon), &|| false).known(), "the late listing is used");
                 app.stop().unwrap();
@@ -793,7 +789,7 @@ mod tests {
                 app.stop().unwrap();
                 app.shutdown();
                 assert!(began.elapsed() < LIMIT, "the shutdown waited: {:?}", began.elapsed());
-                drop(release);
+                release.open();
             }
             drop(app);
             pg_testkit::remove_app_folder(&dir).unwrap();

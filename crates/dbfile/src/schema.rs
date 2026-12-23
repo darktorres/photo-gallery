@@ -5,9 +5,10 @@
 //! names the first thing that differs. SQLite keeps a `CREATE` statement's text as it was written, comments and all,
 //! so two texts that differ only in comments, whitespace or keyword case are the same: [`canonical`] decides that.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
+use pg_model::containers::MapExt as _;
 use rusqlite::Connection;
 
 /// The objects of a database and the seeded keys of some of its tables.
@@ -90,7 +91,7 @@ impl Schema {
             // The names are the caller's constants (the seeds of `pg-catalog` and `pg-thumbcache`), not input.
             let mut keys = conn.prepare(&format!("SELECT quote({column}) FROM main.{table} ORDER BY {column}"))?;
             let values = keys.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            *seed_keys.entry(format!("{table}.{column}")).or_default() = values;
+            seed_keys.put(format!("{table}.{column}"), values);
         }
         Ok(Schema { objects, seeds: seed_keys })
     }
@@ -104,11 +105,10 @@ impl Schema {
     /// expected of a file that set them aside for a while (a catalog's walk drops some indexes for its run). A name the
     /// schema doesn't have is passed over.
     pub fn without<'n>(&self, left_out: impl IntoIterator<Item = (&'n str, &'n str)>) -> Schema {
-        let left_out: BTreeSet<(String, String)> =
-            left_out.into_iter().map(|(kind, name)| (kind.to_string(), name.to_string())).collect();
-        // The clone above is linear in the schema already, so one pass over its objects keeps the cost.
         let mut schema = self.clone();
-        schema.objects.retain(|key, _| !left_out.contains(key));
+        for (kind, name) in left_out {
+            schema.objects.forget(&(kind.to_string(), name.to_string()));
+        }
         schema
     }
 

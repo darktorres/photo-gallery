@@ -8,7 +8,8 @@
 //!   each time (an empty SQLite cache). The first read finds that stage's new table not read yet and the tables before it
 //!   in Windows' file cache; the second finds all of it there. So first less second is the wait for that table, and second
 //!   less the stage before's second is its processor time.
-//! - `threads`: the whole statement over 1, 2, 4, 8 and 12 connections, each at places of its own.
+//! - `threads`: the whole statement over 1, 2, 4, 8 and 12 connections, each at places of its own. The time runs from
+//!   when every connection's thread has started, so it leaves out the threads' start.
 //! - `idorder`: the same columns read in the order the links are stored, against the name order.
 //! - `first`: the first 500 rows at each place.
 //! - `rows`: which of the joined tables hold anything.
@@ -45,7 +46,7 @@
 )]
 
 use std::io::Write as _;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
 use pg_model::bytes::ByteUnits;
@@ -98,37 +99,6 @@ const STAGES: [(&str, &str, &str); 6] = [
 ];
 
 const NAMED: &str = "mfolders mf CROSS JOIN links l INDEXED BY links_mn ON l.mid = mf.id";
-
-/// The threads of one `threads` round, held until all of them have arrived, so that they start together.
-struct StartGate {
-    threads: usize,
-    arrived: Mutex<Arrived>,
-    all_arrived: Condvar,
-}
-
-/// How many threads have reached the gate.
-#[derive(Default)]
-struct Arrived {
-    count: usize,
-}
-
-impl StartGate {
-    fn new(threads: usize) -> Self {
-        Self { threads, arrived: Mutex::new(Arrived::default()), all_arrived: Condvar::new() }
-    }
-
-    /// Waits until `threads` threads have called this. A poisoned lock is taken as it is: the count is still right.
-    fn wait(&self) {
-        let mut arrived = self.arrived.lock().unwrap_or_else(PoisonError::into_inner);
-        arrived.count += 1;
-        if arrived.count == self.threads {
-            self.all_arrived.notify_all();
-        }
-        while arrived.count < self.threads {
-            arrived = self.all_arrived.wait(arrived).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
 
 /// A place in the list: a merged folder and a name in it.
 struct Place {
@@ -239,12 +209,9 @@ impl Probe {
                 &mut kept,
             )?;
         }
-        let took =
-            Took { wall: wall.elapsed(), cpu: cpu().saturating_sub(cpu0), misses: misses(&conn)?, rows: kept.len() };
-        if std::hint::black_box(&kept).len() > rows {
-            return Err("more rows than asked for".into());
-        }
-        Ok(took)
+        let (wall, cpu) = (wall.elapsed(), cpu().saturating_sub(cpu0));
+        // The rows are used as far as the compiler knows, so it can't leave out the making of them.
+        Ok(Took { wall, cpu, misses: misses(&conn)?, rows: std::hint::black_box(&kept).len() })
     }
 
     /// `rows` rows from `place` on, in the order the links are stored.
@@ -365,23 +332,26 @@ fn threads(probe: &Probe, rounds: usize, rows: usize, rng: &mut Rng) -> Result<(
     for round in 0..rounds {
         for n in [1_usize, 2, 4, 8, 12] {
             let places = probe.places(n, rng)?;
-            let gate = StartGate::new(n);
+            let barrier = Barrier::new(n);
             let cache = GRID_CACHE / count_u64(n);
-            let start = Instant::now();
-            let took = std::thread::scope(|s| {
+            let ran = std::thread::scope(|s| {
                 let running: Vec<_> = places
                     .iter()
                     .map(|place| {
-                        let gate = &gate;
-                        s.spawn(move || {
-                            gate.wait();
-                            probe.named(place, rows, STAGES.len(), cache)
+                        let barrier = &barrier;
+                        s.spawn(move || -> Result<(Option<Instant>, Took)> {
+                            // The barrier names one of the threads it lets go the leader: it takes the start time.
+                            let start = barrier.wait().is_leader().then(Instant::now);
+                            Ok((start, probe.named(place, rows, STAGES.len(), cache)?))
                         })
                     })
                     .collect();
-                running.into_iter().map(|t| t.join().map_err(|_| "a reader panicked")?).collect::<Result<Vec<Took>>>()
+                running.into_iter().map(|t| t.join().map_err(|_| "a reader panicked")?).collect::<Result<Vec<_>>>()
             })?;
-            let wall = start.elapsed().as_secs_f64();
+            let end = Instant::now();
+            let start = ran.iter().find_map(|(start, _)| *start).ok_or("no thread took the start time")?;
+            let wall = end.duration_since(start).as_secs_f64();
+            let took: Vec<Took> = ran.into_iter().map(|(_, took)| took).collect();
             let all: usize = took.iter().map(|t| t.rows).sum();
             // Each connection's own rate, summed: what they do while all of them run.
             let rate: f64 = took.iter().map(|t| t.rows as f64 / t.wall.as_secs_f64()).sum();

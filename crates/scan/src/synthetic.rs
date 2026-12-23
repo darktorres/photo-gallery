@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use pg_model::containers::MapExt as _;
 use pg_model::name::Name;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_platform::names::units_of;
@@ -32,6 +33,7 @@ pub fn generate(rules: PathRules, root: &RulePath, folders: usize, files: usize,
             size: 0,
             mtime: 0,
             device: None,
+            created: None,
         });
         if f >= folders {
             // Listed by its parent, never opened.
@@ -49,11 +51,12 @@ pub fn generate(rules: PathRules, root: &RulePath, folders: usize, files: usize,
                     size: 100_000 + file_id,
                     mtime: 1_700_000_000 + i64::try_from(file_id).unwrap_or(i64::MAX - 1_700_000_000),
                     device: None,
+                    created: None,
                 }
             })
             .collect();
-        assert!(library.insert(units_of(&rules.join(&path)), entries).is_none(), "each folder is listed once");
+        library.put_new(units_of(&rules.join(&path)), entries);
     }
-    assert!(library.insert(units_of(&rules.join(root)), top).is_none(), "the root is listed once");
+    library.put_new(units_of(&rules.join(root)), top);
     TreeListing::new(rules, 1, library)
 }

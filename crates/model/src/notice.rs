@@ -88,7 +88,7 @@
 //!   after `TouchesNotWritten`, and `Stored` at its first success after `NotStored`. Each clears only the notice of its own
 //!   failure. `pg_thumbcache::Event::effect` turns its events into a post or a clear, which the app's forwarder applies (the
 //!   command line prints the posts only).
-//! - `next-save`: the next save of the preferences (`PrefStore::update`).
+//! - `next-save`: the next save of the preferences (`PrefSave::write`).
 //! - `root-walk`: the next complete walk of the whole library folder replaces the folder's kept scan notes with the ones
 //!   it found.
 //!
@@ -104,6 +104,7 @@ use crate::location::Location;
 use crate::refusal::RefusedReason;
 use crate::rules::Path as RulePath;
 use crate::size::ThumbHeight;
+use crate::text::Text;
 use crate::write::WriteKind;
 
 /// How much a notice matters.
@@ -1878,13 +1879,14 @@ impl Notice {
 
     /// The resolver table as `notice/resolver_table.golden` holds it: a Markdown table, a row per kept kind and part.
     pub fn resolver_markdown() -> String {
-        let mut text = String::from("| Kind | Part | Cleared by |\n|---|---|---|\n");
+        let mut text = Text::new();
+        text.line(format_args!("| Kind | Part | Cleared by |\n|---|---|---|"));
         for row in Notice::resolver_table() {
             let part = row.part.map_or_else(|| "—".to_string(), |part| format!("`{part}`"));
             let resolvers: Vec<String> = row.resolvers.iter().map(|r| format!("`{}`", r.token())).collect();
-            text.push_str(&format!("| `{}` | {part} | {} |\n", row.code, resolvers.join(", ")));
+            text.line(format_args!("| `{}` | {part} | {} |", row.code, resolvers.join(", ")));
         }
-        text
+        text.finish()
     }
 
     /// Whether a stored row of kind `code` in `part` (its part's code, if it has one) is of something removed: a retired
@@ -2510,8 +2512,9 @@ mod tests {
     /// Each kind's row of the table, for each sample: its level, source, lifecycle, the part its state is keyed by, what
     /// clears the state, and whether it is about a library folder. `notice/kinds.golden` holds it.
     fn kinds_markdown() -> String {
-        let mut text = String::from("| Kind | Level | Source | Lifecycle | Part | Cleared by | Folder |\n");
-        text.push_str("|---|---|---|---|---|---|---|\n");
+        let mut text = Text::new();
+        text.line(format_args!("| Kind | Level | Source | Lifecycle | Part | Cleared by | Folder |"));
+        text.line(format_args!("|---|---|---|---|---|---|---|"));
         for notice in Notice::samples() {
             let (lifecycle, part) = match notice.lifecycle() {
                 Lifecycle::Event => ("event".to_string(), None),
@@ -2528,13 +2531,13 @@ mod tests {
                 Level::Error => "error",
             };
             let folder = if notice.root().is_some() { "yes" } else { "—" };
-            text.push_str(&format!(
-                "| `{}` | {level} | {} | {lifecycle} | {part} | {cleared} | {folder} |\n",
+            text.line(format_args!(
+                "| `{}` | {level} | {} | {lifecycle} | {part} | {cleared} | {folder} |",
                 notice.code(),
                 notice.source().key(),
             ));
         }
-        text
+        text.finish()
     }
 
     /// The table of every kind, row by row, is the golden one: a kind's cells are pinned by its row, so a change to one

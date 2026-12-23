@@ -35,42 +35,27 @@ pub fn post(notice: Notice) {
 /// operation's trigger, which clears the notice its failure kept. Both are the same `op`, so a failure can't be posted
 /// without a clear for it. The value on success, `None` on a failure.
 pub fn observe<T, E>(op: Op, result: Result<T, E>, failure: impl FnOnce(&E) -> Notice) -> Option<T> {
-    observe_in(get().inbox(), op, result, failure)
+    observe_result(op, result, failure).ok()
 }
 
 /// As [`observe`], but a failure is handed back as well: for a caller whose own state shows the failure too (a listing
 /// in error), and still needs the error.
 pub fn observe_result<T, E>(op: Op, result: Result<T, E>, failure: impl FnOnce(&E) -> Notice) -> Result<T, E> {
-    observe_result_in(get().inbox(), op, result, failure)
+    say_outcome(op, &result, failure);
+    result
 }
 
-/// [`observe`] with the inbox given: a job that carries its app with it (`shell::persist`) says its outcome in that app's
-/// inbox, which is the window's own in the window and a test's own in a test.
-pub fn observe_in<T, E>(
-    inbox: &pg_app::Inbox,
-    op: Op,
-    result: Result<T, E>,
-    failure: impl FnOnce(&E) -> Notice,
-) -> Option<T> {
-    observe_result_in(inbox, op, result, failure).ok()
+/// As [`observe`], for a caller that does nothing more with the outcome once it is said.
+pub fn say_outcome<T, E>(op: Op, result: &Result<T, E>, failure: impl FnOnce(&E) -> Notice) {
+    say_outcome_in(get().inbox(), op, result, failure);
 }
 
-/// [`observe_result`] with the inbox given (see [`observe_in`]).
-pub fn observe_result_in<T, E>(
-    inbox: &pg_app::Inbox,
-    op: Op,
-    result: Result<T, E>,
-    failure: impl FnOnce(&E) -> Notice,
-) -> Result<T, E> {
+/// [`say_outcome`] with the inbox given: a job that carries its app with it (`shell::persist`) says its outcome in that
+/// app's inbox, which is the window's own in the window and a test's own in a test.
+pub fn say_outcome_in<T, E>(inbox: &pg_app::Inbox, op: Op, result: &Result<T, E>, failure: impl FnOnce(&E) -> Notice) {
     match result {
-        Ok(value) => {
-            inbox.clear_resolved_by(Trigger::Op(op));
-            Ok(value)
-        }
-        Err(e) => {
-            inbox.post_notice(failure(&e));
-            Err(e)
-        }
+        Ok(_) => inbox.clear_resolved_by(Trigger::Op(op)),
+        Err(e) => inbox.post_notice(failure(e)),
     }
 }
 

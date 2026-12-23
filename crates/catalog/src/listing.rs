@@ -53,7 +53,7 @@ pub(crate) fn put_session(conn: &Connection, rules: PathRules, listing: &Listing
         "INSERT OR REPLACE INTO session(id, folder, recursive, query, sort) VALUES (1, ?1, ?2, ?3, ?4)",
         params![folder, recursive, query, sort],
     )?;
-    crate::error::one_row(written, "the session's row")
+    Ok(pg_dbfile::expect_rows(written, 1, "the session's row")?)
 }
 
 #[cfg(test)]
@@ -79,12 +79,13 @@ mod tests {
         )
         .unwrap();
         let folder = rules.join_merged(&Merged::from(vec![Name::from("p")]));
-        conn.execute(
-            "INSERT INTO session VALUES (1, ?1, 1, 'not json', '{\"key\":\"name\",\"descending\":false}')",
-            params![folder],
-        )
-        .map(|changed| assert_eq!(changed, 1))
-        .unwrap();
+        let written = conn
+            .execute(
+                "INSERT INTO session VALUES (1, ?1, 1, 'not json', '{\"key\":\"name\",\"descending\":false}')",
+                params![folder],
+            )
+            .unwrap();
+        assert_eq!(written, 1);
         let read =
             conn.query_row("SELECT folder, recursive, query, sort FROM session", [], |r| listing_at(r, 0, rules));
         assert!(read.is_err(), "{read:?}");

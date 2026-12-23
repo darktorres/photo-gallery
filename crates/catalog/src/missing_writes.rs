@@ -9,10 +9,12 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
+    use pg_model::containers::SetExt as _;
     use rusqlite::Connection;
 
     use crate::fixture::{Fanout, assert_write_fanout};
     use crate::schema::{Hooks, SCHEMA, bring_to, current_version};
+    use crate::test_support::ChangeRows as _;
 
     /// The files that may assign `missing` in the SET clause of an UPDATE of `links`, each with the tag of its sites, as paths
     /// under `crates/`. A file is listed once, and every listed file must still assign it (a stale entry fails the test).
@@ -131,8 +133,9 @@ mod tests {
             pages
         };
         let plain_pages = flip_batch(&conn);
-        conn.execute_batch("UPDATE links SET missing = 0").unwrap();
-        conn.execute_batch(
+        conn.change(64, "UPDATE links SET missing = 0").unwrap();
+        conn.change(
+            64,
             "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder)
                  SELECT id, 'rating', 3, 0, 1 FROM files",
         )
@@ -319,9 +322,7 @@ mod tests {
             }
             let rel = relative(path, crates);
             match allowed.iter().find(|(file, _)| *file == rel.as_str()) {
-                Some((file, _)) => {
-                    used.extend([*file]);
-                }
+                Some((file, _)) => used.put_new(*file),
                 None => unlisted.push(format!("{rel}, at lines {lines:?}")),
             }
         }

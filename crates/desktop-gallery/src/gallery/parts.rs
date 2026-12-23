@@ -13,6 +13,7 @@ use cxx_qt::{CxxQtType, Threading};
 use pg_client::stream::Next;
 use pg_desktop_core::rows::{qt_int, row_of, to_row};
 use pg_desktop_core::{app, pump};
+use pg_model::containers::MapExt as _;
 use pg_model::grid::{Entry, GridSplit};
 use pg_model::ids::FileId;
 use pg_model::view::Listing;
@@ -200,7 +201,7 @@ impl qobject::GalleryModel {
         let len = self.grid.len();
         let Looked { upto, found } = self.looked.get(&file).copied().unwrap_or_default();
         let found = found.or_else(|| self.grid.look_for(file).find(upto..len).first().copied());
-        *self.as_mut().rust_mut().looked.entry(file).or_default() = Looked { upto: len, found };
+        self.as_mut().rust_mut().looked.put(file, Looked { upto: len, found });
         to_row(found)
     }
 }

@@ -54,23 +54,25 @@ impl std::fmt::Display for Damage {
 /// The schema a build makes, built once, lazily, in memory: `make_layout` makes the layout in an empty database, and
 /// `seeds` are the `(table, column)` whose keys are compared ([`Schema::read`]). The owner makes its files with the same
 /// `make_layout`, so the file and the expectation can't disagree.
-pub struct Expected {
-    make_layout: fn(&Connection) -> rusqlite::Result<()>,
+///
+/// `E` is the owner's error, so a step of its layout that fails says which one, in the owner's own words.
+pub struct Expected<E> {
+    make_layout: fn(&Connection) -> Result<(), E>,
     seeds: &'static [(&'static str, &'static str)],
     schema: OnceLock<Schema>,
 }
 
-impl Expected {
+impl<E: From<rusqlite::Error>> Expected<E> {
     /// The expected layout: how to make it in a new file, and the seeded rows the layout starts with.
     pub const fn new(
-        make_layout: fn(&Connection) -> rusqlite::Result<()>,
+        make_layout: fn(&Connection) -> Result<(), E>,
         seeds: &'static [(&'static str, &'static str)],
-    ) -> Expected {
+    ) -> Expected<E> {
         Expected { make_layout, seeds, schema: OnceLock::new() }
     }
 
     /// The schema, made the first time it is asked for.
-    pub fn schema(&self) -> rusqlite::Result<&Schema> {
+    pub fn schema(&self) -> Result<&Schema, E> {
         if let Some(schema) = self.schema.get() {
             return Ok(schema);
         }
@@ -154,7 +156,7 @@ mod tests {
         conn.pragma_update(None, "application_id", ID)
     }
 
-    static EXPECTED: Expected = Expected::new(layout, &[]);
+    static EXPECTED: Expected<rusqlite::Error> = Expected::new(layout, &[]);
 
     fn found(sql: &str) -> Found {
         let conn = Connection::open_in_memory().unwrap();

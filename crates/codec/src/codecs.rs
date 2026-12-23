@@ -447,6 +447,30 @@ mod tests {
         }
     }
 
+    // An animated PNG whose first frame is smaller than its header is refused: the buffers are reused, so the part the
+    // frame doesn't cover would show the last picture's pixels. With a frame of the header's size the file decodes.
+    #[test]
+    fn an_animated_png_whose_first_frame_is_smaller_than_its_header_is_refused() {
+        /// `png` as an animation of one frame of `w` by `h`: its `acTL` and `fcTL` chunks, before the image data.
+        fn animated(png: &[u8], w: u32, h: u32) -> Vec<u8> {
+            let frames_and_plays = [1u32, 0].map(u32::to_be_bytes).concat();
+            // The sequence number, the frame's size and offset, then its delay (1/10 s), its disposal and its blend.
+            let frame = [&[0, w, h, 0, 0].map(u32::to_be_bytes).concat()[..], &[0, 1, 0, 10, 0, 0]].concat();
+            png_with_chunk(&png_with_chunk(png, b"acTL", &frames_and_plays), b"fcTL", &frame)
+        }
+        let mut file = Cursor::new(Vec::new());
+        pattern(37, 23, 5).write_to(&mut file, ImageFormat::Png).unwrap();
+        let png = file.into_inner();
+        let mut codecs = Codecs::default();
+        let still = decoded(&mut codecs, &png, Format::Png).unwrap();
+        let whole = decoded(&mut codecs, &animated(&png, 37, 23), Format::Png);
+        assert_eq!(whole, Ok(still), "a first frame of the header's size");
+        for (w, h) in [(36, 23), (37, 22), (1, 1)] {
+            let refused = decoded(&mut codecs, &animated(&png, w, h), Format::Png);
+            assert!(refused.is_err(), "a first frame of {w}x{h} was decoded");
+        }
+    }
+
     // Every kind of file decodes to what `image` gave, or fails with its error, with one `Codecs` reused across
     // them all, forwards and backwards, so that state left by one file would show in another.
     #[test]

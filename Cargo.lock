@@ -1584,7 +1584,6 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "pg-analysis"
 version = "0.1.0-dev"
 dependencies = [
- "blake3",
  "pg-codec",
  "pg-metadata",
  "pg-model",
@@ -2172,6 +2171,7 @@ dependencies = [
 name = "pg-span"
 version = "0.1.0-dev"
 dependencies = [
+ "pg-model",
  "pg-platform",
  "tracing",
  "tracing-subscriber",
@@ -2203,6 +2203,7 @@ version = "0.1.0-dev"
 dependencies = [
  "pg-env",
  "pg-log",
+ "pg-model",
  "pg-platform",
  "pg-span",
  "pg-spill",
@@ -2306,7 +2307,6 @@ dependencies = [
 name = "pg-writeback"
 version = "0.1.0-dev"
 dependencies = [
- "blake3",
  "pg-catalog",
  "pg-edit",
  "pg-exiftool",

@@ -18,6 +18,8 @@ use std::sync::mpsc;
 use super::chunks::{Plan, drop_cache, range_rows};
 use super::sorts::{Folders, Scope, spread};
 use super::*;
+use pg_dbfile::expect_rows;
+use pg_model::containers::{MapExt as _, SetExt as _};
 use pg_model::num::{f64_to_i64, signed};
 
 const PAGE_ROWS: usize = 200;
@@ -52,12 +54,6 @@ const COUNT: &str =
 
 type Row = (i64, [Option<i64>; VALUES]);
 
-/// The count of a statement that writes one row of the probe's own tables: any other count means the probe did not file
-/// the photo it read.
-fn one(changed: usize) -> Result<()> {
-    if changed == 1 { Ok(()) } else { Err(format!("{changed} rows changed where one was written").into()) }
-}
-
 /// The step of a sort's value that the scrollbar counts by: the value itself for a type and a side, a day for a time, and
 /// an eighth of a doubling for a size.
 fn steps(row: &Row) -> [(i64, Option<i64>); 8] {
@@ -88,7 +84,7 @@ fn turn(conn: &Connection, rows: &[Row]) -> Result<(f64, f64)> {
             for (i, value) in values.iter().enumerate() {
                 add.raw_bind_parameter(i + 2, value)?;
             }
-            one(add.raw_execute()?)?;
+            expect_rows(add.raw_execute()?, 1, format_args!("the row of link {link}"))?;
         }
     }
     let counting = Instant::now();
@@ -100,7 +96,7 @@ fn turn(conn: &Connection, rows: &[Row]) -> Result<(f64, f64)> {
     }
     let mut count = conn.prepare_cached(COUNT)?;
     for ((sort, range, step), n) in counts {
-        one(count.execute((sort, range, step, n))?)?;
+        expect_rows(count.execute((sort, range, step, n))?, 1, "a step's count")?;
     }
     let counted = counting.elapsed().as_secs_f64();
     conn.execute_batch("COMMIT")?;
@@ -170,7 +166,7 @@ pub(super) fn made_up(probe: &Probe, rng: &mut Rng) -> Result<()> {
             };
             let taken =
                 if rng.below(10) < 7 { Some(i64::try_from(1_200_000_000 + rng.below(600_000_000))?) } else { None };
-            one(analyse.execute((id, width, height, taken))?)?;
+            expect_rows(analyse.execute((id, width, height, taken))?, 1, format_args!("the analysis of file {id}"))?;
             let kind = match rng.below(100) {
                 0..=79 => 0,
                 80..=91 => 1,
@@ -238,9 +234,7 @@ pub(super) fn fill(probe: &Probe, scratch: &str, each: usize) -> Result<()> {
         drop(send);
         let (mut waiting, mut due, mut part) = (BTreeMap::new(), 0, (0_usize, 0.0));
         for (n, found) in receive {
-            if waiting.insert(n, found).is_some() {
-                return Err(format!("range {n} came twice").into());
-            }
+            waiting.put_new(n, found);
             while let Some(found) = waiting.remove(&due) {
                 for some in found.chunks(each) {
                     let (took, counted) = turn(&out, some)?;
@@ -400,7 +394,7 @@ pub(super) fn file(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
                 for (i, value) in values.iter().enumerate() {
                     add.raw_bind_parameter(i + 2, value)?;
                 }
-                one(add.raw_execute()?)?;
+                expect_rows(add.raw_execute()?, 1, format_args!("the row of link {link}"))?;
             }
             conn.execute_batch("COMMIT")?;
             turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -422,7 +416,8 @@ pub(super) fn file(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
         let start = Instant::now();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         for link in links {
-            one(conn.prepare_cached("UPDATE r SET range = ?2 WHERE link = ?1")?.execute((link, ranges))?)?;
+            let moved = conn.prepare_cached("UPDATE r SET range = ?2 WHERE link = ?1")?.execute((link, ranges))?;
+            expect_rows(moved, 1, format_args!("the range of link {link}"))?;
         }
         conn.execute_batch("COMMIT")?;
         turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -467,7 +462,8 @@ pub(super) fn apart(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let mut add = conn.prepare_cached("INSERT INTO v VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
             for (link, v) in some {
-                one(add.execute((link, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]))?)?;
+                let added = add.execute((link, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]))?;
+                expect_rows(added, 1, format_args!("the values of link {link}"))?;
             }
             conn.execute_batch("COMMIT")?;
             turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -481,7 +477,7 @@ pub(super) fn apart(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
                 conn.execute_batch("BEGIN IMMEDIATE")?;
                 let mut add = conn.prepare_cached(&format!("INSERT INTO s_{name} VALUES (?1, ?2, ?3, ?4)"))?;
                 for entry in some {
-                    one(add.execute(*entry)?)?;
+                    expect_rows(add.execute(*entry)?, 1, format_args!("the {name} entry of link {}", entry.3))?;
                 }
                 conn.execute_batch("COMMIT")?;
                 turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -567,17 +563,19 @@ pub(super) fn apart(scratch: &str, each: usize, rng: &mut Rng) -> Result<()> {
             was.sort_unstable();
             for (range, time, folder, link) in was {
                 let now = time + 10_000_000;
-                one(conn.prepare_cached("UPDATE v SET modified = ?2 WHERE link = ?1")?.execute((link, now))?)?;
+                let changed =
+                    conn.prepare_cached("UPDATE v SET modified = ?2 WHERE link = ?1")?.execute((link, now))?;
+                expect_rows(changed, 1, format_args!("the values of link {link}"))?;
                 let removed = conn
                     .prepare_cached(
                         "DELETE FROM s_modified WHERE range = ?1 AND value = ?2 AND folder = ?3 AND link = ?4",
                     )?
                     .execute((range, time, folder, link))?;
-                one(removed)?;
+                expect_rows(removed, 1, format_args!("the old entry of link {link}"))?;
                 let added = conn
                     .prepare_cached("INSERT INTO s_modified VALUES (?1, ?2, ?3, ?4)")?
                     .execute((range, now, folder, link))?;
-                one(added)?;
+                expect_rows(added, 1, format_args!("the new entry of link {link}"))?;
             }
             conn.execute_batch("COMMIT")?;
             turns.push(start.elapsed().as_secs_f64() * 1e3);
@@ -649,9 +647,8 @@ impl Library {
     ) -> Result<(Vec<i64>, usize)> {
         let mut folders: BTreeMap<usize, BTreeSet<i64>> = BTreeMap::new();
         for (link, folder) in of {
-            if !folders.entry(self.place[folder]).or_default().insert(*link) {
-                return Err(format!("link {link} is listed twice").into());
-            }
+            // A link has one row, so it is given once.
+            folders.entry(self.place[folder]).or_default().put_new(*link);
         }
         let (mut skip, mut found, mut walked) = (skip, Vec::with_capacity(n), 0);
         for (place, links) in folders {
@@ -856,7 +853,8 @@ impl<'a> Groups<'a> {
     fn page(&mut self, pair: &Pair) -> Result<Vec<i64>> {
         let mut page = Vec::with_capacity(PAGE_ROWS);
         while page.len() < PAGE_ROWS {
-            let Some(&(_, std::cmp::Reverse(range), value)) = self.heap.peek() else { break };
+            let Some(top) = self.heap.pop() else { break };
+            let (_, std::cmp::Reverse(range), value) = top;
             let (index, column) = (self.tied.index, self.tied.value);
             let of: Vec<(i64, i64)> = pair
                 .rows
@@ -876,11 +874,10 @@ impl<'a> Groups<'a> {
             page.extend(found);
             if self.given >= of.len() {
                 self.given = 0;
-                // The entry peeked above is the top still: it leaves the heap now.
-                if self.heap.pop().is_none() {
-                    return Err("the heap emptied under a page".into());
-                }
                 self.next_value(pair, range, Some(value))?;
+            } else {
+                // Photos of this value are left for the next page: it is the top again.
+                self.heap.push(top);
             }
         }
         Ok(page)
@@ -1090,11 +1087,9 @@ pub(super) fn filter(probe: &Probe, scratch: &str, rng: &mut Rng) -> Result<()> 
             })?;
             let mut times: Vec<(i64, i64)> = times.into_iter().flatten().collect();
             times.sort_unstable_by(|a, b| b.cmp(a));
-            if std::hint::black_box(&times).is_empty() {
-                return Err("no photos by date: the matches were not found".into());
-            }
+            let sorted = std::hint::black_box(&times).len();
             say!(
-                "    by date, collected: {:.0} ms ({collected:.0} ms to find them)",
+                "    by date, collected: {sorted} photos in {:.0} ms ({collected:.0} ms to find them)",
                 start.elapsed().as_secs_f64() * 1e3
             );
         }

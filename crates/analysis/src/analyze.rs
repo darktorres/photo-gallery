@@ -15,8 +15,8 @@ use pg_codec::pixels::{Rgb, release_over};
 use pg_codec::resize::Resizer;
 use pg_metadata::{Meta, MetaScratch};
 use pg_model::analysis::{
-    Analysis, DECODE_MIN_LONG, DECODE_MIN_SHORT, FileHash, ImageFacts, ImageHashes, Media, PDQ_SIDE, PixelHashes,
-    Taken, VideoFacts,
+    Analysis, DECODE_MIN_LONG, DECODE_MIN_SHORT, FileHash, FileHasher, ImageFacts, ImageHashes, Media, PDQ_SIDE,
+    PixelHashes, Taken, VideoFacts,
 };
 use pg_model::bytes::ByteUnits;
 use pg_model::detection::{self, Detection};
@@ -54,7 +54,7 @@ const BORDERS_DETECT: pg_span::Class = pg_span::Class::nested("borders.detect");
 /// its I/O is told from its hashing.
 fn file_hash_of(path: &Path, stopped: &dyn Fn() -> bool) -> io::Result<Option<FileHash>> {
     let mut file = pg_platform::file::open_path_keep_times(path, Some(pg_platform::file::ReadHint::Sequential), None)?;
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = FileHasher::new();
     let mut chunk = vec![0u8; HASH_CHUNK];
     let mut total = 0u64;
     loop {
@@ -75,12 +75,11 @@ fn file_hash_of(path: &Path, stopped: &dyn Fn() -> bool) -> io::Result<Option<Fi
         pg_span::tick();
         total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
         let mut step = pg_span::tally_timer(VIDEO_HASH);
-        // `Write::write_all` is `update` for a blake3 hasher: it never fails, so the `?` is never taken.
-        io::Write::write_all(&mut hasher, chunk.get(..read).unwrap_or_default())?;
+        hasher.feed(chunk.get(..read).unwrap_or_default());
         step.items(u64::try_from(read).unwrap_or(u64::MAX));
     }
     pg_span::trace("hashes.video_bytes", total);
-    Ok(Some(FileHash(*hasher.finalize().as_bytes())))
+    Ok(Some(hasher.finish()))
 }
 
 /// A worker's buffers for one file's decode, scaled copies and hashes, kept from file to file (a file larger than

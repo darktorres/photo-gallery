@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use pg_dbfile::any_rows;
 use pg_model::location::Location;
 use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
@@ -165,28 +166,24 @@ pub(crate) fn note_skips(conn: &Connection, rules: PathRules, skipped: &[Skip]) 
     let tx = conn.unchecked_transaction()?;
     {
         let _statement = pg_span::in_statement("DELETE FROM temp.scan_skips (note_skips)");
-        tx.execute_batch("DELETE FROM temp.scan_skips")?;
+        any_rows(tx.execute("DELETE FROM temp.scan_skips", [])?);
     }
     {
         let mut insert = tx.prepare_cached(
-            "INSERT OR IGNORE INTO temp.scan_skips(path_key, volume, path, failure) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO temp.scan_skips(path_key, volume, path, failure) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path_key) DO NOTHING",
         )?;
-        let mut ignored = 0_usize;
         for skip in skipped {
             let failure = matches!(skip.reason, SkipReason::Unreadable | SkipReason::RefusedMount);
             let location = &skip.location;
-            let added = insert.execute(params![
+            // A folder listed again (another spelling with the same key) keeps its first row.
+            any_rows(insert.execute(params![
                 rules.location_key(location),
                 identity_to_sql(location.volume()),
                 rules.join(location.place()),
                 failure
-            ])?;
-            // A folder already in the set (listed again under the rules' folding) is ignored: zero rows, and logged.
-            if added == 0 {
-                ignored += 1;
-            }
+            ])?);
         }
-        tracing::debug!(listed = skipped.len(), ignored, "skipped folders written to the walk's set");
     }
     tx.commit()?;
     Ok(())

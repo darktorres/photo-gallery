@@ -14,6 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use pg_model::containers::{MapExt as _, QueueExt as _, SetExt as _};
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::rating::Rating;
@@ -222,7 +223,7 @@ impl Coming {
     pub fn catch_up(&mut self, shown: &Shown, fresh: &[Entry], hides: bool, size: Size, current: Option<usize>) {
         let rejected = |e: &&Entry| hides && e.verdict == Some(Verdict::Reject);
         let gone: BTreeSet<LinkId> = fresh.iter().filter(rejected).map(|e| e.link).collect();
-        self.refresh.patch(fresh, size);
+        self.refresh.patch(fresh);
         let taken = if gone.is_empty() { 0 } else { self.refresh.take_out(|e| gone.contains(&e.link)) };
         self.hidden += taken;
         if taken > 0 {
@@ -605,7 +606,7 @@ impl Grid {
         self.revision += 1;
         if let Some(noted) = &mut self.noted {
             self.edits += 1;
-            *noted.entry(file).or_default() = self.edits;
+            noted.put(file, self.edits);
         }
     }
 
@@ -621,7 +622,7 @@ impl Grid {
         let edited = self.catch_up(file, &at);
         // Every item has it. Older edits of the file, if any wait, are waiting for a search that is on its way.
         if !search && self.seeking.get(&file).is_some_and(|all| all.len() == 1) {
-            self.seeking.retain(|f, _| *f != file);
+            self.seeking.forget(&file);
         }
         edited
     }
@@ -633,7 +634,7 @@ impl Grid {
             for &item in at {
                 if item < sought.upto && sought.done.insert(item) {
                     reshaped |= self.shown.apply(&[item], |e| sought.edit.make(e));
-                    items.extend([item]);
+                    items.put(item);
                 }
             }
         }
@@ -675,13 +676,11 @@ impl Grid {
             if let Some(waiting) = self.seeking.get_mut(&file) {
                 waiting.retain(|sought| sought.upto > search.len());
                 if waiting.is_empty() {
-                    self.seeking.retain(|f, _| *f != file);
+                    self.seeking.forget(&file);
                 }
             }
             self.known.retain(|k| k.file != file);
-            self.known.push_back(Known { file, upto: search.len(), items });
-            // Only the oldest are let go, past the limit: the drain removes them when it is dropped here.
-            drop(self.known.drain(..self.known.len().saturating_sub(KNOWN)));
+            self.known.push_last(Known { file, upto: search.len(), items }, KNOWN);
         }
         all.items.sort_unstable();
         if !all.items.is_empty() {
@@ -1257,9 +1256,7 @@ mod tests {
                 // Photos come and go in the catalog, and the list is read again.
                 7 if self.way.is_none() => {
                     if n % 2 == 0 && !self.catalog.is_empty() {
-                        let at = at % self.catalog.len();
-                        // The drain takes the photo out of the catalog when it is dropped here: that is the effect wanted.
-                        drop(self.catalog.drain(at..at + 1));
+                        let _gone = self.catalog.remove(at % self.catalog.len());
                     } else {
                         self.links += 1;
                         let at = at % (self.catalog.len() + 1);

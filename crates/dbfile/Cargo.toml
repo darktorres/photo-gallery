@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-# The verification build's instruments (plan §1.2): the step counter of the progress handler. Off in the app.
+# The verification build's instruments (plan §1.2): the write tags and their census (`write_tag`). Off in the app.
 instrumented = []
 
 # A SQLite database file's lifecycle, which the catalog and the thumbnail cache share: its shape compared with the shape

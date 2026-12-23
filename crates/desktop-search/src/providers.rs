@@ -128,6 +128,15 @@ fn yandex_pixels(picture: &Fetched, original: bool) -> Result<Pixels, Error> {
     Ok(Pixels { width: 0, height: 0, format: PixelFormat::Image, data: Vec::new(), image })
 }
 
+#[expect(unsafe_code, reason = "a job of the C++ side is handed from thread to thread, as the SAFETY comment says")]
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the SAFETY comment below: the queue's mutex guards the job, and one holder has it at a time"
+)]
+// SAFETY: a job is a C++ object with no thread affinity: the queue's mutex guards it, and a waiter holds it only until
+// it is woken, from any thread, which hands it back to the queue. Only one holder has it at a time.
+unsafe impl Send for ffi::YandexJob {}
+
 /// The job of a waiting Yandex request: held by the waiter until its result settles, then given back to its queue. The
 /// cell holds the job while the waiter is registered; whichever takes it first (the wake, or the cancel check) owns it.
 pub struct JobWaiter {

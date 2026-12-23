@@ -36,12 +36,18 @@ fn setup(home: &Path) -> Setup {
     Setup { create: true, ..Setup::new(home) }
 }
 
+/// Runs `passes` until the job is quiet, which it is within [`WAIT`].
+fn run(headless: &Headless, passes: PassMask) {
+    let ran = headless.run(passes, WAIT);
+    assert!(ran.as_ref().is_ok_and(|took| *took <= WAIT), "the run is quiet within {WAIT:?}: {ran:?}");
+}
+
 #[test]
 fn a_run_imports_the_folder_and_finishes_quiet() {
     let (_dir, home, images) = library("dev-run", &["a.png", "b.png"]).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     let status = headless.status().unwrap();
     assert_eq!(status.counts.files, 2, "{status:?}");
@@ -58,14 +64,14 @@ fn a_pass_left_out_owes_its_work_until_a_run_runs_it() {
     assert!(headless.add_folder(&images).unwrap().new);
 
     // Only the scan runs: the files are found, and their analyses are owed.
-    headless.run(PassMask::only(&[PassKind::Scans]), WAIT).unwrap();
+    run(&headless, PassMask::only(&[PassKind::Scans]));
     let scanned = headless.status().unwrap();
     assert_eq!(scanned.counts.files, 2, "{scanned:?}");
     assert_eq!(scanned.counts.analyzed, 0, "{scanned:?}");
     assert_eq!(scanned.counts.pending, 2, "{scanned:?}");
 
     // The next run runs the import, and nothing is lost.
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
     let imported = headless.status().unwrap();
     assert_eq!(imported.counts.analyzed, 2, "{imported:?}");
     assert_eq!(imported.counts.pending, 0, "{imported:?}");
@@ -78,7 +84,7 @@ fn a_status_names_the_upgrade_steps_due_until_a_run_takes_them() {
     let (_dir, home, images) = library("dev-upgrade-due", &["a.png"]).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
     assert!(headless.status().unwrap().upgrade.is_empty(), "no step is due after a run");
     drop(headless);
 
@@ -88,7 +94,7 @@ fn a_status_names_the_upgrade_steps_due_until_a_run_takes_them() {
     let headless = Headless::open(&setup(&home)).unwrap();
     let due = headless.status().unwrap();
     assert!(due.upgrade.contains(&pg_catalog::Step::Import), "{due:?}");
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
     assert!(headless.status().unwrap().upgrade.is_empty(), "the run took the steps");
 }
 
@@ -104,7 +110,7 @@ fn a_removal_finishes_before_the_run_returns() {
     let (_dir, home, images) = library("dev-remove", &["a.png"]).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     let path = images.to_string_lossy().into_owned();
     assert!(headless.remove_folder(&path, WAIT).unwrap(), "the folder is in the library");
@@ -119,7 +125,7 @@ fn a_queued_change_keeps_the_job_busy_while_no_writer_runs() {
     let (_dir, home, images) = library("dev-queued", &["a.png"]).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
     assert!(headless.quiescent(), "the imported library is quiet");
 
     // A turn queued in the catalog is written by the writer, which this run does not have: the job owes that write.
@@ -135,7 +141,7 @@ fn a_removal_left_unfinished_is_finished_when_the_job_next_starts() {
     let (_dir, home, images) = library("dev-unfinished", &["a.png"]).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     // A removal begun in the catalog, as a run that stopped half way would leave it: the job owes its finish.
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
@@ -147,7 +153,7 @@ fn a_removal_left_unfinished_is_finished_when_the_job_next_starts() {
 
     // The next start of the job finishes it, before it is quiet.
     let next = Headless::open(&setup(&home)).unwrap();
-    next.settle(WAIT).unwrap();
+    next.wait_quiet(WAIT).unwrap();
     let status = next.status().unwrap();
     assert!(status.roots.is_empty(), "{status:?}");
     assert_eq!(status.removals, 0, "{status:?}");
@@ -168,14 +174,14 @@ fn a_folder_the_scan_cannot_walk_is_kept_by_the_ledger_and_the_others_still_scan
     for folder in ["a", "b", "c"] {
         assert!(headless.add_folder(&dir.join(folder)).unwrap().new);
     }
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     // The new pictures are made before b is removed: on Linux a file made after a removal can take the removed file's inode.
     for folder in ["a", "c"] {
         std::fs::write(dir.join(folder).join("2.png"), picture()).unwrap();
     }
     std::fs::remove_dir_all(dir.join("b")).unwrap();
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     let status = headless.status().unwrap();
     assert_eq!(status.counts.files, 5, "{status:?}");
@@ -187,7 +193,7 @@ fn a_folder_added_over_an_unfinished_removal_finishes_the_removal_first() {
     let (_dir, home, images) = library("dev-readd", &["a.png"]).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     // A removal begun in the catalog and left unfinished, as a stopped app leaves one.
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
@@ -199,7 +205,7 @@ fn a_folder_added_over_an_unfinished_removal_finishes_the_removal_first() {
     // Adding the folder again finishes that removal first, then adds the folder and scans it.
     let again = Headless::open(&setup(&home)).unwrap();
     assert!(again.add_folder(&images).unwrap().new);
-    again.run(PassMask::ALL, WAIT).unwrap();
+    run(&again, PassMask::ALL);
     let status = again.status().unwrap();
     assert_eq!(status.removals, 0, "{status:?}");
     assert_eq!(status.roots.len(), 1, "{status:?}");
@@ -217,7 +223,7 @@ fn a_removal_finished_by_an_add_says_the_thumbnails_it_could_not_drop() {
     let headless = Headless::open(&setup(&home)).unwrap();
     headless.set_thumb_height(pg_model::size::ThumbHeight::of::<64>());
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
     let catalog = Catalog::open(&layout.catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let root = catalog.roots().unwrap().remove(0);
     assert!(matches!(catalog.begin_removal(root.id, &root.location).unwrap(), Begun::Started { .. }));
@@ -233,7 +239,7 @@ fn a_removal_finished_by_an_add_says_the_thumbnails_it_could_not_drop() {
     pg_testkit::wait_until(WAIT, || "the sweep's failure in the inbox", not_swept);
 
     pg_thumbcache::fault::allow_forgets(&layout.thumbs_path()).unwrap();
-    again.run(PassMask::ALL, WAIT).unwrap();
+    run(&again, PassMask::ALL);
     assert_eq!(again.status().unwrap().counts.files, 1, "the folder is in the library");
     pg_testkit::wait_until(WAIT, || "the job's sweep to clear it", || !not_swept());
 }
@@ -252,7 +258,7 @@ fn two_roots_on_one_volume_are_scanned_and_imported_together() {
     for folder in ["a", "b"] {
         assert!(headless.add_folder(&dir.join(folder)).unwrap().new);
     }
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
     let status = headless.status().unwrap();
     assert_eq!(status.counts.files, 4, "{status:?}");
     assert_eq!(status.counts.analyzed, 4, "{status:?}");
@@ -273,7 +279,7 @@ fn a_removed_folder_takes_its_kept_notices_and_the_others_stay() {
     for folder in ["a", "b"] {
         assert!(headless.add_folder(&dir.join(folder)).unwrap().new);
     }
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     let root = |folder: &str| pg_platform::testing::located(&dir.join(folder)).unwrap().1;
     let note = |root: &Location| Notice::ScanNote { root: root.clone(), note: ScanNote::SkippedReparse, count: 1 };
@@ -308,8 +314,8 @@ fn a_run_of_one_pass_with_the_scan_left_out_still_finishes() {
     let (_dir, home, images) = library("dev-one-pass", &["a.png"]).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
-    headless.run(PassMask::only(&[PassKind::Thumbs]), WAIT).unwrap();
+    run(&headless, PassMask::ALL);
+    run(&headless, PassMask::only(&[PassKind::Thumbs]));
 }
 
 #[test]
@@ -317,7 +323,7 @@ fn a_folder_whose_walk_another_process_holds_keeps_the_job_busy_until_it_is_rele
     let (_dir, home, images) = library("dev-busy", &["a.png"]).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     // Another walk holds the folder's lease: a rescan is refused as busy, and retried, so the job is not quiet while it holds it.
     let mut catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
@@ -327,7 +333,7 @@ fn a_folder_whose_walk_another_process_holds_keeps_the_job_busy_until_it_is_rele
     assert!(matches!(held, Err(Error::Timeout { .. })), "a busy folder keeps the job busy: {held:?}");
     assert!(!headless.quiescent(), "a walk another process holds keeps the job busy");
     drop(lease);
-    headless.settle(WAIT).unwrap();
+    headless.wait_quiet(WAIT).unwrap();
 }
 
 #[test]
@@ -339,7 +345,7 @@ fn a_write_run_returns_with_its_catalog_and_cache_closed() {
     writing.writer = true;
     let headless = Headless::open(&writing).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
     assert_eq!(headless.write_pending(WAIT).unwrap(), 0, "nothing was queued to write");
     drop(headless);
 
@@ -359,7 +365,7 @@ fn a_write_the_files_refuse_ends_the_write_with_the_writers_words() {
     writing.writer = true;
     let headless = Headless::open(&writing).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     let original = images.join("a.png");
     set_readonly(&original, true).unwrap();
@@ -381,10 +387,10 @@ fn a_run_that_was_not_interrupted_finishes_every_scan_it_began() {
     assert!(headless.add_folder(&images).unwrap().new);
     // The add's own walk must end before the run asks for a rescan: a request for a folder stops the walk in progress
     // (`route_scans`), and that walk's row stays open for the walk that resumes it. Uninterrupted means no such request.
-    headless.settle(WAIT).unwrap();
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    headless.wait_quiet(WAIT).unwrap();
+    run(&headless, PassMask::ALL);
     std::fs::write(images.join("c.png"), pg_codec::fixtures::png_rgb(8, 8, &[0; 192]).unwrap()).unwrap();
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    run(&headless, PassMask::ALL);
 
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     assert_eq!(catalog.unfinished_scans().unwrap(), 0, "every scan the runs began is finished");

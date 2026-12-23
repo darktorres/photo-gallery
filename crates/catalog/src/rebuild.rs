@@ -36,6 +36,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::bytes::ByteUnits;
 use pg_model::notice::Carried;
 use pg_model::rules::PathRules;
@@ -242,10 +243,11 @@ pub(crate) fn db_file(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Attaches the file `uri` (from [`attach_uri`], bound as a BLOB) as `carried`. ATTACH changes no rows, so the count
-/// `execute` returns is not read: it would be stale. Only the statement's error is kept.
+/// Attaches the file `uri` (from [`attach_uri`], bound as a BLOB) as `carried`.
 fn attach_carried(conn: &Connection, uri: &[u8]) -> rusqlite::Result<()> {
-    conn.execute("ATTACH DATABASE ?1 AS carried", [uri]).map(|_stale_count| ())
+    // ATTACH changes no rows: the count is the one of the connection's last write.
+    any_rows(conn.execute("ATTACH DATABASE ?1 AS carried", [uri])?);
+    Ok(())
 }
 
 /// Whether a rebuild of the catalog at `path` is under way: its manifest is there. `Catalog::prepare` resumes it
@@ -713,13 +715,13 @@ fn is_done(conn: &Connection, step: &str) -> rusqlite::Result<bool> {
 }
 
 /// Writes `step`'s progress row: `rows` more rows done, and the step done when `done`.
-fn note_step(conn: &Connection, step: &str, rows: i64, done: bool) -> rusqlite::Result<()> {
-    // An insert or an upsert of the step's row: exactly one row either way.
-    crate::error::expect_one(conn.execute(
+fn note_step(conn: &Connection, step: &str, rows: i64, done: bool) -> Result<()> {
+    let noted = conn.execute(
         "INSERT INTO rebuild_progress(step, done, rows) VALUES (?1, ?2, ?3) \
          ON CONFLICT(step) DO UPDATE SET done = excluded.done, rows = rebuild_progress.rows + excluded.rows",
         params![step, i64::from(done), rows],
-    )?)
+    )?;
+    Ok(expect_rows(noted, 1, format_args!("the progress of {step}"))?)
 }
 
 /// The keyset cursor `step` has stored: the key of the last row it did, or `None` before its first batch.
@@ -730,16 +732,15 @@ fn read_cursor(conn: &Connection, step: &str) -> rusqlite::Result<Option<Vec<Val
 }
 
 /// Stores `step`'s keyset cursor, replacing the one it had.
-fn write_cursor(conn: &Connection, step: &str, values: &[Value]) -> rusqlite::Result<()> {
-    // Zero rows is the first batch's case; the count is what the batch replaced.
-    let replaced = conn.execute("DELETE FROM rebuild_cursor WHERE step = ?1", [step])?;
-    tracing::debug!(step, replaced, "a step's cursor replaced");
+fn write_cursor(conn: &Connection, step: &str, values: &[Value]) -> Result<()> {
+    // The first batch finds no cursor to replace.
+    any_rows(conn.execute("DELETE FROM rebuild_cursor WHERE step = ?1", [step])?);
     for (pos, value) in values.iter().enumerate() {
         let made = conn.execute(
             "INSERT INTO rebuild_cursor(step, pos, value) VALUES (?1, ?2, ?3)",
             params![step, i64::try_from(pos).unwrap_or(i64::MAX), value],
         )?;
-        crate::error::expect_one(made)?;
+        expect_rows(made, 1, format_args!("the cursor of {step}"))?;
     }
     Ok(())
 }
@@ -919,10 +920,13 @@ fn carry_places(
             .map(|c| if *c == "folder_id" { folder_value("folder_id", names) } else { format!("s.{c}") })
             .collect();
         let folders = folder_filter(table, "folder_id", names, key).unwrap_or_else(|| "1".to_string());
-        tx.execute_batch(&format!(
-            "INSERT INTO main.{table} ({cols}) SELECT {} FROM carried.{source} AS s WHERE {guard} AND {folders}",
-            values.join(", ")
-        ))?;
+        any_rows(tx.execute(
+            &format!(
+                "INSERT INTO main.{table} ({cols}) SELECT {} FROM carried.{source} AS s WHERE {guard} AND {folders}",
+                values.join(", ")
+            ),
+            [],
+        )?);
         return Ok(());
     }
     // A place whose row has a row of this table already (a second spelling of one place, in an older layout): one row per
@@ -940,7 +944,6 @@ fn carry_places(
         .collect::<rusqlite::Result<_>>()?;
     let cols = columns.join(", ");
     let mut dropped = 0_u64;
-    let mut excluded = 0_u64;
     for (key_value, path_value, serial_value) in rows {
         let location = match (bytes_of(&path_value), &serial_value) {
             (Some(bytes), Value::Integer(volume)) => rules.parse_location(volume.cast_unsigned(), bytes),
@@ -952,21 +955,14 @@ fn carry_places(
             continue;
         };
         let (folder, _) = tree::ensure_place(tx, rules, &location)?;
-        let placed = tx.execute(
+        // The row, unless its root is not carried or its folder has a row already.
+        any_rows(tx.execute(
             &format!(
                 "INSERT INTO main.{table} (folder_id, {cols}) SELECT ?1, {cols} FROM carried.{source} \
                  WHERE {key} = ?2 AND {guard}{one_per_folder}"
             ),
             params![folder, key_value],
-        )?;
-        // The key is the source's primary key, so a row is placed once or not at all; zero rows is the guard or the one
-        // row per folder leaving it out.
-        if placed == 0 {
-            excluded += 1;
-        }
-    }
-    if excluded > 0 {
-        tracing::debug!(table, rows = excluded, "rows not carried: a root not carried, or a second row of a folder");
+        )?);
     }
     if dropped > 0 {
         tracing::warn!(table, rows = dropped, "rows not carried: their place is not located");
@@ -1270,9 +1266,9 @@ impl<'a> Run<'a> {
     }
 
     /// A point a rebuild can stop at (a commit, a manifest write, a rename): it goes on from there at the next start. It
-    /// does stop here when the one that watches it says so. Counted, and a test's `fail_at` fails it.
+    /// does stop here when the one that watches it says so, and the log says at which point. Counted, and a test's
+    /// `fail_at` fails it.
     fn point(&mut self, what: &str) -> Result<()> {
-        tracing::debug!(point = what, "rebuild point reached");
         self.points += 1;
         #[cfg(test)]
         {
@@ -1285,6 +1281,7 @@ impl<'a> Run<'a> {
             }
         }
         go_on(self.watch)
+            .inspect_err(|_| tracing::info!(point = what, "the rebuild stops; the next start goes on from here"))
     }
 
     /// Start a rebuild of the catalog at the path, from the old connection, and run it to its end.
@@ -1597,7 +1594,7 @@ impl<'a> Run<'a> {
                 "INSERT INTO rebuild_ddl(seq, kind, name, sql) VALUES (?1, ?2, ?3, ?4)",
                 params![i64::try_from(seq).unwrap_or(i64::MAX), kind, name, sql],
             )?;
-            crate::error::one_row(made, "a saved schema object's row")?;
+            expect_rows(made, 1, format_args!("the saved {kind} {name}"))?;
             let object = if kind == "index" { "INDEX" } else { "TRIGGER" };
             tx.execute_batch(&format!("DROP {object} \"{}\"", name.replace('"', "\"\"")))?;
         }
@@ -1668,7 +1665,7 @@ impl<'a> Run<'a> {
                 )?;
                 for (serial, label, guid_path) in locator.volumes() {
                     let made = stmt.execute(params![serial.cast_signed(), label, guid_path])?;
-                    crate::error::one_row(made, "a located volume's row")?;
+                    expect_rows(made, 1, format_args!("the located volume {serial:x}"))?;
                 }
                 Ok(())
             })?;
@@ -1726,9 +1723,10 @@ impl<'a> Run<'a> {
         // migrations' conversions, and the id high-water marks.
         self.once(conn, "copy:borders", |tx| {
             if table_columns(tx, "carried", "analysis")?.iter().any(|c| c == "borders_due") {
-                tx.execute_batch(
+                any_rows(tx.execute(
                     "UPDATE main.files SET borders_due = 1 WHERE id IN (SELECT file_id FROM carried.analysis WHERE borders_due = 1)",
-                )?;
+                    [],
+                )?);
             }
             Ok(())
         })?;
@@ -1765,15 +1763,16 @@ impl<'a> Run<'a> {
         match table {
             "meta" => self.copy_meta(conn, &step),
             "mfolders" => self.once(conn, &step, |tx| {
-                tx.execute_batch("INSERT OR IGNORE INTO mfolders(key) VALUES (x'00')")?;
+                any_rows(tx.execute("INSERT INTO mfolders(key) VALUES (x'00') ON CONFLICT(key) DO NOTHING", [])?);
                 Ok(())
             }),
             "volumes" if !old_has_volumes => self.once(conn, &step, |tx| {
                 if table_columns(tx, "carried", "files")?.iter().any(|c| c == "volume") {
-                    tx.execute_batch(
+                    any_rows(tx.execute(
                         "INSERT OR IGNORE INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files \
                          WHERE volume IS NOT NULL",
-                    )?;
+                        [],
+                    )?);
                 }
                 Ok(())
             }),
@@ -1849,10 +1848,13 @@ impl<'a> Run<'a> {
         let tx = conn.transaction()?;
         if !columns.is_empty() {
             let list = columns.join(", ");
-            tx.execute_batch(&format!(
-                "INSERT OR REPLACE INTO main.meta ({list}) SELECT {list} FROM carried.meta \
-                 WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')"
-            ))?;
+            any_rows(tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO main.meta ({list}) SELECT {list} FROM carried.meta \
+                     WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')"
+                ),
+                [],
+            )?);
         }
         note_step(&tx, step, 0, true)?;
         tx.commit()?;
@@ -2081,25 +2083,22 @@ impl<'a> Run<'a> {
                 self.point(step)?;
                 break;
             };
-            let counted = tx.execute(
+            any_rows(tx.execute(
                 "UPDATE folders SET present = (SELECT count(*) FROM links AS l WHERE l.folder_id = folders.id AND l.missing = 0) \
                  WHERE id > ?1 AND id <= ?2",
                 params![after, upto],
-            )?;
+            )?);
             write_cursor(&tx, step, &[Value::Integer(upto)])?;
-            // The folders this batch recounted are the rows the step has done.
-            note_step(&tx, step, i64::try_from(counted).unwrap_or(i64::MAX), false)?;
+            note_step(&tx, step, 0, false)?;
             tx.commit()?;
             self.point(step)?;
         }
         // The whole recount of the lane totals' rows in one statement (`root_sets::backfill`): nothing is owed after it.
-        self.once(conn, "derive:root_sets", |tx| crate::root_sets::backfill(tx).map(|_| ()))?;
-        self.once(conn, "derive:counts", |tx| Ok(counts::derive(tx)?))?;
+        self.once(conn, "derive:root_sets", |tx| crate::root_sets::backfill(tx))?;
+        self.once(conn, "derive:counts", |tx| counts::derive(tx))?;
         for (kind, column) in [(0_i64, "file_hash"), (1_i64, "pixel_hash")] {
             self.once(conn, &format!("derive:hash_runs:{kind}"), |tx| {
-                // The kind's runs are derived whole: zero rows is a first derive, and the count is what it replaces.
-                let replaced = tx.execute("DELETE FROM hash_runs WHERE kind = ?1", [kind])?;
-                tracing::debug!(kind, replaced, "a hash kind's runs replaced");
+                any_rows(tx.execute("DELETE FROM hash_runs WHERE kind = ?1", [kind])?);
                 derive_hash_runs_kind(tx, kind, column)
             })?;
         }
@@ -2305,20 +2304,18 @@ fn carry_sequences(tx: &Transaction<'_>) -> Result<()> {
     for (table, from) in
         [("scans", "scans"), ("files", "files"), ("links", links_from), ("folders", "folders"), ("roots", "roots")]
     {
-        let Some(seq) = tx
-            .query_row("SELECT seq FROM carried.sqlite_sequence WHERE name = ?1", [from], |r| r.get::<_, i64>(0))
-            .optional()?
-        else {
-            continue;
-        };
-        // The copy's row for the table is raised, or made when the copy has none: one row changes either way.
-        let raised =
-            tx.execute("UPDATE main.sqlite_sequence SET seq = max(seq, ?2) WHERE name = ?1", params![table, seq])?;
-        let changed = match raised {
-            0 => tx.execute("INSERT INTO main.sqlite_sequence(name, seq) VALUES (?1, ?2)", params![table, seq])?,
-            n => n,
-        };
-        crate::error::expect_one(changed)?;
+        // The copy's row for the table is raised, or made when the copy has none; a table the old file has no row for keeps
+        // the copy's own.
+        any_rows(tx.execute(
+            "UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT seq FROM carried.sqlite_sequence WHERE name = ?2)) \
+             WHERE name = ?1 AND EXISTS (SELECT 1 FROM carried.sqlite_sequence WHERE name = ?2)",
+            [table, from],
+        )?);
+        any_rows(tx.execute(
+            "INSERT INTO main.sqlite_sequence(name, seq) SELECT ?1, seq FROM carried.sqlite_sequence WHERE name = ?2 \
+             AND NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = ?1)",
+            [table, from],
+        )?);
     }
     Ok(())
 }
@@ -2431,7 +2428,7 @@ fn insert_hash_run(tx: &Transaction<'_>, kind: i64, hash: &[u8], total: i64, pre
         "INSERT INTO main.hash_runs(kind, hash, total, present, present_xor) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![kind, hash, total, present, xor],
     )?;
-    crate::error::one_row(made, "a hash run's row")
+    Ok(expect_rows(made, 1, format_args!("a run of the hashes of kind {kind}"))?)
 }
 
 #[cfg(test)]
@@ -2479,11 +2476,11 @@ mod oracle {
         if let Some(locator) = &locator {
             for (serial, label, guid_path) in locator.volumes() {
                 // The locator's serials are distinct, and the copy's volumes are empty before them: each one is new.
-                crate::error::expect_one(tx.execute(
-                    "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(serial) DO NOTHING",
+                let made = tx.execute(
+                    "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)",
                     params![serial.cast_signed(), label, guid_path],
-                )?)?;
+                )?;
+                expect_rows(made, 1, format_args!("the located volume {serial:x}"))?;
             }
         }
         // The copy's order as it was: the links and the queued writes in the first pass, then the keys (the Upgrade's
@@ -2517,7 +2514,7 @@ mod oracle {
             }
             if *table == "volumes" && !old_has_volumes {
                 if table_columns(&tx, "carried", "files")?.iter().any(|c| c == "volume") {
-                    tx.execute_batch("INSERT INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files WHERE volume IS NOT NULL")?;
+                    any_rows(tx.execute("INSERT INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files WHERE volume IS NOT NULL", [])?);
                 }
                 continue;
             }
@@ -2526,11 +2523,14 @@ mod oracle {
                 let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, full_paths, mid)?;
                 let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
                 let values: Vec<&str> = pairs.iter().map(|(_, v)| v.as_str()).collect();
-                tx.execute_batch(&format!(
-                    "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table} AS s{filter}",
-                    columns.join(", "),
-                    values.join(", ")
-                ))?;
+                any_rows(tx.execute(
+                    &format!(
+                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table} AS s{filter}",
+                        columns.join(", "),
+                        values.join(", ")
+                    ),
+                    [],
+                )?);
                 continue;
             }
             let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, full_paths, None)?;
@@ -2540,29 +2540,37 @@ mod oracle {
             let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
             let values: Vec<&str> = pairs.iter().map(|(_, v)| v.as_str()).collect();
             if *table == "meta" {
-                tx.execute_batch(&format!(
-                    "INSERT OR REPLACE INTO main.meta ({0}) SELECT {0} FROM carried.meta \
-                     WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')",
-                    columns.join(", ")
-                ))?;
+                any_rows(tx.execute(
+                    &format!(
+                        "INSERT OR REPLACE INTO main.meta ({0}) SELECT {0} FROM carried.meta \
+                         WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version', 'upgrade_root_sets')",
+                        columns.join(", ")
+                    ),
+                    [],
+                )?);
             } else {
-                tx.execute_batch(&format!(
-                    "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source} AS s{filter}",
-                    columns.join(", "),
-                    values.join(", ")
-                ))?;
+                any_rows(tx.execute(
+                    &format!(
+                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source} AS s{filter}",
+                        columns.join(", "),
+                        values.join(", ")
+                    ),
+                    [],
+                )?);
             }
         }
         if table_columns(&tx, "carried", "analysis")?.iter().any(|c| c == "borders_due") {
-            tx.execute_batch(
+            any_rows(tx.execute(
                 "UPDATE main.files SET borders_due = 1 WHERE id IN (SELECT file_id FROM carried.analysis WHERE borders_due = 1)",
-            )?;
+                [],
+            )?);
         }
-        tx.execute_batch("UPDATE main.links SET missing = 1 WHERE ext < 0 AND missing = 0")?;
-        tx.execute_batch(
+        any_rows(tx.execute("UPDATE main.links SET missing = 1 WHERE ext < 0 AND missing = 0", [])?);
+        any_rows(tx.execute(
             "UPDATE main.files SET missing = 1 WHERE missing = 0 \
              AND NOT EXISTS (SELECT 1 FROM main.links WHERE file_id = files.id AND missing = 0)",
-        )?;
+            [],
+        )?);
         for step in set.migrations.iter().flat_map(|migration| migration.steps.iter()) {
             if let Step::Rust(convert) = *step {
                 convert(&tx, Source::Carried, rules)?;
@@ -2595,15 +2603,16 @@ mod oracle {
 
     /// Sets every folder's `present` to its count of present links, in one pass.
     fn derive_folder_presence(tx: &Transaction<'_>) -> Result<()> {
-        tx.execute_batch(
+        any_rows(tx.execute(
             "UPDATE main.folders SET present = (SELECT count(*) FROM main.links l WHERE l.folder_id = folders.id AND l.missing = 0)",
-        )?;
+            [],
+        )?);
         Ok(())
     }
 
     /// Rebuilds `hash_runs` for both kinds, in one pass each.
     fn derive_hash_runs(tx: &Transaction<'_>) -> Result<()> {
-        tx.execute_batch("DELETE FROM main.hash_runs")?;
+        any_rows(tx.execute("DELETE FROM main.hash_runs", [])?);
         derive_hash_runs_kind(tx, 0, "file_hash")?;
         derive_hash_runs_kind(tx, 1, "pixel_hash")
     }
@@ -2613,7 +2622,7 @@ mod oracle {
 mod tests {
     use super::*;
     use crate::schema::{Hooks, SCHEMA, bring_to, current_version};
-    use crate::test_support::versions;
+    use crate::test_support::{ChangeRows as _, versions};
     use pg_platform::native::PATH_RULES;
     use pg_testkit::run_folder;
 
@@ -3281,13 +3290,18 @@ mod tests {
         }
     }
 
-    /// A catalog at the version before this build's (the baseline alone), with a row, and a rebuild of it under way: an
-    /// earlier build started it for the change this build's migration makes, and stopped in its copy.
+    /// A catalog as the build of the first version left it (the baseline alone, and its marks), with a row, and a rebuild
+    /// of it under way: an earlier build started it for the change a migration makes, and stopped in its copy. It is not
+    /// made by a prepare: this build's begins the run, whose row is a migration's.
     fn interrupted_rebuild_of_an_earlier_version(dir: &Path) -> (PathBuf, Vec<String>) {
         let path = dir.join("catalog.sqlite");
         let earlier = SchemaSet { baseline: crate::schema::BASELINE, migrations: &[] };
-        drop(crate::core::Catalog::preparing(&path, versions(), PATH_RULES).schemas(&earlier).run().unwrap());
-        Connection::open(&path).unwrap().execute_batch("INSERT INTO volumes(serial) VALUES (7)").unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL").unwrap();
+        bring_to(&conn, &earlier, PATH_RULES, crate::schema::BASELINE_SCHEMA, &Hooks::none()).unwrap();
+        crate::upgrade::begin_marks(&conn, versions()).unwrap();
+        conn.change(1, "INSERT INTO volumes(serial) VALUES (7)").unwrap();
+        drop(conn);
         let before = dump(&path);
         let mut run = test_run(&path);
         run.batch = 2;
@@ -3597,7 +3611,7 @@ mod tests {
             {
                 let mut conn = test_run(&path).open_building(COPY_CACHE).unwrap();
                 let tx = conn.transaction().unwrap();
-                tx.execute_batch("UPDATE files SET size = size + 1000").unwrap();
+                assert!(tx.execute("UPDATE files SET size = size + 1000", []).unwrap() > 0, "the batch writes rows");
                 assert!(std::fs::copy(&building, &db_copy).unwrap() > 0);
                 assert!(std::fs::copy(&journal, &journal_copy).unwrap() > 0);
             }
@@ -3721,7 +3735,7 @@ mod tests {
         let kept = beside(&path, &m.kept);
         Connection::open(&kept)
             .unwrap()
-            .execute_batch("UPDATE meta SET value = 'changed' WHERE key = 'written_by'")
+            .change(1, "UPDATE meta SET value = 'changed' WHERE key = 'written_by'")
             .unwrap();
         let mut resumed = test_run(&path);
         resumed.batch = 7;

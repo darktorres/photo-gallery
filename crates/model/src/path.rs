@@ -9,6 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::bytes::ByteUnits;
+use crate::containers::MapExt as _;
 use crate::ids::FolderId;
 
 /// Paths kept end to end in one buffer of bytes, each named by its range ([`PathRef`]). It grows by doubling, so a
@@ -88,7 +89,8 @@ impl<T> WorkList<T> {
             Some(folder) => folder,
             None => {
                 let folder = read_folder(&mut self.folders)?;
-                *self.folder_paths.entry(folder_id).or_insert(folder)
+                self.folder_paths.put_new(folder_id, folder);
+                folder
             }
         };
         Ok(FilePath { folder, name: self.names.push(name) })
@@ -196,11 +198,9 @@ impl FolderCache {
     fn touch(&mut self, folder: FolderId) {
         let tick = self.next_tick();
         if let Some(cached) = self.folders.get_mut(&folder) {
-            let removed = self.by_use.remove(&cached.used);
-            debug_assert_eq!(removed, Some(folder), "a cached folder's tick names it in by_use");
+            self.by_use.forget(&cached.used);
             cached.used = tick;
-            let replaced = self.by_use.insert(tick, folder);
-            debug_assert!(replaced.is_none(), "ticks never repeat");
+            self.by_use.put_new(tick, folder);
         }
     }
 
@@ -209,10 +209,8 @@ impl FolderCache {
     fn insert(&mut self, folder: FolderId, path: Arc<[u8]>) {
         let tick = self.next_tick();
         self.bytes = self.bytes.saturating_add(path.len());
-        let replaced = self.folders.insert(folder, CachedFolder { path, used: tick });
-        debug_assert!(replaced.is_none(), "insert is only called for a folder that is not cached");
-        let replaced = self.by_use.insert(tick, folder);
-        debug_assert!(replaced.is_none(), "ticks never repeat");
+        self.folders.put_new(folder, CachedFolder { path, used: tick });
+        self.by_use.put_new(tick, folder);
         while self.bytes > FOLDER_CACHE_BYTES && self.folders.len() > 1 {
             let Some((_, oldest)) = self.by_use.pop_first() else { break };
             if let Some(gone) = self.folders.remove(&oldest) {

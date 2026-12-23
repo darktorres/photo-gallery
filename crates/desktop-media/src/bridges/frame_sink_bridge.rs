@@ -1,5 +1,5 @@
 //! The cxx-qt bridge of [`crate::frame_sink`]: the declarations alone, so that the allow the macro's output needs is
-//! on the `bridges` module (`lib.rs`), not on anything written here.
+//! on this module's line in `bridges.rs`, not on anything written here.
 
 /// The frame sink's C++ types and calls (cpp/frame_sink.h). No QObject.
 #[cxx_qt::bridge]

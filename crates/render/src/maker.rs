@@ -699,7 +699,7 @@ mod tests {
             let err = maker.read_file(&missing).unwrap_err();
             assert_eq!(err.to_string(), std::fs::read(&missing).unwrap_err().to_string());
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // What a failure is decides whether it is tried again: a video whose file can't be opened is unreadable (an offline
@@ -720,6 +720,6 @@ mod tests {
         let cut = &whole[..sof + 6];
         assert!(matches!(maker.make(cut, 64, Turns::NONE), Err(MakeError::Undecodable(_))));
         assert!(matches!(maker.make(b"not an image", 64, Turns::NONE), Err(MakeError::Undecodable(_))));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

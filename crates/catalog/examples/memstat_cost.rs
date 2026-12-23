@@ -111,9 +111,7 @@ fn write_and_read(file: &Path) -> Result<Run, Box<dyn std::error::Error + Send +
             for n in id..id + BATCH {
                 let name = format!("folder-{:02}/IMG_{n:08}.jpg", n % 80);
                 let changed = upsert.execute(params![n, name, n * 37, n * 11])?;
-                if changed != 1 {
-                    return Err(format!("the upsert of row {n} changed {changed} rows, one was expected").into());
-                }
+                pg_dbfile::expect_rows(changed, 1, format_args!("the row {n}"))?;
                 let size: i64 = read.query_row(params![n], |row| row.get(0))?;
                 if size != n * 37 {
                     return Err(format!("row {n} reads back size {size}, not {}", n * 37).into());

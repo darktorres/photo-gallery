@@ -886,6 +886,7 @@ mod tests {
     use pg_jobs_testkit::Quiet;
     use pg_model::bytes::ByteUnits;
     use pg_model::ids::{FileId, RootId};
+    use pg_model::meter::Counter;
     use pg_platform::file::ReadFailed;
     use pg_platform::priority::Priority;
 
@@ -933,17 +934,12 @@ mod tests {
         );
     }
 
-    /// The decodes the passes have made: one entry per thumbnail a worker asked the maker for (`decoded`).
-    static DECODES: Mutex<Vec<()>> = Mutex::new(Vec::new());
+    /// The decodes the passes have made: one per thumbnail a worker asked the maker for (`decoded`).
+    static DECODES: Counter = Counter::new();
 
     /// Counts one decode.
     pub(super) fn decoded() {
-        DECODES.lock().unwrap_or_else(PoisonError::into_inner).push(());
-    }
-
-    /// The decodes made so far.
-    fn decodes() -> usize {
-        DECODES.lock().unwrap_or_else(PoisonError::into_inner).len()
+        DECODES.add(1);
     }
 
     /// A cache with no room for any batch rejects each one, and a round that was rejected for want of room, all of whose
@@ -974,7 +970,7 @@ mod tests {
         )
         .unwrap();
         assert!(first.cache_full, "the cache has no room for a batch");
-        let decoded_first = decodes();
+        let decoded_first = DECODES.get();
         assert!(decoded_first > 0, "the first round decodes its batch");
         let second = run(
             &cache,
@@ -988,7 +984,7 @@ mod tests {
         )
         .unwrap();
         assert!(second.cache_full, "the second round is full too");
-        assert_eq!(decodes() - decoded_first, 0, "the memo stops the batch before its decode");
+        assert_eq!(DECODES.get(), decoded_first, "the memo stops the batch before its decode");
     }
 
     /// The pass in the run's log (section 3.6 of the import tracing plan): `pass.thumbs` is covered by its steps (the
@@ -1014,7 +1010,7 @@ mod tests {
         let stats = ran.unwrap();
         assert_eq!((stats.made, stats.failed, stats.complete), (2, 0, true));
         pg_testkit::assert_coverage(&records, "pass.thumbs", 0.8);
-        let text: Vec<String> = records.iter().map(ToString::to_string).collect();
+        let text: Vec<String> = pg_testkit::own_records(&records).iter().map(ToString::to_string).collect();
         assert!(!text.iter().any(|r| r.contains("flow imbalance")), "the pass's flows balance");
         assert!(text.iter().any(|r| r.contains("thumbs.flow.made")), "the made flow is tallied");
         assert!(text.iter().any(|r| r.contains("thumbs.config")), "the pass says what it runs with");
@@ -1028,13 +1024,10 @@ mod tests {
         let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
         let (dir, catalog_path, mut c) = pictures("thumbs-panic", &["a.png", "b.png"]);
         let ctl = Control::new();
-        // The ledger's changes the pass announces (`Control::ledger_changed`): one entry per announcement.
-        let announced = Arc::new(Mutex::new(Vec::<()>::new()));
+        // The ledger's changes the pass announces (`Control::ledger_changed`).
+        let announced = Arc::new(Counter::new());
         let counted = announced.clone();
-        ctl.on_ledger_change(move || {
-            counted.lock().unwrap_or_else(PoisonError::into_inner).push(());
-        })
-        .unwrap();
+        ctl.on_ledger_change(move || counted.add(1)).unwrap();
         let root = located(&dir.join("images")).unwrap();
         assert!(c.add_root(&root).unwrap());
         let scan_stats = pg_scan::scan(&mut c, &root, &test_mounts(), &ctl).unwrap();
@@ -1043,8 +1036,7 @@ mod tests {
         let import_stats = pg_import::import(&mut c, &test_mounts(), &opts, &roots_at(&catalog_path), &ctl).unwrap();
         assert_eq!(import_stats.pending, 2, "both pictures are imported");
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = Some(state::file_id(&c, "a.png").unwrap());
-        let announcements = || announced.lock().unwrap_or_else(PoisonError::into_inner).len();
-        let before = announcements();
+        let before = announced.get();
 
         let (events, _quiet) = Quiet::bus();
         let cache = ThumbCache::open(
@@ -1072,7 +1064,7 @@ mod tests {
             "a walk's count is not known"
         );
         assert_eq!((first.unreadable, first.ledger), (0, LedgerOutcome::Written));
-        assert_eq!(announcements(), before + 1, "the ledger's write was announced");
+        assert_eq!(announced.get(), before + 1, "the ledger's write was announced");
         assert_eq!(ctl.snapshot().phase, PassPhase::Idle, "the phase ended");
         // The ledger holds it, not to be tried again by the pass.
         let panicked = state::file_id(&c, "a.png").unwrap();
@@ -1114,7 +1106,7 @@ mod tests {
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
         // The Retry deleted the row itself, so the made file clears nothing: nothing more is announced.
         assert_eq!(third.ledger, LedgerOutcome::Untouched);
-        assert_eq!(announcements(), before + 1);
+        assert_eq!(announced.get(), before + 1);
     }
 
     /// The files a pass at `height` would make now, read to their end as a pass reads them, with the snapshot it would

@@ -20,18 +20,17 @@ use std::path::{Path, PathBuf};
 use pg_model::format::Format;
 use pg_model::media::Ext;
 use pg_platform::file::ReadHint;
-use read_bench::counted::{Reads, open, whole};
+use read_bench::counted::{Reads, WholeReads, open, whole};
 use read_bench::report::report;
 use read_bench::run::run;
 
-/// What one thread's files came to: the reads, the files the gather gave up on and read whole, the bytes
-/// those whole reads gave, and the files the gather gave.
+/// What one thread's files came to: all the reads, the files the gather gave, and the files read whole (by `gather`,
+/// those it gave up on; by `whole` and `check`, every one).
 #[derive(Default)]
 struct Counts {
     reads: Reads,
     gathered: u64,
-    whole_files: u64,
-    whole_bytes: u64,
+    whole: WholeReads,
 }
 
 impl Counts {
@@ -39,8 +38,7 @@ impl Counts {
     fn merge(&mut self, other: &Counts) {
         self.reads.merge(&other.reads);
         self.gathered += other.gathered;
-        self.whole_files += other.whole_files;
-        self.whole_bytes += other.whole_bytes;
+        self.whole.merge(&other.whole);
     }
 }
 
@@ -52,34 +50,26 @@ fn format_of(path: &Path) -> Option<Format> {
 /// One file by `strategy`.
 fn one(strategy: &str, hint: Option<ReadHint>, path: &Path, counts: &mut Counts) -> io::Result<()> {
     let mut file = open(path, hint, &mut counts.reads)?;
-    let mut bytes = Vec::new();
     match strategy {
-        "whole" => {
-            counts.whole_bytes += whole(&mut file, &mut bytes)?;
-        }
+        "whole" => counts.whole.add(whole(&mut file)?.len()),
         "gather" => {
             if pg_container::png_import_bytes(&mut file)?.is_some() {
                 counts.gathered += 1;
             } else {
-                counts.whole_bytes += whole(&mut file, &mut bytes)?;
-                counts.whole_files += 1;
+                counts.whole.add(whole(&mut file)?.len());
             }
         }
         "check" => {
             let gathered = pg_container::png_import_bytes(&mut file)?;
-            counts.whole_bytes += whole(&mut file, &mut bytes)?;
-            let of_whole = pg_container::png_import_bytes_of(&bytes);
+            let bytes = whole(&mut file)?;
             // A file the gather gives up on is read whole by the import, so only the whole file's own result may say so: the
             // gather's none is a difference when the whole file has bytes to gather.
-            match gathered {
-                None if of_whole.is_none() => {
-                    counts.whole_files += 1;
-                }
-                Some(found) if Some(&found) == of_whole.as_ref() => {
-                    counts.gathered += 1;
-                }
-                None | Some(_) => return Err(io::Error::other("DIFFER: the gather is not the whole file's")),
+            if gathered != pg_container::png_import_bytes_of(&bytes) {
+                return Err(io::Error::other("DIFFER: the gather is not the whole file's"));
             }
+            // Counted once the two agree, so the files read whole less those gathered are those the gather gave up on.
+            counts.whole.add(bytes.len());
+            counts.gathered += u64::from(gathered.is_some());
         }
         other => return Err(io::Error::other(format!("no strategy {other}"))),
     }
@@ -109,10 +99,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for counts in &states {
         total.merge(counts);
     }
-    let counts = format!(
-        "gathered {}, read whole {} files, {} bytes, failed {failed}",
-        total.gathered, total.whole_files, total.whole_bytes
-    );
+    let (gathered, WholeReads { files: whole, bytes }) = (total.gathered, total.whole);
+    let gave_up = if strategy == "check" {
+        format!(" (gave up on {}: the files read whole less those gathered)", whole - gathered)
+    } else {
+        String::new()
+    };
+    let counts = format!("gathered {gathered}, read whole {whole} files, {bytes} bytes{gave_up}, failed {failed}");
     report(strategy, threads, files.len(), secs, &total.reads, &counts);
     Ok(())
 }

@@ -203,7 +203,8 @@ mod checkpoint_tests {
     #[test]
     fn a_height_is_checked_up_to_the_least_of_its_volumes_checkpoints() {
         let conn = checkpoints();
-        conn.execute_batch("INSERT INTO checkpoints(height, volume, seq) VALUES (100, 1, 40), (100, 3, 25);").unwrap();
+        let rows = "INSERT INTO checkpoints(height, volume, seq) VALUES (100, 1, 40), (100, 3, 25)";
+        assert_eq!(conn.execute(rows, []).unwrap(), 2);
         assert_eq!(checkpoint_since(&conn, 100, &[1, 3]).unwrap(), Some(25), "the least");
         assert_eq!(checkpoint_since(&conn, 100, &[1]).unwrap(), Some(40), "one volume: its own");
         assert_eq!(checkpoint_since(&conn, 100, &[1, 7]).unwrap(), None, "a volume with none is looked at whole");
@@ -226,7 +227,8 @@ mod checkpoint_tests {
                 .unwrap(),
             1
         );
-        conn.execute_batch("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 3, 20, NULL);").unwrap();
+        let completed = "INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 3, 20, NULL)";
+        assert_eq!(conn.execute(completed, []).unwrap(), 1);
         assert_eq!(checkpoint_since(&conn, 100, &[1]).unwrap(), None, "a walk is not a checkpoint");
         assert_eq!(checkpoint_since(&conn, 100, &[3]).unwrap(), Some(20), "a completed row is");
         let walks = walks_of(&conn, 100, &[1, 2, 3]).unwrap();

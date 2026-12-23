@@ -145,17 +145,14 @@ impl ExifTool {
 
     /// The ExifTool at `program` (a path, or a name on PATH), started for the commands to come.
     pub fn start(program: &OsStr) -> Result<ExifTool> {
-        let mut child = pg_platform::process::spawn_background(program, |cmd| {
-            cmd.args(["-stay_open", "True", "-@", "-"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-        })
-        .map_err(|source| Error::Start {
-            program: program.to_string_lossy().into_owned(),
-            what: "ExifTool, needed to write ratings into files",
-            source,
-        })?;
+        let mut child =
+            pg_platform::process::spawn_background(program, &["-stay_open", "True", "-@", "-"]).map_err(|source| {
+                Error::Start {
+                    program: program.to_string_lossy().into_owned(),
+                    what: "ExifTool, needed to write ratings into files",
+                    source,
+                }
+            })?;
         match ExifTool::pipes(&mut child) {
             Ok((stdin, stdout, stderr)) => {
                 Ok(ExifTool { program: program.to_owned(), child, stdin, stdout, stderr, next: 1, broken: false })
@@ -433,13 +430,9 @@ fn pump(pipe: impl Read + Send + 'static) -> Result<Receiver<String>> {
                     }
                     Ok(_) => {}
                 }
-                if line.last() == Some(&b'\n') {
-                    line.truncate(line.len() - 1);
-                }
-                if line.last() == Some(&b'\r') {
-                    line.truncate(line.len() - 1);
-                }
-                if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                let text = line.strip_suffix(b"\n").unwrap_or(&line);
+                let text = text.strip_suffix(b"\r").unwrap_or(text);
+                if tx.send(String::from_utf8_lossy(text).into_owned()).is_err() {
                     break;
                 }
             }
@@ -669,7 +662,7 @@ mod tests {
             assert!(rated_4(&written), "{}: the written copy has no rating 4", path.display());
             assert_eq!(std::fs::read(&path).unwrap(), source, "{}: the original changed", path.display());
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A file that holds a stale EXIF RatingPercent (a Windows rating) takes the new rating in that field too. The
@@ -718,7 +711,7 @@ mod tests {
         let read =
             pg_metadata::Meta::read(&written, pg_model::format::Format::Jpeg, &mut pg_metadata::MetaScratch::default());
         assert_eq!(read.rating.map(|r| r.get()), Some(2));
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // Each format the app writes ratings into: over the rating fields the format holds, the new rating reads back as
@@ -788,7 +781,7 @@ mod tests {
             }
             assert!(std::fs::read(&path).unwrap() == before, "{name}: the original changed");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A clear writes 0 into every rating field the file holds, and reads back as unrated. A stale value left in any one
@@ -842,7 +835,7 @@ mod tests {
         ] {
             assert!(json.contains(field), "{field} missing: {json}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A rating write changes only the rating fields: every other tag the file holds (EXIF, XMP, IPTC) is as it was,
@@ -889,7 +882,7 @@ mod tests {
         let out = dir.join("out.jpg");
         tool.write_rating(&path, &out, 2).unwrap();
         assert_eq!(kept(&mut tool, &out), before);
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // A name whose last byte is whitespace or a CR can't be written by either route: the argument file trims it, and
@@ -911,7 +904,7 @@ mod tests {
             assert!(!out.exists(), "{}: a copy was left", path.display());
             assert_eq!(std::fs::read(&path).unwrap(), source, "{}: the original changed", path.display());
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
     // An orientation is written into a copy of a file of each name, and the tags of a rated file are copied into the
@@ -954,6 +947,6 @@ mod tests {
             tool.copy_tags(&path, &plain).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
             assert!(rated_4(&std::fs::read(&plain).unwrap()), "{}: nothing was copied out of it", path.display());
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        pg_testkit::remove_app_folder(&dir).unwrap();
     }
 }

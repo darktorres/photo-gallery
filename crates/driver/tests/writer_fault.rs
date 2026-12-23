@@ -33,7 +33,8 @@ fn a_writer_that_ends_ends_the_write_run_with_the_changes_still_queued() {
     writing.writer_fault = Some(Fault::PanicInDrain);
     let headless = Headless::open(&writing).unwrap();
     assert!(headless.add_folder(&images).unwrap().new);
-    headless.run(PassMask::ALL, WAIT).unwrap();
+    let took = headless.run(PassMask::ALL, WAIT).unwrap();
+    assert!(took <= WAIT, "the run says it waited {took:?}, past its limit of {WAIT:?}");
 
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let folder = pg_platform::testing::located(&images).unwrap().1;

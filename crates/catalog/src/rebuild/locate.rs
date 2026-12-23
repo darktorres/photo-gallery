@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use pg_model::containers::MapExt as _;
 use pg_model::location::Location;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_platform::mounts::MountTable;
@@ -91,12 +92,12 @@ impl Locator {
     /// `volumes` rows before the rows that name them.
     pub(super) fn volumes(&self) -> Vec<(u64, String, String)> {
         let mut out: BTreeMap<u64, (String, String)> = BTreeMap::new();
-        for serials in self.by_anchor.values() {
-            // Every serial starts with an empty pair; the mounts below fill the ones they name.
-            out.extend(serials.keys().map(|&serial| (serial, (String::new(), String::new()))));
+        // Every serial starts with an empty label and path; the mounts below replace the ones they name.
+        for &serial in self.by_anchor.values().flat_map(BTreeMap::keys) {
+            out.put(serial, (String::new(), String::new()));
         }
         for mount in self.table.mounts() {
-            *out.entry(mount.volume).or_default() = (mount.label.clone(), mount.guid_path.clone());
+            out.put(mount.volume, (mount.label.clone(), mount.guid_path.clone()));
         }
         out.into_iter().map(|(serial, (label, guid))| (serial, label, guid)).collect()
     }

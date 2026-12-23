@@ -94,6 +94,7 @@ use pg_desktop_core::pump::Pending;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant};
 use pg_app::{FailedItems, InboxEvent, InboxListing};
+use pg_model::containers::MapExt as _;
 use pg_model::inbox::{InboxEntry, InboxEntryId};
 use pg_model::notice::{Action, LedgerKind, Level, Notice};
 use pg_wording::{Message, Places};
@@ -130,7 +131,7 @@ fn remember_dismissed(ids: &[InboxEntryId], seq: u64) {
     }
     DISMISSED.with_borrow_mut(|dismissed| {
         for id in ids {
-            *dismissed.entry(id.entry()).or_default() = seq;
+            dismissed.put(id.entry(), seq);
         }
     });
 }
@@ -169,12 +170,9 @@ fn keep_seen(rows: &[InboxEntry], fresh: bool) {
         if fresh {
             kept.clear();
         }
-        // A ledger keeps its first mark: the rows' marks are built in reverse, so the first row of a ledger is the one
-        // `collect` keeps, and the marks kept before take precedence over them (`append` overwrites with its argument).
-        let mut marks: BTreeMap<LedgerKind, i64> =
-            rows.iter().rev().filter_map(|e| Some((ledger_kind(e.id)?, e.seen_to?))).collect();
-        marks.append(kept);
-        *kept = marks;
+        for (kind, seen_to) in rows.iter().filter_map(|e| Some((ledger_kind(e.id)?, e.seen_to?))) {
+            kept.keep_first(kind, seen_to);
+        }
     });
 }
 

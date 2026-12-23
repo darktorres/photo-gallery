@@ -25,6 +25,8 @@
 //! check needs them, and `core` needs the schema): this module holds the walk's and the catalog's methods over them.
 //! The WAL a build fills (D18) is in `deferred_ddl`'s docs.
 
+use pg_dbfile::expect_rows;
+use pg_span::set_field;
 use rusqlite::{OptionalExtension, params};
 
 use crate::core::Catalog;
@@ -41,7 +43,13 @@ impl ScanLease<'_> {
     /// walk that is not a first import (the next steps make the rows of a gone lease: `build_orphaned`), and only those
     /// taken over while a live walk has its own set aside.
     pub fn set_aside_indexes(&self) -> Result<Vec<String>> {
-        let span = pg_span::pg_span!(tracing::Level::INFO, "scan.defer", scan_id = self.id().get());
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "scan.defer",
+            scan_id = self.id().get(),
+            continued = tracing::field::Empty,
+            set_aside = tracing::field::Empty,
+        );
         let _entered = span.enter();
         let tx = write_transaction(&self.conn)?;
         self.held().hold(&tx)?;
@@ -51,9 +59,9 @@ impl ScanLease<'_> {
         // rows its earlier walk wrote are older than its listings.
         self.began_empty.set(empty);
         let continued = !empty && deferred_ddl::first_walk_continues(&tx, self.rules, self.root())?;
-        tracing::debug!(continued, "whether this walk continues a first import");
+        set_field(&span, "continued", continued);
         if !empty && !continued {
-            tracing::debug!(set_aside = 0, "indexes set aside by this walk");
+            set_field(&span, "set_aside", 0);
             return Ok(Vec::new());
         }
         let mut names = deferred_ddl::adopt_orphaned(&tx, self.id().get())?;
@@ -70,11 +78,14 @@ impl ScanLease<'_> {
                     })
                     .optional()?;
                 let Some(sql) = sql else { continue };
-                let owed = tx.execute(
-                    "INSERT INTO deferred_ddl(name, kind, sql, scan) VALUES (?1, 'index', ?2, ?3)",
-                    params![name, sql, self.id().get()],
+                expect_rows(
+                    tx.execute(
+                        "INSERT INTO deferred_ddl(name, kind, sql, scan) VALUES (?1, 'index', ?2, ?3)",
+                        params![name, sql, self.id().get()],
+                    )?,
+                    1,
+                    format_args!("the owed row of the index {name}"),
                 )?;
-                crate::error::one_row(owed, "the index's owed row")?;
                 // The name is one of `DEFERRABLE`'s constants, not input.
                 tx.execute_batch(&format!("DROP INDEX {name}"))?;
                 names.push(name.to_string());
@@ -82,7 +93,7 @@ impl ScanLease<'_> {
         }
         tx.commit()?;
         names.sort();
-        tracing::debug!(set_aside = names.len(), "indexes set aside by this walk");
+        set_field(&span, "set_aside", names.len());
         Ok(names)
     }
 }
@@ -354,7 +365,7 @@ mod tests {
         assert_eq!(present(&c), all(), "the lease expired: made at the start");
         assert!(missing(&c.conn).unwrap().is_empty());
         drop(c);
-        assert!(Catalog::open(&path, RULES, Role::Lane).is_ok(), "the catalog opens");
+        drop(Catalog::open(&path, RULES, Role::Lane).expect("the catalog opens"));
     }
 
     /// The indexes of a first import stopped before its builds are left owed by `prepare` while its folder's walk is
@@ -369,7 +380,7 @@ mod tests {
         drop(c);
         let c = Catalog::prepare(&path, versions(), RULES).unwrap();
         assert!(present(&c).is_empty(), "left to the walk that continues the import");
-        assert!(Catalog::open(&path, RULES, Role::Lane).is_ok(), "owed, not drift");
+        drop(Catalog::open(&path, RULES, Role::Lane).expect("owed, not drift"));
         c.finish_scan_request(&root).unwrap();
         drop(c);
         let c = Catalog::prepare(&path, versions(), RULES).unwrap();

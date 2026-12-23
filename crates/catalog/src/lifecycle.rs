@@ -6,11 +6,12 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::bytes::ByteUnits;
 use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
 use pg_platform::volume::Space;
-use pg_span::Counts;
+use pg_span::{Counts, set_field};
 
 use crate::core::Catalog;
 use crate::error::{Error, Result};
@@ -162,7 +163,7 @@ fn write_mark<T: rusqlite::ToSql>(conn: &Connection, key: &str, value: &T) -> Re
         "INSERT INTO meta(key, value) VALUES (?2, ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         rusqlite::params![value, key],
     )?;
-    crate::error::one_row(written, "a meta mark")
+    Ok(expect_rows(written, 1, format_args!("the meta row {key}"))?)
 }
 
 /// Set the integer mark `key` to `current` and, when it moved, make the rows follow it: `recompute` runs in the same
@@ -239,15 +240,15 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
 /// Advances the run (`meta.run`, D11) by one. Called once per start that prepares the catalog (`open::prepare`, after the
 /// version marks), never by a plain open: the unreadable marks of an earlier run stop counting when the run moves on, and
 /// a rebuild carries the number, so the next prepare advances it once more. Nothing else is written. The row is the v5
-/// migration's seed: a catalog below v5 has none, and this advances nothing there, rather than adding a row its layout
-/// does not have (which would make the file differ from its own version's layout).
+/// migration's seed, and a prepare has brought the file to this build's version before it calls this: a catalog without
+/// the row is an error.
 ///
 /// It is also the commit a list's pool needs (GRID_LOAD_PLAN LD23): a log with no commit since the file was opened has no
 /// state SQLite can name for other connections to read at (`ListPool`), and a clean close leaves the log empty. The keeper
 /// that made it stays open as long as the app, so the log keeps one.
 pub(crate) fn begin_run(conn: &Connection) -> Result<()> {
-    conn.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'run';")?;
-    Ok(())
+    let advanced = conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'run'", [])?;
+    Ok(expect_rows(advanced, 1, "the meta row run")?)
 }
 
 impl crate::core::Catalog {
@@ -264,15 +265,14 @@ impl crate::core::Catalog {
         Ok(disks)
     }
 
-    /// Pauses (`paused`) or resumes the lanes of `disk` (D-L27). Resuming a disk that is not paused changes nothing.
+    /// Pauses (`paused`) or resumes the lanes of `disk` (D-L27). Pausing a paused disk, or resuming one that is not paused,
+    /// changes nothing.
     pub fn set_disk_paused(&mut self, disk: &str, paused: bool) -> crate::error::Result<()> {
-        // Zero rows is normal here (pausing a paused disk, resuming one that is not paused): the count is logged.
-        let changed = if paused {
-            self.conn.execute("INSERT OR IGNORE INTO paused_disks(disk) VALUES (?1)", [disk])?
+        any_rows(if paused {
+            self.conn.execute("INSERT INTO paused_disks(disk) VALUES (?1) ON CONFLICT(disk) DO NOTHING", [disk])?
         } else {
             self.conn.execute("DELETE FROM paused_disks WHERE disk = ?1", [disk])?
-        };
-        tracing::debug!(disk, paused, changed, "the disk's pause is set");
+        });
         Ok(())
     }
 }
@@ -338,14 +338,14 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
                 "UPDATE folders SET path_key = ?1 WHERE id = ?2",
                 rusqlite::params![placeholder(0xFE, *id), id],
             )?;
-            crate::error::one_row(set, "a folder's path key")?;
+            expect_rows(set, 1, format_args!("the path key of folder {id}"))?;
         }
         if *name_key != *stored_name {
             let set = tx.execute(
                 "UPDATE folders SET name_key = ?1 WHERE id = ?2",
                 rusqlite::params![placeholder(0xFD, *id), id],
             )?;
-            crate::error::one_row(set, "a folder's name key")?;
+            expect_rows(set, 1, format_args!("the name key of folder {id}"))?;
         }
     }
     for (id, location, _, _, name_key) in &places {
@@ -369,14 +369,13 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
             "UPDATE folders SET path_key = ?1, name_key = ?2, mid = ?3 WHERE id = ?4",
             rusqlite::params![key, name_key, mid, id],
         )?;
-        crate::error::one_row(set, "a folder's keys and merged id")?;
-        // A folder with no links, or whose links are already on its merged id, moves none: zero is normal here.
-        let moved =
-            tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", rusqlite::params![mid, id])?;
-        tracing::debug!(folder = id, links = moved, "the folder's links follow its merged id");
+        expect_rows(set, 1, format_args!("the keys and the merged folder of folder {id}"))?;
+        any_rows(
+            tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", rusqlite::params![mid, id])?,
+        );
     }
     // The merged folders no folder is in any more: a key of the old algorithm, or a merged folder's last folder merged.
-    tx.execute_batch("DELETE FROM mfolders WHERE id NOT IN (SELECT mid FROM folders);")?;
+    any_rows(tx.execute("DELETE FROM mfolders WHERE id NOT IN (SELECT mid FROM folders)", [])?);
     Ok(())
 }
 
@@ -525,8 +524,7 @@ pub(crate) fn vacuum_if_owed(
         Ok(()) => {
             // The mark read above is the one row this clears.
             let cleared = conn.execute("UPDATE meta SET value = 0 WHERE key = 'vacuum_owed'", [])?;
-            crate::error::one_row(cleared, "the vacuum mark")?;
-            Ok(())
+            Ok(expect_rows(cleared, 1, "the meta row vacuum_owed")?)
         }
         Err(e) => {
             let name = path.map_or_else(|| ":memory:".to_string(), |p| p.display().to_string());
@@ -555,11 +553,9 @@ pub(crate) fn mark_unheld_missing(conn: &Connection) -> Result<()> {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut mark = tx.prepare("UPDATE links SET missing = 1 WHERE ext = ?1 AND missing = 0")?;
-        let mut marked = 0;
         for ext in exts.iter().filter(|&&ext| Ext::from_code(ext).is_none()) {
-            marked += mark.execute([ext])?;
+            any_rows(mark.execute([ext])?);
         }
-        tracing::debug!(marked, "the links of the extensions this build doesn't hold are marked missing");
         Ok(())
     })
 }
@@ -569,11 +565,10 @@ pub(crate) fn mark_unheld_missing(conn: &Connection) -> Result<()> {
 /// so a build that holds fewer looks for them at its next start (`mark_unheld_missing`). Writes nothing when the set
 /// is this build's already.
 pub(crate) fn stamp_held_exts(tx: &Connection) -> Result<()> {
-    // Zero rows when the set is this build's already: the normal case for every write after the first.
-    let stamped = tx
-        .prepare_cached("UPDATE meta SET value = ?1 WHERE key = 'held_exts' AND value IS NOT ?1")?
-        .execute([pg_model::media::held_exts()])?;
-    tracing::debug!(stamped, "the held extensions are stamped");
+    any_rows(
+        tx.prepare_cached("UPDATE meta SET value = ?1 WHERE key = 'held_exts' AND value IS NOT ?1")?
+            .execute([pg_model::media::held_exts()])?,
+    );
     Ok(())
 }
 
@@ -583,13 +578,16 @@ pub(crate) fn stamp_held_exts(tx: &Connection) -> Result<()> {
 pub(crate) fn set_borders_version(conn: &Connection, current: i64) -> Result<MarkChange> {
     // A change recomputes: a borders detection of another version is not this build's (a newer one is refused before this).
     set_mark_i64(conn, "borders_version", current, |tx| {
-        tx.execute_batch(concat!(
-            "UPDATE files SET borders_due = coalesce((SELECT 1 FROM analysis WHERE file_id = files.id AND ",
-            has_borders!(),
-            "), 0)"
-        ))?;
+        any_rows(tx.execute(
+            concat!(
+                "UPDATE files SET borders_due = coalesce((SELECT 1 FROM analysis WHERE file_id = files.id AND ",
+                has_borders!(),
+                "), 0)"
+            ),
+            [],
+        )?);
         // Every file is looked at again by the new detector: what the old one failed on is not known to fail.
-        tx.execute_batch("DELETE FROM file_failures WHERE pass = 'borders';")?;
+        any_rows(tx.execute("DELETE FROM file_failures WHERE pass = 'borders'", [])?);
         Ok(())
     })
 }
@@ -607,14 +605,13 @@ pub(crate) fn set_pairing_version(conn: &Connection, current: i64) -> Result<Mar
 /// change makes it (`set_pairing_version`), and `Catalog::pairs_again` does too.
 pub(crate) fn owe_pairs_again(tx: &Transaction) -> Result<u64> {
     // Only the rows not owed already are written: an analysis that owes its pairs keeps its row.
-    let newly = tx.execute(
+    any_rows(tx.execute(
         "INSERT OR IGNORE INTO pairs_owed(file_id)
          SELECT file_id FROM analysis WHERE pdq_dihedral IS NOT NULL AND pdq_quality >= ?1",
         [pg_model::pdq::MIN_QUALITY],
-    )?;
-    tracing::debug!(newly, "analyses newly owe their pairs");
-    tx.execute_batch("DELETE FROM pdq_pairs;")?;
-    tx.execute_batch(next_seq!())?;
+    )?);
+    any_rows(tx.execute("DELETE FROM pdq_pairs", [])?);
+    crate::sql::take_seq(tx)?;
     Ok(tx.query_row("SELECT count(*) FROM pairs_owed", [], |r| r.get(0))?)
 }
 
@@ -641,9 +638,11 @@ pub(crate) fn set_thumbs_version(
 pub(crate) fn set_taken_zone(conn: &Connection) -> Result<()> {
     let current: String = conn.query_row(TAKEN_ZONE_QUERY, [], |r| r.get(0))?;
     set_mark(conn, "taken_zone", &current, |tx| {
-        Ok(tx.execute_batch(
+        any_rows(tx.execute(
             "UPDATE analysis SET taken = unixepoch(taken_utc, 'unixepoch', 'localtime') WHERE taken_utc IS NOT NULL",
-        )?)
+            [],
+        )?);
+        Ok(())
     })
 }
 
@@ -677,7 +676,7 @@ impl Catalog {
 /// delete from the oldest row up to that seq, so the work is bounded by `keep` plus the rows deleted, not by the table.
 ///
 /// The span `scan.prune_log` covers it, with `items` the rows deleted (live, a page at a time), `owed` whether a prune
-/// was owed, and `pages` the pages deleted.
+/// was owed, and `pages` the pages deleted. A prune that deletes nothing has neither `items` nor `pages`.
 fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> {
     let span = pg_span::pg_span!(
         tracing::Level::INFO,
@@ -693,8 +692,7 @@ fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> 
         conn.query_row("SELECT seq FROM files_log ORDER BY seq DESC LIMIT 1 OFFSET ?1", [keep.max(0)], |r| r.get(0))
             .optional()?
     };
-    // `Span::record` returns the span it was called on, so the record chains into `items`: nothing is pruned yet.
-    span.record("owed", over_keep.is_some()).items(0);
+    set_field(&span, "owed", over_keep.is_some());
     if over_keep.is_none() {
         return Ok(0);
     }
@@ -704,10 +702,7 @@ fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> 
         conn.query_row("SELECT seq FROM files_log ORDER BY seq DESC LIMIT 1 OFFSET ?1", [to.max(0)], |r| r.get(0))
             .optional()?
     };
-    let Some(last) = last else {
-        span.items(0);
-        return Ok(0);
-    };
+    let Some(last) = last else { return Ok(0) };
     let page = i64::try_from(page).unwrap_or(i64::MAX).max(1);
     let mut pruned: u64 = 0;
     let mut pages: u64 = 0;
@@ -730,17 +725,19 @@ fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> 
         };
         // The baseline seeds the horizon: the one row this moves.
         let horizon = tx.execute("UPDATE meta SET value = max(value, ?1) WHERE key = 'log_horizon'", [newest])?;
-        crate::error::one_row(horizon, "the log horizon")?;
+        expect_rows(horizon, 1, "the meta row log_horizon")?;
         tx.commit()?;
+        // Counted as each page is deleted, so a prune that a later page fails still says what it did.
+        live.items(count_u64(deleted));
         pruned += count_u64(deleted);
         pages += 1;
-        live.items(count_u64(deleted));
+        span.items(pruned);
+        set_field(&span, "pages", pages);
         pg_span::tick();
         if newest >= last {
             break;
         }
     }
-    span.record("pages", pages).items(pruned);
     Ok(pruned)
 }
 
@@ -829,23 +826,18 @@ mod log_prune_tests {
             assert_eq!(prune_log(&c.conn, 20, 12, 4).unwrap(), 13);
             assert_eq!(prune_log(&c.conn, 20, 12, 4).unwrap(), 0);
         });
-        // The capture takes every thread's records, so this test's prune is found by its count (no other test prunes 13
-        // rows while it runs); a prune that owed nothing can be any test's, and one is this test's.
         let prunes: Vec<_> =
             records.iter().filter(|r| r.kind == pg_testkit::Kind::Close && r.name == "scan.prune_log").collect();
-        // The rows deleted are a counter, an event of its own (`Span::items`), not a field of the span's close.
-        let counted = records.iter().any(|r| {
-            r.kind == pg_testkit::Kind::Event && r.target == pg_span::COUNT_TARGET && r.field("items") == Some("13")
-        });
-        assert!(counted, "the owed prune's rows: {prunes:?}");
-        let owed = prunes.iter().find(|r| r.field("owed") == Some("true")).expect("the owed prune's span");
+        let [owed, kept] = prunes.as_slice() else { panic!("one span a prune: {prunes:?}") };
+        assert_eq!((owed.field("owed"), owed.field("items")), (Some("true"), Some("13")));
         assert_eq!(owed.field("pages"), Some("4"), "pages of 4, 4, 4 and 1 rows");
-        assert!(prunes.iter().any(|r| r.field("owed") == Some("false")), "the prune under its keep: {prunes:?}");
+        assert_eq!(kept.field("owed"), Some("false"), "the prune under its keep: {kept:?}");
     }
 }
 
 #[cfg(test)]
 mod key_version_tests {
+    use pg_dbfile::any_rows;
     use pg_model::ids::{FileId, FolderId};
     use pg_model::rules::PathRules;
     use pg_platform::native::PATH_RULES;
@@ -856,6 +848,7 @@ mod key_version_tests {
     use crate::fixture::{File, insert, state};
     use crate::test_support::versions;
     use crate::types::key_version_text;
+    use crate::upgrade::Progress;
 
     /// Seeds the `key_version` mark into a file a test made by hand, as an earlier layout (its rows are the test's): a file
     /// without the mark is refused as one that predates it, so the test that means to carry its rows seeds it. The
@@ -949,7 +942,7 @@ mod key_version_tests {
         drop(raw);
         let c = Catalog::prepare(&path, versions(), PATH_RULES).unwrap();
         // The preparation only starts the keys step: its batches make the keys this build's.
-        assert!(c.run_upgrades(&|| false).is_ok(), "the keys step runs");
+        assert_eq!(c.run_upgrades(&|| false).unwrap(), Progress::Done);
         assert_eq!(keys_of(&c), keys, "the keys are this build's again");
         assert_eq!(super::meta_text(&c.conn, "key_version").as_deref(), Some(key_version_text().as_str()));
         let stale: i64 = c.conn.query_row("SELECT count(*) FROM mfolders WHERE key = x'00'", [], |r| r.get(0)).unwrap();
@@ -988,7 +981,8 @@ mod key_version_tests {
         state::add_scan(&c, 1, &spelled(PATH_RULES, r"D:\p")).unwrap();
         state::add_folder(&c, 1, &spelled(PATH_RULES, r"D:\p")).unwrap();
         let tx = c.conn.unchecked_transaction().unwrap();
-        tx.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1);").unwrap();
+        // Volume 1 is there already when the folder made it.
+        any_rows(tx.execute("INSERT INTO volumes(id, serial) VALUES (1, 1) ON CONFLICT DO NOTHING", []).unwrap());
         {
             let jpg = pg_model::media::Ext::of("jpg").unwrap().code();
             let mut file = tx
@@ -1023,7 +1017,7 @@ mod key_version_tests {
             .unwrap();
         drop(c);
         let c = Catalog::prepare(&path, versions(), PATH_RULES).unwrap();
-        assert!(c.run_upgrades(&|| false).is_ok(), "the keys step runs");
+        assert_eq!(c.run_upgrades(&|| false).unwrap(), Progress::Done);
         let wrong: i64 = c
             .conn
             .query_row(
@@ -1072,6 +1066,7 @@ mod tests {
     use crate::types::TAKEN_ZONE_QUERY;
     use crate::types::rules_name;
     use crate::types::{Recorded, RootSet};
+    use crate::upgrade::Progress;
     use crate::work::pending_import_sql;
     use pg_model::notice::Carried;
 
@@ -1147,7 +1142,7 @@ mod tests {
             assert_eq!(set.unwrap(), 1);
         }
         assert!(c.wal_bytes().unwrap() > 0, "the writes are in the WAL");
-        assert!(c.pairs_again().is_ok(), "the pairs are owed again");
+        assert_eq!(c.pairs_again().unwrap(), 0, "a catalog with no picture owes no pairs");
         assert_eq!(c.wal_bytes().unwrap(), 0, "the WAL is still in the -wal file after `pairs_again`");
         drop(c);
         pg_testkit::remove_app_folder(&dir).expect("the scratch folder is removed");
@@ -1716,7 +1711,7 @@ mod tests {
             assert_eq!(c.conn.execute("UPDATE meta SET value = 'jpg,xyz;mp4' WHERE key = 'held_exts'", []).unwrap(), 1);
         }
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
-        assert!(c.run_upgrades(&|| false).is_ok(), "the keys step runs");
+        assert_eq!(c.run_upgrades(&|| false).unwrap(), Progress::Done);
         let missing: (i64, i64) = c
             .conn
             .query_row(
@@ -1793,7 +1788,8 @@ mod tests {
         // The pairing after the scan stamps it too (its rebinds revive rows).
         assert_eq!(c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap(), 1);
         let coverage = crate::pair::Coverage { complete: true, skipped: &[] };
-        assert!(lease(&mut c, scan, &p(rules, r"D:\x")).pair_after_scan(coverage).is_ok(), "the pairing ran");
+        let paired = lease(&mut c, scan, &p(rules, r"D:\x")).pair_after_scan(coverage).unwrap();
+        assert!(!paired.stopped, "the pairing ran to its last page: {paired:?}");
         assert_eq!(mark(&c), pg_model::media::held_exts(), "the pairing after the scan stamps the mark");
         // The other build records a row of an extension this one doesn't hold, and stamps its set.
         let sql = "UPDATE links SET ext = ?2 WHERE name = ?1";
@@ -1801,7 +1797,7 @@ mod tests {
         assert_eq!(c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap(), 1);
         drop(c);
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
-        assert!(c.run_upgrades(&|| false).is_ok(), "the keys step runs");
+        assert_eq!(c.run_upgrades(&|| false).unwrap(), Progress::Done);
         assert!(!present(&c, "b.jpg") && present(&c, "a.jpg"), "another build's set: looked for, and marked missing");
         assert_eq!(mark(&c), pg_model::media::held_exts());
         // With this build's set as the mark, a start reads no file: a row it doesn't hold is left as it is.
@@ -2002,11 +1998,11 @@ mod tests {
         raw::older_import_version(&c);
         let (pending, seq) = state(&c, item.id);
         assert!(!pending, "current for that build");
-        raw::start_import_version(&c);
+        assert_eq!(raw::start_import_version(&c), super::MarkChange::Raised);
         let (pending, after) = state(&c, item.id);
         assert!(pending && after > seq);
         // Done once.
-        raw::start_import_version(&c);
+        assert_eq!(raw::start_import_version(&c), super::MarkChange::Same);
         assert_eq!(raw::file_seq(&c, item.id), after);
     }
 

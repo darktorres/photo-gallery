@@ -71,10 +71,7 @@ fn pdb_id(record: &[u8; 24]) -> Option<String> {
     let first = u32_at(record, 4)?;
     let second = u16_at(record, 8)?;
     let third = u16_at(record, 10)?;
-    let mut rest = String::new();
-    for byte in record.get(12..20)? {
-        rest.push_str(&format!("{byte:02X}"));
-    }
+    let rest = pg_model::text::hex_upper(record.get(12..20)?);
     let age = u32_at(record, 20)?;
     Some(format!("{first:08X}{second:04X}{third:04X}{rest}{age:X}"))
 }
@@ -96,14 +93,7 @@ pub(super) fn elf_build_id(notes: &[u8]) -> Option<String> {
         let next = data_at.checked_add(aligned(data_length)?)?;
         if kind == BUILD_ID && notes.get(name_at..name_at.checked_add(name_length)?)? == b"GNU\0" {
             let data = notes.get(data_at..data_at.checked_add(data_length)?)?;
-            if data.is_empty() {
-                return None;
-            }
-            let mut hex = String::with_capacity(data.len() * 2);
-            for byte in data {
-                hex.push_str(&format!("{byte:02x}"));
-            }
-            return Some(hex);
+            return (!data.is_empty()).then(|| pg_model::text::hex(data));
         }
         at = next;
     }

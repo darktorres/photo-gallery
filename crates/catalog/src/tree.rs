@@ -25,6 +25,7 @@
 //!
 //! A move is within one volume: a directory listed at a place on another volume is a second listing, not a move.
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::ids::FileIdentity;
 use pg_model::location::Location;
 use pg_model::name::Name;
@@ -167,11 +168,11 @@ pub(crate) fn directory_of(conn: &Connection, identity: FileIdentity) -> Result<
 /// is changed to this one (the other directory goes when no row names it).
 pub(crate) fn name_directory(conn: &Connection, folder: i64, identity: FileIdentity) -> Result<()> {
     let directory = directory_of(conn, identity)?;
-    // Zero rows when the row already names this directory: the usual case for a folder the scan has seen before.
-    let changed = conn
-        .prepare_cached("UPDATE folders SET directory_id = ?2 WHERE id = ?1 AND directory_id IS NOT ?2")?
-        .execute(params![folder, directory])?;
-    tracing::debug!(folder, changed, "a folder is named by its directory");
+    // No row changes when it already names this directory: the usual case for a folder the scan has seen before.
+    any_rows(
+        conn.prepare_cached("UPDATE folders SET directory_id = ?2 WHERE id = ?1 AND directory_id IS NOT ?2")?
+            .execute(params![folder, directory])?,
+    );
     Ok(())
 }
 
@@ -201,25 +202,22 @@ fn merge_rows(conn: &Connection, rules: PathRules, keep: i64, drop: i64) -> Resu
         .execute(params![keep, drop])?,
     );
     for table in MANY_NAMERS {
-        let repointed =
-            conn.execute(&format!("UPDATE {table} SET folder_id = ?1 WHERE folder_id = ?2"), params![keep, drop])?;
-        tracing::debug!(table, repointed, "a merged folder's rows move to the kept one");
+        any_rows(
+            conn.execute(&format!("UPDATE {table} SET folder_id = ?1 WHERE folder_id = ?2"), params![keep, drop])?,
+        );
     }
     for table in UNIQUE_NAMERS {
-        // The kept row names its place already: the dropped one's row goes with the drop. Either count may be zero.
-        let repointed = conn.execute(
+        // The kept row names its place already: the dropped one's row goes with the drop.
+        any_rows(conn.execute(
             &format!(
                 "UPDATE {table} SET folder_id = ?1 WHERE folder_id = ?2
                  AND NOT EXISTS (SELECT 1 FROM {table} WHERE folder_id = ?1)"
             ),
             params![keep, drop],
-        )?;
-        let dropped = conn.execute(&format!("DELETE FROM {table} WHERE folder_id = ?1"), [drop])?;
-        tracing::debug!(table, repointed, dropped, "a merged folder's one-row names are moved or dropped");
+        )?);
+        any_rows(conn.execute(&format!("DELETE FROM {table} WHERE folder_id = ?1"), [drop])?);
     }
-    let parked =
-        conn.execute("UPDATE file_writes SET parked_folder = ?1 WHERE parked_folder = ?2", params![keep, drop])?;
-    tracing::debug!(parked, "a merged folder's parked writes move to the kept one");
+    any_rows(conn.execute("UPDATE file_writes SET parked_folder = ?1 WHERE parked_folder = ?2", params![keep, drop])?);
     let children: Vec<(i64, Vec<u8>, Vec<u8>)> = conn
         .prepare_cached("SELECT id, name, name_key FROM folders WHERE parent_id = ?1 ORDER BY id")?
         .query_map([drop], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -237,16 +235,16 @@ fn merge_rows(conn: &Connection, rules: PathRules, keep: i64, drop: i64) -> Resu
                 moved = moved.saturating_add(merge_rows(conn, rules, kept, child)?);
             }
             None => {
-                let moved = conn
+                let reparented = conn
                     .prepare_cached("UPDATE folders SET parent_id = ?1 WHERE id = ?2")?
                     .execute(params![keep, child])?;
-                crate::error::one_row(moved, "a child folder moved under the kept one")?;
+                expect_rows(reparented, 1, format_args!("the child folder {child}, moved under folder {keep}"))?;
                 rekey(conn, rules, child, &keep_at.child(&Name::from_raw(&name)))?;
             }
         }
     }
     let deleted = conn.prepare_cached("DELETE FROM folders WHERE id = ?1")?.execute([drop])?;
-    crate::error::one_row(deleted, "the dropped folder's row")?;
+    expect_rows(deleted, 1, format_args!("the folder {drop}, merged into folder {keep}"))?;
     Ok(moved)
 }
 
@@ -263,9 +261,8 @@ pub(crate) const UNNAMED: &str = "NOT EXISTS (SELECT 1 FROM folders c WHERE c.pa
     AND NOT EXISTS (SELECT 1 FROM file_writes WHERE parked_folder = folders.id)";
 
 /// Deletes row `folder` if nothing names it, then each row above it that is left with nothing (a volume's root goes too
-/// when nothing is under it). Returns how many rows went. The merged folders left with no row are the caller's to delete.
-pub(crate) fn prune_chain(conn: &Connection, folder: i64) -> Result<u64> {
-    let mut gone = 0;
+/// when nothing is under it). The merged folders left with no row are the caller's to delete.
+pub(crate) fn prune_chain(conn: &Connection, folder: i64) -> Result<()> {
     let mut at = Some(folder);
     while let Some(id) = at {
         let parent: Option<i64> =
@@ -275,10 +272,9 @@ pub(crate) fn prune_chain(conn: &Connection, folder: i64) -> Result<u64> {
         if deleted == 0 {
             break;
         }
-        gone += 1;
         at = parent;
     }
-    Ok(gone)
+    Ok(())
 }
 
 /// Moves row `old` to the place `new`, the place its directory is at now (a folder renamed or moved, found by the walk).
@@ -311,7 +307,7 @@ pub(crate) fn move_folder(conn: &Connection, rules: PathRules, old: i64, new: &L
         let moved = conn
             .prepare_cached("UPDATE folders SET parent_id = ?2, name = ?3, name_key = ?4 WHERE id = ?1")?
             .execute(params![old, parent, v.name, v.name_key])?;
-        crate::error::one_row(moved, "the moved folder's row")?;
+        expect_rows(moved, 1, format_args!("the moved folder {old}"))?;
         rekey(conn, rules, old, new)?;
         Ok((old, merged_folder(conn, &v.merged)?))
     })
@@ -326,7 +322,7 @@ fn rekey(conn: &Connection, rules: PathRules, id: i64, loc: &Location) -> Result
             "UPDATE folders SET name = ?2, name_key = ?3, path = ?4, path_key = ?5, mid = ?6 WHERE id = ?1",
         )?
         .execute(params![id, v.name, v.name_key, v.path, v.path_key, mid])?;
-    crate::error::one_row(updated, "a folder row being re-keyed")?;
+    expect_rows(updated, 1, format_args!("the values of folder {id}"))?;
     let children: Vec<(i64, Vec<u8>)> = conn
         .prepare_cached("SELECT id, name FROM folders WHERE parent_id = ?1 ORDER BY id")?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -341,15 +337,22 @@ fn rekey(conn: &Connection, rules: PathRules, id: i64, loc: &Location) -> Result
 /// now: a folder's case on disk can change, and the tree shows the disk's. The chain is walked from the volume's root down,
 /// so each row's `path` is its parent's (already spelled) and its name: a row whose stored path is another is rekeyed
 /// ([`rekey`], which takes the rows below it along). The keys do not change with the spelling (the Windows rules fold
-/// case). Returns the merged folder of `loc`'s row, which must exist (its chain made by [`ensure_place`]).
-pub(crate) fn respell(conn: &Connection, rules: PathRules, loc: &Location) -> Result<i64> {
+/// case), so every row keeps its id and its merged folder: what [`row_of`] or [`ensure_place`] read of it still holds.
+pub(crate) fn respell(conn: &Connection, rules: PathRules, loc: &Location) -> Result<()> {
     for here in chain(loc) {
         if let Some((id, _)) = row_of(conn, rules, &here)? {
             respell_row(conn, rules, id, &here)?;
         }
     }
-    let (_, mid) = row_of(conn, rules, loc)?.ok_or(Error::Stored { what: "a folder's row, which its chain makes" })?;
-    Ok(mid)
+    Ok(())
+}
+
+/// The row of `loc` with the spelling `loc` has: made with its chain if the tree lacks it ([`ensure_place`]), and the rows
+/// it has already respelled ([`respell`]). Returns the row's id and its merged folder.
+pub(crate) fn ensure_spelled(conn: &Connection, rules: PathRules, loc: &Location) -> Result<(i64, i64)> {
+    let row = ensure_place(conn, rules, loc)?;
+    respell(conn, rules, loc)?;
+    Ok(row)
 }
 
 /// The row `id`, of the place `loc`, takes the spelling of `loc` when its own path is another (see [`respell`]).
@@ -386,7 +389,7 @@ pub(crate) fn link_carried_page(conn: &Connection, rules: PathRules, after: i64,
         let Some(loc) = rules.parse_location(serial.cast_unsigned(), &path) else {
             tracing::warn!(folder = id, "a carried folder's place doesn't parse under the path rules; not carried");
             let dropped = conn.prepare_cached("DELETE FROM folders WHERE id = ?1")?.execute([id])?;
-            crate::error::one_row(dropped, "a carried folder's unparsed row")?;
+            expect_rows(dropped, 1, format_args!("the carried folder {id}, whose place doesn't parse"))?;
             continue;
         };
         let v = values(rules, &loc);
@@ -394,7 +397,7 @@ pub(crate) fn link_carried_page(conn: &Connection, rules: PathRules, after: i64,
         let linked = conn
             .prepare_cached("UPDATE folders SET parent_id = ?1, name = ?2, name_key = ?3 WHERE id = ?4")?
             .execute(params![parent, v.name, v.name_key, id])?;
-        crate::error::one_row(linked, "a carried folder's row")?;
+        expect_rows(linked, 1, format_args!("the carried folder {id}"))?;
     }
     Ok(last)
 }
@@ -668,15 +671,11 @@ mod tests {
             let row = |text: &str| row_of(&c.conn, rules, &p(rules, &spelled(rules, text))).unwrap().map(|r| r.0);
             let deep = ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\b"))).unwrap().0;
             let sibling = ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\c"))).unwrap().0;
-            assert_eq!(prune_chain(&c.conn, deep).unwrap(), 1, "only the row goes: its parent has a sibling");
+            prune_chain(&c.conn, deep).unwrap();
             assert_eq!(row(r"D:\r\a\b"), None);
             assert!(row(r"D:\r\a").is_some(), "the parent stays while its sibling needs it");
-            assert_eq!(
-                prune_chain(&c.conn, sibling).unwrap(),
-                2,
-                "the sibling and its parent go; the root's row stays"
-            );
-            assert_eq!(row(r"D:\r\a"), None);
+            prune_chain(&c.conn, sibling).unwrap();
+            assert_eq!((row(r"D:\r\a\c"), row(r"D:\r\a")), (None, None), "the sibling and its parent go");
             assert!(row(r"D:\r").is_some(), "the library's folder is named by its root");
         }
     }
@@ -690,8 +689,13 @@ mod tests {
         let lower = ensure_place(&c.conn, rules, &p(rules, r"D:\r\a\b")).unwrap();
         let key_before: Vec<u8> =
             c.conn.query_row("SELECT path_key FROM folders WHERE id = ?1", [lower.0], |r| r.get(0)).unwrap();
-        let mid = respell(&c.conn, rules, &p(rules, r"D:\R\A")).unwrap();
-        assert_eq!(mid, ensure_place(&c.conn, rules, &p(rules, r"D:\r\a")).unwrap().1);
+        let row = ensure_place(&c.conn, rules, &p(rules, r"D:\r\a")).unwrap();
+        assert_eq!(ensure_spelled(&c.conn, rules, &p(rules, r"D:\R\A")).unwrap(), row, "the same row");
+        assert_eq!(
+            row_of(&c.conn, rules, &p(rules, r"D:\r\a")).unwrap(),
+            Some(row),
+            "the row keeps its id and its merged folder"
+        );
         let stored = |id: i64| -> (Vec<u8>, Vec<u8>) {
             c.conn
                 .query_row("SELECT name, path FROM folders WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))

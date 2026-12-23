@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use pg_model::containers::QueueExt as _;
 use pg_model::location::Location;
 use pg_model::num::count_u64;
 use pg_model::progress::{Mark, PassPhase, Progress};
@@ -112,8 +113,7 @@ impl Running {
             self.marks.push_back((active, counted));
         }
         while self.marks.get(1).is_some_and(|&(at, _)| at + RATE_WINDOW <= active) {
-            // The drain removes the stale mark when it drops: that removal is what this loop is for.
-            drop(self.marks.drain(..1));
+            self.marks.drop_front();
         }
     }
 
@@ -950,6 +950,9 @@ impl Drop for PhaseGuard<'_> {
 mod tests {
     use std::sync::mpsc;
 
+    use pg_model::meter::Counter;
+    use pg_testkit::Kind;
+
     use super::*;
 
     /// The second a ten-minute pause ends at, in the clock tests that take their times from `at`: it starts at the tenth
@@ -1231,42 +1234,37 @@ mod tests {
     fn a_ledger_change_calls_its_hook_and_nothing_without_one() {
         let ctl = Control::new();
         ctl.ledger_changed();
-        // One entry per call of the hook: the hook may run on any thread that announces a change.
-        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Counter::new());
         let counted = calls.clone();
-        ctl.on_ledger_change(move || counted.lock().unwrap().push(())).unwrap();
+        ctl.on_ledger_change(move || counted.add(1)).unwrap();
         ctl.ledger_changed();
         ctl.ledger_changed();
-        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
     fn a_burst_of_file_changes_reaches_the_hook_a_few_times_and_the_phase_edges_always_do() {
         let ctl = Control::new();
-        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Counter::new());
         let counted = calls.clone();
-        ctl.on_change(move || counted.lock().unwrap().push(())).unwrap();
+        ctl.on_change(move || counted.add(1)).unwrap();
         let phase = ctl.begin(PassPhase::Import, 1000);
-        assert_eq!(calls.lock().unwrap().len(), 1, "the phase's begin always reaches the hook");
+        assert_eq!(calls.get(), 1, "the phase's begin always reaches the hook");
         for _ in 0..1000 {
             ctl.add(1, false);
         }
-        let during = calls.lock().unwrap().len();
+        let during = calls.get();
         assert!(during <= 3, "a burst within the notice interval is a notice or two, not {during}");
         drop(phase);
-        assert_eq!(calls.lock().unwrap().len(), during + 1, "the phase's end always reaches the hook");
+        assert_eq!(calls.get(), during + 1, "the phase's end always reaches the hook");
     }
 
     /// The progress is read from `snapshot` while the phase runs; the phase's span carries the progress it ended with, and
-    /// the phase is idle once its guard drops. The total of 25 is this test's own: the resumed phases of the other tests
-    /// also make `phase.import` spans while this capture runs (a resumed phase's total is its carried count plus what is
-    /// left, 10 among them), so the span is found by a total no other test's phase reaches.
+    /// the phase is idle once its guard drops.
     #[test]
     fn a_dropped_phase_guard_ends_its_span_with_the_progress_and_goes_idle() {
         let ctl = Control::new();
-        // The records capture: the phase's counters (items, failed, bytes, total) are events the file layer reads into the
-        // span's end record, so the end record is where they are checked.
-        let (_, records) = pg_testkit::capture_records(|| {
+        let (_, records) = pg_testkit::capture(|| {
             let phase = ctl.begin(PassPhase::Import, 25);
             ctl.add(5, false);
             ctl.add(7, true);
@@ -1275,13 +1273,14 @@ mod tests {
             drop(phase);
         });
         assert_eq!(ctl.snapshot().phase, PassPhase::Idle);
-        let end = records
+        let span = records
             .iter()
-            .find(|r| r["kind"] == "end" && r["msg"] == "phase.import" && r["fields"]["total"] == 25)
-            .expect("the phase's span end is recorded");
-        assert_eq!(end["items"], 2);
-        assert_eq!(end["failed"], 1);
-        assert_eq!(end["bytes"], 12);
+            .find(|r| r.kind == Kind::Close && r.target == "pg_jobs::control" && r.name == "phase.import")
+            .expect("the phase's span is recorded");
+        assert_eq!(span.field("total"), Some("25"));
+        assert_eq!(span.field("items"), Some("2"));
+        assert_eq!(span.field("failed"), Some("1"));
+        assert_eq!(span.field("bytes"), Some("12"));
     }
 
     #[test]
@@ -1375,13 +1374,12 @@ mod tests {
         assert!(!a.checkpoint(), "a stopped lane's checkpoint says stop");
     }
 
-    /// A lane's phase is its own: the root's progress does not move, and the lane's span is named for its phase. The total
-    /// of 7 is this test's own, so its span is told from the other tests' phases.
+    /// A lane's phase is its own: the root's progress does not move, and the lane's span is named for its phase.
     #[test]
     fn a_lanes_phase_is_its_own_and_its_span_names_the_phase() {
         let root = Control::new();
         let lane = root.lane();
-        let (_, records) = pg_testkit::capture_records(|| {
+        let (_, records) = pg_testkit::capture(|| {
             let phase = lane.begin(PassPhase::Import, 7);
             // One file done (`add` counts a file, whatever its bytes).
             lane.add(3, false);
@@ -1389,31 +1387,28 @@ mod tests {
             assert_eq!(root.snapshot().phase, PassPhase::Idle, "a lane's phase is not the root's");
             drop(phase);
         });
-        let spans = records
+        let totals: Vec<_> = records
             .iter()
-            .filter(|r| r["kind"] == "end" && r["msg"] == "phase.import" && r["fields"]["total"] == 7)
-            .count();
-        assert_eq!(spans, 1, "one phase, one span");
+            .filter(|r| r.kind == Kind::Close && r.name == "phase.import")
+            .map(|r| r.field("total"))
+            .collect();
+        assert_eq!(totals, [Some("7")], "one phase, one span");
     }
 
     /// A change the throttle holds back reaches the hook by a trailing call, with no later change to carry it.
     #[test]
     fn a_held_change_reaches_the_hook_without_a_later_change() {
         let ctl = Control::new();
-        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Counter::new());
         let counted = calls.clone();
-        ctl.on_change(move || counted.lock().unwrap().push(())).unwrap();
+        ctl.on_change(move || counted.add(1)).unwrap();
         let _phase = ctl.begin(PassPhase::Import, 1000);
         // The phase's begin reaches the hook (1). The first change of the count does at once (2). The second falls within
         // the notice interval, is held back, and no change follows it: its trailing call is the third (3).
         ctl.add(1, false);
         ctl.add(1, false);
         assert_eq!(ctl.snapshot().done, 2, "both changes are in the progress");
-        pg_testkit::wait_until(
-            Duration::from_secs(5),
-            || "the held change reaches the hook",
-            || calls.lock().unwrap().len() >= 3,
-        );
+        pg_testkit::wait_until(Duration::from_secs(5), || "the held change reaches the hook", || calls.get() >= 3);
     }
 
     #[test]

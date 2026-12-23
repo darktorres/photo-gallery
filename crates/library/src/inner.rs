@@ -147,9 +147,8 @@ impl Inner {
     }
 
     /// Binds the lane's tuners to `drive` (the coordinator's probe of its roots): a different drive starts them again.
-    /// Whether the drive changed.
-    pub(crate) fn bind_drive(&self, drive: Option<&Drive>) -> bool {
-        self.tuning().bind(drive.map(Binding::of))
+    pub(crate) fn bind_drive(&self, drive: Option<&Drive>) {
+        self.tuning().bind(drive.map(Binding::of));
     }
 
     /// The reads in flight the lane's last tuned pass let through, if one ran.

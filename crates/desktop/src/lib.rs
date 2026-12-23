@@ -3,14 +3,9 @@
 //! are in the area crates it links: `pg-desktop-shared`, `pg-desktop-media`, `pg-desktop-gallery`, `pg-desktop-search`
 //! and `pg-desktop-library`, over `pg-desktop-core`.
 
-// The cxx-qt and cxx bridges of the app's module (src/bridges/): cxx-qt-build takes one directory per QML module. Its
-// generated code writes `unsafe` and `pub` on every item, and the state structs are `pub` because that code names them
-// (E0446); none of it is reachable from the crate root.
-#[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
-#[expect(
-    clippy::float_cmp,
-    reason = "cxx-qt's generated setters compare each f64 property exactly, to skip a set that changes nothing"
-)]
+// The cxx-qt and cxx bridges of the app's module (src/bridges/): cxx-qt-build takes one directory per QML module. The
+// generated code writes `pub` on every item, and the state structs are `pub` because that code names them (E0446); none
+// of it is reachable from the crate root.
 #[expect(
     unreachable_pub,
     reason = "cxx and cxx-qt write `pub` on the items they generate, and the state structs they name are `pub` (E0446)"
@@ -22,6 +17,8 @@ mod shell;
 mod startup;
 mod test_hooks;
 
+#[cfg(debug_assertions)]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io::Write;
 
@@ -114,10 +111,10 @@ pub fn check_live_reload_mapping() -> Vec<String> {
         };
         let mut checked = 0;
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("qml")) {
+            if entry.path().extension() != Some(OsStr::new("qml")) {
                 continue;
             }
+            let name = entry.file_name().to_string_lossy().into_owned();
             let url = QUrl::from(format!("{}{name}", qrc_folder(uri)).as_str());
             let read = String::from(&live_reload::ffi::intercepted_qml_file(engine, &url));
             if std::path::Path::new(&read).canonicalize().ok() != dir.join(&name).canonicalize().ok() {

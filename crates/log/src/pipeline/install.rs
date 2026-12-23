@@ -13,9 +13,9 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{MutexGuard, Once};
+use std::time::{Duration, Instant};
 
 use pg_platform::append;
 use pg_platform::live;
@@ -24,7 +24,7 @@ use serde_json::json;
 use tracing_subscriber::layer::{Identity, Layer, SubscriberExt};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
-use super::file::{self, lock};
+use super::file::{self, lock, lock_within};
 use super::filter::{self, Floor, Union};
 use super::layer::{self, FileLayer, exit_hook};
 use super::panic;
@@ -42,9 +42,10 @@ const LATE_DEADLINE_MS: u64 = 60_000;
 /// running at the bound is left to the next start, as it was before the wait.
 pub(super) const SHUTDOWN_WAIT_MS: u64 = 2_000;
 
-/// The longest [`shutdown`] waits for the writer thread to write the records queued before the session's end. A healthy
-/// disk writes them in milliseconds; the bound keeps a stuck disk from holding the process's exit (the watchdog has then
-/// reported the blocked write to the fallback file).
+/// The longest [`shutdown`] waits in all: for the state, for room in the writer's queue for the session's end, and for
+/// the writer thread to write that record and those before it. A healthy disk writes them in milliseconds; the bound
+/// keeps a stuck disk from holding the process's exit (the watchdog has then reported the blocked write to the fallback
+/// file).
 const FLUSH_WAIT_MS: u64 = 5_000;
 
 /// Set once the run file is attached and its buffer written: a record then goes to the writer's queue without the state
@@ -150,7 +151,8 @@ where
     if let Some(error) = parse_error {
         let mut record =
             Record::new(Kind::Event, Level::Warn, "pg_log::filter", "PG_LOG is not valid: the floor is in force");
-        record.fields.extend([("error".to_string(), json!(error)), ("directives".to_string(), json!(directives))]);
+        record.set("error", json!(error));
+        record.set("directives", json!(directives));
         submit(record);
     }
 
@@ -169,7 +171,7 @@ where
             "pg_log::install",
             "a tracing subscriber was already set: the log gets no tracing events",
         );
-        record.fields.extend([("error".to_string(), json!(error.to_string()))]);
+        record.set("error", json!(error.to_string()));
         submit(record);
     }
     if let Err(error) = tracing_log::LogTracer::init() {
@@ -179,7 +181,7 @@ where
             "pg_log::install",
             "a log crate logger was already set: its records are not routed",
         );
-        record.fields.extend([("error".to_string(), json!(error.to_string()))]);
+        record.set("error", json!(error.to_string()));
         submit(record);
     }
     pg_span::set_exit_hook(exit_hook);
@@ -232,7 +234,7 @@ pub(super) fn attach(home: &Path) -> io::Result<()> {
     }
     if dropped > 0 {
         let mut record = Record::new(Kind::Event, Level::Warn, "pg_log::session", "log records dropped before attach");
-        record.fields.extend([("dropped".to_string(), json!(dropped))]);
+        record.set("dropped", json!(dropped));
         file::write_record(record);
     }
     ATTACHED.store(true, Ordering::SeqCst);
@@ -245,42 +247,48 @@ pub(super) fn attach(home: &Path) -> io::Result<()> {
 /// the record schema ([`super::record::SCHEMA`]).
 fn session_record(about: &str, home: &Path, pid: u32, process_start_ms: u64) -> Record {
     let mut record = Record::new(Kind::Session, Level::Info, "pg_log::session", "session");
-    record.fields.extend([
-        ("schema".to_string(), json!(super::record::SCHEMA)),
-        ("build".to_string(), json!(about)),
-        ("data_folder".to_string(), json!(home.display().to_string())),
-        ("pid".to_string(), json!(pid)),
-        ("process_created_ms".to_string(), json!(process_start_ms)),
-        ("start_ms".to_string(), json!(pg_platform::clock::unix_now_ms())),
-        ("utc_offset_min".to_string(), json!(i64::from(pg_platform::clock::utc_offset_minutes()))),
-    ]);
+    record.set("schema", json!(super::record::SCHEMA));
+    record.set("build", json!(about));
+    record.set("data_folder", json!(home.display().to_string()));
+    record.set("pid", json!(pid));
+    record.set("process_created_ms", json!(process_start_ms));
+    record.set("start_ms", json!(pg_platform::clock::unix_now_ms()));
+    record.set("utc_offset_min", json!(i64::from(pg_platform::clock::utc_offset_minutes())));
     record
 }
 
 /// Ends the run cleanly: writes the `session_end` record (the run then has an end, and records may still follow it), and
-/// waits (for at most [`FLUSH_WAIT_MS`]) until the writer thread has written it and everything queued before it. An
-/// unattached buffer is dropped, except its warnings and errors, which go to the fallback file. Call it once, at exit.
+/// waits until the writer thread has written it and everything queued before it. All of that takes at most
+/// [`FLUSH_WAIT_MS`]. An unattached buffer is dropped, except its warnings and errors, which go to the fallback file.
+/// Call it once, at exit.
 ///
-/// The public `shutdown` (pipeline/mod.rs) then waits for the restart pass, for at most `SHUTDOWN_WAIT_MS`. This function
-/// releases the state's lock before it returns, which the wait needs: the pass submits its warnings through that lock.
-pub(super) fn shutdown() {
-    let attached = {
-        let mut guard = lock(&STATE);
-        let Some(state) = guard.as_mut() else { return };
-        if matches!(state.phase, Phase::Attached) {
-            file::write_record(Record::new(Kind::SessionEnd, Level::Info, "pg_log::session", "session end"));
-            true
-        } else {
-            if matches!(state.phase, Phase::Buffering { .. }) {
-                let outs = state.detach();
-                write_outs(outs);
-            }
-            false
-        }
+/// Returns `false` when the session's end could not be handed to the writer in time: the run then has no end, and the
+/// next start marks it as died. The public `shutdown` (`lifecycle`) says so, and waits for the restart pass, for at
+/// most `SHUTDOWN_WAIT_MS`. The state's lock is released before anything is written, so no other thread waits for it
+/// meanwhile.
+pub(super) fn shutdown() -> bool {
+    let deadline = Instant::now() + Duration::from_millis(FLUSH_WAIT_MS);
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let late = || file::post_failure("the run file's last writes did not finish within the exit wait".to_string());
+    let Some(mut guard) = lock_within(&STATE, left()) else {
+        late();
+        return false;
     };
-    if attached && !file::flush(Duration::from_millis(FLUSH_WAIT_MS)) {
-        file::post_failure("the run file's last writes did not finish within the exit wait".to_string());
+    let Some(state) = guard.as_mut() else { return true };
+    let attached = matches!(state.phase, Phase::Attached);
+    // Only a buffer has something to give; the other phases are left as they are.
+    let outs = state.detach();
+    drop(guard);
+    write_outs(outs, |record| write_or_fallback(record, left()));
+    if !attached {
+        return true;
     }
+    let end = Record::new(Kind::SessionEnd, Level::Info, "pg_log::session", "session end");
+    let ended = file::write_record_within(end, left()).is_ok();
+    if !(ended && file::flush(left())) {
+        late();
+    }
+    ended
 }
 
 /// Waits until the records submitted so far are in the run file, for at most `bound` (the writer thread writes them in
@@ -304,7 +312,7 @@ pub fn session_end_died(run_file: &Path) -> io::Result<bool> {
         line.push(b'\n');
     }
     let mut record = Record::new(Kind::SessionEnd, Level::Info, "pg_log::session", "session end (died)");
-    record.fields.extend([("died".to_string(), json!(true))]);
+    record.set("died", json!(true));
     line.extend_from_slice(&record.to_line());
     append::open(run_file)?.write_line(&line)?;
     // The claim is held until the mark is written: releasing it is the effect.
@@ -330,53 +338,57 @@ pub(crate) fn submit(record: Record) {
         file::write_record(record);
         return;
     }
-    let outs = {
-        let mut guard = lock(&STATE);
-        match guard.as_mut() {
-            Some(state) => state.route(record, pg_span::mono_ms()),
-            None => return,
-        }
-    };
-    write_outs(outs);
+    write_outs(route(lock(&STATE), record), file::write_record);
 }
 
-/// Applies the buffer's deadline at `now` (the watchdog's tick calls it): an overdue buffer detaches.
+/// Applies the buffer's deadline at `now` (the watchdog's tick calls it): an overdue buffer detaches. A state that is
+/// busy now (an attach may hold it while it writes the buffer out) is left to the next tick.
 pub(crate) fn expire(now: u64) {
-    let outs = {
-        let mut guard = lock(&STATE);
-        match guard.as_mut() {
-            Some(state) => state.expire(now),
-            None => return,
-        }
-    };
-    write_outs(outs);
+    let Some(mut guard) = lock_within(&STATE, Duration::ZERO) else { return };
+    let Some(state) = guard.as_mut() else { return };
+    let outs = state.expire(now);
+    drop(guard);
+    write_outs(outs, |record| write_or_fallback(record, Duration::ZERO));
 }
 
-/// Routes a record from a thread that must not wait long for the writer's queue (the watchdog): attached, the record is
-/// queued unless the queue stays full for `bound`, and then it goes to the fallback file instead (it is not dropped, and the
-/// watchdog keeps ticking, so it can report the blocked write). Otherwise as [`submit`].
+/// [`submit`] for a thread that must not wait for long (the watchdog, the background pass, the shutdown). The record
+/// goes to the fallback file instead when the state stays locked, or the writer's queue full, for `bound`. That file has
+/// a writer thread of its own, so the watchdog keeps ticking and can report the blocked write.
 pub(crate) fn submit_within(record: Record, bound: Duration) {
-    if !ATTACHED.load(Ordering::SeqCst) {
-        submit(record);
+    if ATTACHED.load(Ordering::SeqCst) {
+        write_or_fallback(record, bound);
         return;
     }
-    if let Err(record) = file::write_record_within(record, bound)
-        && let Err(error) = file::write_fallback(&(*record).into_line())
-    {
-        file::post_failure(format!("fallback file: {error}"));
+    match lock_within(&STATE, bound) {
+        Some(state) => write_outs(route(state, record), |record| write_or_fallback(record, bound)),
+        None => file::write_fallback(record.into_line()),
     }
 }
 
-/// Writes the records the state decided on. A fallback write that fails is reported through the write-failure queue.
-fn write_outs(outs: Vec<Out>) {
+/// Offers a record to the run file without waiting. Returns whether it was taken: not before the attach, and not while
+/// the writer's queue is full.
+pub(crate) fn offer(record: Record) -> bool {
+    ATTACHED.load(Ordering::SeqCst) && file::write_record_within(record, Duration::ZERO).is_ok()
+}
+
+/// What the state decides for a record, now. The state is free again when this returns, before anything is written.
+fn route(mut state: MutexGuard<'_, Option<State>>, record: Record) -> Vec<Out> {
+    state.as_mut().map(|state| state.route(record, pg_span::mono_ms())).unwrap_or_default()
+}
+
+/// Writes a record to the run file, or to the fallback file when the run file does not take it within `bound`.
+fn write_or_fallback(record: Record, bound: Duration) {
+    if let Err(record) = file::write_record_within(record, bound) {
+        file::write_fallback((*record).into_line());
+    }
+}
+
+/// Writes the records the state decided on: those for the run file through `main`, the others to the fallback file.
+fn write_outs(outs: Vec<Out>, main: impl Fn(Record)) {
     for out in outs {
         match out {
-            Out::Main(record) => file::write_record(*record),
-            Out::Fallback(line) => {
-                if let Err(error) = file::write_fallback(&line) {
-                    file::post_failure(format!("fallback file: {error}"));
-                }
-            }
+            Out::Main(record) => main(*record),
+            Out::Fallback(line) => file::write_fallback(line),
         }
     }
 }

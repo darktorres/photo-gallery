@@ -4,7 +4,7 @@
 //! behind. Each call opens the file, reads, and closes it; nothing is kept open.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
 
 /// The last `max_bytes` bytes of the file at `path`, or the whole file when it is shorter. The first byte may be inside a
@@ -12,8 +12,7 @@ use std::path::Path;
 pub fn tail(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    seek_to(&mut file, len.saturating_sub(max_bytes))?;
-    read_capped(&mut file, max_bytes)
+    crate::file::range(&mut file, len.saturating_sub(max_bytes), max_bytes)
 }
 
 /// Up to `max_bytes` bytes of the file at `path`, from `offset`, and the file's length when it was read. An `offset` past
@@ -21,26 +20,7 @@ pub fn tail(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
 pub fn read_range(path: &Path, offset: u64, max_bytes: u64) -> io::Result<(Vec<u8>, u64)> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    seek_to(&mut file, offset)?;
-    Ok((read_capped(&mut file, max_bytes)?, len))
-}
-
-/// Reads from `file`'s position to its end, or `max_bytes` bytes, whichever is first.
-fn read_capped(file: &mut File, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let read = file.by_ref().take(max_bytes).read_to_end(&mut bytes)?;
-    // The count is the number of bytes appended, which is `bytes.len()`: checked, and returned as the bytes.
-    debug_assert_eq!(read, bytes.len(), "read_to_end counts the bytes it appends");
-    Ok(bytes)
-}
-
-/// Moves `file` to `at`. The position a seek returns is `at` for a file; any other is an error, since the read after it
-/// would start somewhere else.
-fn seek_to(file: &mut File, at: u64) -> io::Result<()> {
-    if file.seek(SeekFrom::Start(at))? != at {
-        return Err(io::Error::other("the file did not move to the offset asked for"));
-    }
-    Ok(())
+    Ok((crate::file::range(&mut file, offset, max_bytes)?, len))
 }
 
 #[cfg(test)]

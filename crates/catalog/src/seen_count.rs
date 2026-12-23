@@ -76,27 +76,18 @@ impl Settling {
 }
 
 use std::cell::Cell;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pg_model::meter::{Gauge, Share};
 use pg_model::num::count_u64;
 
-/// The marks of every connection's walk, in the process: the gauges' values. One lock holds both sums, so a commit or a
-/// reset moves them with plain updates; an atomic's `fetch_add` would hand back the value it replaced, which nothing reads.
-#[derive(Debug)]
-struct Totals {
-    seen: u64,
-    fresh: u64,
-}
+/// The rows in the sets of every connection's walk, in the process: each connection's count holds its share.
+static SEEN_ROWS: Gauge = Gauge::new();
+/// The unpaired ones of [`SEEN_ROWS`].
+static FRESH_ROWS: Gauge = Gauge::new();
 
-static TOTALS: Mutex<Totals> = Mutex::new(Totals { seen: 0, fresh: 0 });
-
-fn totals() -> MutexGuard<'static, Totals> {
-    TOTALS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Marks made by one transaction, or held by one set: the rows the set took (`seen`), and those of them that are
-/// unpaired (`fresh`). A transaction's marks also carry which of its new rows are written settled (`settling`, the
-/// walk's when the transaction began) and whether it un-settled the walk's rows (`unsettled`), which its commit hands on.
+/// Marks made by one transaction: the rows the set took (`seen`), and those of them that are unpaired (`fresh`). They also
+/// carry which of its new rows are written settled (`settling`, the walk's when the transaction began) and whether it
+/// un-settled the walk's rows (`unsettled`), which its commit hands on.
 #[derive(Debug, Default)]
 pub(crate) struct Marks {
     seen: Cell<u64>,
@@ -143,13 +134,23 @@ impl Marks {
 }
 
 /// A connection's count of its walk's marks: every row the set took since it was last emptied, and the unpaired ones;
-/// and which of its new rows the walk writes settled. Its values are added to the process-wide sums the gauges read, and
-/// taken back out when it is reset or dropped.
-#[derive(Debug, Default)]
+/// and which of its new rows the walk writes settled. The two counts are its shares of the process-wide sums the gauges
+/// read, so a connection closed with rows in its set leaves nothing in them.
+#[derive(Debug)]
 pub(crate) struct SeenCount {
-    marks: Marks,
+    /// Every row the set took.
+    seen: Share<'static>,
+    /// The unpaired ones.
+    fresh: Share<'static>,
     /// Which of its new rows the walk writes settled ([`SeenCount::settling`]).
     settling: Cell<Settling>,
+}
+
+impl Default for SeenCount {
+    /// The count of an empty set.
+    fn default() -> SeenCount {
+        SeenCount { seen: SEEN_ROWS.share(0), fresh: FRESH_ROWS.share(0), settling: Cell::default() }
+    }
 }
 
 impl SeenCount {
@@ -174,12 +175,12 @@ impl SeenCount {
     /// The rows the set took since it was last emptied (the tests' reading: the pairing needs only the fresh ones).
     #[cfg(test)]
     pub(crate) fn seen(&self) -> u64 {
-        self.marks.seen.get()
+        self.seen.held()
     }
 
     /// The unpaired rows the set took since it was last emptied: the pairing's fresh rows.
     pub(crate) fn fresh(&self) -> u64 {
-        self.marks.fresh.get()
+        self.fresh.held()
     }
 
     /// Adds a committed transaction's marks to this count. A transaction that un-settled the walk's rows ends its
@@ -188,38 +189,23 @@ impl SeenCount {
         if committed.unsettled.get() {
             self.settling.set(Settling::None);
         }
-        let (seen, fresh) = (committed.seen.get(), committed.fresh.get());
-        self.marks.seen.set(self.marks.seen.get() + seen);
-        self.marks.fresh.set(self.marks.fresh.get() + fresh);
-        let mut sums = totals();
-        sums.seen = sums.seen.wrapping_add(seen);
-        sums.fresh = sums.fresh.wrapping_add(fresh);
+        self.seen.set(self.seen.held() + committed.seen.get());
+        self.fresh.set(self.fresh.held() + committed.fresh.get());
     }
 
-    /// Empties the count, as the set is emptied: its values go back out of the process-wide sums. The walk is over, and
-    /// so is its settling.
+    /// Empties the count, as the set is emptied. The walk is over, and so is its settling.
     pub(crate) fn reset(&self) {
         self.settling.set(Settling::None);
-        let seen = self.marks.seen.replace(0);
-        let fresh = self.marks.fresh.replace(0);
-        let mut sums = totals();
-        sums.seen = sums.seen.wrapping_sub(seen);
-        sums.fresh = sums.fresh.wrapping_sub(fresh);
-    }
-}
-
-impl Drop for SeenCount {
-    /// A connection closed with rows in its set leaves nothing in the process-wide sums.
-    fn drop(&mut self) {
-        self.reset();
+        self.seen.set(0);
+        self.fresh.set(0);
     }
 }
 
 /// Registers the walk's gauges, `catalog.seen_rows` and `catalog.fresh_rows` (idempotent: the first registration of a
 /// name stays, and every registration reads the same sums).
 pub(crate) fn register_gauges() {
-    pg_span::gauge("catalog.seen_rows", || totals().seen);
-    pg_span::gauge("catalog.fresh_rows", || totals().fresh);
+    pg_span::gauge("catalog.seen_rows", || SEEN_ROWS.get());
+    pg_span::gauge("catalog.fresh_rows", || FRESH_ROWS.get());
 }
 
 #[cfg(test)]

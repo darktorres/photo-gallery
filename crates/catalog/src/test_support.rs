@@ -47,6 +47,19 @@ pub(crate) const BEFORE_ORDER_KEY: &str = r"
         CREATE TABLE session(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         PRAGMA user_version = 1;";
 
+/// A test's own writes on a connection, each with the rows it changes.
+pub(crate) trait ChangeRows {
+    /// Runs `sql`, one INSERT, UPDATE or DELETE with no parameters, which must change `rows` rows. A statement that
+    /// changes another number of rows is an error: the test did not set up what it says.
+    fn change(&self, rows: usize, sql: &str) -> crate::error::Result<()>;
+}
+
+impl ChangeRows for rusqlite::Connection {
+    fn change(&self, rows: usize, sql: &str) -> crate::error::Result<()> {
+        Ok(pg_dbfile::expect_rows(self.execute(sql, [])?, rows, sql)?)
+    }
+}
+
 /// The versions this build's analyses are stamped with, as the library passes them to [`Catalog::prepare`].
 pub(crate) fn versions() -> Versions {
     Versions::current()
@@ -92,8 +105,7 @@ pub(crate) fn one_file_at(rules: PathRules, path: &Path) -> (Catalog, i64) {
 pub(crate) fn turn_kept(c: &Catalog, id: FileId, turns: i64) {
     let turns = Turns::new(u8::try_from(turns).unwrap());
     let job = queue::Job { file_id: id, write: pg_model::write::Write::Rotation(turns), temp: None, attempts: 0 };
-    // Kept in the catalog, no rewrite: no content generations to report.
-    assert!(c.write_done(&job, queue::WriteEffect::KeptInCatalog(turns)).unwrap().is_none());
+    c.write_done(&job, queue::CatalogEffect::KeptInCatalog(turns)).unwrap();
 }
 
 /// Every root the catalog holds: the roots a test's work lists read (D18: the lists take roots, not volumes). A test that
@@ -133,7 +145,8 @@ pub(crate) fn begin_settling(c: &mut Catalog, root: &Location, settling: Settlin
     crate::roots::ensure_seen(&c.conn).unwrap();
     // As `begin_scan` does: a walk starts with no rows seen (the previous walk's set went with its lease), and settles
     // its new rows by its rule.
-    c.conn.execute_batch("DELETE FROM temp.scan_seen; DELETE FROM temp.scan_seen_links").unwrap();
+    pg_dbfile::any_rows(c.conn.execute("DELETE FROM temp.scan_seen", []).unwrap());
+    pg_dbfile::any_rows(c.conn.execute("DELETE FROM temp.scan_seen_links", []).unwrap());
     c.seen.reset();
     c.seen.begin_settling(settling);
     crate::roots::open_walk(&c.conn, rules, root, "a test").unwrap()

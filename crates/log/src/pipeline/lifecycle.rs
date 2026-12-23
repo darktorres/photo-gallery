@@ -17,6 +17,9 @@ use super::trace;
 /// The bound on the trace drain's last drain at shutdown.
 const TRACE_STOP_MS: u64 = 2_000;
 
+/// The bound on the fallback file's last writes at shutdown.
+const FALLBACK_STOP_MS: u64 = 1_000;
+
 /// Installs the log with no stderr layer (see `install::install`). The watchdog thread starts with it, once per process.
 pub fn install(about: &str, attach: Attach) {
     install::install(about, attach);
@@ -52,19 +55,26 @@ pub fn attach(home: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Ends the run cleanly: turns the trace stream off and lets its drain write what is left (for at most two seconds), then
-/// writes the session end (see `install::shutdown`), then waits for the restart pass for at most
+/// Ends the run cleanly: turns the trace stream off and lets its drain write what is left (for at most two seconds),
+/// then writes the session end (see `install::shutdown`), then waits for the restart pass for at most
 /// `install::SHUTDOWN_WAIT_MS` (`driver::wait_background`), so a process that exits right after this call has marked its
-/// dead runs, and last waits (at most two seconds) for the writer to write the pass's warnings.
+/// dead runs, then waits (at most two seconds) for the writer to write the pass's warnings, and last (at most one) for
+/// the fallback file's lines. Every wait is bounded, so a writer that is stuck does not keep the process from exiting;
+/// the fallback file then says so.
 pub fn shutdown() {
     trace::stop(Duration::from_millis(TRACE_STOP_MS));
-    install::shutdown();
-    driver::wait_background(std::time::Duration::from_millis(install::SHUTDOWN_WAIT_MS));
+    let ended = install::shutdown();
+    driver::wait_background(Duration::from_millis(install::SHUTDOWN_WAIT_MS));
     // The pass's warnings went to the writer's queue after the session end: they are written before the process exits.
-    if !install::flush(Duration::from_millis(TRACE_STOP_MS)) {
-        // The writer is stuck past the bound: the run file can't take the warning, so it goes to the fallback file.
+    let written = install::flush(Duration::from_millis(TRACE_STOP_MS));
+    if !(ended && written) {
+        // The run file can't take this warning: its writer is the thing that is stuck.
         let record =
             Record::new(Kind::Event, Level::Warn, "pg_log::lifecycle", "the log did not finish writing at shutdown");
-        driver::append_fallback(&record);
+        file::write_fallback(record.into_line());
+    }
+    // The fallback file's lines are written by a thread of its own, which ends with the process.
+    if !file::flush_fallback(Duration::from_millis(FALLBACK_STOP_MS)) {
+        file::post_failure("the fallback file's last writes did not finish within the exit wait".to_string());
     }
 }

@@ -1,5 +1,7 @@
 # Review of the uncommitted changes
 
+> Record: content as of commit `227ca736`, 2026-12-22.
+
 Started 2026-12-22, against `f12ace5e`. It covers every file `git status` lists:
 374 files, 11771 lines added and 7398 removed. This ledger is not in the list.
 
@@ -8,7 +10,8 @@ question. `pending` means not read yet. The findings column holds the numbers of
 
 ## Fixes
 
-Status: proposed; none is made yet. Every fix was attacked by an independent reviewer on 2026-12-22, for whether it is
+Status: every fix is made, on top of `227ca736` and not committed; the Status table below says where one differs from its
+entry, and holds the gate's result. Every fix was attacked by an independent reviewer on 2026-12-22, for whether it is
 the most proper one. The main objections were checked against the code, the smaller ones and the lists of further sites
 were not all, so each is checked again when its fix is made. The entries below hold the corrected fixes.
 
@@ -73,7 +76,7 @@ The findings below name these forms:
 F-1, `put`, `forget` and `keep_first`, a set's forms, `fill` and `drop_front` were compiled with the pinned nightly under
 `unused_results`, `dropping_copy_types`, `dropping_references`, `drop_non_drop`, `mutex_atomic`,
 `let_underscore_must_use`, `let_underscore_untyped` and `incompatible_msrv`, with no hit and no `let _`; their small tests
-pass. F-4, F-5, F-7 and F-8 are not compiled yet.
+pass. F-4, F-5, F-7 and F-8 were compiled when the fixes were made.
 
 Order of work:
 
@@ -87,6 +90,51 @@ Order of work:
 5. After each step run `cargo check --workspace --all-targets`. At the end run the whole gate once: `just lint`,
    `just test`, `just test-qt`, `just test-tools`, `just test-eval`, `just qmltest` and `just check-linux`. The last is
    needed because Windows never compiles the Linux code of U-08. Record the result in each entry here.
+
+## Status
+
+| Entries                                             | Status            | Note                                                                                                                             |
+| --------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| U-01, U-02                                          | done              | The boundary rule has three new tests.                                                                                           |
+| U-03, U-03b, U-03c, U-34, U-37, U-48                | done              | The gates of `library/src/park_tests.rs` and `library/tests/lanes.rs` were the same shape and moved too.                         |
+| U-04                                                | done              | The ring's peak is the field `ring_peak`.                                                                                        |
+| U-05, U-05b, U-05c, U-05d, U-05e, U-05f, U-19, U-40 | done              | A `retain` that is left is on a list, or on a set looked up by a part of its key. A `fetch_add` that is left has its value used. |
+| U-06, U-07, U-08, U-53                              | done              | U-08 is Linux code: only `just check-linux` compiles it.                                                                         |
+| U-09, U-10, U-18, U-20, U-21, U-22                  | done              |                                                                                                                                  |
+| U-11, U-12, U-13                                    | done              |                                                                                                                                  |
+| U-14, U-14b, U-51                                   | done              |                                                                                                                                  |
+| U-14c                                               | done, differently | In the catalog `respell` returns nothing: `tree::ensure_spelled` ensures the place and respells it.                              |
+| U-15                                                | done              |                                                                                                                                  |
+| U-16, U-55                                          | done, and more    | The run file's end is bounded as a whole (5 s). The fallback file has a writer thread: no one waits for its disk without bound.  |
+| U-17                                                | done, differently | A `Once` and an `AtomicBool` in place of the one `OnceLock`.                                                                     |
+| U-23, U-24, U-25, U-26, U-27                        | done              |                                                                                                                                  |
+| U-28, U-31, U-38, U-42, U-47                        | done              | `LOGGING.md` has the fields.                                                                                                     |
+| U-29                                                | withdrawn         |                                                                                                                                  |
+| U-30                                                | done, differently | `found_in` asserts its answers against the rows. It showed a bug, fixed: a creation time filled in was not told as a change.     |
+| U-32, U-33, U-35, U-39, U-43, U-44, U-50, U-52      | done              |                                                                                                                                  |
+| U-36                                                | done, differently | `insert_seen` keeps `OR IGNORE`, since its count is used.                                                                        |
+| U-41                                                | done              | Three older ones in `app/src/inbox/journal.rs` too.                                                                              |
+| U-45                                                | done              |                                                                                                                                  |
+| U-46                                                | done              | One guard for the three settings: `catalog/src/held_setting.rs`.                                                                 |
+| U-49, U-54                                          | done              |                                                                                                                                  |
+
+The gate, run on the final code on 2026-12-22, all passed:
+
+- Windows: `just lint`; `just test` (3087 passed, 23 ignored); `just test-qt`; `just qmltest` (497 passed);
+  `just test-tools` (294 run, 5 of them skipped); `just test-eval` (60 passed).
+- Linux: `just check-linux`, whole (3076 Rust tests passed, 18 ignored, with the one skip `docker/check.py` exempts).
+
+Found and fixed after the entries below, most of them by the gate:
+
+- A creation time that a walk filled in was recorded as no change, so the views were not told (`record_file` in
+  `catalog/src/writers.rs`). It is a change now. The assertion of U-30 showed it.
+- Two module cycles that these changes had made. `desktop-shared`: the mapping between `Purpose` and the QML enum was
+  moved beside `Purpose`, which the bridge uses; it is in `picker.rs` now. `log`: `use super::install;` also imports the
+  function `lifecycle::install`; the driver imports `install::{self}` again, with a comment that says why.
+- `pg_testkit::capture` returned the records of every test that ran meanwhile, so a test could fail, or pass, on
+  another's. It returns the calling test's own; a service's thread joins with `join_capture`, and `capture_all` is the
+  old behaviour, for the one test that needs it. The tests that search `capture_records` search their own records too.
+- Two test setups of the catalog's rebuild that relied on a missing `meta.run` row being ignored.
 
 ## Findings
 

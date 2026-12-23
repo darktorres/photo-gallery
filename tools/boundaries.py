@@ -30,7 +30,8 @@
 7. Logging runtime: the calls that start, attach, configure or end the log (`pg_log::pipeline::install`,
    `install_with_console`, `install_with_stderr`, `attach`, `shutdown`, `on_panic`, `set_filter`,
    `session_end_died`) are made only from the
-   entry points listed in `PG_LOG_CALLERS`, each with its reason. Reading the log (`read`, `summary`) is not a runtime call.
+   entry points listed in `PG_LOG_CALLERS`, each with its reason. Passing one as a function value counts as a call, and so
+   does importing one, or `pg_log::pipeline` itself. Reading the log (`read`, `summary`) is not a runtime call.
 8. Standard streams: `stderr()` and `stdout()` are called only from the files in `STDIO_OWNERS`, each with its reason.
    The output of a command goes through its entry point, and the emitters write through `tracing`.
 9. File reads: std's opens and whole-file reads (`File::open`, `File::options`, `OpenOptions`, `fs::read`,
@@ -133,11 +134,22 @@ PG_LOG_CALLERS: dict[str, str] = {
         "the log view's verbosity control: `set_filter` changes this session's detail, it does not start or end the log"
     ),
 }
-PG_LOG_RUNTIME = re.compile(
-    r"\bpg_log::(?:pipeline::)?(install_with_console|install_with_stderr|install|attach|shutdown|on_panic|set_filter|session_end_died)\b"
-    # A call: the name is followed by its argument list. A record's target is the same text in quotes, and is not a call.
-    r"(?=\s*\()"
+PG_LOG_NAMES = (
+    "install_with_console",
+    "install_with_stderr",
+    "install",
+    "attach",
+    "shutdown",
+    "on_panic",
+    "set_filter",
+    "session_end_died",
 )
+# A runtime name written with its path: called, or passed as a function value.
+PG_LOG_RUNTIME = re.compile(rf"\bpg_log::(?:pipeline::)?(?:{'|'.join(PG_LOG_NAMES)})\b")
+# The modules that hold the runtime names. An import of one of them, or of everything in it, lets a later short call pass.
+PG_LOG_MODULES = {"pg_log", "pg_log::pipeline"}
+# A `use` declaration's tree.
+USE_TREE = re.compile(r"\buse\s+([^;]+);")
 # A standard stream written by a call (rule 8): `io::stderr()`, `std::io::stdout()`, or a `stdout()` brought in by `use`.
 STDIO_CALL = re.compile(r"\b(?:stderr|stdout)\(\)")
 # The files that write a standard stream in production code (rule 8), each with its reason.
@@ -483,16 +495,43 @@ def check_subscriber(files):
     return failures
 
 
+def use_paths(tree):
+    """The paths a `use` tree imports, its groups opened, its renames dropped and `self` read as the module it names."""
+    tree = tree.strip()
+    prefix, brace, group = tree.partition("{")
+    if not brace:
+        path = re.sub(r"\s", "", re.split(r"\s+as\s+", tree)[0]).removeprefix("::").removesuffix("::self")
+        return [path] if path else []
+    parts, depth, start = [], 0, 0
+    body = group.rstrip().removesuffix("}")
+    for at, char in enumerate(body):
+        depth += {"{": 1, "}": -1}.get(char, 0)
+        if char == "," and depth == 0:
+            parts.append(body[start:at])
+            start = at + 1
+    parts.append(body[start:])
+    return [path for part in parts if part.strip() for path in use_paths(prefix + part.strip())]
+
+
+def imports_the_log_runtime(path):
+    """Whether an import of `path` brings in a runtime name of pg-log, or a module that holds them."""
+    module, _, name = path.rpartition("::")
+    return path in PG_LOG_MODULES or (module in PG_LOG_MODULES and (name == "*" or name in PG_LOG_NAMES))
+
+
 def check_pg_log_calls(files):
-    """Rule 7: the logging pipeline's runtime calls only in the files of PG_LOG_CALLERS."""
+    """Rule 7: the logging pipeline's runtime calls only in the files of PG_LOG_CALLERS. Read without the strings: a
+    record's target can be the same text."""
     failures = []
     for path, text in files.items():
-        if rel(path) in PG_LOG_CALLERS:
+        if rel(path) in PG_LOG_CALLERS or "pg_log" not in text:
             continue
-        for m in PG_LOG_RUNTIME.finditer(text):
-            line = text.count("\n", 0, m.start()) + 1
-            code = text.splitlines()[line - 1].strip()
-            failures.append(f"{rel(path)}:{line}: {code} (only an entry point starts the log; see PG_LOG_CALLERS)")
+        code = mask(text)
+        starts = {m.start() for m in PG_LOG_RUNTIME.finditer(code)}
+        starts |= {m.start() for m in USE_TREE.finditer(code) if any(map(imports_the_log_runtime, use_paths(m[1])))}
+        for line in sorted({code.count("\n", 0, start) for start in starts}):
+            shown = text.splitlines()[line].strip()
+            failures.append(f"{rel(path)}:{line + 1}: {shown} (only an entry point starts the log; see PG_LOG_CALLERS)")
     return failures
 
 

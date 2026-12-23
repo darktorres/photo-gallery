@@ -12,6 +12,8 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use pg_model::containers::MapExt as _;
+
 /// A model's run gate: set while a run is queued for it, and cleared by the run before it reads the table.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<AtomicBool>);
@@ -78,8 +80,7 @@ impl MountEvents {
     pub fn register(&self, gate: Gate, queue: impl Fn() + Send + Sync + 'static) -> Registration {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(Entry { gate, queue: Box::new(queue) });
-        let previous = lock(&self.0.entries).insert(id, Arc::clone(&entry));
-        debug_assert!(previous.is_none(), "a registration's id is taken once");
+        lock(&self.0.entries).put_new(id, Arc::clone(&entry));
         if entry.gate.queue_if_idle() {
             (entry.queue)();
         }
@@ -107,8 +108,7 @@ pub struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
-            let removed = lock(&registry.entries).remove(&self.id);
-            debug_assert!(removed.is_some(), "a registration's entry is there until it drops");
+            lock(&registry.entries).forget(&self.id);
         }
     }
 }
@@ -120,35 +120,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use pg_model::meter::Counter;
+
     use super::*;
 
-    /// The runs a model's queue was asked for: the registering thread and the events thread both count them.
-    #[derive(Default)]
-    struct Runs {
-        asked: usize,
-    }
-
     /// A model's queue that counts the runs it is asked for, and the gate it runs with.
-    fn counting(events: &MountEvents) -> (Registration, Gate, Arc<Mutex<Runs>>) {
+    fn counting(events: &MountEvents) -> (Registration, Gate, Arc<Counter>) {
         let gate = Gate::new();
-        let runs = Arc::new(Mutex::new(Runs::default()));
+        let runs = Arc::new(Counter::new());
         let queued = Arc::clone(&runs);
-        let registration = events.register(gate.clone(), move || {
-            lock(&queued).asked += 1;
-        });
+        let registration = events.register(gate.clone(), move || queued.add(1));
         (registration, gate, runs)
-    }
-
-    /// The runs asked for so far.
-    fn runs_asked(runs: &Mutex<Runs>) -> usize {
-        lock(runs).asked
     }
 
     #[test]
     fn a_new_registration_is_queued_once_when_it_registers() {
         let events = MountEvents::default();
         let (_model, _gate, runs) = counting(&events);
-        assert_eq!(runs_asked(&runs), 1, "a model renders what is there when it starts");
+        assert_eq!(runs.get(), 1, "a model renders what is there when it starts");
     }
 
     #[test]
@@ -159,11 +148,11 @@ mod tests {
         events.dispatch();
         events.dispatch();
         events.dispatch();
-        assert_eq!(runs_asked(&runs), 1, "the queued run reads the table for all of them");
+        assert_eq!(runs.get(), 1, "the queued run reads the table for all of them");
         // The run takes the gate before it reads; a change after that queues the next run.
         gate.taken();
         events.dispatch();
-        assert_eq!(runs_asked(&runs), 2);
+        assert_eq!(runs.get(), 2);
     }
 
     #[test]
@@ -173,8 +162,8 @@ mod tests {
         let (_b, _gate_b, runs_b) = counting(&events);
         gate_a.taken();
         events.dispatch();
-        assert_eq!(runs_asked(&runs_a), 2);
-        assert_eq!(runs_asked(&runs_b), 1, "the other model's run is still the one queued");
+        assert_eq!(runs_a.get(), 2);
+        assert_eq!(runs_b.get(), 1, "the other model's run is still the one queued");
     }
 
     #[test]
@@ -184,7 +173,7 @@ mod tests {
         drop(model);
         gate.taken();
         events.dispatch();
-        assert_eq!(runs_asked(&runs), 1, "a dropped model is not queued again");
+        assert_eq!(runs.get(), 1, "a dropped model is not queued again");
     }
 
     #[test]
@@ -205,7 +194,7 @@ mod tests {
         gate.taken();
         send.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while runs_asked(&runs) < 2 {
+        while runs.get() < 2 {
             assert!(std::time::Instant::now() < deadline, "the change was not dispatched");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

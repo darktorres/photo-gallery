@@ -14,14 +14,18 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use pg_jobs::events::{Bus, Subscription};
+use pg_jobs::failure::ChangedWhileRead;
+use pg_model::containers::OptionExt as _;
 use pg_model::format::Format;
 use pg_model::notice::Notice;
+use pg_model::num::count_u64;
 use pg_model::orientation::Orientation;
 use pg_model::size::RowHeight;
 use pg_model::yandex::{SaveFailure, Saved, SearchError, SimilarNote, YandexPhase, YandexStatus};
+use pg_platform::file::{append_rest, append_up_to};
 use pg_platform::names::{disk_path, rule_path_of, shown};
 use pg_platform::native::PATH_RULES;
 use pg_yandex::{
@@ -346,23 +350,35 @@ const SNIFF_BYTES: u64 = 16;
 /// [`photo_bytes`].
 fn read_photo(path: &Path) -> Result<Vec<u8>, SearchError> {
     let file = pg_platform::file::open_path_keep_times(path, None, None).map_err(unreadable)?;
-    let len = file.metadata().map_err(unreadable)?.len();
-    photo_bytes(file, len)
+    photo_bytes(file, |file| {
+        let metadata = file.metadata()?;
+        Ok(PhotoState { len: metadata.len(), modified: metadata.modified()? })
+    })
 }
 
-/// The bytes to upload of the photo `file` holds, `len` bytes long (its length as the file's metadata says), decided by its
-/// content, not its name. Its first bytes are read and sniffed, and anything but a still image (a video, an unknown file) is
-/// refused before the rest is read. JPEG, PNG, WebP, GIF and BMP are sent as they are: the set the search has always taken.
-/// A TIFF, which Yandex may refuse, is sent as a JPEG of the same size ([`pg_render::transcode::to_jpeg`]). What is read
-/// must be `len` bytes: a photo that changed length while it was read is unreadable.
-fn photo_bytes(mut file: impl Read, len: u64) -> Result<Vec<u8>, SearchError> {
+/// The photo's file as its open handle tells it: a file that has the same state before and after a read, and gave as
+/// many bytes as its length, is taken as not changed by another program during the read. A program that still has the
+/// file open can have its write counted in the modified time only later, so such a write can be missed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PhotoState {
+    len: u64,
+    modified: SystemTime,
+}
+
+/// The bytes to upload of the photo `file` holds, decided by its content, not its name. Its first bytes are read and
+/// sniffed, and anything but a still image (a video, an unknown file) is refused before the rest is read. JPEG, PNG,
+/// WebP, GIF and BMP are sent as they are: the set the search has always taken. A TIFF, which Yandex may refuse, is
+/// sent as a JPEG of the same size ([`pg_render::transcode::to_jpeg`]). `state` tells the file's state, before the read
+/// and after it: a photo that changed while it was read is unreadable, since its bytes may be of two versions.
+fn photo_bytes<F: Read>(mut file: F, state: impl Fn(&F) -> io::Result<PhotoState>) -> Result<Vec<u8>, SearchError> {
+    let opened = state(&file).map_err(unreadable)?;
     let mut bytes = Vec::new();
-    let head = file.by_ref().take(SNIFF_BYTES).read_to_end(&mut bytes).map_err(unreadable)?;
+    append_up_to(&mut file, &mut bytes, SNIFF_BYTES).map_err(unreadable)?;
     let format = Format::sniff(&bytes).ok_or(SearchError::NotStill)?;
-    let rest = file.read_to_end(&mut bytes).map_err(unreadable)?;
-    let read = u64::try_from(head + rest).unwrap_or(u64::MAX);
-    if read != len {
-        return Err(SearchError::Unreadable(format!("the photo is {len} bytes, but {read} were read")));
+    append_rest(&mut file, &mut bytes).map_err(unreadable)?;
+    let read = count_u64(bytes.len());
+    if read != opened.len || state(&file).map_err(unreadable)? != opened {
+        return Err(SearchError::Unreadable(ChangedWhileRead { opened: opened.len, read }.to_string()));
     }
     match format {
         Format::Jpeg | Format::Png | Format::Webp | Format::Gif | Format::Bmp => Ok(bytes),
@@ -501,9 +517,7 @@ fn save_all(
             Err(_) if lock(shared).closed => return (saved, left_after(i)),
             Err(failure) => {
                 saved.failed += 1;
-                if saved.first_error.is_none() {
-                    saved.first_error = Some(failure);
-                }
+                saved.first_error.keep_first(failure);
             }
         }
     }
@@ -720,8 +734,8 @@ impl Search {
             stem_of(&s.photo)
         };
         self.changes.publish(());
-        // A preferences file that can't be written keeps the folder in memory for this run; the save goes on. The app
-        // reports that failure through its notes when it can be reported.
+        // A preferences file that can't be written keeps the folder in memory for this run, and its write posts the
+        // notice; the save goes on.
         #[expect(
             clippy::disallowed_methods,
             reason = "the folder the user picked, kept as they gave it: the preference has always been that"
@@ -733,10 +747,8 @@ impl Search {
         let changes = self.changes.clone();
         let pictures = self.pictures();
         self.spawn_worker("yandex-save", move || {
-            if let Some(folder_save) = folder_save
-                && let Err(e) = folder_save.write()
-            {
-                tracing::warn!(error = %e, "the Yandex folder choice couldn't be saved");
+            if let Some(folder_save) = folder_save {
+                folder_save.write();
             }
             // A panic here is logged (the hook), and the save ends with a status, so `busy` is always cleared.
             let outcome = pg_jobs::panics::catch(AssertUnwindSafe(|| match pictures {
@@ -817,17 +829,55 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_still_image_is_sent_as_it_is() {
-        let png = pg_codec::fixtures::png_rgb(2, 2, &[10; 12]).unwrap();
-        assert_eq!(photo_bytes(png.as_slice(), u64::try_from(png.len()).unwrap()).unwrap(), png);
+    /// The state of a file of `len` bytes, last modified `secs` seconds after the epoch.
+    fn state(len: usize, secs: u64) -> PhotoState {
+        PhotoState { len: count_u64(len), modified: SystemTime::UNIX_EPOCH + Duration::from_secs(secs) }
+    }
+
+    /// The photo of a file that holds `bytes` and does not change.
+    fn unchanged(bytes: &[u8]) -> Result<Vec<u8>, SearchError> {
+        photo_bytes(bytes, |_| Ok(state(bytes.len(), 1)))
+    }
+
+    /// The photo of a file that holds `bytes`, whose state is `before` when it is opened and `after` once it is read.
+    fn changed(bytes: &[u8], before: PhotoState, after: PhotoState) -> Result<Vec<u8>, SearchError> {
+        let opened = std::cell::Cell::new(false);
+        photo_bytes(bytes, |_| Ok(if opened.replace(true) { after } else { before }))
     }
 
     #[test]
-    fn a_photo_that_changed_length_while_it_was_read_is_unreadable() {
+    fn a_still_image_is_sent_as_it_is() {
         let png = pg_codec::fixtures::png_rgb(2, 2, &[10; 12]).unwrap();
-        let longer = u64::try_from(png.len()).unwrap() + 1;
-        assert!(matches!(photo_bytes(png.as_slice(), longer), Err(SearchError::Unreadable(_))));
+        assert_eq!(unchanged(&png).unwrap(), png);
+    }
+
+    #[test]
+    fn a_photo_that_changed_while_it_was_read_is_unreadable() {
+        let png = pg_codec::fixtures::png_rgb(2, 2, &[10; 12]).unwrap();
+        let (len, longer) = (png.len(), png.len() + 1);
+        for (what, before, after) in [
+            ("it was cut short before its end was read", state(longer, 1), state(longer, 1)),
+            ("it grew before its end was read", state(len - 1, 1), state(len, 2)),
+            ("it grew after its end was read", state(len, 1), state(longer, 1)),
+            ("it was rewritten at the same length", state(len, 1), state(len, 2)),
+        ] {
+            match changed(&png, before, after) {
+                Err(SearchError::Unreadable(why)) => {
+                    assert!(why.contains("changed while it was read"), "{what}: {why}");
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_photo_is_read_from_its_file() {
+        let folder = pg_testkit::run_folder("scratch_app", "yandex-photo").unwrap();
+        let png = pg_codec::fixtures::png_rgb(2, 2, &[10; 12]).unwrap();
+        let path = folder.join("photo.png");
+        std::fs::write(&path, &png).unwrap();
+        assert_eq!(read_photo(&path).unwrap(), png);
+        pg_testkit::remove_app_folder(&folder).unwrap();
     }
 
     #[test]
@@ -835,15 +885,15 @@ mod tests {
         // An MP4's start (a `ftyp` box), and then a file that fails if it is read further.
         let head: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0";
         assert_eq!(head.len(), 16);
-        assert!(matches!(photo_bytes(head.chain(Refuses), 16), Err(SearchError::NotStill)));
-        assert!(matches!(photo_bytes(&b""[..], 0), Err(SearchError::NotStill)), "an empty file too");
+        assert!(matches!(photo_bytes(head.chain(Refuses), |_| Ok(state(17, 1))), Err(SearchError::NotStill)));
+        assert!(matches!(unchanged(b""), Err(SearchError::NotStill)), "an empty file too");
     }
 
     #[test]
     fn a_tiff_is_sent_as_a_jpeg_of_its_size() {
         let rgb: Vec<u8> = (0..6 * 4).flat_map(|_| [30u8, 120, 220]).collect();
         let tiff = pg_codec::fixtures::tiff_rgb(6, 4, &rgb).unwrap();
-        let sent = photo_bytes(tiff.as_slice(), u64::try_from(tiff.len()).unwrap()).unwrap();
+        let sent = unchanged(&tiff).unwrap();
         assert_eq!(Format::sniff(&sent), Some(Format::Jpeg));
         let mut decoder = pg_codec::decode::Decoder::new().unwrap();
         let decoded = pg_render::display::decode(
@@ -860,8 +910,7 @@ mod tests {
     fn a_tiff_that_doesnt_decode_is_undecodable() {
         let mut broken = b"II\x2a\x00".to_vec();
         broken.extend_from_slice(&[0xFF; 32]);
-        let len = u64::try_from(broken.len()).unwrap();
-        assert!(matches!(photo_bytes(broken.as_slice(), len), Err(SearchError::Undecodable(_))));
+        assert!(matches!(unchanged(&broken), Err(SearchError::Undecodable(_))));
     }
 
     #[test]

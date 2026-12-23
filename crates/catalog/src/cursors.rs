@@ -54,6 +54,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use pg_dbfile::any_rows;
 use pg_model::bytes::ByteUnits;
 use pg_model::ids::{FileId, FolderId, RootId};
 use pg_model::notice::FilePass;
@@ -315,8 +316,8 @@ impl<T> Cursor<T> {
                 }
                 live.items(self.reads.examined.saturating_sub(before));
             }
-            // `record` returns the span itself, so its items are set on the same chain.
-            span.record("spilled", walk.sort.is_some()).items(self.reads.examined);
+            pg_span::set_field(&span, "spilled", walk.sort.is_some());
+            span.items(self.reads.examined);
             span.total(walk.owed);
             drop(entered);
             walk.ready = Some(walk.finish(SORT_STEP)?);
@@ -977,13 +978,9 @@ impl Catalog {
                 "INSERT INTO placeholder_marks(volume, version, through) SELECT id, ?2, ?3 FROM volumes WHERE id = ?1
                  ON CONFLICT(volume) DO UPDATE SET version = excluded.version, through = excluded.through",
             )?;
-            let mut stored = 0;
             for &volume in &mark.volumes {
-                // A row per volume that is still there: a volume removed since its read has none, by design, and is not an
-                // error. The rows stored are counted, so the gap is visible.
-                stored += store.execute(rusqlite::params![volume, PLACEHOLDER_VERSION, mark.through])?;
+                any_rows(store.execute(rusqlite::params![volume, PLACEHOLDER_VERSION, mark.through])?);
             }
-            tracing::debug!(volumes = mark.volumes.len(), stored, "placeholders.checked.stored");
         }
         tx.commit()?;
         Ok(true)
@@ -1095,7 +1092,7 @@ mod tests {
     use super::*;
     use crate::fixture::plan::{Plan, assert_bounded, assert_streaming, steps_of, with_billion_stats};
     use crate::fixture::{File, insert, raw, state};
-    use crate::test_support::{store_taken, versions};
+    use crate::test_support::{ChangeRows as _, store_taken, versions};
     use pg_model::ids::FolderId;
     use pg_model::num::count_u64;
     use pg_model::rules::PathRules;
@@ -1264,7 +1261,8 @@ mod tests {
         insert(&c, &[file]).unwrap();
         raw::set_volume(&c, FileId::new(8), Some(i64::from(b'D')));
         c.conn
-            .execute_batch(
+            .change(
+                1,
                 "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                  SELECT file_id, 5, (SELECT mid FROM folders WHERE id = 5), name, ext, size, mtime, 0, changed
                  FROM links WHERE file_id = 8",
@@ -1758,13 +1756,13 @@ mod tests {
         let (c, _dir) = catalog();
         let all = every_root(&c);
         c.conn
-            .execute_batch("UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2")
+            .change(1, "UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2")
             .unwrap();
         let cursor = c.import_cursor(&all).unwrap().with_page(1024);
         assert_eq!(cursor.total(), 2, "file 2 is marked in this run");
         assert_eq!(drain(cursor, 1024, |i| i.id.get()), vec![6, 5]);
 
-        c.conn.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'run'").unwrap();
+        c.conn.change(1, "UPDATE meta SET value = value + 1 WHERE key = 'run'").unwrap();
         let cursor = c.import_cursor(&all).unwrap().with_page(1024);
         assert_eq!(cursor.total(), 3, "the mark is of an earlier run now");
         assert_eq!(drain(cursor, 1024, |i| i.id.get()), vec![2, 6, 5]);
@@ -1781,12 +1779,12 @@ mod tests {
             (cursor.total(), drain(cursor, 1024, |i| i.id.get()))
         };
         c.conn
-            .execute_batch("UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2")
+            .change(1, "UPDATE files SET unreadable_run = (SELECT value FROM meta WHERE key = 'run') WHERE id = 2")
             .unwrap();
         assert_eq!(listed(), (2, vec![6, 5]), "file 2 is marked in this run");
-        c.conn.execute_batch("UPDATE files SET borders_due = 1 - borders_due WHERE id = 2").unwrap();
+        c.conn.change(1, "UPDATE files SET borders_due = 1 - borders_due WHERE id = 2").unwrap();
         assert_eq!(listed(), (2, vec![6, 5]), "its borders are not its content");
-        c.conn.execute_batch("UPDATE files SET mtime = mtime + 1 WHERE id = 2").unwrap();
+        c.conn.change(1, "UPDATE files SET mtime = mtime + 1 WHERE id = 2").unwrap();
         assert_eq!(listed(), (3, vec![2, 6, 5]), "its content changed, in the same run");
     }
 
@@ -1887,7 +1885,7 @@ mod tests {
         assert!(cursor.total_known());
         assert_eq!(total, 3, "the counts' pending files at S0");
         // Changed after S0: `files_source_changed` stamps its change number past S0, so the walk must not yield it.
-        c.conn.execute_batch("UPDATE files SET size = size + 1 WHERE id = 6").unwrap();
+        c.conn.change(1, "UPDATE files SET size = size + 1 WHERE id = 6").unwrap();
         let mut yielded = Vec::new();
         while let Some(page) = cursor.take(1024).unwrap() {
             yielded.extend(page.items.iter().map(|i| i.id.get()));
@@ -1908,7 +1906,7 @@ mod tests {
         let mut cursor = c.import_cursor(&every_root(&c)).unwrap().with_page(1024);
         let total = cursor.total();
         assert_eq!(total, 3, "the snapshot is files 2, 5 and 6: file 4 is not pending at S0");
-        c.conn.execute_batch("UPDATE files SET pending = 1 WHERE id = 4").unwrap();
+        c.conn.change(1, "UPDATE files SET pending = 1 WHERE id = 4").unwrap();
         let mut yielded = Vec::new();
         while let Some(page) = cursor.take(1024).unwrap() {
             yielded.extend(page.items.iter().map(|i| i.id.get()));
@@ -1925,7 +1923,7 @@ mod tests {
     #[test]
     fn a_null_file_ref_is_listed_first_on_its_volume_and_the_pages_continue() {
         let (c, _dir) = catalog();
-        c.conn.execute_batch("UPDATE files SET file_ref = NULL WHERE id = 2").unwrap();
+        c.conn.change(1, "UPDATE files SET file_ref = NULL WHERE id = 2").unwrap();
         let want: Vec<i64> = c.pending_import(&every_root(&c)).unwrap().items.iter().map(|i| i.id.get()).collect();
         assert_eq!(want.first(), Some(&2), "the NULL record sorts first: {want:?}");
         for page in [1, 2, 7, 1024] {
@@ -1953,7 +1951,7 @@ mod tests {
                 // A processed file is made due again, and a due file changes: both get a change number past S0.
                 let changed = c.conn.execute("UPDATE files SET pending = 1 WHERE id = ?1", [seen[0]]).unwrap();
                 assert_eq!(changed, 1, "the processed file is made due again");
-                c.conn.execute_batch("UPDATE files SET size = size + 1 WHERE id = 6").unwrap();
+                c.conn.change(1, "UPDATE files SET size = size + 1 WHERE id = 6").unwrap();
             }
         }
         let mut unique = seen.clone();
@@ -2055,7 +2053,7 @@ mod tests {
         // File 3's analysis changes (its poster time; `analysis_changed` stamps the file and it stays analysed): its change
         // number passes the mark, and it alone is read and yielded. A turn would not do: it makes the file pending, and a
         // pending file owes its import first, not a placeholder.
-        c.conn.execute_batch("UPDATE analysis SET poster_ms = coalesce(poster_ms, 0) + 1 WHERE file_id = 3").unwrap();
+        c.conn.change(1, "UPDATE analysis SET poster_ms = coalesce(poster_ms, 0) + 1 WHERE file_id = 3").unwrap();
         let mut changed = c.placeholders_cursor(&every_root(&c)).unwrap();
         let mut yielded = Vec::new();
         while let Some(page) = changed.take(1024).unwrap() {

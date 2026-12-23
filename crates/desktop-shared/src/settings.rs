@@ -1,6 +1,6 @@
 //! What the window remembers. Every preference is `pg_app`'s, in one file (`gallery.json` in the data folder,
-//! `PG_PREFS` overrides), so it outlives a catalog rebuild: `app::get().prefs()` reads it and `app::get().prefs().update`
-//! changes and saves it. These properties hold no copy: each reads the preferences as they are and writes through them.
+//! `PG_PREFS` overrides), so it outlives a catalog rebuild: `app::get().prefs()` reads it, and its `change` changes it and
+//! gives the save. These properties hold no copy: each reads the preferences as they are and writes through them.
 //! Nothing goes to the registry or `%LOCALAPPDATA%`, and nothing of ours is kept on C:.
 
 use crate::bridges::settings_bridge::qobject;
@@ -21,21 +21,11 @@ pub fn file_url(dir: &Path) -> Option<String> {
 }
 
 /// Change the preferences and save them. The change is in memory at once, and the file is written on the window's
-/// writes (`worker`). A save that fails is a note on the app's bus (the window prints it), and the change holds in
-/// memory until the app closes.
+/// writes (`worker`), off the Qt thread. A save that fails is posted as a notice (`PrefSave::write`), and the change
+/// holds in memory until the app closes.
 fn change_prefs(change: impl FnOnce(&mut pg_app::Prefs)) {
-    save_prefs(app::get().prefs(), change);
-}
-
-/// Changes the preferences: the change is in memory at once, and the file is written on the window's writes (`worker`),
-/// off the Qt thread. A failed write is posted as a notice by `PrefSave::write`, so the result needs no handling here.
-pub fn save_prefs(prefs: &pg_app::PrefStore, change: impl FnOnce(&mut pg_app::Prefs)) {
-    let save = prefs.change(change);
-    worker::run(move || {
-        if let Err(e) = save.write() {
-            tracing::warn!("the preferences were not saved: {e}");
-        }
-    });
+    let save = app::get().prefs().change(change);
+    worker::run(move || save.write());
 }
 
 /// Saves a detection choice, when it differs from the stored one (`stored`), and tells the job, which ends the pass that

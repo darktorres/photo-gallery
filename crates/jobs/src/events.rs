@@ -6,6 +6,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
+use pg_model::containers::QueueExt as _;
+
 /// The latest value of something, read by whoever asks.
 pub struct Watch<T> {
     value: Mutex<T>,
@@ -89,11 +91,9 @@ impl<E: Clone> Bus<E> {
         for inbox in subscribers.iter().filter_map(Weak::upgrade) {
             let mut queue = inbox.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if queue.items.len() == self.cap {
-                // The oldest event is dropped: the drain removes it when it drops, and that removal is the point.
-                drop(queue.items.drain(..1));
                 queue.lagged += 1;
             }
-            queue.items.push_back(event.clone());
+            queue.items.push_last(event.clone(), self.cap);
             inbox.ready.notify_one();
         }
     }

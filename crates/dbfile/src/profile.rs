@@ -39,10 +39,11 @@
     reason = "SQLite's trace callback and client data, which rusqlite wraps only with a lossy conversion"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::time::{Duration, Instant};
 
+use pg_model::containers::{MapExt as _, QueueExt as _};
 use rusqlite::{Connection, ffi};
 
 /// The runs one connection keeps open at most. Deeper runs are not timed by the hook (their end falls back to SQLite's
@@ -186,27 +187,23 @@ struct Run {
 /// The runs open on one connection, innermost last (the module's docs). Its capacity is [`MAX_OPEN`], allocated once.
 #[derive(Debug)]
 struct Runs {
-    open: Vec<Run>,
+    open: VecDeque<Run>,
 }
 
 impl Runs {
     fn new() -> Runs {
-        Runs { open: Vec::with_capacity(MAX_OPEN) }
+        Runs { open: VecDeque::with_capacity(MAX_OPEN) }
     }
 
     /// The run of the statement whose text is at `key` starts at `now`. At the bound, the oldest open run is dropped:
     /// its end was missed, and its time and rows are not reported.
     fn start(&mut self, key: usize, now: Instant) {
-        if self.open.len() >= MAX_OPEN {
-            let oldest = self.open.remove(0);
-            tracing::debug!(rows = oldest.rows, "a statement run was dropped at the open-run bound");
-        }
-        self.open.push(Run { key, start: now, rows: 0 });
+        self.open.push_last(Run { key, start: now, rows: 0 }, MAX_OPEN);
     }
 
     /// The innermost open run returned a row.
     fn row(&mut self) {
-        if let Some(run) = self.open.last_mut() {
+        if let Some(run) = self.open.back_mut() {
             run.rows += 1;
         }
     }
@@ -255,13 +252,12 @@ impl Recompiles {
                 if self.seen.len() >= RECOMPILE_KEPT
                     && let Some(oldest) = self.seen.iter().min_by_key(|(_, (_, run))| *run).map(|(key, _)| *key)
                 {
-                    // `RECOMPILE_KEPT` bounds the map, so a pass over it is cheap; the key is one it holds.
-                    self.seen.retain(|held, _| *held != oldest);
+                    self.seen.forget(&oldest);
                 }
                 0
             }
         };
-        *self.seen.entry(key).or_default() = (count, self.runs);
+        self.seen.put(key, (count, self.runs));
         u64::try_from(count.saturating_sub(before)).unwrap_or(0)
     }
 }

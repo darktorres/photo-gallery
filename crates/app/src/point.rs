@@ -256,6 +256,8 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
+    use pg_testkit::gate;
+
     use super::*;
     use crate::test_support::catalog_home;
 
@@ -273,15 +275,13 @@ mod tests {
     #[test]
     fn the_requests_run_first_in_first_out() {
         let (point, dir) = lane("point-fifo");
-        let (hold, held) = channel::<()>();
+        let (hold, held) = gate();
         let (answer, replies) = channel();
         // The first request waits, so the others queue behind it.
         let first = answer.clone();
         point.query(
             move |_| {
-                match held.recv() {
-                    Ok(()) | Err(_) => {}
-                }
+                held.wait();
                 Ok(0)
             },
             move |r: Result<i32>| first.send(r).unwrap(),
@@ -291,7 +291,7 @@ mod tests {
             point.query(move |_| Ok(n), move |r: Result<i32>| answer.send(r).unwrap());
         }
         drop(answer);
-        hold.send(()).unwrap();
+        hold.open();
         let order: Vec<i32> = (0..4).map(|_| got(&replies).unwrap()).collect();
         assert_eq!(order, [0, 1, 2, 3]);
         point.stop();
@@ -304,22 +304,18 @@ mod tests {
     fn a_stopped_lane_answers_every_queued_request_with_an_error() {
         let (point, dir) = lane("point-stopped");
         let point = Arc::new(point);
-        let (hold, held) = channel::<()>();
-        let (started, running) = channel::<()>();
+        let (hold, held) = gate();
         let (answer, replies) = channel();
         let first = answer.clone();
         point.query(
             move |_| {
-                // Says the request is running: a stop before this would answer it as waiting, not hold it.
-                started.send(()).unwrap();
-                match held.recv() {
-                    Ok(()) | Err(_) => {}
-                }
+                held.wait();
                 Ok(7)
             },
             move |r: Result<i32>| first.send(r).unwrap(),
         );
-        running.recv_timeout(Duration::from_secs(20)).expect("the first request starts");
+        // The first request is running: a stop before this would answer it as waiting, not hold it.
+        hold.reached(1);
         for n in 1..=2 {
             let answer = answer.clone();
             point.query(move |_| Ok(n), move |r: Result<i32>| answer.send(r).unwrap());
@@ -333,7 +329,7 @@ mod tests {
         }
         point.query(|_| Ok(9), move |r: Result<i32>| answer.send(r).unwrap());
         assert!(got(&replies).is_err(), "a request after the stop is answered at once");
-        hold.send(()).unwrap();
+        hold.open();
         assert_eq!(got(&replies).unwrap(), 7, "the running request is answered as usual");
         stopper.join().unwrap();
         point.stop();

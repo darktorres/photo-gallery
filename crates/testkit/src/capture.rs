@@ -1,10 +1,10 @@
 //! Capturing `tracing` output in tests.
 //!
 //! One subscriber serves the whole test binary: a registry with a capture layer, installed as the global default on first
-//! use. [`capture`] runs a closure while the layer collects every event and every span close the process emits, then
-//! returns them. Captures are serialised, so one collects at a time. Events from other threads go to the active capture
-//! too (a test cannot tell its threads' records apart by scope), so a test filters its own by target and by a field only
-//! it uses.
+//! use. Captures are serialised, so one collects at a time, but the process's other tests run and emit meanwhile. So
+//! [`capture`] runs a closure and returns the calling test's own records: what its thread emitted, and what was emitted
+//! under a span of its own, however deep and on whichever thread. [`capture_all`] returns what every thread emitted, for a
+//! test of threads that work under no span of the test's; that test picks its own by a value only it uses.
 //!
 //! The same subscriber carries pg-log's real file layer (`pg_log::pipeline::capture_layer`), so the spans get what the
 //! app's subscriber gives them (the tally scope of a `tally_scope = true` span, the live counters, the step and unit
@@ -14,7 +14,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::thread::ThreadId;
 
+use pg_model::containers::MapExt as _;
 use serde_json::Value;
 
 use tracing::field::{Field, Visit};
@@ -23,7 +25,7 @@ use tracing::subscriber::Interest;
 use tracing::{Event, Id, Level, Metadata, Subscriber};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-use tracing_subscriber::registry::{LookupSpan, Registry};
+use tracing_subscriber::registry::{LookupSpan, Registry, SpanRef};
 
 /// What a captured record is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,8 +58,18 @@ impl Captured {
     }
 }
 
-/// The records of the active capture, if one is running.
-static SINK: Mutex<Option<Vec<Captured>>> = Mutex::new(None);
+/// The active capture: what it collected, each record with whether it is the capturing test's own.
+struct Sink {
+    /// The thread that captures.
+    thread: ThreadId,
+    /// The threads that joined the capture ([`join_capture`]).
+    joined: Vec<ThreadId>,
+    /// The records, in the order they were emitted.
+    records: Vec<(Captured, bool)>,
+}
+
+/// The active capture, if one is running.
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 /// The file layer's records of the active records capture, if one is running.
 static RECORDS: Mutex<Option<Vec<Value>>> = Mutex::new(None);
 /// Serialises captures: one collects at a time.
@@ -69,6 +81,8 @@ static INSTALLED: Once = Once::new();
 struct SpanFields {
     name: &'static str,
     fields: BTreeMap<String, String>,
+    /// The threads that began the span and each span above it: the span is each one's own.
+    owners: Vec<ThreadId>,
 }
 
 /// The layer that collects: it stores each span's fields and pushes events and closes into the active capture.
@@ -90,8 +104,13 @@ where
         let mut visit = Collect::default();
         attrs.record(&mut visit);
         if let Some(span) = ctx.span(id) {
+            let mut owners = span.parent().map(|parent| owners_of(&parent)).unwrap_or_default();
+            let me = std::thread::current().id();
+            if !owners.contains(&me) {
+                owners.push(me);
+            }
             // The file layer, after this one, gives a `tally_scope` span its scope, as the app's subscriber does.
-            span.extensions_mut().insert(SpanFields { name: attrs.metadata().name(), fields: visit.fields });
+            span.extensions_mut().insert(SpanFields { name: attrs.metadata().name(), fields: visit.fields, owners });
         }
     }
 
@@ -106,17 +125,20 @@ where
         }
     }
 
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let mut visit = Collect::default();
         event.record(&mut visit);
         let meta = event.metadata();
-        push(Captured {
+        let mut owners = ctx.event_span(event).map(|span| owners_of(&span)).unwrap_or_default();
+        owners.push(std::thread::current().id());
+        let record = Captured {
             kind: Kind::Event,
             level: *meta.level(),
             target: meta.target().to_string(),
             name: String::new(),
             fields: visit.fields,
-        });
+        };
+        push(record, &owners);
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
@@ -124,14 +146,21 @@ where
         let extensions = span.extensions();
         let Some(stored) = extensions.get::<SpanFields>() else { return };
         let meta = span.metadata();
-        push(Captured {
+        let record = Captured {
             kind: Kind::Close,
             level: *meta.level(),
             target: meta.target().to_string(),
             name: stored.name.to_string(),
             fields: stored.fields.clone(),
-        });
+        };
+        // Whose it is, is who began it: its last handle may go on any thread.
+        push(record, &stored.owners);
     }
+}
+
+/// The threads `span` is the own of ([`SpanFields::owners`]).
+fn owners_of<S: for<'a> LookupSpan<'a>>(span: &SpanRef<'_, S>) -> Vec<ThreadId> {
+    span.extensions().get::<SpanFields>().map(|stored| stored.owners.clone()).unwrap_or_default()
 }
 
 /// The field collector: every field as text, the way a test reads it.
@@ -143,7 +172,7 @@ struct Collect {
 impl Collect {
     /// Keeps a field's value as text. A field recorded again keeps its last value.
     fn put(&mut self, field: &Field, value: String) {
-        *self.fields.entry(field.name().to_string()).or_default() = value;
+        self.fields.put(field.name().to_string(), value);
     }
 }
 
@@ -173,9 +202,12 @@ impl Visit for Collect {
     }
 }
 
-fn push(record: Captured) {
+/// Gives a record to the active capture, if one is running: it is the capturing test's own if that test's thread, or one
+/// that joined it, is in `owners`.
+fn push(record: Captured, owners: &[ThreadId]) {
     if let Some(sink) = lock(&SINK).as_mut() {
-        sink.push(record);
+        let own = owners.iter().any(|owner| *owner == sink.thread || sink.joined.contains(owner));
+        sink.records.push((record, own));
     }
 }
 
@@ -205,14 +237,43 @@ fn route(record: pg_log::pipeline::Record) {
     }
 }
 
-/// Runs `f` while collecting what the process emits, then returns its result and the records collected (in the order
-/// they were emitted). One capture runs at a time; a panic in `f` ends the capture and leaves the next one clean.
+/// Runs `f` and returns its result and the calling test's own records, in the order they were emitted: the events of this
+/// thread, the spans it began, and every span and event under one of those, on whichever thread. What the process's other
+/// tests emit meanwhile is left out, and so is what a thread emits under no span of this one's, unless it joins the
+/// capture ([`join_capture`]). [`capture_all`] has it all.
 pub fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<Captured>) {
+    let (out, records) = collect(f);
+    (out, records.into_iter().filter_map(|(record, own)| own.then_some(record)).collect())
+}
+
+/// Makes the calling thread's records the own ones of the test whose thread is `test`, while that test captures: for a
+/// service's thread, which works under no span of the test's, called from a hook the test gave the service. What the
+/// thread emits from here on is the test's, and so is a span it began before and closes after. It does nothing when
+/// another test's capture runs, or none (the service outlived its test's).
+pub fn join_capture(test: ThreadId) {
+    if let Some(sink) = lock(&SINK).as_mut().filter(|sink| sink.thread == test) {
+        let me = std::thread::current().id();
+        if !sink.joined.contains(&me) {
+            sink.joined.push(me);
+        }
+    }
+}
+
+/// [`capture`], with the records of every thread of the process, the other tests' included: for a test of a service's
+/// thread that no hook reaches ([`join_capture`]). The test picks its own records by a value only it uses.
+pub fn capture_all<T>(f: impl FnOnce() -> T) -> (T, Vec<Captured>) {
+    let (out, records) = collect(f);
+    (out, records.into_iter().map(|(record, _)| record).collect())
+}
+
+/// Runs `f` while collecting what the process emits. One capture runs at a time; a panic in `f` ends the capture and
+/// leaves the next one clean.
+fn collect<T>(f: impl FnOnce() -> T) -> (T, Vec<(Captured, bool)>) {
     install();
     let _one = lock(&CAPTURING);
-    *lock(&SINK) = Some(Vec::new());
+    *lock(&SINK) = Some(Sink { thread: std::thread::current().id(), joined: Vec::new(), records: Vec::new() });
     let out = f();
-    let records = lock(&SINK).take().unwrap_or_default();
+    let records = lock(&SINK).take().map(|sink| sink.records).unwrap_or_default();
     (out, records)
 }
 
@@ -256,25 +317,26 @@ pub fn coverage(records: &[Value], span: &str) -> Vec<(f64, Vec<(String, f64)>)>
         .collect()
 }
 
-/// The records of the span trees begun on the calling thread: each span opened on it (its `begin` record's `thread`), and
-/// every span under one, however deep and on whichever thread (a worker's span names its parent's number). A capture
-/// holds what every thread of the process emitted meanwhile, other tests' included; these are the calling test's own,
-/// since the test harness names each test's thread after the test. A parent begins before its children, so one pass in
-/// record order finds them.
+/// The calling test's own records: those of the span trees begun on the calling thread (each span opened on it, by its
+/// `begin` record's `thread`, and every span under one, however deep and on whichever thread: a worker's span names its
+/// parent's number), and the calling thread's events. An event names no span, so a worker's event is not among them. A
+/// capture holds what every thread of the process emitted meanwhile, other tests' included; these are told apart since
+/// the test harness names each test's thread after the test. A parent begins before its children, so one pass in record
+/// order finds them.
 pub fn own_records(records: &[Value]) -> Vec<Value> {
     let me = std::thread::current().name().map(str::to_string);
+    let on_me = |record: &Value| me.is_some() && record.get("thread").and_then(Value::as_str) == me.as_deref();
     let mut mine = BTreeSet::new();
     for record in records.iter().filter(|r| r.get("kind").and_then(Value::as_str) == Some("begin")) {
         let Some(sid) = record.get("sid").and_then(Value::as_u64) else { continue };
-        let on_me = me.is_some() && record.get("thread").and_then(Value::as_str) == me.as_deref();
         let under_mine = record.get("parent_sid").and_then(Value::as_u64).is_some_and(|parent| mine.contains(&parent));
-        if on_me || under_mine {
+        if on_me(record) || under_mine {
             assert!(mine.insert(sid), "span {sid} began twice in one capture");
         }
     }
     records
         .iter()
-        .filter(|r| r.get("sid").and_then(Value::as_u64).is_some_and(|sid| mine.contains(&sid)))
+        .filter(|r| r.get("sid").and_then(Value::as_u64).map_or_else(|| on_me(r), |sid| mine.contains(&sid)))
         .cloned()
         .collect()
 }
@@ -323,12 +385,62 @@ mod tests {
         });
         let event = records.iter().find(|r| r.kind == Kind::Event && r.field("unique") == Some("a7f1"));
         assert!(event.is_some());
-        // A field given at the span's creation is kept on its close; a counter (`Counts::items`) is an event of its own,
-        // which the file layer reads into the span's end record (see `capture_records`).
+        // The close has the fields given at the span's creation and those set later.
         let close = records.iter().find(|r| r.kind == Kind::Close && r.name == "capture.test.span");
         assert_eq!(close.and_then(|c| c.field("pass")), Some("capture-test"));
-        let count = records.iter().find(|r| r.kind == Kind::Event && r.target == pg_span::COUNT_TARGET);
-        assert_eq!(count.and_then(|c| c.field("items")), Some("3"));
+        assert_eq!(close.and_then(|c| c.field("items")), Some("3"));
+    }
+
+    /// A capture has the calling test's own records: its thread's, and a worker's under a span of the test's. What another
+    /// thread emits under no such span (as another test does) is only in [`capture_all`]'s.
+    #[test]
+    fn a_capture_leaves_out_what_is_not_the_tests_own() {
+        let emit = || {
+            let span = tracing::info_span!("capture.test.mine");
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let _under = span.enter();
+                    tracing::info_span!("capture.test.worker").in_scope(|| tracing::info!(owned = "worker", "said"));
+                });
+                let other = scope.spawn(|| {
+                    tracing::info_span!("capture.test.other").in_scope(|| tracing::info!(owned = "other", "said"));
+                });
+                worker.join().expect("the worker ends");
+                other.join().expect("the other thread ends");
+            });
+            tracing::info!(owned = "mine", "said");
+        };
+        let closed = |records: &[Captured], name: &str| records.iter().filter(|r| r.name == name).count();
+        let said =
+            |records: &[Captured], whose: &str| records.iter().filter(|r| r.field("owned") == Some(whose)).count();
+
+        let ((), own) = capture(emit);
+        assert_eq!((closed(&own, "capture.test.mine"), said(&own, "mine")), (1, 1), "this thread's");
+        assert_eq!((closed(&own, "capture.test.worker"), said(&own, "worker")), (1, 1), "a worker's under its span");
+        assert_eq!((closed(&own, "capture.test.other"), said(&own, "other")), (0, 0), "not another thread's");
+
+        let ((), all) = capture_all(emit);
+        assert_eq!((closed(&all, "capture.test.other"), said(&all, "other")), (1, 1), "a full capture has them");
+    }
+
+    /// A thread that joins a test's capture has its records in it, the span it was in at the time included. One that names
+    /// another test joins nothing.
+    #[test]
+    fn a_thread_that_joins_a_capture_is_the_tests_own() {
+        let me = std::thread::current().id();
+        let ((), records) = capture(|| {
+            let joins = std::thread::spawn(move || {
+                tracing::info_span!("capture.test.joined").in_scope(|| join_capture(me));
+            });
+            joins.join().expect("the thread ends");
+            let strays = std::thread::spawn(|| {
+                // It names itself: no capture of its own runs.
+                tracing::info_span!("capture.test.stray").in_scope(|| join_capture(std::thread::current().id()));
+            });
+            strays.join().expect("the thread ends");
+        });
+        let closed = |name: &str| records.iter().filter(|r| r.name == name).count();
+        assert_eq!((closed("capture.test.joined"), closed("capture.test.stray")), (1, 0));
     }
 
     #[test]

@@ -57,11 +57,13 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use pg_catalog::{Catalog, Role, Versions};
 use pg_jobs::control::Control;
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::MapExt as _;
 use pg_model::location::Location;
 use pg_model::name::Name;
 use pg_model::num::{count_u64, f64_to_u64, signed, size};
@@ -90,16 +92,29 @@ enum Abort {
 }
 
 fn abort_in(seconds: u64) {
-    // The watchdog is detached: dropping its handle is the point, as the process is ended by its abort, not joined.
+    // Never joined: the thread ends the process, or the process ends before its time.
     drop(std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(seconds));
-        // The marker is for the run's parent, which reads stdout. If stdout cannot take it, the parent has gone, and the
-        // abort is the probe's end either way.
-        match writeln!(std::io::stdout(), "ABORT now") {
-            Ok(()) | Err(_) => {}
+        std::thread::sleep(Duration::from_secs(seconds));
+        // The marker is for the run's parent, which reads stdout. There is no one to return a failed write to, and
+        // `eprintln!` could panic before the abort.
+        if let Err(e) = writeln!(std::io::stdout(), "ABORT now") {
+            pg_platform::diag::failure("probe_abort_marker", &e.to_string());
         }
         std::process::abort();
     }));
+}
+
+/// Stops the walk of `ctl` after `limit`, as the app's close does, and says so. A walk that ends before that drops the
+/// sender of `walk_over`, which ends this wait: nothing is stopped then.
+fn stop_after(limit: Duration, walk_over: &Receiver<()>, ctl: &Control) -> std::io::Result<()> {
+    match walk_over.recv_timeout(limit) {
+        Err(RecvTimeoutError::Timeout) => {}
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+    }
+    // The marker is for the run's parent, which reads stdout. The walk is stopped whether or not it could be written.
+    let said = writeln!(std::io::stdout(), "STOP now");
+    ctl.request_stop();
+    said
 }
 
 fn main() -> Result<()> {
@@ -294,7 +309,7 @@ fn resume(files: u64, dir: &Path) -> Result<()> {
     let t = Instant::now();
     let stats = loop {
         match pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut tree) {
-            Err(e) if format!("{e:?}").contains("Busy") => std::thread::sleep(std::time::Duration::from_secs(2)),
+            Err(e) if format!("{e:?}").contains("Busy") => std::thread::sleep(Duration::from_secs(2)),
             other => break other?,
         }
     };
@@ -433,19 +448,14 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     if let Some(Abort::Walk(seconds)) = abort {
         abort_in(seconds);
     }
-    if let Some(seconds) = opts.stop_walk {
-        // The app's close: a stop through the walk's control, which ends the walk at its next checkpoint.
+    // The app's close: a stop through the walk's control, which ends the walk at its next checkpoint. The sender is
+    // kept until the walk ends, and its drop ends the thread's wait.
+    let stop = opts.stop_walk.map(|seconds| {
+        let (walking, walk_over) = std::sync::mpsc::channel::<()>();
         let stopping = ctl.clone();
-        // The stop is detached, as the watchdog is: the walk ends at its checkpoint, and nothing waits for this thread.
-        std::mem::drop(std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(seconds));
-            // The marker is for the run's parent, which reads stdout. The stop happens whether or not it reached them.
-            match writeln!(std::io::stdout(), "STOP now") {
-                Ok(()) | Err(_) => {}
-            }
-            stopping.request_stop();
-        }));
-    }
+        let thread = std::thread::spawn(move || stop_after(Duration::from_secs(seconds), &walk_over, &stopping));
+        (walking, thread)
+    });
     // The WAL's peak during the walk, sampled from its file's size.
     let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let sampler = {
@@ -454,21 +464,31 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
             let mut peak = 0;
             while sampling.load(std::sync::atomic::Ordering::Relaxed) {
                 peak = peak.max(file_len(&wal));
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(200));
             }
             peak
         })
     };
     let before = pg_platform::process::stats();
     let t = Instant::now();
-    let stats = match opts.batch {
-        Some(batch) => pg_scan::scan_with_batch(&mut catalog, &location, &root, &ctl, &mut tree, batch)?,
-        None => pg_scan::scan_with(&mut catalog, &location, &root, &ctl, &mut tree)?,
+    let walked = match opts.batch {
+        Some(batch) => pg_scan::scan_with_batch(&mut catalog, &location, &root, &ctl, &mut tree, batch),
+        None => pg_scan::scan_with(&mut catalog, &location, &root, &ctl, &mut tree),
     };
     let walk = t.elapsed().as_secs_f64();
     let after = pg_platform::process::stats();
     sampling.store(false, std::sync::atomic::Ordering::Relaxed);
-    let wal_peak = sampler.join().map_err(|_| "the WAL sampler panicked")?;
+    let wal_peak = sampler.join();
+    let stopped = stop.map(|(walking, thread)| {
+        std::mem::drop(walking);
+        thread.join()
+    });
+    // Both threads have ended. The walk's own error is the first to be told.
+    let stats = walked?;
+    let wal_peak = wal_peak.map_err(|_| "the WAL sampler panicked")?;
+    if let Some(stopped) = stopped {
+        stopped.map_err(|_| "the walk's stop panicked")??;
+    }
     drop_conn(catalog);
     drop_conn(tree);
     let dropped: Vec<&str> = drop.iter().chain(&opts.drop_triggers).map(String::as_str).collect();
@@ -800,6 +820,7 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> Res
                 size,
                 mtime,
                 device: None,
+                created: None,
             });
             names += 1;
             if record.is_multiple_of(HARD_LINK_EVERY) && folders.len() > 1 {
@@ -814,6 +835,7 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> Res
                     size,
                     mtime,
                     device: None,
+                    created: None,
                 });
                 names += 1;
             }
@@ -829,13 +851,13 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> Res
             size: 0,
             mtime: 0,
             device: None,
+            created: None,
         });
     }
     let mut map: BTreeMap<Vec<Unit>, Vec<TreeEntry>> = BTreeMap::new();
     for (f, list) in folders.iter().zip(entries) {
-        if map.insert(units_of(&RULES.join(&f.path)), list).is_some() {
-            return Err("a folder is listed twice".into());
-        }
+        // Each folder's name is made from its number, so no two have one path.
+        map.put_new(units_of(&RULES.join(&f.path)), list);
     }
     Ok((TreeListing::new(RULES, volume, map), folders.len(), names))
 }

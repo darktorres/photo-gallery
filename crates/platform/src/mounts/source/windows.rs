@@ -465,11 +465,12 @@ mod tests {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
+    use pg_model::meter::Counter;
     use windows_sys::Win32::UI::WindowsAndMessaging::{PBT_APMRESUMESUSPEND, PBT_APMSUSPEND};
 
     use super::super::types::{Event, EventKind};
     use super::*;
-    use crate::testing::{self, Calls, windows};
+    use crate::testing::{self, windows};
 
     #[test]
     fn the_volume_events_map_to_their_bits() {
@@ -755,8 +756,8 @@ mod tests {
     #[derive(Default)]
     struct Counting {
         wake: Mutex<Option<Wake>>,
-        listings: Calls,
-        identities: Calls,
+        listings: Counter,
+        identities: Counter,
     }
 
     impl Registrar for Arc<Counting> {
@@ -771,7 +772,7 @@ mod tests {
         fn end_arrivals(&self, _: ()) {}
 
         fn present(&self) -> io::Result<Vec<String>> {
-            self.listings.bump();
+            self.listings.add(1);
             Ok(vec![r"\\?\STORAGE#Volume#1".to_string()])
         }
 
@@ -782,7 +783,7 @@ mod tests {
         fn unregister(&self, _: ()) {}
 
         fn key_of(&self, _: &str) -> Option<ReadKey> {
-            self.identities.bump();
+            self.identities.add(1);
             Some(ReadKey::volume_guid(r"\\?\Volume{1}\"))
         }
     }

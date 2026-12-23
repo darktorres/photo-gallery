@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 
 use pg_dbfile::CheckpointMode;
 use pg_model::bytes::ByteUnits;
+use pg_span::set_field;
 use pg_sqlite::{cache_writes, flush_cache, wal_frames};
 use rusqlite::{Connection, Transaction};
 
 use crate::error::{Error, Result};
-use crate::transaction::{WriteTx, checkpoint, patience_stop, write_transaction};
+use crate::held_setting::HeldSetting;
+use crate::transaction::{WriteTx, checkpoint, checkpoint_passive, patience_stop, write_transaction};
 
 /// F: the bytes one batch's transaction may write to the WAL before it commits. The page count it stands for is this over
 /// the page size.
@@ -196,17 +198,16 @@ pub(crate) fn with_ceiling<T>(ceiling: u64, f: impl FnOnce() -> T) -> T {
 }
 
 /// Holds the WAL of `conn` under `ceiling` bytes before a batch begins (D18). Over it: a PASSIVE checkpoint, then a RESTART
-/// with [`RESTART_BUSY`] as its busy budget (the connection's own budget comes back after it), then, when the RESTART was
-/// busy (a reader held frames it could not wait out), a [`RESTART_PAUSE`] for that reader to finish. A RESTART that was
-/// not busy left no reader to wait for, so no pause: every ceiling hit paid it before (FAST_FIRST_IMPORT_PLAN, 1.4.6).
-/// `stop` is checked before each step, and a set flag ends the work there.
+/// with [`RESTART_BUSY`] as its busy budget (or the connection's own, when that is shorter; the connection has its own
+/// again after it), then, when the RESTART was busy (a reader held frames it could not wait out), a [`RESTART_PAUSE`] for
+/// that reader to finish. A RESTART that was not busy left no reader to wait for, so no pause: every ceiling hit paid it
+/// before (FAST_FIRST_IMPORT_PLAN, 1.4.6). `stop` is checked before each step, and a set flag ends the work there.
 ///
 /// The work over the ceiling is the span `catalog.wal_ceiling` (plan §3.1): the ceiling and the WAL's bytes when it was
-/// found over it. Inside it, one event per checkpoint result (`passive_*`, `restart_*`: `busy`, `log_frames`,
-/// `ckpt_frames`), one before the pause (`paused`), and one at the end (`wal_bytes_after`, and `stopped` when a stop cut
-/// it short). Each of those events carries the span's `ceiling` too: a capture gives an event no span context, so the
-/// work of two ceilings is told apart by it. Each checkpoint is also a `catalog.checkpoint` record (callers `catalog.wal_ceiling.passive` and
-/// `.restart`), and the pause is parked (a wait by design, for the readers in the way).
+/// found over it, and at its end the log's bytes (`wal_bytes_after`), whether it paused (`paused`, once the RESTART has
+/// run), and after which step a stop cut it short (`stopped`). Each checkpoint's result row is its `catalog.checkpoint`
+/// record (callers `catalog.wal_ceiling.passive` and `.restart`), and the pause is parked (a wait by design, for the
+/// readers in the way).
 pub(crate) fn hold_wal_under_ceiling(conn: &Connection, ceiling: u64, stop: &AtomicBool) -> Result<()> {
     let stopped = || stop.load(Ordering::SeqCst);
     if stopped() {
@@ -218,43 +219,37 @@ pub(crate) fn hold_wal_under_ceiling(conn: &Connection, ceiling: u64, stop: &Ato
     if wal_bytes <= ceiling {
         return Ok(());
     }
-    let span = pg_span::pg_span!(tracing::Level::INFO, "catalog.wal_ceiling", ceiling, wal_bytes,);
+    let span = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "catalog.wal_ceiling",
+        ceiling,
+        wal_bytes,
+        wal_bytes_after = tracing::field::Empty,
+        paused = tracing::field::Empty,
+        stopped = tracing::field::Empty,
+    );
     let _entered = span.enter();
     let ended = |stopped_at: Option<&str>| {
-        let wal_bytes_after = pg_dbfile::wal_bytes(conn);
-        match stopped_at {
-            Some(at) => tracing::info!(ceiling, wal_bytes_after, stopped = at, "catalog.wal_ceiling.stopped"),
-            None => tracing::info!(ceiling, wal_bytes_after, "catalog.wal_ceiling.done"),
+        set_field(&span, "wal_bytes_after", pg_dbfile::wal_bytes(conn));
+        if let Some(at) = stopped_at {
+            set_field(&span, "stopped", at);
         }
     };
-    let passive = checkpoint(conn, CheckpointMode::Passive, "catalog.wal_ceiling.passive")?;
-    tracing::info!(
-        ceiling,
-        passive_busy = passive.busy,
-        passive_log_frames = passive.log_frames,
-        passive_ckpt_frames = passive.ckpt_frames,
-        "catalog.wal_ceiling.passive_result"
-    );
+    // Whatever it moved, the RESTART goes on from there.
+    checkpoint_passive(conn, "catalog.wal_ceiling.passive")?;
     if stopped() {
         ended(Some("after the passive checkpoint"));
         return Ok(());
     }
-    conn.busy_timeout(RESTART_BUSY)?;
-    let restart = checkpoint(conn, CheckpointMode::Restart, "catalog.wal_ceiling.restart");
-    conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
-    let restart = restart?;
-    tracing::info!(
-        ceiling,
-        restart_busy = restart.busy,
-        restart_log_frames = restart.log_frames,
-        restart_ckpt_frames = restart.ckpt_frames,
-        "catalog.wal_ceiling.restart_result"
-    );
+    let restart = {
+        let _wait = HeldSetting::busy_at_most(conn, RESTART_BUSY)?;
+        checkpoint(conn, CheckpointMode::Restart, "catalog.wal_ceiling.restart")?
+    };
     if stopped() {
         ended(Some("after the restart checkpoint"));
         return Ok(());
     }
-    tracing::info!(ceiling, paused = restart.busy, "catalog.wal_ceiling.pause");
+    set_field(&span, "paused", restart.busy);
     if restart.busy {
         let _parked = pg_span::parked_for("wal ceiling pause");
         std::thread::sleep(RESTART_PAUSE);
@@ -374,14 +369,14 @@ mod tests {
         reader.execute_batch("COMMIT").unwrap();
     }
 
-    /// The pause follows only a RESTART that was busy: with no reader in its way the work ends at its checkpoints (its
-    /// events say it did not pause); with a reader holding its snapshot, the RESTART can't finish within its budget, and
+    /// The pause follows only a RESTART that was busy: with no reader in its way the work ends at its checkpoints (the
+    /// span says it did not pause); with a reader holding its snapshot, the RESTART can't finish within its budget, and
     /// the pause lets the reader end.
     #[test]
     fn the_wal_ceiling_pauses_only_after_a_busy_restart() {
         let (path, conn) = file_with_rows("batch-ceiling-pause");
         let never = AtomicBool::new(false);
-        // Ceilings no other test uses, so this test's spans are told apart from other threads' (the capture takes all).
+        // Two ceilings, so each call's span is told from the other's.
         let (alone, in_the_way) = (2, 3);
         let ((), records) = pg_testkit::capture(|| {
             assert_eq!(conn.execute("INSERT INTO t (x) VALUES (1)", []).unwrap(), 1);
@@ -394,71 +389,57 @@ mod tests {
             assert!(began.elapsed() >= RESTART_PAUSE, "a reader in the way: the busy restart pauses");
             reader.execute_batch("COMMIT").unwrap();
         });
-        // The restart's result and the pause are events inside the span, each with its ceiling.
-        let event_at = |ceiling: u64, message: &str, field: &str| -> Option<String> {
-            let ceiling = ceiling.to_string();
-            records
-                .iter()
-                .filter(|r| r.kind == pg_testkit::Kind::Event)
-                .find(|r| r.field("ceiling") == Some(ceiling.as_str()) && r.field("message") == Some(message))
-                .and_then(|r| r.field(field).map(str::to_string))
+        let paused = |ceiling: u64| -> Option<&str> {
+            let spans = spans_at(&records, ceiling);
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            spans.first()?.field("paused")
         };
-        let (restart, pause) = ("catalog.wal_ceiling.restart_result", "catalog.wal_ceiling.pause");
-        assert_eq!(event_at(alone, restart, "restart_busy").as_deref(), Some("false"));
-        assert_eq!(event_at(alone, pause, "paused").as_deref(), Some("false"), "no reader in the way: no pause");
-        assert_eq!(event_at(in_the_way, restart, "restart_busy").as_deref(), Some("true"));
-        assert_eq!(event_at(in_the_way, pause, "paused").as_deref(), Some("true"));
+        assert_eq!(paused(alone), Some("false"), "no reader in the way: no pause");
+        assert_eq!(paused(in_the_way), Some("true"));
     }
 
-    /// The work over the ceiling is the span `catalog.wal_ceiling`, with the bytes it found, each checkpoint's row and the
-    /// bytes after; a WAL under the ceiling opens no span.
+    /// The spans `catalog.wal_ceiling` of `ceiling` that closed in a capture.
+    fn spans_at(records: &[pg_testkit::Captured], ceiling: u64) -> Vec<&pg_testkit::Captured> {
+        let ceiling = ceiling.to_string();
+        records
+            .iter()
+            .filter(|r| r.kind == pg_testkit::Kind::Close && r.name == "catalog.wal_ceiling")
+            .filter(|r| r.field("ceiling") == Some(ceiling.as_str()))
+            .collect()
+    }
+
+    /// The RESTART's short busy budget is the connection's for that checkpoint alone: the connection has the timeout it had
+    /// again, whatever that was.
     #[test]
-    fn the_wal_ceiling_records_its_checkpoints_in_its_span() {
+    fn the_wal_ceiling_leaves_the_connections_busy_timeout_as_it_was() {
+        let (_path, conn) = file_with_rows("batch-ceiling-timeout");
+        conn.busy_timeout(Duration::from_millis(1234)).unwrap();
+        assert_eq!(conn.execute("INSERT INTO t (x) VALUES (1)", []).unwrap(), 1);
+        hold_wal_under_ceiling(&conn, 0, &AtomicBool::new(false)).unwrap();
+        let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout, 1234);
+    }
+
+    /// The work over the ceiling is the span `catalog.wal_ceiling`, with the bytes it found and the bytes after, whether it
+    /// paused, and no step it was stopped at; a WAL under the ceiling opens no span.
+    #[test]
+    fn the_wal_ceiling_records_its_work_in_its_span() {
         let (_path, conn) = file_with_rows("batch-ceiling-span");
         assert_eq!(conn.execute("INSERT INTO t (x) VALUES (1)", []).unwrap(), 1);
         let never = AtomicBool::new(false);
-        // Ceilings no other test uses, so the records of other threads' ceilings (the capture takes every thread's) are
-        // told apart: a high one the WAL is under, and a low one it is over.
+        // A high ceiling the WAL is under, and a low one it is over.
         let (under, over) = (u64::MAX - 7, 1);
         let ((), records) = pg_testkit::capture(|| {
             hold_wal_under_ceiling(&conn, under, &never).unwrap();
             hold_wal_under_ceiling(&conn, over, &never).unwrap();
         });
-        let spans_at = |ceiling: u64| -> Vec<&pg_testkit::Captured> {
-            let ceiling = ceiling.to_string();
-            records
-                .iter()
-                .filter(|r| r.kind == pg_testkit::Kind::Close && r.name == "catalog.wal_ceiling")
-                .filter(|r| r.field("ceiling") == Some(ceiling.as_str()))
-                .collect()
-        };
-        assert!(spans_at(under).is_empty(), "a WAL under its ceiling opens no span");
-        let spans = spans_at(over);
+        assert!(spans_at(&records, under).is_empty(), "a WAL under its ceiling opens no span");
+        let spans = spans_at(&records, over);
         assert_eq!(spans.len(), 1, "{spans:?}");
         let span = spans.first().unwrap();
         assert!(span.field("wal_bytes").and_then(|b| b.parse::<u64>().ok()).is_some_and(|b| b > 0), "{span:?}");
-        // The checkpoints, the pause and the end are events inside the span, each with its ceiling.
-        let ceiling = over.to_string();
-        let event = |message: &str, field: &str| -> Option<String> {
-            records
-                .iter()
-                .filter(|r| r.kind == pg_testkit::Kind::Event)
-                .find(|r| r.field("ceiling") == Some(ceiling.as_str()) && r.field("message") == Some(message))
-                .and_then(|r| r.field(field).map(str::to_string))
-        };
-        let (passive, restart, pause, done) = (
-            "catalog.wal_ceiling.passive_result",
-            "catalog.wal_ceiling.restart_result",
-            "catalog.wal_ceiling.pause",
-            "catalog.wal_ceiling.done",
-        );
-        assert_eq!(event(passive, "passive_busy").as_deref(), Some("false"), "{span:?}");
-        assert!(
-            event(passive, "passive_log_frames").is_some() && event(restart, "restart_ckpt_frames").is_some(),
-            "{span:?}"
-        );
-        assert!(event(done, "wal_bytes_after").is_some(), "{span:?}");
-        assert_eq!(event(pause, "paused").as_deref(), Some("false"), "no reader in the way: {span:?}");
-        assert_eq!(event(done, "stopped"), None, "{span:?}");
+        assert!(span.field("wal_bytes_after").is_some_and(|b| b.parse::<u64>().is_ok()), "{span:?}");
+        assert_eq!(span.field("paused"), Some("false"), "no reader in the way: {span:?}");
+        assert_eq!(span.field("stopped"), None, "{span:?}");
     }
 }

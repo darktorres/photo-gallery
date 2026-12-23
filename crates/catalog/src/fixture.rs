@@ -15,8 +15,9 @@ pub use plan::{
 use std::path::Path;
 
 use crate::core::Catalog;
-use crate::error::{Error, Result, changed_rows};
+use crate::error::{Error, Result};
 use crate::schema::{apply_settings, register};
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::ids::{FileId, FolderId};
 use pg_model::location::Location;
 use pg_model::rules::PathRules;
@@ -93,7 +94,7 @@ impl Drop for LedgerWritesFail {
 pub struct WriteHolds(());
 
 impl WriteHolds {
-    /// Start timing (one watch per thread: a second starts it over).
+    /// Start the watch (one per thread: a second starts it over).
     pub fn watch() -> WriteHolds {
         crate::transaction::watch_holds();
         WriteHolds(())
@@ -136,14 +137,17 @@ fn retarget(conn: &Connection, from: i64, to: i64) -> Result<()> {
         .collect::<rusqlite::Result<_>>()?;
     let was_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 0;
     conn.pragma_update(None, "foreign_keys", false)?;
-    // A table with no row that names `from` moves none: zero is normal, and the rows moved are logged.
-    let mut moved = 0;
     for (table, column) in &refs {
-        moved +=
-            conn.execute(&format!("UPDATE \"{table}\" SET \"{column}\" = ?1 WHERE \"{column}\" = ?2"), [to, from])?;
+        // A table may have any number of rows that name `from`, none included.
+        any_rows(
+            conn.execute(&format!("UPDATE \"{table}\" SET \"{column}\" = ?1 WHERE \"{column}\" = ?2"), [to, from])?,
+        );
     }
-    tracing::debug!(from, to, moved, "fixture.retarget.references");
-    changed_rows(conn.execute("UPDATE folders SET id = ?1 WHERE id = ?2", [to, from])?, 1)?;
+    expect_rows(
+        conn.execute("UPDATE folders SET id = ?1 WHERE id = ?2", [to, from])?,
+        1,
+        format_args!("the folder {from} given the id {to}"),
+    )?;
     conn.pragma_update(None, "foreign_keys", was_on)?;
     Ok(())
 }
@@ -168,11 +172,13 @@ fn free_id(conn: &Connection, id: i64) -> Result<()> {
 pub(crate) fn fixture_folder(c: &Catalog, id: Option<i64>, path: &str) -> Result<i64> {
     let (conn, rules) = (&c.conn, c.rules());
     let location = location(rules, path)?;
-    conn.execute_batch(&format!(
-        "INSERT INTO sqlite_sequence(name, seq) SELECT 'folders', {FIXTURE_IDS}
-         WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'folders');
-         UPDATE sqlite_sequence SET seq = {FIXTURE_IDS} WHERE name = 'folders' AND seq < {FIXTURE_IDS};"
-    ))?;
+    // The first fixture folder makes the sequence's row or moves it up; for the next ones both change nothing.
+    any_rows(conn.execute(
+        "INSERT INTO sqlite_sequence(name, seq) SELECT 'folders', ?1
+         WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'folders')",
+        [FIXTURE_IDS],
+    )?);
+    any_rows(conn.execute("UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'folders' AND seq < ?1", [FIXTURE_IDS])?);
     let Some(id) = id else {
         return Ok(crate::tree::ensure_place(conn, rules, &location)?.0);
     };
@@ -245,7 +251,8 @@ fn kind_code(name: &str) -> Result<i64> {
 /// and its folder's merged folder. The link's id is the file's, so a test names a file's one grid entry by the file's id.
 pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
     let conn = &catalog.conn;
-    conn.execute_batch("INSERT OR IGNORE INTO volumes(serial) VALUES (1)")?;
+    // Volume 1 may be there already.
+    any_rows(conn.execute("INSERT INTO volumes(serial) VALUES (1) ON CONFLICT(serial) DO NOTHING", [])?);
     for f in files {
         let mid: i64 =
             conn.query_row("SELECT mid FROM folders WHERE id = ?1", [f.folder.get()], |r| r.get(0)).map_err(|e| {
@@ -260,7 +267,7 @@ pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
         // A new row's change number, as the scan's writer takes it: one `meta.seq` a file, as the trigger it replaces took.
         let change: i64 =
             conn.query_row("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?;
-        changed_rows(
+        expect_rows(
             conn.execute(
                 "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed, content_gen)
                  VALUES (?1, (SELECT id FROM volumes WHERE serial = 1), ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, 1)",
@@ -268,8 +275,9 @@ pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
             )
             .map_err(|e| Error::step(format!("insert {}", name.display()), e))?,
             1,
+            format_args!("the file {}", name.display()),
         )?;
-        changed_rows(
+        expect_rows(
             conn.execute(
                 "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                  VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -277,6 +285,7 @@ pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
             )
             .map_err(|e| Error::step(format!("link {}", name.display()), e))?,
             1,
+            format_args!("the link {}", name.display()),
         )?;
     }
     Ok(())

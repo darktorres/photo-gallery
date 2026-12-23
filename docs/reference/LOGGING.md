@@ -41,9 +41,11 @@ Four parts, in this order:
    bridge and the watchdog thread, and buffers records until the run file can be opened. `pg_log::pipeline::attach`
    opens the run file as soon as the home folder exists, before the catalog opens; once it has, the start-up pass starts
    on its own thread (`pg-restart`, see "Retention") and the trace drain starts (`pg-trace`). `pg_log::pipeline::shutdown`
-   turns the trace stream off and drains it (up to 2 s), writes the session end, waits up to 5 s for the writer to put
-   every queued record in the file, then up to 2 s for the start-up pass. `pg_log::pipeline::set_filter` replaces the
-   detail filter for the rest of the session.
+   turns the trace stream off and drains it (up to 2 s), writes the session end and has the writer put every queued
+   record in the file (up to 5 s for the two), then waits up to 2 s for the start-up pass and up to 2 s for that pass's
+   records to be written, and last up to 1 s for the fallback file's lines. Every wait is bounded, so a writer that is
+   stuck does not keep the process from exiting; the fallback file then gets `the log did not finish writing at
+   shutdown`. `pg_log::pipeline::set_filter` replaces the detail filter for the rest of the session.
 3. **The watchdog.** A thread in `pg-log` (`pipeline::watch`, the pure classifier, and `pipeline::driver`, the thread)
    reads the live state once a second and writes the records that describe a run's state: `snapshot`s, stall verdicts,
    and the requests to sample a thread's stack (served by the `pg-sampler` thread, `pipeline::stacks`). The classifier is
@@ -51,9 +53,13 @@ Four parts, in this order:
 4. **The writer.** The file layer turns each admitted span and event into a record and hands it to a bounded queue
    (4,096 records); one writer thread (`pg-log-writer`) serialises the records once, in order, and writes them in large
    writes (up to 1 MiB each). A full queue makes its emitter **wait**: no record is dropped, and each wait is counted
-   (`log.queue_waits` in the snapshot). The watchdog's own records wait at most 0.5 s and then go to the fallback file,
-   so the watchdog keeps ticking when the writer is stuck. The panic hook writes synchronously: it drains the queue and
-   writes its record itself, so a panic inside a layer callback, or on the writer, still reaches the file. The driver
+   (`log.queue_waits` in the snapshot). The records of the log's own threads (the watchdog, the start-up pass, the
+   sampler) wait at most 0.5 s each and then go to the fallback file, so the watchdog keeps ticking when the writer is
+   stuck. The fallback file has a queue and a writer thread of its own (`pg-log-fallback`, started with the first line):
+   handing it a line never waits, and with its queue full (4,096 lines, when its disk does not answer) the line is lost
+   and counted. The panic hook writes synchronously: it drains the queue and writes its record itself, so a panic inside
+   a layer callback, or on the writer, still reaches the file. Before the attach its record goes to the fallback file,
+   and the hook waits up to 1 s for it, since the process may end with the panic. The driver
    adds a console layer: admitted events, one line each, to stderr (`info` and above by default; `PG_LOG` and
    `--log-filter` change it; it never enables a span). The desktop has no console.
 
@@ -62,8 +68,11 @@ and beside it `<run>.trace` and `<run>.stacks`. The file is created with its fir
 only if the home folder already exists: a missing home is never fabricated. Old `gallery.log` files are not read and not
 removed.
 
-No layer callback emits a record (a nested event would disturb the per-thread filter state). A write failure is queued
-and reported by the watchdog thread.
+No layer callback emits a record (a nested event would disturb the per-thread filter state). A write failure is queued,
+and the watchdog thread reports it to the fallback file (`log writes have failed`); the driver ends the log before it
+exits, and prints on stderr the failures that are still queued. A fallback file that starts to lose records is said once
+in the run file (`a record did not reach the fallback file`, with the `error` and how many were `lost`), without waiting
+for room in the queue. The records it loses after that are said when it takes one again.
 
 ### What it costs
 
@@ -102,8 +111,10 @@ One record is one strict JSON object on one line (`pipeline::record`). Every lin
 **Kinds.**
 
 - `event`: a `tracing` event.
-- `begin`: a span was created. Written at creation, so a span that never closes still appears.
-- `end`: a span closed. Adds:
+- `begin`: a span was created. Written at creation, so a span that never closes still appears. Its `fields` are those the
+  span was created with.
+- `end`: a span closed. Its `fields` are those set after the span began (`pg_span::set_field`), each with the last value
+  it was given; the fields the span was created with are in its `begin` record alone (the same `sid`). Adds:
   - `dur_ms`: creation to close, wall time;
   - `thread_ms`: the wall time of every thread's entries into it, summed over the threads;
   - `active_ms`: `thread_ms` less the time those threads were idle, paused or parked during the entries (each thread's
@@ -324,9 +335,70 @@ Span fields the callers pass:
 | `tally_scope`                                                  | bool   | The span owns the tallies of its children: a `tally_here` credits the nearest such ancestor. |
 | `resident`                                                     | bool   | A service's root span (`pg_span::resident!`): its threads all waiting is its rest, not a stall. |
 | `rollup`                                                       | bool   | The span's tallies are added to every ancestor's totals at close.                            |
-| `batches`                                                      | u64    | Batches the rebind pass has made so far (`rebind.replace_clear`).                            |
-| `rebound`, `replaced`, `ambiguous_found`, `unpaired_with_data` | u64    | The rebind tiers and the pass, as counts at close.                                           |
 | `caller`                                                       | text   | `catalog.open`: who opened the catalog.                                                      |
+
+Span fields set after the span began. They are in the span's `end` record, not in its `begin`; one that was never set is
+in neither:
+
+| Span                          | Field                                                                      | Type         | Meaning                                                                                       |
+| ----------------------------- | -------------------------------------------------------------------------- | ------------ | --------------------------------------------------------------------------------------------- |
+| `library.start`               | `outcome`                                                                  | text         | `started` or `failed`.                                                                        |
+| `library.start.pending_scans` | `roots`                                                                    | u64          | The folders whose scan was asked for before the app quit, and is asked for again.             |
+| `library.add_folder`          | `reread`                                                                   | bool         | True when the folder's volume was not known, so the drives were read again.                   |
+| `library.add_folder`          | `finished_removals`                                                        | bool         | True when the removals still kept were finished first.                                        |
+| `inbox.refresh`               | `entries`                                                                  | u64          | The entries read.                                                                             |
+| `mounts.read`                 | `mounts`, `unready`, `refused`                                             | u64          | What the read's table holds: the mounts, the volumes not ready, the refusals.                 |
+| `mounts.read`                 | `visible`                                                                  | bool         | Whether the read changed what the rest of the app sees, so it was published.                  |
+| `mounts.read`                 | `read_failed`                                                              | bool         | True when the read failed.                                                                    |
+| `round`                       | `step`                                                                     | text         | How the lane's round ended: `done`, `preempted` or `failed`.                                  |
+| `coord.route`                 | `roots`, `unknown`, `unplugged`                                            | u64          | The library's folders, those whose place is unknown, and those on an unplugged volume.        |
+| `coord.route`                 | `probes_started`                                                           | u64          | The drive probes the round started.                                                           |
+| `coord.route`                 | `lanes_before`, `lanes_after`                                              | u64          | The lanes when the round began, and after its plan.                                           |
+| `coord.route`                 | `scans_routed`, `scans_held`                                               | u64          | The scans given to a lane, and those kept for a later round.                                  |
+| `coord.route`                 | `turned`                                                                   | u64          | The files turned since the last round.                                                        |
+| `coord.route`                 | `next_due_ms`                                                              | number       | When the coordinator looks again without a wake; not set when it need not.                    |
+| `coord.turned`                | `volumes`, `lanes_woken`                                                   | u64          | The volumes of the turned files, and the lanes woken for them.                                |
+| `coord.turned`                | `unknown`                                                                  | bool         | Whether a file's volume was not known, so every lane was woken.                               |
+| `drive.probe`                 | `place`, `broken`                                                          | text, bool   | The place the probe found, and whether it is one to ask about again.                          |
+| `drive.probe`                 | `taken`                                                                    | text         | What became of the answer: `current`, `superseded`, or `root_gone`.                           |
+| `drive.probe`                 | `retry_in_ms`                                                              | number       | When the root is asked again, if it is.                                                       |
+| `lane.park`                   | `waited_ms`, `stopped`                                                     | number, bool | How long the lanes took to end their rounds, and whether the wait was stopped.                |
+| `lane.retire`                 | `waited_ms`, `moved`                                                       | number, u64  | How long the lane took to end, and the scans it gave back.                                    |
+| `crop.job`                    | `outcome`                                                                  | text         | `finished`, `stopped` or `failed`.                                                            |
+| `crop.park`                   | `volumes`                                                                  | text         | The volumes of the job's files.                                                               |
+| `removal.hide`                | `parked_ms`, `outcome`                                                     | number, text | How long the folder's lanes took to park, and `hidden`, `stopped` or `failed`. The files hidden are the record's `items`. |
+| `upgrade.look`                | `due`, `outcome`                                                           | bool, text   | Whether a step was due, and `done`, `busy`, `stopped`, `batch`, `failed` or `open_failed`.    |
+| `upgrade.keys`                | `waited_ms`, `busy`                                                        | number, u64  | The wait for another instance's folder keys and the tries that found it; not set without one. |
+| `scan.root`                   | `scan_id`                                                                  | i64          | The scan's id in the catalog.                                                                 |
+| `scan.root`                   | `changed`, `missing`, `folders`, `errors`                                  | u64          | What the scan counted: files changed, files marked missing, folders walked, errors.           |
+| `scan.walk`                   | `folders`, `changed`, `unreadable`                                         | u64          | The folders walked, the files changed, and what could not be read.                            |
+| `scan.walk`                   | `refused_mounts`, `loops`, `skipped_reparse`                               | u64          | The mounts refused, the loops found, and the reparse points skipped.                          |
+| `scan.walk`                   | `batches`, `lock_waits`                                                    | u64          | The batches written, and the waits for a lock.                                                |
+| `scan.walk`                   | `complete`                                                                 | bool         | Whether the walk reached its end.                                                             |
+| `scan.walk`                   | `unaccounted_ms`                                                           | f64          | The walk's wall time that none of its steps covers.                                           |
+| `scan.relist`                 | `entries`, `files`, `changed`, `unchanged`, `restarts`                     | u64          | The entries and files of a streamed folder, how they compared, and the listing's restarts.    |
+| `scan.defer`                  | `continued`, `set_aside`                                                   | bool, u64    | Whether the walk continues a first import, and the indexes the walk now owes.                 |
+| `scan.index`                  | `stopped`                                                                  | bool         | True when a stop cut the index's build short; it stays owed.                                  |
+| `scan.prune_log`              | `owed`, `pages`                                                            | bool, u64    | Whether a prune was owed, and the pages deleted.                                              |
+| `scan.forget`                 | `outbox_pages`                                                             | u64          | The pages of the pairing's outbox drained.                                                    |
+| `rebind.tier1`, `rebind.tier2`, `rebind.replace_clear` | `batches`                                         | u64          | The batches the tier read, set once, when the tier ends.                                      |
+| `rebind.tier1`, `rebind.tier2` | `rebound`                                                                 | u64          | The rows the tier bound to a file's new row.                                                  |
+| `rebind.replace_clear`        | `replaced`                                                                 | u64          | The rows that took the identity of the file that replaced them.                               |
+| `rebind.tier1`, `rebind.tier2`, `rebind.replace_clear` | `ambiguous_found`                                 | u64          | The rows for which the tier found several candidates.                                         |
+| `pass.rebind`                 | `rebound`, `replaced`, `ambiguous`, `unpaired_with_data`                   | u64          | The pass's totals: `ambiguous` rows were left unbound, and `unpaired_with_data` rows have children, which no tier pairs. |
+| `catalog.wal_ceiling`         | `wal_bytes_after`                                                          | u64          | The WAL's bytes at the end.                                                                   |
+| `catalog.wal_ceiling`         | `paused`                                                                   | bool         | Whether it paused for a reader in the way, once the RESTART checkpoint has run.               |
+| `catalog.wal_ceiling`         | `stopped`                                                                  | text         | After which checkpoint a stop cut it short.                                                   |
+| `cursor.build`                | `spilled`                                                                  | bool         | Whether the sort went to disk.                                                                |
+| `import.run`, `hashes.run`    | `pending`                                                                  | u64          | The files the pass had to do.                                                                 |
+| `import.run`                  | `analysed`                                                                 | u64          | The files analysed.                                                                           |
+| `hashes.run`                  | `stored`                                                                   | u64          | The files whose hashes went into the catalog.                                                 |
+| `import.run`, `hashes.run`    | `changed`, `guard_rejected`, `unreadable`, `stopped`                       | u64          | The files left for a later pass: changed while read, refused by the writer's guard, not readable, given to the pass but not run because of a stop. |
+| `hashes.run`                  | `stopped_in_hash`                                                          | u64          | The videos stopped inside their hash; still owed.                                             |
+| `hashes.run`, `borders.find`  | `jpeg_fallbacks`                                                           | u64          | The JPEGs that libjpeg-turbo refused and the full-size fallback decoded.                      |
+| `pairing.run`                 | `malformed`, `repended`                                                    | u64          | The analyses whose stored hashes don't read, and their files made pending again.              |
+| `pairing.run`                 | `slices`, `pairs`, `guarded`                                               | u64          | The slices of owed pictures, the pairs stored, and the write transactions that read their pictures' analyses again. |
+| `import.run`, `hashes.run`, `pairing.run` | `complete`                                                     | bool         | Whether everything owed was looked at.                                                        |
 
 Event fields the emitters use (the names as the crates write them):
 
@@ -348,6 +420,7 @@ Event fields the emitters use (the names as the crates write them):
 | `wake_by`, `wait_for`                                                                                                  | text           | orchestration                 | What woke a waiting thread, and what it waited for.                                           |
 | `wall_ms`, `readers`, `workers`, `readers_busy_pct`, `workers_busy_pct`, `sink_busy_pct`, `writer_busy_pct`, `verdict` | number or text | jobs (`pipeline.report`)      | The pass's stage shares and the stage it was busiest in.                                      |
 | `readers_chosen`, `readers_min`, `readers_max`, `tuner_reason`, `tuner_changes`, `tuner_probes`                        | number or text | jobs (`pipeline.report`)      | The tuner, when the pass is tuned.                                                            |
+| `ring_peak`                                                                                                            | u64            | jobs (`pipeline.report.feed`) | The most places the ring of a pass in index order had; 0 for another pass.                    |
 | `unit_kind`, `unit`, `unit2`                                                                                           | text, u64, u64 | `unit` records                | The slow unit: its kind (`file`, `identity`, `folder`, `batch`, `other`) and its ids.         |
 | `label`                                                                                                                | text           | `unit` records                | The unit's label (a path or a name), made only for a slow unit.                               |
 | `ms`, `cpu_ms`                                                                                                         | f64            | `unit` records                | The unit's wall time, and its CPU time (`null` when its class does not read the CPU).         |
@@ -443,7 +516,10 @@ memory at a time, plus what the report keeps, so a many-gigabyte run, or one tha
 
 - `pg-driver log open <file>`: the verdict and the last snapshot. The verdict is one of `running` (progressing, stalled,
   busy-quiet, or idle), `live but silent` (the sidecar is held and no record has come for twice the snapshot interval),
-  `ended cleanly`, or `died`. The ages are against the last record's write time.
+  `ended cleanly`, or `died`. The ages are against the last record's write time. Beside it are the spans still open
+  (`open_spans`) and two counts of records that don't match: `unmatched_ends`, the `end` records with no `begin` (a log
+  attached late can have some, as its first records were dropped), and `repeated_begins`, the `begin` records of a span
+  already open (the file is damaged, or holds more than one run).
 - `pg-driver log summary <file>`: one row per span name, the largest total first (count, total and self seconds of wall
   time, share, items, rates, failures), then the tallies per span name (each instance's `own`; the `rolled` ones, marked,
   from the instances without an ancestor of the same name; for schema 1 the instances with such an ancestor are left
@@ -524,7 +600,8 @@ No file has a size cap, and none is rotated. Each run has one file, so a run is 
 - Shutdown waits up to 2 s for the pass. A process that exits later than that leaves the pass to finish or not, and the
   next start marks whatever it did not reach.
 - Fallback files in the platform's temp folder (`pg-gallery-fallback`, written when the log cannot be attached or a
-  write blocks) are removed at install when they are older than 7 days.
+  write blocks) are removed by the same pass when they are older than 7 days.
+- A sidecar the pass could not remove is said in a warning, with how many (`count`) and the first `error`.
 - Old `gallery.log` files from before this change are left untouched.
 
 This is decision 1 of the logging plan (in git history up to commit `4edbffab`); the reversed notifications decision is in

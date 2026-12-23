@@ -25,6 +25,7 @@ use std::rc::Rc;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::ids::{FileId, RootId};
 use pg_model::location::Location;
 use pg_model::num::count_u64;
@@ -153,17 +154,14 @@ impl Catalog {
             return Ok(Begun::Pending(location));
         }
         let volumes = volumes_under(&tx, rules, &location)?;
-        // The root the lookup above found is the one deleted.
         let deleted = tx.execute("DELETE FROM roots WHERE id = ?1", [root.get()])?;
-        if deleted != 1 {
-            return Err(rusqlite::Error::StatementChangedRows(deleted).into());
-        }
+        expect_rows(deleted, 1, format_args!("the library folder {}", root.get()))?;
         // The root's sets lose it (`root_sets::remap`): a set left with no root has its files counted in no row. Its links
         // are removed later, and their triggers see no root for them, so they change no count.
         crate::root_sets::remap(&tx, &[root.get()], None)?;
         release_leases(&tx, rules, &location)?;
         let begun = tx.execute("INSERT INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
-        crate::error::one_row(begun, "the removal's marker")?;
+        expect_rows(begun, 1, format_args!("the removal marker of folder {folder}"))?;
         tx.commit()?;
         Ok(Begun::Started { location, volumes })
     }
@@ -323,10 +321,9 @@ impl Catalog {
                 if overlaps_root || covered {
                     continue;
                 }
-                // No marker covers it, so its row is new: a row changed other than one is an error.
                 let begun =
                     tx.execute("INSERT INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder_id])?;
-                crate::error::one_row(begun, "an adopted folder's removal marker")?;
+                expect_rows(begun, 1, format_args!("the removal marker of the adopted folder {folder_id}"))?;
                 last_made = Some(folder);
                 made += 1;
             }
@@ -365,20 +362,18 @@ impl Catalog {
             return Ok(0);
         }
         let _step = pg_span::tally_timer(FILES_OF);
-        let mut ranges = String::new();
+        let mut ranges: Vec<String> = Vec::with_capacity(folders.len());
         let mut bounds: Vec<Value> = Vec::with_capacity(folders.len() * 2);
         for (at, folder) in folders.iter().enumerate() {
             let under = under_params(self.rules, folder);
             let (low, high) = (at * 2 + 1, at * 2 + 2);
-            if at > 0 {
-                ranges.push_str(" OR ");
-            }
-            ranges.push_str(&format!("(path_key >= ?{low} AND (?{high} IS NULL OR path_key < ?{high}))"));
+            ranges.push(format!("(path_key >= ?{low} AND (?{high} IS NULL OR path_key < ?{high}))"));
             bounds.push(Value::Blob(under.key));
             bounds.push(under.upper.map_or(Value::Null, Value::Blob));
         }
         let sql = format!(
-            "SELECT count(DISTINCT file_id) FROM links WHERE folder_id IN (SELECT id FROM folders WHERE {ranges})"
+            "SELECT count(DISTINCT file_id) FROM links WHERE folder_id IN (SELECT id FROM folders WHERE {})",
+            ranges.join(" OR ")
         );
         let _named = pg_span::in_statement("removal.files_of");
         Ok(self.conn.query_row(&sql, rusqlite::params_from_iter(bounds), |r| r.get(0))?)
@@ -439,16 +434,14 @@ impl Catalog {
         // The temps are recorded as leftovers in this transaction, before the rows that name them go: a temp the caller
         // can't delete is then still known to the catalog, and is deleted at a later start (`temp_leftovers`).
         let mut located = Vec::with_capacity(temps.len());
-        let mut recorded = 0;
         for (volume, serial, temp) in &temps {
-            // Zero rows for a temp that is recorded already: that is the normal case for a leftover a run has seen.
-            recorded += tx
-                .execute("INSERT OR IGNORE INTO temp_leftovers(volume, path) VALUES (?1, ?2)", params![volume, temp])?;
+            any_rows(tx.execute(
+                "INSERT INTO temp_leftovers(volume, path) VALUES (?1, ?2) ON CONFLICT(volume, path) DO NOTHING",
+                params![volume, temp],
+            )?);
             located.push(stored_location(rules, *serial, temp)?);
         }
-        tracing::debug!(recorded, "temp files left behind are recorded");
-        let unlinked = tx.execute("DELETE FROM links WHERE folder_id IN rarray(?1)", [Rc::new(values(&folders))])?;
-        tracing::debug!(links = unlinked, "the links of the folders being removed are deleted");
+        any_rows(tx.execute("DELETE FROM links WHERE folder_id IN rarray(?1)", [Rc::new(values(&folders))])?);
         let rows = tx.execute(DELETE_UNLINKED, [Rc::new(values(&files))])?;
         finish_folders(&tx, rules, location, marker)?;
         tx.commit()?;
@@ -471,12 +464,11 @@ impl Catalog {
 
     /// The temp file `temp` is deleted, or was gone: it is no longer left behind.
     pub fn clear_temp_leftover(&self, temp: &Location) -> Result<()> {
-        // Zero rows when the temp was not recorded: the case the caller asks about either way.
-        let cleared = self.conn.execute(
+        // The temp may not have been recorded.
+        any_rows(self.conn.execute(
             "DELETE FROM temp_leftovers WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND path = ?2",
             params![identity_to_sql(temp.volume()), self.rules.join(temp.place())],
-        )?;
-        tracing::debug!(cleared, "a temp file left behind is no longer recorded");
+        )?);
         Ok(())
     }
 
@@ -585,25 +577,22 @@ fn drive_one(
                 }
                 let deleted = {
                     let _named = pg_span::in_statement("removal.delete");
-                    let unlinked = tx.prepare_cached(DELETE_LINKS)?.execute((Rc::new(values(&links)), folder))?;
-                    let files_gone = tx.prepare_cached(DELETE_UNLINKED)?.execute([Rc::new(values(&files))])?;
-                    tracing::debug!(links = unlinked, files = files_gone, "a removal batch is deleted");
-                    files_gone
+                    any_rows(tx.prepare_cached(DELETE_LINKS)?.execute((Rc::new(values(&links)), folder))?);
+                    tx.prepare_cached(DELETE_UNLINKED)?.execute([Rc::new(values(&files))])?
                 };
                 tx.commit()?;
                 step.items(count_u64(deleted));
                 driven.files += count_u64(deleted);
             }
-            // The folder is finished: the watermark moves past it, so a drive that stops here resumes after it.
+            // The folder is finished: the watermark moves past it, so a drive that stops here resumes after it. The marker
+            // may be gone (discarded, or finished by another drive): the next batch finds it so, or the finish below.
             let _step = pg_span::tally_timer(WATERMARK);
             let _named = pg_span::in_statement("removal.watermark");
-            let moved = catalog
-                .conn
-                .execute("UPDATE root_removals SET cursor = ?2 WHERE folder_id = ?1", params![marker, folder])?;
-            if moved != 1 {
-                // The marker is gone (discarded, or finished by another drive): nothing is left to do, as at the start.
-                return Ok(true);
-            }
+            any_rows(
+                catalog
+                    .conn
+                    .execute("UPDATE root_removals SET cursor = ?2 WHERE folder_id = ?1", params![marker, folder])?,
+            );
         }
     }
     // Every folder has been visited: the next drive starts again from the first, so a file kept for a write that has since
@@ -611,11 +600,7 @@ fn drive_one(
     {
         let _step = pg_span::tally_timer(WATERMARK);
         let _named = pg_span::in_statement("removal.watermark");
-        let reset = catalog.conn.execute("UPDATE root_removals SET cursor = 0 WHERE folder_id = ?1", [marker])?;
-        if reset != 1 {
-            // The marker is gone, as above: the finish below would find it so and stop too.
-            return Ok(true);
-        }
+        any_rows(catalog.conn.execute("UPDATE root_removals SET cursor = 0 WHERE folder_id = ?1", [marker])?);
     }
     // Step D: the folders that hold no file, the walks under the folder, and the marker, once nothing is kept.
     let mut step = pg_span::tally_timer(FINISH);
@@ -642,9 +627,7 @@ fn drive_one(
         // The marker was checked above, in this transaction: it is the one row updated.
         let deferred =
             tx.execute("UPDATE root_removals SET deferred = ?2 WHERE folder_id = ?1", params![marker, kept])?;
-        if deferred != 1 {
-            return Err(rusqlite::Error::StatementChangedRows(deferred).into());
-        }
+        expect_rows(deferred, 1, format_args!("the removal marker of folder {marker}"))?;
     }
     tx.commit()?;
     Ok(true)
@@ -739,9 +722,7 @@ fn batch_skipped(tx: &Transaction<'_>, rules: PathRules, loc: &Location, marker:
     if overlapping_root(tx, rules, loc)?.is_some() {
         // The marker was checked above, in this transaction: it is the one row deleted.
         let deleted = tx.execute("DELETE FROM root_removals WHERE folder_id = ?1", [marker])?;
-        if deleted != 1 {
-            return Err(rusqlite::Error::StatementChangedRows(deleted).into());
-        }
+        expect_rows(deleted, 1, format_args!("the removal marker of folder {marker}"))?;
         return Ok(true);
     }
     Ok(false)
@@ -788,11 +769,8 @@ fn scans(tx: &Transaction<'_>, rules: PathRules) -> Result<Vec<(i64, Location)>>
 fn release_leases(tx: &Transaction<'_>, rules: PathRules, loc: &Location) -> Result<()> {
     for (id, walked) in walks(tx, rules, "scan_leases", "WHERE w.kind = 'scan'")? {
         if rules.location_under(&walked, loc) {
-            // The lease the walk's listing above found is the one deleted.
             let deleted = tx.execute("DELETE FROM scan_leases WHERE id = ?1", [id])?;
-            if deleted != 1 {
-                return Err(rusqlite::Error::StatementChangedRows(deleted).into());
-            }
+            expect_rows(deleted, 1, format_args!("the lease of walk {id}"))?;
         }
     }
     Ok(())
@@ -804,34 +782,25 @@ fn finish_folders(tx: &Transaction<'_>, rules: PathRules, loc: &Location, marker
     let under = under_params(rules, loc);
     for (id, walked) in scans(tx, rules)? {
         if rules.location_under(&walked, loc) {
-            // The scan the listing above found is the one deleted.
             let deleted = tx.execute("DELETE FROM scans WHERE id = ?1", [id])?;
-            if deleted != 1 {
-                return Err(rusqlite::Error::StatementChangedRows(deleted).into());
-            }
+            expect_rows(deleted, 1, format_args!("the scan {id}"))?;
         }
     }
     // The ledger's failures and the parked folders under `loc` name folders that the removal is taking: the folder rows
     // below can go only once they are gone.
     for table in ["folder_failures", "write_parked_folders"] {
-        // Zero rows when no failure or parked write is under the removal: a normal outcome.
-        let gone = tx.execute(
+        any_rows(tx.execute(
             &format!(
                 "DELETE FROM {table} WHERE folder_id IN (SELECT id FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2))"
             ),
             params![under.key, under.upper],
-        )?;
-        tracing::debug!(table, gone, "the removal's folders lose their rows in this table");
+        )?);
     }
     delete_empty_folders(tx, &under)?;
     // Both callers checked the marker in this transaction: it is the one row deleted.
     let deleted = tx.execute("DELETE FROM root_removals WHERE folder_id = ?1", [marker])?;
-    if deleted != 1 {
-        return Err(rusqlite::Error::StatementChangedRows(deleted).into());
-    }
-    let pruned = crate::tree::prune_chain(tx, marker)?;
-    tracing::debug!(pruned, "the rows above the removed folder that nothing names are deleted");
-    Ok(())
+    expect_rows(deleted, 1, format_args!("the removal marker of folder {marker}"))?;
+    crate::tree::prune_chain(tx, marker)
 }
 
 /// The folders in `under` (the subtree's key range, bound, not listed) that nothing names are deleted, leaf first: a folder
@@ -844,7 +813,7 @@ fn delete_empty_folders(tx: &Transaction<'_>, under: &Subtree) -> Result<()> {
         crate::tree::UNNAMED
     );
     while tx.execute(&delete, params![under.key, under.upper])? > 0 {}
-    tx.execute_batch("DELETE FROM mfolders WHERE NOT EXISTS (SELECT 1 FROM folders WHERE mid = mfolders.id);")?;
+    any_rows(tx.execute("DELETE FROM mfolders WHERE NOT EXISTS (SELECT 1 FROM folders WHERE mid = mfolders.id)", [])?);
     Ok(())
 }
 
@@ -1111,8 +1080,11 @@ mod tests {
 
     /// A removal's run, from the start: hide, then drive. A run after a stop or a crash is this again.
     fn resume(c: &Catalog, rules: PathRules) -> Driven {
-        assert!(c.hide_pages(&p(rules, r"D:\r")).is_ok(), "the hide runs");
-        c.drive_removals(&mut |_| true).unwrap()
+        let hidden = c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        let driven = c.drive_removals(&mut |_| true).unwrap();
+        // A run before this one may have hidden files too.
+        assert!(hidden <= driven.files + driven.deferred, "each file it hides is deleted, or kept for its write");
+        driven
     }
 
     /// A crash after the start, before anything is hidden: the start is kept, the rows are still visible, and the next run
@@ -1369,7 +1341,9 @@ mod tests {
         let c = rooted(rules);
         crate::fixture::state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
         // Volume 1 (serial 1): the POSIX test root's, which the library folder interned first.
-        c.conn.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1);").unwrap();
+        any_rows(
+            c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1) ON CONFLICT(serial) DO NOTHING", []).unwrap(),
+        );
         crate::fixture::raw::bulk_files(&c, 1, FILES, "1", "CAST(i || '.jpg' AS BLOB)", 1);
         begin(&c, rules);
         assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 25_000);
@@ -1458,10 +1432,10 @@ mod tests {
         for rules in [PathRules::Windows, PathRules::Posix] {
             let mut c = rooted(rules);
             let under = p(rules, &spelled(rules, r"D:\r\a"));
-            assert!(crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\b\c"))).is_ok());
-            assert!(crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\x"))).is_ok());
-            let named =
-                crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\kept"))).unwrap().0;
+            let row = |text: &str| crate::tree::row_of(&c.conn, rules, &p(rules, &spelled(rules, text))).unwrap();
+            let [deep, beside, (named, _)] = [r"D:\r\a\b\c", r"D:\r\a\x", r"D:\r\a\kept"]
+                .map(|text| crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, text))).unwrap());
+            assert_eq!((row(r"D:\r\a\b\c"), row(r"D:\r\a\x")), (Some(deep), Some(beside)), "both are there to go");
             assert_eq!(c.conn.execute("INSERT INTO roots(folder_id, added) VALUES (?1, 0)", [named]).unwrap(), 1);
             let tx = c.conn.transaction().unwrap();
             delete_empty_folders(&tx, &crate::types::under_params(rules, &under)).unwrap();

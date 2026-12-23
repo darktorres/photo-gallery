@@ -51,13 +51,9 @@ fn read(reader: &mut png::Reader<Cursor<&[u8]>>, raw: &mut Vec<u8>, out: &mut Rg
     check_reserve(color, w, h)?;
     let buf = target(color, w, h, out, raw);
     let frame = reader.next_frame(buf).map_err(png_error)?;
-    // The buffer is the header's size, and the frame must fill it: a PNG's first frame is the whole canvas.
-    if (frame.width, frame.height) != (w, h) {
-        return Err(ImageError::Decoding(DecodingError::new(
-            ImageFormat::Png.into(),
-            "the PNG's frame is not the size of its header",
-        )));
-    }
+    // The png crate refuses a file whose first frame is not the header's size, so the frame fills the buffer, which may
+    // hold the last picture's pixels.
+    debug_assert_eq!((frame.width, frame.height), (w, h), "a PNG's first frame is the size of its header");
     // PNG's samples are big-endian; `read_image` gives them in native order.
     if color.bytes_per_pixel() / color.channel_count() == 2 {
         for c in buf.as_chunks_mut::<2>().0 {

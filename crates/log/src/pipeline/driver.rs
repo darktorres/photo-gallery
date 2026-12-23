@@ -9,8 +9,9 @@
 //! that exits within a second still gets it done.
 //!
 //! Each tick times itself, and the next tick hands that time to the classifier (a starve's evidence, and the snapshot's
-//! `tick_ms`). The watchdog's records go to the writer's queue with a bound (`install::submit_within`): a queue that stays
-//! full sends them to the fallback file, so the watchdog keeps ticking while the writer is stuck.
+//! `tick_ms`). Every record made here goes to the writer's queue with a bound ([`submit`]): a queue that stays full
+//! sends it to the fallback file, so the watchdog keeps ticking while the writer is stuck. When the fallback file
+//! refuses its lines, the tick offers that error to the run file without waiting, once per failure.
 //!
 //! The clock and the free-space reader are traits, so the tests drive a tick with synthetic readings. The thread never
 //! panics by design (its ticks use no indexing and no unwrap), and it never emits through `tracing`: its records are made
@@ -31,10 +32,12 @@ use pg_platform::live::{self, Liveness};
 use pg_platform::process;
 use pg_platform::volume::{self, Space};
 use pg_span::{Pulse, StepKind};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::file;
+use super::file::{self, Swept};
 use super::filter;
+// `{self}`: the module alone. Without it the function `lifecycle::install`, re-exported beside it, is imported too, and
+// `lifecycle` uses this module: a cycle.
 use super::install::{self};
 use super::layer::{self, Row};
 use super::read;
@@ -45,7 +48,7 @@ use super::watch::{
     TallyInput, ThreadInput,
 };
 
-/// The bound on a watchdog record's wait for room in the writer's queue (then it goes to the fallback file).
+/// The bound on a record's wait for room in the writer's queue (then it goes to the fallback file).
 const EMIT_WAIT: Duration = Duration::from_millis(500);
 
 /// A tree walk's bound: the most ancestors one frame's chain is followed through.
@@ -292,6 +295,7 @@ impl Watchdog {
         }
         self.blocked_write(mono);
         self.failures();
+        file::FALLBACK.offer_unsaid(|refusal| install::offer(fallback_refused(refusal)));
         self.last_cost_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
 
@@ -321,7 +325,7 @@ impl Watchdog {
                 );
                 record.sid = Some(sid);
                 record.span = vec![name.to_string()];
-                install::submit(record);
+                submit(record);
             }
         }
     }
@@ -360,12 +364,10 @@ impl Watchdog {
         };
         let mut record = Record::new(Kind::Event, level, "pg_log::watchdog", msg);
         if let Some((free, threshold)) = fields {
-            record.fields.extend([
-                ("free_bytes".to_string(), serde_json::json!(free)),
-                ("threshold_bytes".to_string(), serde_json::json!(threshold)),
-            ]);
+            record.set("free_bytes", json!(free));
+            record.set("threshold_bytes", json!(threshold));
         }
-        install::submit(record);
+        submit(record);
     }
 
     /// Reports a write that has run past five seconds, once per write, to the fallback file: the run file is the thing that
@@ -382,7 +384,7 @@ impl Watchdog {
         self.blocked_reported = Some(started);
         let secs = age / 1_000;
         let record = Record::new(Kind::Event, Level::Warn, "pg_log::writer", &format!("log write blocked {secs} s"));
-        append_fallback(&record);
+        file::write_fallback(record.into_line());
     }
 
     /// Reports the write failures that happened since the last report, to the fallback file (the failure may be the run
@@ -392,8 +394,8 @@ impl Watchdog {
         if total > self.failures_seen {
             self.failures_seen = total;
             let mut record = Record::new(Kind::Event, Level::Warn, "pg_log::writer", "log writes have failed");
-            record.fields.extend([("count".to_string(), serde_json::json!(total))]);
-            append_fallback(&record);
+            record.set("count", json!(total));
+            file::write_fallback(record.into_line());
         }
     }
 }
@@ -557,46 +559,56 @@ fn write_emit(emit: Emit) {
     let kind = if emit.msg == "snapshot" { Kind::Snapshot } else { Kind::Event };
     let mut record = Record::new(kind, level, emit.target, &emit.msg);
     record.fields = emit.fields;
+    submit(record);
+}
+
+/// Hands a record of the watchdog or the background pass to the install, waiting for the writer for at most
+/// [`EMIT_WAIT`].
+fn submit(record: Record) {
     install::submit_within(record, EMIT_WAIT);
 }
 
-/// Appends a watchdog record to the fallback file: the place a report goes when the run file may be the thing that is
-/// stuck or failing. The fallback is the last place a record can go, so a failed append is reported to the run file.
-pub(crate) fn append_fallback(record: &Record) {
-    if let Err(error) = file::write_fallback(&record.to_line()) {
-        let mut report =
-            Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "a record did not reach the fallback file");
-        report.fields.extend([("error".to_string(), serde_json::json!(error.to_string()))]);
-        install::submit(report);
+/// The run file's record of a fallback file that loses its lines: the error the failure started with, and how many.
+fn fallback_refused(refusal: &file::Refusal) -> Record {
+    let mut record =
+        Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "a record did not reach the fallback file");
+    record.set("error", json!(refusal.error));
+    record.set("lost", json!(refusal.lost));
+    record
+}
+
+/// Reports a retention sweep: what [`sweep_records`] says of it.
+fn report_sweep(what: &str, swept: std::io::Result<Swept>) {
+    for record in sweep_records(what, swept) {
+        submit(record);
     }
 }
 
-/// Reports a retention sweep through the install: a debug record of what it removed (when it removed any), or a warning
-/// with its failure.
-fn report_sweep(what: &str, removed: std::io::Result<usize>) {
-    match removed {
-        Ok(0) => {}
-        Ok(count) => {
-            let mut record = Record::new(
-                Kind::Event,
-                Level::Debug,
-                "pg_log::watchdog",
-                &format!("the retention sweep removed {what}"),
-            );
-            record.fields.extend([("count".to_string(), serde_json::json!(count))]);
-            install::submit(record);
-        }
+/// The records of a retention sweep: a debug record of what it removed (when it removed any), a warning with the first
+/// error when some sidecars stayed, or one warning with the failure of the sweep itself.
+fn sweep_records(what: &str, swept: std::io::Result<Swept>) -> Vec<Record> {
+    let record = |level, msg: String| Record::new(Kind::Event, level, "pg_log::watchdog", &msg);
+    let swept = match swept {
+        Ok(swept) => swept,
         Err(error) => {
-            let mut record = Record::new(
-                Kind::Event,
-                Level::Warn,
-                "pg_log::watchdog",
-                &format!("the retention sweep of {what} failed"),
-            );
-            record.fields.extend([("error".to_string(), serde_json::json!(error.to_string()))]);
-            install::submit(record);
+            let mut failed = record(Level::Warn, format!("the retention sweep of {what} failed"));
+            failed.set("error", json!(error.to_string()));
+            return vec![failed];
         }
+    };
+    let mut records = Vec::new();
+    if swept.removed > 0 {
+        let mut removed = record(Level::Debug, format!("the retention sweep removed {what}"));
+        removed.set("count", json!(swept.removed));
+        records.push(removed);
     }
+    if swept.left > 0 {
+        let mut left = record(Level::Warn, format!("the retention sweep of {what} left sidecars it could not remove"));
+        left.set("count", json!(swept.left));
+        left.set("error", json!(swept.error));
+        records.push(left);
+    }
+    records
 }
 
 /// The restart story: for every run (the current one excluded) whose sidecar is dead and which has no session end, the last
@@ -660,8 +672,7 @@ pub(crate) fn start_background() {
 /// did not reach.
 ///
 /// The handle is taken out of its lock before the wait, and the lock is released at the end of that statement, so no lock
-/// is held across the wait. The pass writes its warnings through the install's state, so the caller must not hold that
-/// state's lock here, or the pass would stall until the bound.
+/// is held across the wait.
 pub(crate) fn wait_background(bound: Duration) {
     let Some(handle) = file::lock(&RESTART).take() else { return };
     let deadline = std::time::Instant::now() + bound;
@@ -673,7 +684,7 @@ pub(crate) fn wait_background(bound: Duration) {
     }
     // The pass never panics by design: if it did, the run says so.
     if handle.join().is_err() {
-        install::submit(Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "the background pass panicked"));
+        submit(Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "the background pass panicked"));
     }
 }
 
@@ -693,8 +704,9 @@ pub(crate) fn spawn_background(logs: PathBuf, current: PathBuf, sweep_temp: bool
         for (name, spans) in restart_pass(&logs, &current) {
             let mut record =
                 Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "previous run ended with these spans open");
-            record.fields.extend([("file".to_string(), serde_json::json!(name)), ("spans".to_string(), spans)]);
-            install::submit(record);
+            record.set("file", json!(name));
+            record.set("spans", spans);
+            submit(record);
         }
     })
 }
@@ -726,8 +738,8 @@ fn spawn_watchdog() {
     if let Err(error) = spawned {
         let mut record =
             Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "the watchdog thread could not start");
-        record.fields.extend([("error".to_string(), serde_json::json!(error.to_string()))]);
-        install::submit(record);
+        record.set("error", json!(error.to_string()));
+        submit(record);
     }
 }
 
@@ -825,6 +837,20 @@ mod tests {
         assert_eq!(spans[1].threads, vec![10], "the child has only the thread inside it");
         assert!(!spans[0].attached_threads_idle_all, "one thread is busy");
         assert!(!spans[1].attached_threads_idle_all);
+    }
+
+    /// A sweep says what it removed and which sidecars it had to leave, apart; one that did neither says nothing.
+    #[test]
+    fn a_sweep_reports_the_files_it_removed_and_the_sidecars_it_left() {
+        assert!(sweep_records("run files", Ok(Swept::default())).is_empty());
+        let swept = Swept { removed: 3, left: 1, error: Some("a.live: denied".to_string()) };
+        let records = sweep_records("run files", Ok(swept));
+        let said: Vec<(Level, &Value)> = records.iter().map(|record| (record.level, &record.fields["count"])).collect();
+        assert_eq!(said, vec![(Level::Debug, &json!(3)), (Level::Warn, &json!(1))]);
+        assert_eq!(records[1].fields["error"], json!("a.live: denied"));
+        let failed = sweep_records("run files", Err(std::io::Error::other("no folder")));
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].level, &failed[0].fields["error"]), (Level::Warn, &json!("no folder")));
     }
 
     #[test]

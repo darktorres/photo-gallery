@@ -12,8 +12,11 @@
 //! writes what the queue still holds, then its own line, so a panic that ends the process still reaches the file.
 //!
 //! The watchdog reads the start of the write in progress, so a write that runs past five seconds can be reported to the
-//! fallback file, which lives on the temp folder (usually another volume). Write failures are queued for whoever reports
-//! them. Nothing here emits a `tracing` event: a failure is queued, and the watchdog and the install module report it.
+//! fallback file, which lives on the temp folder (usually another volume). Every line for that file goes through one
+//! [`Fallback`] and its writer thread (`pg-log-fallback`, started with the first line), so no thread waits for that disk
+//! either. It keeps the error when lines start to be lost: the watchdog offers it to the run file once. The run file's
+//! own write failures are queued ([`take_write_failures`]) and counted. Nothing here emits a `tracing` event, and nothing
+//! here writes a record about a failure: the watchdog and the driver do.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -24,6 +27,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError}
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use pg_model::bytes::ByteUnits;
+use pg_model::containers::OptionExt as _;
 use pg_platform::append::{self, AppendFile};
 use pg_platform::dirs;
 use pg_platform::live::{self, LiveFile, Liveness};
@@ -145,10 +149,14 @@ impl<T> Pipe<T> {
     }
 
     /// Pushes `item` unless the queue stays full for `timeout`: then the item comes back, for the caller to put elsewhere.
+    /// With no time to wait, a full queue refuses the item at once, and that is not counted as a wait.
     pub(crate) fn push_within(&self, item: T, timeout: Duration) -> Result<(), T> {
         let deadline = Instant::now() + timeout;
         let mut state = lock(&self.state);
         if state.items.len() >= self.cap {
+            if timeout.is_zero() {
+                return Err(item);
+            }
             state.waits = state.waits.saturating_add(1);
             while state.items.len() >= self.cap {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -257,12 +265,145 @@ struct Failures {
 
 static FAILURES: Mutex<Failures> = Mutex::new(Failures { texts: Vec::new(), count: 0 });
 
+/// The lines on their way to a fallback file, and whether they reach it. A line is handed over without waiting
+/// ([`Fallback::hand`]) and written by a thread of its own ([`Fallback::serve`]): the threads that hand one over (the
+/// watchdog, the exit, any thread before the attach) must not wait for a disk that has stopped answering. The queue then
+/// fills, and the lines it has no room for are lost, and counted.
+///
+/// A file that starts to lose lines leaves one refusal to be said, however many it then loses. A line that is written
+/// ends that failure: the lines lost since are said, and the next failure is said again. A refusal can't go to the
+/// fallback file, and a wait for the run file could be endless when its writer is stuck, so it is offered to the run
+/// file and kept until it is taken ([`Fallback::offer_unsaid`]).
+pub(crate) struct Fallback {
+    /// The lines not yet written.
+    lines: Pipe<Vec<u8>>,
+    /// How the writes go, noted after each one. Never held during a write.
+    state: Mutex<FallbackState>,
+}
+
+/// How a fallback file's writes go.
+struct FallbackState {
+    /// The last line did not reach the file.
+    failing: bool,
+    /// There is a refusal to say.
+    due: bool,
+    /// What was lost since a refusal was last said.
+    refusal: Refusal,
+}
+
+/// Lines that did not reach a fallback file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    /// The error the failure started with.
+    pub(crate) error: String,
+    /// How many lines were lost, and not said yet.
+    pub(crate) lost: u64,
+}
+
+impl Fallback {
+    /// A fallback nothing was written to yet, with room for `cap` lines.
+    pub(crate) const fn new(cap: usize) -> Fallback {
+        let refusal = Refusal { error: String::new(), lost: 0 };
+        Fallback { lines: Pipe::new(cap), state: Mutex::new(FallbackState { failing: false, due: false, refusal }) }
+    }
+
+    /// Hands `line` to the thread that writes it, without waiting: with the queue full, the line is lost.
+    fn hand(&self, line: Vec<u8>) {
+        if self.lines.push_within(line, Duration::ZERO).is_err() {
+            self.note(Err(io::Error::other("the queue is full: a write to the file does not end")));
+        }
+    }
+
+    /// Waits for lines, and writes each with `append`.
+    fn serve(&self, append: impl Fn(&[u8]) -> io::Result<()>) {
+        let lines = self.lines.take_all();
+        for line in &lines {
+            self.note(append(line));
+        }
+        self.lines.finish(lines.len());
+    }
+
+    /// Notes how a line went.
+    fn note(&self, written: io::Result<()>) {
+        let mut state = lock(&self.state);
+        match written {
+            Ok(()) => {
+                if state.failing {
+                    state.failing = false;
+                    state.due |= state.refusal.lost > 0;
+                }
+            }
+            Err(error) => {
+                state.refusal.lost = state.refusal.lost.saturating_add(1);
+                if !state.failing {
+                    state.failing = true;
+                    // A failure not said yet keeps its first error.
+                    if !state.due {
+                        state.refusal.error = error.to_string();
+                    }
+                    state.due = true;
+                }
+            }
+        }
+    }
+
+    /// Waits until the lines handed over before this call were written or refused, for at most `timeout`. Returns
+    /// whether it got there.
+    fn flush(&self, timeout: Duration) -> bool {
+        self.lines.flush(timeout)
+    }
+
+    /// Gives the refusal to say, if there is one, to `offer`, which returns whether it was taken; it stays to be said
+    /// otherwise. `offer` runs under this fallback's lock, so it must neither wait nor write to the fallback file.
+    pub(crate) fn offer_unsaid(&self, offer: impl FnOnce(&Refusal) -> bool) {
+        let mut state = lock(&self.state);
+        if state.due && offer(&state.refusal) {
+            state.due = false;
+            state.refusal.lost = 0;
+        }
+    }
+
+    /// Takes what was lost and not said yet, for a caller that says it itself and is the last to.
+    fn take_unsaid(&self) -> Option<Refusal> {
+        let mut state = lock(&self.state);
+        state.due = false;
+        let refusal = state.refusal.clone();
+        state.refusal.lost = 0;
+        (refusal.lost > 0).then_some(refusal)
+    }
+}
+
+/// The lines for this process's fallback file ([`fallback_path`]).
+pub(crate) static FALLBACK: Fallback = Fallback::new(QUEUE_CAP);
+
+thread_local! {
+    /// Set on the fallback file's writer thread: a panic there writes its line at once, so it never waits on itself.
+    static ON_FALLBACK_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The process's start (ms since 1970), read once: the name of its run file and its fallback file.
 static PROCESS_START: OnceLock<u64> = OnceLock::new();
 
 /// Locks `m`, reading through a poisoned lock: a writer that panicked leaves the data as it was.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`lock`] for a thread that must not wait for long: `None` when the lock is not free within `timeout`. It polls
+/// `try_lock`, since std has no timed lock.
+pub(crate) fn lock_within<T>(m: &Mutex<T>, timeout: Duration) -> Option<MutexGuard<'_, T>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match m.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The process's start in milliseconds since 1970: the wall clock less the process's age, read once.
@@ -361,10 +502,7 @@ pub(crate) fn create(home: &Path, start_ms: u64, pid: u32) -> io::Result<&'stati
     let live = LiveFile::hold(&path.with_extension(SIDECAR_EXT))?;
     let file = append::open(&path)?;
     // Another caller may have created the run file since the check above: then its run stays, and this one is dropped.
-    if RUN.set(Run { path, start_ms, file, _live: live }).is_err() {
-        tracing::debug!("the run file was created by another caller; this one is not used");
-    }
-    let run = RUN.get().ok_or_else(|| io::Error::other("the run file was not set"))?;
+    let run = RUN.get_or_init(move || Run { path, start_ms, file, _live: live });
     start_writer(run);
     Ok(run)
 }
@@ -386,6 +524,7 @@ fn start_writer(run: &'static Run) {
 
 /// The writer thread's loop: takes what is queued, serialises each record once into a buffer, and writes the buffer in
 /// calls of up to [`BATCH_BYTES`], then marks the records done.
+///
 /// The writer thread serves the queue until the process ends: `take_all` waits for the next record, and nothing tells it to
 /// stop (a shutdown waits on `finish`, not on the thread). Its return type says so: it never returns.
 fn writer_loop(run: &Run, pipe: &Pipe<Record>) -> ! {
@@ -429,19 +568,19 @@ pub(crate) fn write_record(record: Record) {
     }
 }
 
-/// [`write_record`] for a writer that must not wait for long (the watchdog): when the queue stays full for `timeout`, the
-/// record comes back, for the caller to write to the fallback file. Nothing is dropped either way.
+/// [`write_record`] for a thread that must not wait for long (the watchdog, the shutdown): when the queue stays full
+/// for `timeout`, or with no writer thread the write in progress runs past it, the record comes back, for the caller to
+/// hand to the fallback file.
 pub(crate) fn write_record_within(record: Record, timeout: Duration) -> Result<(), Box<Record>> {
-    if RUN.get().is_none() {
-        return Ok(());
-    }
-    if WRITER_RUNNING.load(Ordering::SeqCst) && !ON_WRITER.try_with(std::cell::Cell::get).unwrap_or(true) {
+    let Some(run) = RUN.get() else { return Ok(()) };
+    let on_writer = ON_WRITER.try_with(std::cell::Cell::get).unwrap_or(true);
+    if WRITER_RUNNING.load(Ordering::SeqCst) && !on_writer {
         // Boxed: a record is large, and the error path is the rare one.
-        QUEUE.push_within(record, timeout).map_err(Box::new)
-    } else {
-        write_record(record);
-        Ok(())
+        return QUEUE.push_within(record, timeout).map_err(Box::new);
     }
+    let Some(mut writer) = lock_within(&WRITER, timeout) else { return Err(Box::new(record)) };
+    write_once(run, &mut writer, &record.into_line());
+    Ok(())
 }
 
 /// Waits until every record queued before this call is in the file, for at most `timeout`. Returns whether it got there
@@ -483,22 +622,6 @@ fn write_once(run: &Run, writer: &mut Writer, bytes: &[u8]) {
     }
 }
 
-/// Takes the writer mutex, polling `try_lock` until `timeout` runs out (std has no timed lock). The panic path's only.
-fn acquire(timeout: Duration) -> Option<MutexGuard<'static, Writer>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match WRITER.try_lock() {
-            Ok(guard) => return Some(guard),
-            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => {}
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// Writes a panic's line to the run file, synchronously: under the writer mutex when it can be had within 200 ms (else
 /// without it: the writer may be the thing that panicked, so a panic never waits for it for long). The records still in the
 /// writer's queue are written first, so the file keeps their order and has them even if the process ends with the panic.
@@ -506,7 +629,7 @@ fn acquire(timeout: Duration) -> Option<MutexGuard<'static, Writer>> {
 pub(crate) fn write_panic_line(line: &[u8]) {
     let Some(run) = RUN.get() else { return };
     let pending: Vec<u8> = QUEUE.try_take_all().into_iter().flat_map(Record::into_line).collect();
-    match acquire(Duration::from_millis(200)) {
+    match lock_within(&WRITER, Duration::from_millis(200)) {
         Some(mut writer) => {
             if !pending.is_empty() {
                 write_once(run, &mut writer, &pending);
@@ -547,10 +670,15 @@ pub(crate) fn post_failure(text: String) {
     }
 }
 
-/// The write failures queued since the last call, in the order they happened. The reporter (the driver's stderr, the
-/// window's notice) calls this; the queue is then empty.
+/// The write failures queued since the last call, in the order they happened, then the fallback file's error if it was
+/// not said yet. Nothing is left to take after it. The driver calls this for its stderr, once the log has ended: the
+/// last writes can fail too.
 pub fn take_write_failures() -> Vec<String> {
-    std::mem::take(&mut lock(&FAILURES).texts)
+    let mut texts = std::mem::take(&mut lock(&FAILURES).texts);
+    texts.extend(
+        FALLBACK.take_unsaid().map(|refusal| format!("fallback file: {} ({} lost)", refusal.error, refusal.lost)),
+    );
+    texts
 }
 
 /// Every write failure so far, including those past the queue's cap.
@@ -563,33 +691,101 @@ pub(crate) fn fallback_path() -> PathBuf {
     dirs::temp_folder().join(FALLBACK_DIR).join(run_file_name(process_start_ms(), std::process::id()))
 }
 
-/// Appends a line to the fallback file (creating its folder). Used when the run file can't take the record: before
-/// attach, after the buffer's deadline, and for the watchdog's own reports (a blocked write, a failed write, a record the
-/// full queue did not take in time).
-pub(crate) fn write_fallback(line: &[u8]) -> io::Result<()> {
-    let path = fallback_path();
+/// Hands a line to the thread that writes this process's fallback file ([`FALLBACK`]), without waiting. Used when the run
+/// file can't take the record: before attach, after the buffer's deadline, for the watchdog's own reports (a blocked
+/// write, a failed write, a record the full queue did not take in time), and for the shutdown's.
+///
+/// With no such thread (it could not be started, or this is that thread) the line is written here.
+pub(crate) fn write_fallback(line: Vec<u8>) {
+    if on_fallback_writer() || !fallback_writer_runs() {
+        FALLBACK.note(append_line(&fallback_path(), &line));
+    } else {
+        FALLBACK.hand(line);
+    }
+}
+
+/// Waits until the lines handed to the fallback file before this call were written, for at most `timeout`: for a process
+/// that may end next. Returns whether they were (at once when there are none).
+pub(crate) fn flush_fallback(timeout: Duration) -> bool {
+    on_fallback_writer() || FALLBACK.flush(timeout)
+}
+
+/// Whether this is the fallback file's writer thread.
+fn on_fallback_writer() -> bool {
+    ON_FALLBACK_WRITER.try_with(std::cell::Cell::get).unwrap_or(false)
+}
+
+/// Starts the fallback file's writer thread at the first call, as most runs write no such file. Returns whether it runs.
+fn fallback_writer_runs() -> bool {
+    static RUNS: OnceLock<bool> = OnceLock::new();
+    *RUNS.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("pg-log-fallback".to_string())
+            .spawn(|| {
+                ON_FALLBACK_WRITER.try_with(|flag| flag.set(true)).unwrap_or_default();
+                fallback_loop(&FALLBACK, &fallback_path());
+            })
+            .is_ok()
+    })
+}
+
+/// The fallback writer thread's loop: writes the lines handed to `fallback` to the file at `path`. As [`writer_loop`], it
+/// serves until the process ends (an exit waits with [`flush_fallback`], not on the thread), so it never returns.
+fn fallback_loop(fallback: &Fallback, path: &Path) -> ! {
+    loop {
+        fallback.serve(|line| append_line(path, line));
+    }
+}
+
+/// Appends `line` to the file at `path`, creating its folder.
+fn append_line(path: &Path, line: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    append::open(&path)?.write_line(line)
+    append::open(path)?.write_line(line)
+}
+
+/// What a retention sweep did.
+#[derive(Debug, Default)]
+pub(crate) struct Swept {
+    /// The files it deleted, not counting the sidecars that go with the run files.
+    pub(crate) removed: usize,
+    /// The sidecars of removed run files that it could not remove.
+    pub(crate) left: usize,
+    /// The first error that left a sidecar, with the sidecar's path.
+    pub(crate) error: Option<String>,
+}
+
+impl Swept {
+    /// Counts the removal of the sidecar at `path`. A sidecar that was gone already is no failure.
+    fn note_sidecar(&mut self, path: &Path, removal: io::Result<()>) {
+        match removal {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                self.left += 1;
+                self.error.keep_first(format!("{}: {error}", path.display()));
+            }
+        }
+    }
 }
 
 /// Deletes the fallback files older than [`FALLBACK_RETENTION_MS`], by their modification time (these files are not
-/// held open, so the metadata is trusted). Returns how many were removed.
-pub(crate) fn sweep_fallback(now_ms: u64) -> usize {
+/// held open, so the metadata is trusted). Returns what it removed.
+pub(crate) fn sweep_fallback(now_ms: u64) -> Swept {
+    let mut swept = Swept::default();
     let dir = dirs::temp_folder().join(FALLBACK_DIR);
-    let Ok(entries) = fs::read_dir(&dir) else { return 0 };
-    let mut removed = 0;
+    let Ok(entries) = fs::read_dir(&dir) else { return swept };
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else { continue };
         let Ok(modified) = meta.modified() else { continue };
         let Ok(since) = modified.duration_since(UNIX_EPOCH) else { continue };
         let mtime = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
         if now_ms.saturating_sub(mtime) >= FALLBACK_RETENTION_MS && fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+            swept.removed += 1;
         }
     }
-    removed
+    swept
 }
 
 /// The run files in `logs`, newest first, by name (the stamp leads the name, so name order is time order).
@@ -604,10 +800,11 @@ pub(crate) fn run_files_newest_first(logs: &Path) -> io::Result<Vec<String>> {
 }
 
 /// The retention sweep: deletes the dead run files older than [`RETENTION_MS`], never the newest [`KEEP_NEWEST`] and
-/// never a file whose sidecar is locked or can't be read. Returns how many were deleted.
-pub(crate) fn sweep_runs(logs: &Path, now_ms: u64) -> io::Result<usize> {
+/// never a file whose sidecar is locked or can't be read. Returns how many were deleted, and the sidecars it could not
+/// delete with them.
+pub(crate) fn sweep_runs(logs: &Path, now_ms: u64) -> io::Result<Swept> {
     let names = run_files_newest_first(logs)?;
-    let mut removed = 0;
+    let mut swept = Swept::default();
     for name in names.iter().skip(KEEP_NEWEST) {
         let Some((start, _pid)) = parse_run_name(name) else { continue };
         if now_ms.saturating_sub(start) < RETENTION_MS {
@@ -619,22 +816,17 @@ pub(crate) fn sweep_runs(logs: &Path, now_ms: u64) -> io::Result<usize> {
             continue;
         }
         if fs::remove_file(log.as_path()).is_ok() {
-            // A sidecar that is already gone is no failure; any other failure is reported with the write failures.
-            if let Err(error) = fs::remove_file(sidecar.as_path())
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                post_failure(format!("removing {} failed: {error}", sidecar.display()));
-            }
-            removed += 1;
+            swept.removed += 1;
+            swept.note_sidecar(&sidecar, fs::remove_file(sidecar.as_path()));
         }
     }
-    Ok(removed)
+    Ok(swept)
 }
 
 /// The side-file sweep: keeps the trace and stacks files of the newest [`KEEP_SIDE_FILES`] runs that have one, and deletes
 /// the older ones, never `current`'s and never one of a run whose sidecar is locked or can't be read (a live run may be
 /// writing it). The run files themselves are left to [`sweep_runs`]. Returns how many files were deleted.
-pub(crate) fn sweep_side_files(logs: &Path, current: &Path) -> io::Result<usize> {
+pub(crate) fn sweep_side_files(logs: &Path, current: &Path) -> io::Result<Swept> {
     let mut stems: Vec<String> = Vec::new();
     for entry in fs::read_dir(logs)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -650,7 +842,7 @@ pub(crate) fn sweep_side_files(logs: &Path, current: &Path) -> io::Result<usize>
     }
     stems.sort_unstable_by(|a, b| b.cmp(a));
     let current_stem = current.file_stem().map(|stem| stem.to_string_lossy().into_owned());
-    let mut removed = 0;
+    let mut swept = Swept::default();
     for stem in stems.iter().skip(KEEP_SIDE_FILES) {
         if current_stem.as_deref() == Some(stem.as_str()) {
             continue;
@@ -660,11 +852,11 @@ pub(crate) fn sweep_side_files(logs: &Path, current: &Path) -> io::Result<usize>
         }
         for ext in [TRACE_EXT, STACKS_EXT] {
             if fs::remove_file(logs.join(format!("{stem}.{ext}"))).is_ok() {
-                removed += 1;
+                swept.removed += 1;
             }
         }
     }
-    Ok(removed)
+    Ok(swept)
 }
 
 /// The bytes that mark a clean end of a run, as the record writes them.
@@ -741,12 +933,27 @@ mod tests {
         fs::write(logs.join("20191231-000000-000-7.log"), "{}\n").expect("a live run file");
         let held = LiveFile::hold(&logs.join("20191231-000000-000-7.live")).expect("held");
         let now = parse_stamp("20261130-120000-000").expect("a stamp");
-        let removed = sweep_runs(&logs, now).expect("the sweep");
-        assert_eq!(removed, 1, "only the oldest dead run outside the newest twenty goes");
+        let swept = sweep_runs(&logs, now).expect("the sweep");
+        assert_eq!(swept.removed, 1, "only the oldest dead run outside the newest twenty goes");
+        assert_eq!((swept.left, swept.error), (0, None), "its sidecar goes with it");
         assert!(!logs.join("20200101-000000-000-1.log").exists());
+        assert!(!logs.join("20200101-000000-000-1.live").exists());
         assert!(logs.join("20200102-000000-000-2.log").exists(), "the newest twenty are kept");
         assert!(logs.join("20191231-000000-000-7.log").exists(), "a live run is never deleted");
         drop(held);
+    }
+
+    /// A sidecar that stays is counted, with the first error; one that was gone already is not.
+    #[test]
+    fn a_sweep_counts_the_sidecars_it_could_not_remove() {
+        let mut swept = Swept::default();
+        swept.note_sidecar(Path::new("gone.live"), Err(io::ErrorKind::NotFound.into()));
+        swept.note_sidecar(Path::new("removed.live"), Ok(()));
+        assert_eq!((swept.left, &swept.error), (0, &None));
+        swept.note_sidecar(Path::new("first.live"), Err(io::ErrorKind::PermissionDenied.into()));
+        swept.note_sidecar(Path::new("second.live"), Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(swept.left, 2);
+        assert!(swept.error.is_some_and(|error| error.starts_with("first.live: ")), "the first error is kept");
     }
 
     #[test]
@@ -765,8 +972,8 @@ mod tests {
         // Day 2 is still held by its process: its files stay.
         let held = LiveFile::hold(&logs.join("20200102-000000-000-2.live")).expect("held");
         let current = logs.join("20200109-000000-000-9.log");
-        let removed = sweep_side_files(&logs, &current).expect("the sweep");
-        assert_eq!(removed, 4, "days 1 and 3 lose both side files; day 2 is live");
+        let swept = sweep_side_files(&logs, &current).expect("the sweep");
+        assert_eq!(swept.removed, 4, "days 1 and 3 lose both side files; day 2 is live");
         assert!(!logs.join("20200101-000000-000-1.trace").exists());
         assert!(!logs.join("20200103-000000-000-3.stacks").exists());
         assert!(logs.join("20200102-000000-000-2.trace").exists(), "a live run keeps its trace");
@@ -820,6 +1027,108 @@ mod tests {
         assert_eq!(pipe.waits(), 1);
         assert_eq!(pipe.take_all(), vec![1], "the queued item is still there, and it is taken here");
         assert_eq!(pipe.push_within(3, Duration::from_millis(20)), Ok(()));
+    }
+
+    #[test]
+    fn a_push_with_no_time_to_wait_is_refused_at_once_and_is_no_wait() {
+        let pipe: Pipe<u32> = Pipe::new(1);
+        assert_eq!(pipe.push_within(1, Duration::ZERO), Ok(()), "there is room");
+        assert_eq!(pipe.push_within(2, Duration::ZERO), Err(2));
+        assert_eq!(pipe.waits(), 0);
+    }
+
+    #[test]
+    fn a_lock_that_stays_taken_is_given_up_at_the_bound() {
+        let taken = Mutex::new("kept");
+        let guard = lock(&taken);
+        assert!(lock_within(&taken, Duration::from_millis(10)).is_none());
+        drop(guard);
+        assert_eq!(lock_within(&taken, Duration::ZERO).as_deref(), Some(&"kept"), "a free lock needs no time");
+    }
+
+    /// A fallback file that refuses every line, a run-file queue that is full, and many ticks: each tick hands a line
+    /// over and has it written, then offers the refusal without waiting. It is said once, when there is room, and the
+    /// lines lost after that are said when the file takes a line again; a later refusal is a new failure, said again.
+    #[test]
+    fn a_fallback_that_keeps_refusing_is_said_once_when_the_queue_has_room() {
+        let dir = pg_platform::testing::run_folder("scratch_log", "fallback").expect("a scratch folder");
+        // A file stands where the fallback's folder would be, so no line can be written under it.
+        fs::write(dir.join("file"), "").expect("a file in the folder's place");
+        let refusing = dir.join("file").join("run.log");
+        let taking = dir.join("open").join("run.log");
+        let fallback = Fallback::new(4);
+        // What the run file was told: how many lines were lost. It is full with one.
+        let queue: Pipe<u64> = Pipe::new(1);
+        queue.push(0);
+        let tick = |path: &Path| {
+            fallback.hand(b"a line\n".to_vec());
+            fallback.serve(|line| append_line(path, line));
+            fallback.offer_unsaid(|refusal| queue.push_within(refusal.lost, Duration::ZERO).is_ok());
+        };
+        for _ in 0..100 {
+            tick(&refusing);
+        }
+        assert_eq!(queue.waits(), 0, "no tick waited for the full queue");
+        assert_eq!(queue.take_all(), [0], "the full queue took no report");
+        tick(&refusing);
+        assert_eq!(queue.take_all(), [101], "the kept refusal is said once there is room, with every line lost");
+        for _ in 0..100 {
+            tick(&refusing);
+        }
+        assert_eq!(queue.len(), 0, "and not again while the file keeps refusing");
+        tick(&taking);
+        assert_eq!(queue.take_all(), [100], "the lines lost since are said once the file takes one");
+        tick(&taking);
+        assert_eq!(queue.len(), 0, "a line that is written has nothing to say");
+        assert_eq!(fs::read(&taking).expect("the fallback file"), b"a line\na line\n");
+        tick(&refusing);
+        assert_eq!(queue.take_all(), [1], "a new failure is said again");
+        assert_eq!(fallback.take_unsaid(), None, "nothing is left unsaid");
+    }
+
+    /// A write to the fallback file that does not end: the lines handed over meanwhile come back at once, those past the
+    /// queue's room are lost and counted, and a flush gives up at its bound. Once the write ends, the queued lines are
+    /// written in order.
+    #[test]
+    fn a_fallback_write_that_does_not_end_holds_up_no_one() {
+        let fallback = &Fallback::new(2);
+        let written = &Mutex::new(Vec::new());
+        let (began, begins) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // The scope owns `release`: an assertion that fails in it drops the sender, which ends the held write.
+        std::thread::scope(move |scope| {
+            fallback.hand(b"0".to_vec());
+            let writer = scope.spawn(move || {
+                fallback.serve(|line| {
+                    began.send(()).map_err(io::Error::other)?;
+                    // Held as by a disk that does not answer, until the test lets go.
+                    held.recv().map_err(io::Error::other)?;
+                    lock(written).extend_from_slice(line);
+                    Ok(())
+                });
+            });
+            begins.recv_timeout(Duration::from_secs(20)).expect("the write has begun");
+            for line in [b"1", b"2", b"3", b"4", b"5"] {
+                fallback.hand(line.to_vec());
+            }
+            assert_eq!(fallback.lines.waits(), 0, "no line waited for room");
+            assert!(!fallback.flush(Duration::from_millis(10)), "the flush gives up at its bound");
+            let mut told = None;
+            fallback.offer_unsaid(|refusal| {
+                told = Some(refusal.clone());
+                true
+            });
+            assert_eq!(told.map(|refusal| refusal.lost), Some(3), "two lines wait, and three had no room");
+            release.send(()).expect("the write is waiting");
+            writer.join().expect("the write ends");
+        });
+        fallback.serve(|line| {
+            lock(written).extend_from_slice(line);
+            Ok(())
+        });
+        assert!(fallback.flush(Duration::ZERO), "every line is written");
+        assert_eq!(*lock(written), b"012", "in order");
+        assert_eq!(fallback.take_unsaid(), None, "the lost lines were said");
     }
 
     #[test]

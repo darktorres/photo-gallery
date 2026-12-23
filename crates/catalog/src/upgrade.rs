@@ -44,6 +44,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::location::Location;
 use pg_model::media::Ext;
 use pg_model::rules::PathRules;
@@ -51,7 +52,7 @@ use pg_model::rules::PathRules;
 use crate::batch::WriteBatch;
 use crate::core::Catalog;
 use crate::counts::IDLE;
-use crate::error::{Error, Result, expect_one};
+use crate::error::{Error, Result};
 use crate::transaction::write_transaction;
 use crate::types::{SCAN_LEASE_SECS, TAKEN_ZONE_QUERY, Versions, key_version_text};
 
@@ -194,7 +195,7 @@ impl Catalog {
                 return Ok(Progress::Busy);
             }
             crate::ledger::failure::relist_thumbs_panics(&tx)?;
-            expect_one(tx.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![IDLE, step.key()])?)?;
+            set_key(&tx, step, IDLE)?;
             tx.commit()?;
             return Ok(Progress::Batch { step, rows: 0 });
         }
@@ -256,7 +257,8 @@ pub(crate) fn begin_marks(conn: &Connection, versions: Versions) -> Result<()> {
     let import = raise_int(&tx, "import_version", versions.import, Step::Import, rows)?;
     if import {
         // The thumbnail pass looks at every file again (the epoch it reads, D20).
-        tx.execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'thumb_epoch'")?;
+        let moved = tx.execute("UPDATE meta SET value = value + 1 WHERE key = 'thumb_epoch'", [])?;
+        expect_rows(moved, 1, "the meta row thumb_epoch")?;
     }
     let zone: String = tx.query_row(TAKEN_ZONE_QUERY, [], |r| r.get(0))?;
     let raised = [
@@ -302,25 +304,33 @@ fn raise_text(conn: &Connection, mark: &str, current: &str, step: Step, rows: bo
     Ok(true)
 }
 
-fn put_int(conn: &Connection, key: &str, value: i64) -> rusqlite::Result<()> {
-    expect_one(conn.execute(
+fn put_int(conn: &Connection, key: &str, value: i64) -> Result<()> {
+    let written = conn.execute(
         "INSERT INTO meta(key, value) VALUES (?2, ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![value, key],
-    )?)
+    )?;
+    Ok(expect_rows(written, 1, format_args!("the meta row {key}"))?)
 }
 
-fn put_text(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    expect_one(conn.execute(
+fn put_text(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    let written = conn.execute(
         "INSERT INTO meta(key, value) VALUES (?2, ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![value, key],
-    )?)
+    )?;
+    Ok(expect_rows(written, 1, format_args!("the meta row {key}"))?)
+}
+
+/// Sets the key of `step` to `value` ([`pack`], or [`IDLE`]).
+fn set_key(conn: &Connection, step: Step, value: i64) -> Result<()> {
+    let key = step.key();
+    let moved = conn.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![value, key])?;
+    Ok(expect_rows(moved, 1, format_args!("the meta row {key}"))?)
 }
 
 /// Starts `step` at its first batch (phase 0, cursor 0) when the catalog has rows for it to pass; with none, the step is not due
 /// (IDLE): there is nothing to recompute, and a cursor an earlier run left would be meaningless.
-fn begin_step(conn: &Connection, step: Step, rows: bool) -> rusqlite::Result<()> {
-    let value = if rows { pack(0, 0) } else { IDLE };
-    expect_one(conn.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![value, step.key()])?)
+fn begin_step(conn: &Connection, step: Step, rows: bool) -> Result<()> {
+    set_key(conn, step, if rows { pack(0, 0) } else { IDLE })
 }
 
 /// The key a step holds: `phase << 48 | cursor`.
@@ -391,7 +401,7 @@ const UPGRADE_LEASE: i64 = -1;
 
 /// Takes the upgrade's lease for `holder` as the first statement of a batch: free, or its own, or expired (its heartbeat is
 /// older than `SCAN_LEASE_SECS`). Renews it. `false` when another holder has it.
-fn hold(conn: &Connection, holder: &str) -> rusqlite::Result<bool> {
+fn hold(conn: &Connection, holder: &str) -> Result<bool> {
     let now: i64 = conn.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
     let held: Option<(String, i64)> = conn
         .query_row(
@@ -406,22 +416,21 @@ fn hold(conn: &Connection, holder: &str) -> rusqlite::Result<bool> {
     {
         return Ok(false);
     }
-    expect_one(conn.execute(
+    let taken = conn.execute(
         "INSERT INTO scan_leases(id, root, holder, heartbeat, kind) VALUES (?1, x'', ?2, ?3, 'upgrade')
          ON CONFLICT(id) DO UPDATE SET holder = excluded.holder, heartbeat = excluded.heartbeat",
         params![UPGRADE_LEASE, holder, now],
-    )?)?;
+    )?;
+    expect_rows(taken, 1, "the upgrade's lease")?;
     Ok(true)
 }
 
-/// Gives the upgrade's lease back, when `holder` has it. The rows deleted are the lease (one) or none (another holder's, or
-/// none's): either is the answer the caller needs, so the count is only logged.
+/// Gives the upgrade's lease back, when `holder` has it.
 fn release(conn: &Connection, holder: &str) -> Result<()> {
-    let given = conn.execute(
+    any_rows(conn.execute(
         "DELETE FROM scan_leases WHERE id = ?1 AND kind = 'upgrade' AND holder = ?2",
         params![UPGRADE_LEASE, holder],
-    )?;
-    tracing::debug!(given, "the upgrade's lease given back: none when another holder has it");
+    )?);
     Ok(())
 }
 
@@ -457,18 +466,19 @@ fn run_batch(tx: &Transaction<'_>, step: Step, holder: &str, rules: PathRules, b
         // Run by `upgrade_step_sized` in a transaction of its own; never a batch.
         Step::Thumbs => (IDLE, 0),
     };
-    expect_one(tx.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![next, step.key()])?)?;
+    set_key(tx, step, next)?;
     Ok(Outcome::Ran(rows))
 }
 
 /// Sets `counts.bulk`: the stamps the Upgrade's passes would otherwise write stand down (`baseline.sql`'s Upgrade section).
-fn set_bulk(tx: &Connection, on: bool) -> rusqlite::Result<()> {
-    expect_one(tx.execute("UPDATE counts SET bulk = ?1 WHERE id = 1", [i64::from(on)])?)
+fn set_bulk(tx: &Connection, on: bool) -> Result<()> {
+    let set = tx.execute("UPDATE counts SET bulk = ?1 WHERE id = 1", [i64::from(on)])?;
+    Ok(expect_rows(set, 1, "the counts row's bulk flag")?)
 }
 
 /// The import's flags. Phase 0 (Pass A): every file's flag as the new version gives it: 0 when it has an analysis at this
 /// version, else 2 for a present file that was not due, 1 otherwise. Phase 1 (Pass B): the 2s become 1s, the import's queue.
-fn import(tx: &Transaction<'_>, phase: i64, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
+fn import(tx: &Transaction<'_>, phase: i64, lo: i64, batch: i64) -> Result<(i64, u64)> {
     let (hi, more) = span(tx, "files", "id", lo, batch)?;
     set_bulk(tx, true)?;
     let rows = if phase == 0 {
@@ -491,16 +501,14 @@ fn import(tx: &Transaction<'_>, phase: i64, lo: i64, batch: i64) -> rusqlite::Re
 /// The borders' flags. Phase 0 (Pass A): a present, not pending file with borders to look for is 2 (due, not yet listed),
 /// and every other file is 1 or 0 as its analysis has borders; the borders' failures are forgotten, as the detector is new.
 /// Phase 1 (Pass B): the 2s become 1s.
-fn borders(tx: &Transaction<'_>, phase: i64, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
+fn borders(tx: &Transaction<'_>, phase: i64, lo: i64, batch: i64) -> Result<(i64, u64)> {
     let (hi, more) = span(tx, "files", "id", lo, batch)?;
     set_bulk(tx, true)?;
     let rows = if phase == 0 {
-        // The failures forgotten here are not counted: the batch's rows are the borders' own writes below.
-        let forgotten = tx.execute(
+        any_rows(tx.execute(
             "DELETE FROM file_failures WHERE pass = 'borders' AND file_id >= ?1 AND file_id < ?2",
             params![lo, hi],
-        )?;
-        tracing::debug!(forgotten, "border failures forgotten in a batch: the detector is new");
+        )?);
         tx.execute(
             concat!(
                 "UPDATE files SET borders_due = CASE WHEN missing = 0 AND pending = 0
@@ -523,7 +531,7 @@ fn borders(tx: &Transaction<'_>, phase: i64, lo: i64, batch: i64) -> rusqlite::R
 
 /// The taken values (`analysis.taken`) of the analyses with a UTC instant, by the file id. The zone's fingerprint is read
 /// in every batch: a zone that changed since the step began restarts it, so no row it passed keeps another zone's value.
-fn taken(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
+fn taken(tx: &Connection, lo: i64, batch: i64) -> Result<(i64, u64)> {
     let zone: String = tx.query_row(TAKEN_ZONE_QUERY, [], |r| r.get(0))?;
     let mark: Option<String> =
         tx.query_row("SELECT value FROM meta WHERE key = 'taken_zone'", [], |r| r.get(0)).optional()?;
@@ -542,25 +550,23 @@ fn taken(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
 
 /// The owed pairs (`owe_pairs_again`), by the analysis's file id: each batch drops the pairs that touch its ids, and an
 /// owed row for each eligible analysis in it (`INSERT OR IGNORE`, as the whole-table form does).
-fn pairing(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
+fn pairing(tx: &Connection, lo: i64, batch: i64) -> Result<(i64, u64)> {
     let (hi, more) = span(tx, "analysis", "file_id", lo, batch)?;
     let dropped =
         tx.execute("DELETE FROM pdq_pairs WHERE (a >= ?1 AND a < ?2) OR (b >= ?1 AND b < ?2)", params![lo, hi])?;
-    // The owed rows inserted are not counted: `OR IGNORE` makes their number depend on the rows already owed. Logged only.
-    let owed = tx.execute(
+    any_rows(tx.execute(
         "INSERT OR IGNORE INTO pairs_owed(file_id)
          SELECT file_id FROM analysis WHERE pdq_dihedral IS NOT NULL AND pdq_quality >= ?3 AND file_id >= ?1 AND file_id < ?2",
         params![lo, hi, pg_model::pdq::MIN_QUALITY],
-    )?;
-    tracing::debug!(dropped, owed, "pairs dropped and owed again in a batch");
-    tx.execute_batch(next_seq!())?;
+    )?);
+    crate::sql::take_seq(tx)?;
     Ok((after(0, hi, more, 0), count(dropped)))
 }
 
 /// The held extensions: a present link whose extension this build does not hold is missing (and its file with it, when it
 /// has no other present link: `links_file_updated`), a row at a time in each batch (D10). The codes this build does not
 /// hold are those from [`unheld_from`] up.
-fn held(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
+fn held(tx: &Connection, lo: i64, batch: i64) -> Result<(i64, u64)> {
     let (hi, more) = span(tx, "links", "id", lo, batch)?;
     let ids: Vec<i64> = {
         let mut read = tx.prepare("SELECT id FROM links WHERE id >= ?1 AND id < ?2 AND missing = 0 AND ext >= ?3")?;
@@ -568,7 +574,8 @@ fn held(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
     };
     let _tag = pg_dbfile::write_tag("upgrade.held");
     for id in &ids {
-        expect_one(tx.execute("UPDATE links SET missing = 1 WHERE id = ?1", [id])?)?;
+        let marked = tx.execute("UPDATE links SET missing = 1 WHERE id = ?1", [id])?;
+        expect_rows(marked, 1, format_args!("link {id}, of an extension this build does not hold"))?;
     }
     Ok((after(0, hi, more, 0), count(ids.len())))
 }
@@ -578,8 +585,7 @@ fn held(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
 /// so the files made later are the triggers' from the start.
 fn root_sets(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
     let (hi, more) = span(tx, "files", "id", lo, batch)?;
-    let sets = crate::root_sets::fill(tx, lo, hi)?;
-    tracing::debug!(sets, "root sets counted in a batch");
+    crate::root_sets::fill(tx, lo, hi)?;
     let files: i64 =
         tx.query_row("SELECT count(*) FROM files WHERE id >= ?1 AND id < ?2", params![lo, hi], |r| r.get(0))?;
     Ok((after(0, hi, more, 0), count(files)))
@@ -629,17 +635,19 @@ fn keys_placeholders(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64
         let Some(location) = location else { continue };
         let name_key = name_key_of(rules, &location);
         if rules.location_key(&location) != stored_key {
-            expect_one(tx.execute(
+            let set = tx.execute(
                 "UPDATE folders SET path_key = ?1 WHERE id = ?2",
                 params![placeholder(PLACEHOLDER_FOLDER, id), id],
-            )?)?;
+            )?;
+            expect_rows(set, 1, format_args!("the path key of folder {id}"))?;
             moved += 1;
         }
         if name_key != stored_name_key {
-            expect_one(tx.execute(
+            let set = tx.execute(
                 "UPDATE folders SET name_key = ?1 WHERE id = ?2",
                 params![placeholder(PLACEHOLDER_NAME, id), id],
-            )?)?;
+            )?;
+            expect_rows(set, 1, format_args!("the name key of folder {id}"))?;
         }
     }
     Ok((after(0, hi, more, KEYS_LAST), count(moved)))
@@ -716,18 +724,15 @@ fn keys_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64) -> R
         // algorithm's is not written. Each row's keys come from its own path, so the rows under it need no change here.
         let name_key = name_key_of(rules, &location);
         if key != stored || name_key != stored_name {
-            expect_one(tx.execute(
-                "UPDATE folders SET path_key = ?1, name_key = ?2 WHERE id = ?3",
-                params![key, name_key, id],
-            )?)?;
+            let set = tx
+                .execute("UPDATE folders SET path_key = ?1, name_key = ?2 WHERE id = ?3", params![key, name_key, id])?;
+            expect_rows(set, 1, format_args!("the keys of folder {id}"))?;
         }
         if merged != stored_merged {
             let mid = crate::tree::merged_folder(tx, &merged)?;
-            expect_one(tx.execute("UPDATE folders SET mid = ?1 WHERE id = ?2", params![mid, id])?)?;
-            // The links re-pointed are not counted: how many there are depends on the folder's files. Logged only.
-            let repointed =
-                tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", params![mid, id])?;
-            tracing::debug!(folder = id, repointed, "links re-pointed to their folder's merged folder");
+            let set = tx.execute("UPDATE folders SET mid = ?1 WHERE id = ?2", params![mid, id])?;
+            expect_rows(set, 1, format_args!("the merged folder of folder {id}"))?;
+            any_rows(tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", params![mid, id])?);
         }
     }
     Ok((after(1, hi, more, KEYS_LAST), count(moved)))
@@ -776,7 +781,7 @@ mod tests {
     use crate::browse::fixtures::spelled;
     use crate::fixture::{self, raw, state};
     use crate::lifecycle;
-    use crate::test_support::versions;
+    use crate::test_support::{ChangeRows as _, versions};
     use pg_model::ids::{FileId, FolderId};
 
     /// `versions()` with each mark one more than this build's (`bump`), for the moves the tests make.
@@ -970,12 +975,13 @@ mod tests {
         let c = library(3);
         begin_marks(&c.conn, import_bumped()).unwrap();
         c.conn
-            .execute_batch(
+            .change(
+                1,
                 "INSERT INTO scan_leases(id, root, holder, heartbeat, kind) VALUES (-1, x'', 'elsewhere', unixepoch(), 'upgrade')",
             )
             .unwrap();
         assert_eq!(c.upgrade_step_sized("mine", 1).unwrap(), Progress::Busy);
-        c.conn.execute_batch("DELETE FROM scan_leases WHERE id = -1").unwrap();
+        c.conn.change(1, "DELETE FROM scan_leases WHERE id = -1").unwrap();
         assert!(run_to_end(&c, 1) >= 1, "the pass runs once the lease is free");
     }
 
@@ -985,7 +991,8 @@ mod tests {
     fn the_keys_match_the_oracle_at_every_stop() {
         let rules = PathRules::Posix;
         let garbage = |c: &Catalog| {
-            c.conn.execute_batch("UPDATE folders SET path_key = CAST(printf('G%d', id) AS BLOB) WHERE id > 1").unwrap();
+            let spoil = "UPDATE folders SET path_key = CAST(printf('G%d', id) AS BLOB) WHERE id > 1";
+            assert!(c.conn.execute(spoil, []).unwrap() > 0, "the library has folders to spoil");
         };
         let build = || {
             let c = library(3);
@@ -993,7 +1000,7 @@ mod tests {
                 state::add_folder(&c, i, &spelled(rules, &format!(r"D:\d{i}"))).unwrap();
             }
             garbage(&c);
-            c.conn.execute_batch("UPDATE meta SET value = 'older' WHERE key = 'key_version'").unwrap();
+            c.conn.change(1, "UPDATE meta SET value = 'older' WHERE key = 'key_version'").unwrap();
             c
         };
         let a = build();
@@ -1067,8 +1074,8 @@ mod tests {
         let a = library(6);
         let b = library(6);
         for c in [&a, &b] {
-            c.conn.execute_batch("UPDATE links SET ext = 250 WHERE file_id = 2").unwrap();
-            c.conn.execute_batch("UPDATE meta SET value = 'older' WHERE key = 'held_exts'").unwrap();
+            c.conn.change(1, "UPDATE links SET ext = 250 WHERE file_id = 2").unwrap();
+            c.conn.change(1, "UPDATE meta SET value = 'older' WHERE key = 'held_exts'").unwrap();
         }
         lifecycle::mark_unheld_missing(&b.conn).unwrap();
         begin_marks(&a.conn, versions()).unwrap();

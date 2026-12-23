@@ -45,6 +45,7 @@ mod deferred;
 mod deferred_ddl;
 mod drives;
 pub use drives::DriveSource;
+mod held_setting;
 mod interrupt;
 mod keyset;
 mod lease;

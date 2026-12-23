@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use common::{Result, opts, scanned};
 use pg_catalog::fixture::state;
-use pg_catalog::queue::WriteEffect;
+use pg_catalog::queue::CatalogEffect;
 use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::Options;
@@ -129,10 +129,10 @@ fn a_photo_turned_while_it_is_imported_is_imported_again_as_turned() {
     let catalog_path = dir.join("catalog.sqlite");
     let turn = move || {
         let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
-        // The turn is the file's only queued one, and the writer keeps it in the catalog (no rewrite, so no generations).
+        // The turn is the file's only queued one, and the writer keeps it in the catalog.
         assert_eq!(c.queue_rotation(id, Turns::new(1)).unwrap().0, Turns::new(1), "one quarter turn is queued");
         let job = c.next_write(0).unwrap().expect("the turn is queued");
-        assert!(c.write_done(&job, WriteEffect::KeptInCatalog(Turns::new(1))).unwrap().is_none());
+        c.write_done(&job, CatalogEffect::KeptInCatalog(Turns::new(1))).unwrap();
     };
     let during = import(&mut c, &with(turn), &ctl).unwrap();
     assert_eq!((during.guard_rejected, during.files, during.failed), (1, 0, 0), "{during:?}");

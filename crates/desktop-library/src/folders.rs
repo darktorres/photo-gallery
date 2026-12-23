@@ -19,6 +19,7 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex
 use pg_client::revision::Ticket;
 use pg_client::tree::{ListingKind, RowKind, Tree, Visible};
 use pg_model::rules::Merged;
+use pg_model::text::hex;
 use pg_model::tree::FolderTree;
 
 use pg_desktop_core::mount_events::Gate;
@@ -95,8 +96,7 @@ pub fn listing_kind_of(tree: &Tree, folder: &Merged, recursive: bool) -> i32 {
 /// step: the folder is kept as the tree has it). `None` when the folder isn't shown or is spelled the same.
 pub fn spelling_of(folder: &Merged, recursive: bool) -> Option<Merged> {
     with(|tree| {
-        tree.row_of(folder, recursive).map(|_| ())?;
-        let n = tree.find(folder)?;
+        let n = tree.find(folder).filter(|_| tree.row_of(folder, recursive).is_some())?;
         let spelled = tree.folders().merged(n);
         (spelled != *folder).then_some(spelled)
     })
@@ -385,8 +385,8 @@ impl qobject::FolderModel {
         with(|tree| row_of_index(row).and_then(|r| tree.plan_toggle(r)).is_some_and(|plan| !plan.expand))
     }
 
-    /// The key of a row, as text (`Tree::key_of_row`): it finds the row again through `rowOfKey` after the rows change.
-    /// Empty for no row.
+    /// The key of a row, as text (`Tree::key_of_row`, its bytes in hex, so any folder's name survives): it finds the
+    /// row again through `rowOfKey` after the rows change. Empty for no row.
     pub fn key_of_row(&self, row: i32) -> QString {
         with(|tree| {
             let key = row_of_index(row).and_then(|r| tree.key_of_row(r));
@@ -406,15 +406,7 @@ fn row_of_index(row: i32) -> Option<usize> {
     pg_desktop_core::rows::row_of(row)
 }
 
-/// A row's key as text, for QML to hold (`keyOfRow`): the key's bytes in hex, so any folder's name survives.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, b| {
-        text.push_str(&format!("{b:02x}"));
-        text
-    })
-}
-
-/// The bytes of a key's text (see [`hex`]); `None` for text that is not hex.
+/// The bytes of a key's text (`keyOfRow`, which gives them in hex); `None` for text that is not hex.
 fn unhex(text: &str) -> Option<Vec<u8>> {
     if text.len() % 2 != 0 {
         return None;

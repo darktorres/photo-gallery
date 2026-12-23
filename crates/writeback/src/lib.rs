@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use pg_catalog::queue::{Answer, Job, MAX_ATTEMPTS, Rewrite, TempRecord, WriteEffect};
+use pg_catalog::queue::{Answer, CatalogEffect, Job, MAX_ATTEMPTS, Rewrite, RewriteEffect, TempRecord};
 use pg_catalog::{Catalog, Role, WriteTarget};
 use pg_edit::rotate::{Outcome, rotate};
 use pg_exiftool::ExifTool;
@@ -364,11 +364,11 @@ impl Inner {
             }
         };
         if !*retried {
-            let copies = c.retry_write_copies()?;
+            // The drain below goes on the same however many jobs each of these frees.
+            c.retry_write_copies().map(|_copies| ())?;
             // A job parked on a folder whose row a cascade removed is offered again (`release_orphan_parks`). The parked rows
             // below their offline mark are looked at again (`mark_parked_due`): a drive may be back, or a folder gone.
-            let orphans = c.release_orphan_parks()?;
-            tracing::debug!(copies, orphans, "writeback.retry");
+            c.release_orphan_parks().map(|_jobs| ())?;
             c.mark_parked_due()?;
             *retried = true;
         }
@@ -394,8 +394,7 @@ impl Inner {
         drained?;
         // The drain's writes are in the WAL: this thread moves them into the file at the end of its work (PASSIVE), so
         // no writer's commit pays for the checkpoint. After a failed drain the next one does it.
-        let checkpoint = catalog.checkpoint_passive_by("writeback.drain")?;
-        tracing::debug!(busy = checkpoint.busy, frames_left = checkpoint.frames_left(), "writeback.checkpoint");
+        catalog.checkpoint_passive_by("writeback.drain")?;
         Ok(())
     }
 
@@ -446,10 +445,7 @@ impl Inner {
             // A drive that is connected again releases the rows parked until it was (a level, not an edge: the release is
             // not gated on the generation, so a row parked from a stale table, or by another process, is released too).
             // Two index seeks when nothing is parked on a connected drive.
-            let released = catalog.release_parked_on(&online)?;
-            if released > 0 {
-                tracing::debug!(rows = released, "writeback.released_parked");
-            }
+            catalog.release_parked_on(&online).map(|_rows| ())?;
             // The prober's pass: the answers it has are applied, and its due probes are started. It never waits for a
             // probe, so a probe that hangs holds nothing here.
             self.tick_prober(catalog, &drives, &notifier)?;
@@ -729,9 +725,7 @@ impl Inner {
         if kind == Kind::Video && job.temp.is_none() {
             match job.write {
                 Write::Rotation(turns) => self.keep_turn_in_catalog(catalog, job, turns)?,
-                Write::Rating(_) => {
-                    Self::done_unrewritten(catalog, job, WriteEffect::Nothing)?;
-                }
+                Write::Rating(_) => catalog.write_done(job, CatalogEffect::Nothing)?,
             }
             return Ok(());
         }
@@ -756,7 +750,7 @@ impl Inner {
 
         // A rating for a format that can't hold one (known from the analysis) is done: the catalog keeps it.
         if job.kind() == WriteKind::Rating && known.is_some_and(|f| !pg_model::format::can_hold_rating(f)) {
-            Self::done_unrewritten(catalog, job, WriteEffect::Nothing)?;
+            catalog.write_done(job, CatalogEffect::Nothing)?;
             return Ok(());
         }
         // Taken before the read: a save by another program after it shows when the original is opened for the copy.
@@ -779,13 +773,13 @@ impl Inner {
             // Not a format the app reads (an analysis that failed, a file that isn't what its name says), or one that
             // can't hold a rating: a rating stays in the catalog, and the write is done. A turn can't be made.
             Some(f) if job.kind() == WriteKind::Rating && !pg_model::format::can_hold_rating(f) => {
-                Self::done_unrewritten(catalog, job, WriteEffect::Nothing)?;
+                catalog.write_done(job, CatalogEffect::Nothing)?;
                 return Ok(());
             }
             Some(f) => f,
             None if job.kind() == WriteKind::Rating => {
                 tracing::trace!(file = job.file_id.get(), outcome = "unknown_format", "writeback.file");
-                Self::done_unrewritten(catalog, job, WriteEffect::Nothing)?;
+                catalog.write_done(job, CatalogEffect::Nothing)?;
                 return Ok(());
             }
             None => return Err(Error::invalid(format!("{shown}: unknown image format"))),
@@ -951,7 +945,7 @@ impl Inner {
     ) -> Result<()> {
         let metadata_only = matches!(job.write, Write::Rating(_)).then_some(*hash);
         let rewrite = Rewrite { before: Some(before), after, metadata_only };
-        let generations = catalog.write_done(job, Self::rewrote(job, rewrite, exif))?;
+        let generations = catalog.rewrite_done(job, Self::rewrote(job, rewrite, exif))?;
         match job.write {
             Write::Rating(_) => {
                 // The thumbnails made at the file's mtime and generation before the write move to the new ones. A file
@@ -1061,11 +1055,11 @@ impl Inner {
 
     /// The effect of a job that rewrote its file: the rating it now holds, or the turns it shows, with the EXIF orientation
     /// tag the new bytes carry (`exif`, given for a turn).
-    fn rewrote(job: &Job, rewrite: Rewrite, exif: Option<Orientation>) -> WriteEffect {
+    fn rewrote(job: &Job, rewrite: Rewrite, exif: Option<Orientation>) -> RewriteEffect {
         match (job.write, exif) {
-            (Write::Rating(rating), _) => WriteEffect::FileRating { rewrite, rating },
+            (Write::Rating(rating), _) => RewriteEffect::FileRating { rewrite, rating },
             (Write::Rotation(turns), tag) => {
-                WriteEffect::TurnedBack { rewrite, turns, exif: tag.unwrap_or(Orientation::UPRIGHT) }
+                RewriteEffect::TurnedBack { rewrite, turns, exif: tag.unwrap_or(Orientation::UPRIGHT) }
             }
         }
     }
@@ -1087,23 +1081,9 @@ impl Inner {
     /// A turn the file can't hold (`turns`, the job's) is kept in the catalog instead.
     fn keep_turn_in_catalog(&self, catalog: &Catalog, job: &Job, turns: Turns) -> Result<()> {
         tracing::trace!(file = job.file_id.get(), outcome = "kept_in_catalog", "writeback.file");
-        Self::done_unrewritten(catalog, job, WriteEffect::KeptInCatalog(turns))?;
+        catalog.write_done(job, CatalogEffect::KeptInCatalog(turns))?;
         self.pixels_changed(job.file_id);
         Ok(())
-    }
-
-    /// The job is written by an effect that rewrote no file (a rating the format can't hold, a turn the catalog keeps).
-    /// The catalog gives file generations only for a rewrite, so for these it gives none: one that gave some is a bug,
-    /// and is an error here.
-    fn done_unrewritten(catalog: &Catalog, job: &Job, effect: WriteEffect) -> Result<()> {
-        match catalog.write_done(job, effect)? {
-            None => Ok(()),
-            Some(_) => Err(Error::invalid(format!(
-                "job {} of file {} came back with generations for an effect that rewrote no file",
-                job.kind().key(),
-                job.file_id.get()
-            ))),
-        }
     }
 
     fn pixels_changed(&self, file: FileId) {

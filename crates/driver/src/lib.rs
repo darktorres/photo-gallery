@@ -244,8 +244,7 @@ impl Headless {
 
     /// Starts the job (and the writer, when the run has one). Starting twice is harmless.
     pub fn start(&self) -> Result<()> {
-        self.app.library().start().map(|_| ())?;
-        Ok(())
+        Ok(self.app.library().start().map(|_library| ())?)
     }
 
     /// Sets the thumbnail height the grid would ask for: the thumbnail pass makes thumbnails at it.
@@ -290,7 +289,7 @@ impl Headless {
         match self.app.library().remove_folder(id, &expected)? {
             // The folder has left the library (or its removal was already under way): the removal is finished here.
             Begun::Started { .. } | Begun::Pending(_) => {
-                self.settle(timeout)?;
+                self.wait_quiet(timeout)?;
                 Ok(true)
             }
             // Nothing was removed: the id names no folder now, or another one than the caller showed.
@@ -306,8 +305,9 @@ impl Headless {
 
     /// Runs the job's passes over every library folder until it is quiet, with only `passes` in each round, then restores the
     /// setup's passes, whether or not the run finished. Each folder is scanned first. A pass left out owes its work, which a
-    /// later run does.
-    pub fn run(&self, passes: PassMask, timeout: Duration) -> Result<()> {
+    /// later run does. Returns how long the job took to be quiet once the folders were asked to be scanned: the
+    /// upgrades that come before are not in it, so the times of two runs compare.
+    pub fn run(&self, passes: PassMask, timeout: Duration) -> Result<Duration> {
         // The passes are set before the job starts, so its first round already runs only `passes` (the app's `set_passes`
         // takes effect at once when the job is running, and is the job's first setting when it is not).
         self.app.library().set_passes(passes);
@@ -316,16 +316,9 @@ impl Headless {
         result
     }
 
-    /// [`Headless::run`], returning how long the whole run took, from its start to the job's quiet (the CLI's `seconds`).
-    pub fn run_timed(&self, passes: PassMask, timeout: Duration) -> Result<Duration> {
-        let started = Instant::now();
-        self.run(passes, timeout)?;
-        Ok(started.elapsed())
-    }
-
     /// The steps of [`Headless::run`] before its restore: the job starts, its keys and upgrades are run, the folders are
-    /// rescanned, and the job is waited for until it is quiet.
-    fn run_until_quiet(&self, timeout: Duration) -> Result<()> {
+    /// rescanned, and the job is waited for until it is quiet. Returns how long that last wait took.
+    fn run_until_quiet(&self, timeout: Duration) -> Result<Duration> {
         self.start()?;
         // The version recomputes first (D32): a pass whose list waits for one is refused until it lands, so the run takes
         // the steps itself up to its timeout (a step another instance's lease holds is waited for, as the app's own job
@@ -350,7 +343,9 @@ impl Headless {
         }
         drop(catalog);
         self.app.library().rescan()?;
-        self.settle(timeout)
+        let started = Instant::now();
+        self.wait_quiet(timeout)?;
+        Ok(started.elapsed())
     }
 
     /// Writes the queued changes into the files, until none is left, and returns how many were queued at the start. The run must
@@ -421,24 +416,10 @@ impl Headless {
     }
 
     /// Waits until the job is quiet: no round, no queued or waiting work and no unfinished removal, held for `QUIET_HOLD`.
-    /// `Err(Timeout)` when that does not happen within `timeout`. Returns how long the wait took.
-    pub fn wait_quiet(&self, timeout: Duration) -> Result<Duration> {
+    /// `Err(Timeout)` when that does not happen within `timeout`.
+    pub fn wait_quiet(&self, timeout: Duration) -> Result<()> {
         self.start()?;
-        let started = Instant::now();
-        self.wait_until_quiet(started, timeout)?;
-        Ok(started.elapsed())
-    }
-
-    /// [`Headless::wait_quiet`] for a caller that does not use how long the wait took.
-    pub fn settle(&self, timeout: Duration) -> Result<()> {
-        self.start()?;
-        self.wait_until_quiet(Instant::now(), timeout)
-    }
-
-    /// The loop of [`Headless::wait_quiet`]: returns once the job has been quiet for `QUIET_HOLD`, and fails when
-    /// that does not happen within `timeout` of `started`.
-    fn wait_until_quiet(&self, started: Instant, timeout: Duration) -> Result<()> {
-        let deadline = started + timeout;
+        let deadline = Instant::now() + timeout;
         let mut quiet_since: Option<Instant> = None;
         loop {
             let now = Instant::now();

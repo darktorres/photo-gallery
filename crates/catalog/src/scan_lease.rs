@@ -7,6 +7,7 @@ use std::ops::{Deref, DerefMut};
 
 use rusqlite::Connection;
 
+use pg_dbfile::any_rows;
 use pg_model::ids::{FileIdentity, ScanId};
 use pg_model::location::Location;
 use pg_model::name::Name;
@@ -99,9 +100,12 @@ impl DerefMut for ScanLease<'_> {
 }
 
 impl Drop for ScanLease<'_> {
-    /// A lease that can't be given back now (the catalog locked past the busy timeout) expires in `SCAN_LEASE_SECS`.
+    /// A lease that can't be given back now (the catalog locked past the busy timeout) expires in `SCAN_LEASE_SECS`, and
+    /// refuses other walks of its folder until then: the log says why.
     fn drop(&mut self) {
-        let _ = release_lease(&self.catalog.conn, &self.catalog.seen, self.scan);
+        if let Err(error) = release_lease(&self.catalog.conn, &self.catalog.seen, self.scan) {
+            tracing::warn!(scan = self.scan.get(), %error, "a walk's lease was not given back: it stays until it expires");
+        }
     }
 }
 
@@ -112,7 +116,7 @@ pub(crate) fn release_lease(conn: &Connection, seen: &SeenCount, scan: ScanId) -
     // walk saw (empty after a complete walk, whose last transaction cleared it), named for the watchdog.
     {
         let _statement = pg_span::in_statement("DELETE FROM temp.scan_seen (release)");
-        conn.execute_batch("DELETE FROM temp.scan_seen")?;
+        any_rows(conn.execute("DELETE FROM temp.scan_seen", [])?);
     }
     seen.reset();
     let _statement = pg_span::in_statement("DELETE FROM scan_leases (release)");
@@ -120,8 +124,8 @@ pub(crate) fn release_lease(conn: &Connection, seen: &SeenCount, scan: ScanId) -
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM scan_leases WHERE id = ?1)")?
         .query_row([scan.get()], |r| r.get(0))?;
     if held {
-        let released = conn.prepare_cached("DELETE FROM scan_leases WHERE id = ?1")?.execute([scan.get()])?;
-        crate::error::one_row(released, "the walk's lease")?;
+        // Another process may take the lease between the look and this, when it has expired.
+        any_rows(conn.prepare_cached("DELETE FROM scan_leases WHERE id = ?1")?.execute([scan.get()])?);
     }
     Ok(())
 }

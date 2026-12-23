@@ -47,6 +47,7 @@
 
 use rusqlite::{Connection, params};
 
+use pg_dbfile::expect_rows;
 use pg_model::inbox::{InboxCounts as Counts, InboxEntry as Entry, InboxEntryId as EntryId};
 use pg_model::notice::{Key, Level, Lifecycle, Notice, Part, Trigger, resolves};
 use pg_model::num::count_u64;
@@ -443,10 +444,8 @@ fn upsert(rules: PathRules, tx: &Connection, notice: &Notice, times: u64, now: i
             now,
             times
         ])?;
-    // An upsert writes exactly one row, a new one or the kept one: any other count is a write that did not land.
-    if changed != 1 {
-        return Err(rusqlite::Error::StatementChangedRows(changed).into());
-    }
+    // An upsert writes exactly one row, a new one or the kept one.
+    expect_rows(changed, 1, format_args!("the notice {}", notice.code()))?;
     Ok(match key {
         Some(key) => Upserted::State(key),
         None => Upserted::Event,
@@ -499,7 +498,7 @@ mod tests {
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::raw;
     use crate::ledger;
-    use crate::test_support::{p, versions};
+    use crate::test_support::{ChangeRows as _, p, versions};
     use pg_model::location::Location;
     use pg_model::notice::{EditOp, FilePass, LedgerKind, ScanNote};
 
@@ -725,7 +724,8 @@ mod tests {
     fn a_row_this_build_cant_read_is_unknown(rules: PathRules) {
         let c = catalog(rules);
         c.conn
-            .execute_batch(
+            .change(
+                2,
                 "INSERT INTO notices(level, source, kind, data, created, updated)
                  VALUES (1, 'app', 'from-later', '{\"kind\":\"from-later\"}', 1, 1),
                         (1, 'edit', 'edit-failed', '{\"kind\":\"edit-failed\"}', 2, 2)",

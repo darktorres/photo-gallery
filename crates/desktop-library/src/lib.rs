@@ -4,9 +4,6 @@
 //! (`path_rows`). Their cxx-qt bridges are in `bridges`.
 //! Their QML is the module `pg.gallery.library` (`FolderTree.qml` and `LogPanel.qml`), over the QObjects these modules name.
 
-// The unsafe FFI glue that cxx-qt generates for each bridge, in `bridges`: the generated code writes `unsafe`, and nothing
-// written here does.
-#[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
 pub mod bridges;
 pub mod failed_files;
 pub mod folders;

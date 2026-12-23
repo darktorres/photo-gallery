@@ -39,17 +39,11 @@ mod on {
     impl Drop for WriteTag {
         fn drop(&mut self) {
             TAGS.with_borrow_mut(|tags| {
-                // The scopes open on this thread are a few at most, so one pass is cheap. Equal tags are the same to
-                // the authorizer, so the first one found is the one this scope pushed.
-                let mut found = false;
-                tags.retain(|t| {
-                    if !found && *t == self.tag {
-                        found = true;
-                        false
-                    } else {
-                        true
-                    }
-                });
+                // The innermost scope of this tag ends: an outer one of the same tag keeps its place among the others.
+                if let Some(at) = tags.iter().rposition(|tag| *tag == self.tag) {
+                    let inner = tags.split_off(at);
+                    tags.extend(inner.into_iter().skip(1));
+                }
             });
         }
     }
@@ -166,6 +160,22 @@ mod tests {
         let census = missing_writes_by_tag();
         assert!(census.iter().any(|(tag, n)| *tag == "test.flip" && *n >= 1), "{census:?}");
         assert_eq!(conn.execute("UPDATE files SET name = 'x'", []).unwrap(), 2, "both files are renamed");
+    }
+
+    /// A scope that ends leaves the scopes around it as they were: with the same tag outside and inside another, the
+    /// write made after the inner one ends is the middle one's.
+    #[test]
+    fn an_ended_scope_leaves_the_one_around_it() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(LINKED).unwrap();
+        guard_writes(&mut conn).unwrap();
+        let _outer = write_tag("test.nested.same");
+        let _middle = write_tag("test.nested.middle");
+        drop(write_tag("test.nested.same"));
+        assert_eq!(conn.execute("UPDATE links SET missing = 1 WHERE id = 1", []).unwrap(), 1);
+        let census = missing_writes_by_tag();
+        assert!(census.iter().any(|(tag, _)| *tag == "test.nested.middle"), "{census:?}");
+        assert!(!census.iter().any(|(tag, _)| *tag == "test.nested.same"), "{census:?}");
     }
 
     /// The files' flag is the triggers' alone: a statement that writes it is denied, tagged or not.

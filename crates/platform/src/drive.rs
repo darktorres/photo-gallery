@@ -15,6 +15,7 @@
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows volume and handle calls"))]
 
+use pg_model::containers::MapExt as _;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -118,14 +119,14 @@ fn find<T: Ord + Copy>(parent: &mut BTreeMap<T, T>, x: T) -> T {
         return x;
     }
     let root = find(parent, p);
-    *parent.entry(x).or_insert(x) = root;
+    parent.put(x, root);
     root
 }
 
 fn union<T: Ord + Copy>(parent: &mut BTreeMap<T, T>, a: T, b: T) {
     let (ra, rb) = (find(parent, a), find(parent, b));
     if ra != rb {
-        *parent.entry(rb).or_insert(rb) = ra;
+        parent.put(rb, ra);
     }
 }
 
@@ -376,6 +377,7 @@ mod windows {
     use super::windows_facts as wf;
     use crate::native::Unit;
     use pg_model::bytes::ByteUnits;
+    use pg_model::containers::SetExt as _;
     use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::io;
@@ -503,9 +505,7 @@ mod windows {
                 continue;
             }
             match extents_of(&path) {
-                Ok(disks) if disks.contains(&number) => {
-                    found.extend([guid]);
-                }
+                Ok(disks) if disks.contains(&number) => found.put(guid),
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(ERROR_NOT_READY) => {}
                 Err(e) => return Err(io::Error::other(format!("volume {path}: {e}"))),
@@ -648,6 +648,7 @@ mod linux {
     use super::facts::{DiskFact, drive_of_disks, partition_parent};
     use super::types::{DiskId, Drive, DriveKey, Kind, Unsupported, parse_guid};
     use super::udev::{table_of, value};
+    use pg_model::containers::SetExt as _;
     use std::collections::BTreeSet;
     use std::fs;
     use std::io;
@@ -805,7 +806,7 @@ mod linux {
             let uuid = value(&text, "ID_PART_ENTRY_UUID")
                 .and_then(parse_guid)
                 .ok_or_else(|| io::Error::other(format!("partition {} has no UUID in udev", part.display())))?;
-            out.extend([uuid]);
+            out.put(uuid);
         }
         Ok(out)
     }

@@ -132,15 +132,7 @@ impl MountsWriter {
     /// The system's table read again. A failed read keeps the table as it was, and says why.
     pub fn refresh(&self) {
         match read_system() {
-            Ok(table) => {
-                let replaced = self.set(table);
-                if replaced.visible {
-                    tracing::debug!(
-                        differs = replaced.differs,
-                        "mounts.refreshed: the table changed for its consumers"
-                    );
-                }
-            }
+            Ok(table) => drop(self.set(table)),
             Err(e) => crate::diag::failure("mounts_unreadable", &e.to_string()),
         }
     }
@@ -339,11 +331,10 @@ mod linux {
     pub(super) fn identify(listed: &Listed) -> io::Result<Probe> {
         let rules = PathRules::Posix;
         let Some(first) = listed.points.first() else { return Ok(Probe::NoIdentity) };
-        let mut bytes = rules.join(&first.at);
-        if bytes.len() > 1 && bytes.last() == Some(&rules.sep_byte()) {
-            bytes.truncate(bytes.len() - 1);
-        }
-        let units = crate::names::units_of(&bytes);
+        let path = rules.join(&first.at);
+        // The root keeps its separator, which is all of its path.
+        let folder = path.strip_suffix(&[rules.sep_byte()]).filter(|folder| !folder.is_empty()).unwrap_or(&path);
+        let units = crate::names::units_of(folder);
         if pseudo(&units) {
             return Ok(Probe::Skipped);
         }

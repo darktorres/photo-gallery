@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::Path;
 
+use pg_model::containers::QueueExt as _;
+use pg_model::text::Text;
 use serde_json::Value;
 
 use super::read::for_each_record;
@@ -55,24 +57,20 @@ pub fn steps_report(path: &Path, older_ms: u64) -> io::Result<String> {
     let mut stacks: VecDeque<Value> = VecDeque::new();
     for_each_record(path, &mut |record| match kind(&record) {
         Some("snapshot") => snapshot = Some(record),
-        Some("stacks") => {
-            // Newest first: the cut at the back then drops the oldest.
-            stacks.push_front(record);
-            stacks.truncate(STACKS_LISTED);
-        }
+        Some("stacks") => stacks.push_last(record, STACKS_LISTED),
         _ => {}
     })?;
-    let mut out = String::new();
+    let mut out = Text::new();
     match &snapshot {
         Some(snapshot) => write_steps(&mut out, snapshot, older_ms),
-        None => out.push_str("no snapshot in the run\n"),
+        None => out.line(format_args!("no snapshot in the run")),
     }
     if !stacks.is_empty() {
-        out.push_str("\nstack samples (newest last):\n");
-        for record in stacks.iter().rev() {
+        out.line(format_args!("\nstack samples (newest last):"));
+        for record in &stacks {
             let f = fields(record);
-            out.push_str(&format!(
-                "  tid {} {} ({}): {} samples{}{}\n",
+            out.line(format_args!(
+                "  tid {} {} ({}): {} samples{}{}",
                 int(f, "tid"),
                 text(f, "name"),
                 text(f, "reason"),
@@ -84,15 +82,15 @@ pub fn steps_report(path: &Path, older_ms: u64) -> io::Result<String> {
                 f.get("error").and_then(Value::as_str).map(|e| format!(", error: {e}")).unwrap_or_default(),
             ));
             if let Some(top) = f.get("top").and_then(Value::as_array).and_then(|top| top.first()) {
-                out.push_str(&format!("    {} x {}\n", int(top, "count"), text(top, "stack")));
+                out.line(format_args!("    {} x {}", int(top, "count"), text(top, "stack")));
             }
         }
     }
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// The open steps and the span step times of one snapshot.
-fn write_steps(out: &mut String, snapshot: &Value, older_ms: u64) {
+fn write_steps(out: &mut Text, snapshot: &Value, older_ms: u64) {
     let f = fields(snapshot);
     let empty = Vec::new();
     let threads = f.get("threads").and_then(Value::as_array).unwrap_or(&empty);
@@ -116,43 +114,45 @@ fn write_steps(out: &mut String, snapshot: &Value, older_ms: u64) {
             if age < older_ms {
                 continue;
             }
-            let mut line = format!("{:>10.1} s  {:<28} {who}", pg_model::num::size(age) / 1000.0, text(step, "name"));
+            let mut line = Text::new();
+            let age_s = pg_model::num::size(age) / 1000.0;
+            line.add(format_args!("{age_s:>10.1} s  {:<28} {who}", text(step, "name")));
             if !span.is_empty() {
-                line.push_str(&format!(" in {span}"));
+                line.add(format_args!(" in {span}"));
             }
             if let Some(unit) = step.get("unit").and_then(Value::as_str) {
-                line.push_str(&format!(", unit {unit}"));
+                line.add(format_args!(", unit {unit}"));
             }
             if let Some(items) = step.get("items").and_then(Value::as_u64) {
-                line.push_str(&format!(", {items} items"));
+                line.add(format_args!(", {items} items"));
             }
             if step.get("nested").is_some() {
-                line.push_str(" (nested)");
+                line.add(format_args!(" (nested)"));
             }
-            open.push((age, line));
+            open.push((age, line.finish()));
         }
     }
     open.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    out.push_str(&format!(
-        "open steps at least {} s old, in the newest snapshot ({} ms interval):\n",
+    out.line(format_args!(
+        "open steps at least {} s old, in the newest snapshot ({} ms interval):",
         older_ms / 1000,
         int(f, "dt_ms")
     ));
     if open.is_empty() {
-        out.push_str("  none\n");
+        out.line(format_args!("  none"));
     }
     for (_, line) in &open {
-        out.push_str(&format!("  {line}\n"));
+        out.line(format_args!("  {line}"));
     }
-    let mut times = String::new();
+    let mut times = Text::new();
     for span in spans {
         let steps = span.get("steps").and_then(Value::as_object);
         let unaccounted = int(span, "unaccounted_ms");
         if steps.is_none_or(serde_json::Map::is_empty) && unaccounted == 0 {
             continue;
         }
-        times.push_str(&format!(
-            "  {} (sid {}): active {:.1} s, unaccounted {:.1} s\n",
+        times.line(format_args!(
+            "  {} (sid {}): active {:.1} s, unaccounted {:.1} s",
             text(span, "name"),
             int(span, "sid"),
             pg_model::num::size(int(span, "active_ms")) / 1000.0,
@@ -161,8 +161,8 @@ fn write_steps(out: &mut String, snapshot: &Value, older_ms: u64) {
         let mut rows: Vec<(&String, &Value)> = steps.map(|s| s.iter().collect()).unwrap_or_default();
         rows.sort_by_key(|row| std::cmp::Reverse(int(row.1, "wall_ms")));
         for (name, time) in rows {
-            times.push_str(&format!(
-                "    {:<28} wall {:>8.1} s  cpu {:>8.1} s\n",
+            times.line(format_args!(
+                "    {:<28} wall {:>8.1} s  cpu {:>8.1} s",
                 name,
                 pg_model::num::size(int(time, "wall_ms")) / 1000.0,
                 num(time, "cpu_ms") / 1000.0
@@ -170,8 +170,10 @@ fn write_steps(out: &mut String, snapshot: &Value, older_ms: u64) {
         }
     }
     if !times.is_empty() {
-        out.push_str("\nthread time per step over the interval (each thread's innermost step, sampled each second):\n");
-        out.push_str(&times);
+        out.line(format_args!(
+            "\nthread time per step over the interval (each thread's innermost step, sampled each second):"
+        ));
+        out.add(format_args!("{}", times.as_str()));
     }
 }
 
@@ -240,21 +242,21 @@ pub fn units_report(path: &Path, top: usize) -> io::Result<String> {
     if classes.is_empty() {
         return Ok("no slow units in the run\n".to_string());
     }
-    let mut out = format!("{:<32} {:>8} {:>12} {:>12}\n", "unit class", "slow", "total s", "max s");
+    let mut out = Text::new();
+    out.line(format_args!("{:<32} {:>8} {:>12} {:>12}", "unit class", "slow", "total s", "max s"));
     for (class, total) in &classes {
-        out.push_str(&format!(
-            "{class:<32} {:>8} {:>12.3} {:>12.3}\n",
+        out.line(format_args!(
+            "{class:<32} {:>8} {:>12.3} {:>12.3}",
             total.count,
             total.ms / 1000.0,
             total.max_ms / 1000.0
         ));
     }
-    out.push_str(&format!("\n{:>10} {:>9}  {:<24} {:<24} label  [steps]\n", "ms", "cpu ms", "class", "unit"));
+    out.line(format_args!("\n{:>10} {:>9}  {:<24} {:<24} label  [steps]", "ms", "cpu ms", "class", "unit"));
     for slow in &slowest {
-        out.push_str(&slow.line);
-        out.push('\n');
+        out.line(format_args!("{}", slow.line));
     }
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// The windows report of the run file at `path`: one row per snapshot in which a span named `span` was open, its
@@ -266,14 +268,15 @@ pub fn units_report(path: &Path, top: usize) -> io::Result<String> {
 /// read it. Last, the reasons the span's waiting threads gave, with how many gave each. Spans of the same name in one
 /// snapshot (two lanes' walks) are summed. A window with no such span is left out.
 pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[String]) -> io::Result<String> {
-    let mut out = format!(
+    let mut out = Text::new();
+    out.add(format_args!(
         "{:>8} {:>6} {:>12} {:>8} {:>6} {:>7} {:>7} {:>8} {:>8}",
         "t s", "dt s", "items", "rate/s", "cores", "priv MB", "io MB", "active s", "unacct s"
-    );
+    ));
     for name in tallies.iter().chain(gauges) {
-        out.push_str(&format!(" {:>w$}", name, w = name.len().max(9)));
+        out.add(format_args!(" {:>w$}", name, w = name.len().max(9)));
     }
-    out.push_str("  waits\n");
+    out.line(format_args!("  waits"));
     let mut last_items: Option<u64> = None;
     let mut rows = 0;
     for_each_record(path, &mut |record| {
@@ -299,7 +302,7 @@ pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[Str
         // The span's threads' active time in the window, and the part of it no exclusive step covered.
         let active_s: f64 = ours.iter().map(|s| num(s, "active_ms")).sum::<f64>() / 1000.0;
         let unaccounted_s: f64 = ours.iter().map(|s| num(s, "unaccounted_ms")).sum::<f64>() / 1000.0;
-        out.push_str(&format!(
+        out.add(format_args!(
             "{:>8.1} {:>6.1} {:>12} {:>8.0} {:>6.2} {:>7.0} {:>7.0} {:>8.1} {:>8.1}",
             num(&record, "mono_ms") / 1000.0,
             dt_s,
@@ -321,11 +324,11 @@ pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[Str
                     num(tally, "total_ms") / 1000.0
                 };
             }
-            out.push_str(&format!(" {:>w$.1}", value, w = name.len().max(9)));
+            out.add(format_args!(" {:>w$.1}", value, w = name.len().max(9)));
         }
         let read = f.get("gauges").unwrap_or(&Value::Null);
         for name in gauges {
-            out.push_str(&format!(" {:>w$.0}", num(read, name), w = name.len().max(9)));
+            out.add(format_args!(" {:>w$.0}", num(read, name), w = name.len().max(9)));
         }
         // The reasons this span's threads waited for, as the snapshot found them.
         let sids: Vec<u64> = ours.iter().map(|s| int(s, "sid")).collect();
@@ -346,13 +349,13 @@ pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[Str
             }
         }
         let waits: Vec<String> = reasons.iter().map(|(reason, n)| format!("{reason} x{n}")).collect();
-        out.push_str(&format!("  {}\n", waits.join(", ")));
+        out.line(format_args!("  {}", waits.join(", ")));
         rows += 1;
     })?;
     if rows == 0 {
         return Ok(format!("no snapshot has a span named {span}\n"));
     }
-    Ok(out)
+    Ok(out.finish())
 }
 
 #[cfg(test)]

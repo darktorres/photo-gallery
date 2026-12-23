@@ -25,6 +25,7 @@ use std::thread::JoinHandle;
 
 use pg_catalog::browse::read::pool::ListPool;
 use pg_catalog::{Catalog, Role};
+use pg_model::containers::MapExt as _;
 use pg_model::details::Details;
 use pg_model::facets::Facets;
 use pg_model::grid::{Entry, GridPart, GridSplit, ListedGrid};
@@ -441,9 +442,8 @@ impl Session {
         let mut slots = reader.slots.lock().unwrap_or_else(PoisonError::into_inner);
         let place = slots.next;
         slots.next += 1;
-        // The waiting request this one replaces is dropped with its job, unrun: its delivery is never called. That drop
-        // is the replacement itself.
-        drop(slots.jobs.insert(key, (place, job)));
+        // The waiting request this one replaces is dropped with its job, unrun: its delivery is never called.
+        slots.jobs.put(key, (place, job));
         if slots.running == Some(key) {
             reader.cancel.store(true, Ordering::SeqCst);
         }
@@ -627,7 +627,8 @@ mod tests {
     use pg_model::ids::FolderId;
     use pg_model::notice::FilePass;
     use pg_model::turns::Turns;
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use pg_testkit::{Gate, gate};
+    use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
     const THUMBS: LedgerKind = LedgerKind::File(FilePass::Thumbs);
@@ -665,19 +666,19 @@ mod tests {
         (layout.catalog_path(), dir, c)
     }
 
-    /// Hold the reader's thread until the sender is dropped (or sends), so the requests made meanwhile wait.
-    fn hold(session: &Session) -> Sender<()> {
-        let (release, held) = channel::<()>();
+    /// Hold the thread that reads the grid until the gate opens, so the requests made to it meanwhile wait. The thread
+    /// is held when this returns.
+    fn hold(session: &Session) -> Gate {
+        let (release, held) = gate();
         session.submit(
             Kind::Grid,
             move |_| {
-                match held.recv() {
-                    Ok(()) | Err(_) => {}
-                }
+                held.wait();
                 Ok(())
             },
             |_: Result<(), ReadError>| {},
         );
+        release.reached(1);
         release
     }
 
@@ -718,24 +719,23 @@ mod tests {
         let (path, dir) = catalog("reader-lanes");
         let session = Session { id: 1, readers: Readers::start(&path).unwrap() };
         let release_list = hold(&session);
-        let (release_tree, held) = channel::<()>();
+        let (release_tree, held) = gate();
         let (tree, tree_got) = channel();
         session.submit(
             Kind::Tree,
             move |_| {
-                match held.recv() {
-                    Ok(()) | Err(_) => {}
-                }
+                held.wait();
                 Ok(())
             },
             move |_: Result<(), ReadError>| tree.send(()).unwrap(),
         );
+        release_tree.reached(1);
         let (details, details_got) = channel();
         session.details(FileId::new(1), move |r| details.send(r.map(|d| d.is_some())).unwrap());
         assert!(got(&details_got).unwrap(), "the details are read beside the list and the tree");
-        drop(release_tree);
+        release_tree.open();
         got(&tree_got);
-        drop(release_list);
+        release_list.open();
         session.readers.stop();
         pg_testkit::remove_app_folder(&dir).unwrap();
     }

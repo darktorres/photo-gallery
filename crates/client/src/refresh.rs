@@ -181,21 +181,19 @@ impl Refresh {
         }
     }
 
-    /// Puts entries read again in the places of their links. An item that changed its shape leaves the rows stale, so the
-    /// list is laid out again at `size` here (`relay`). `compare_again` comes after.
-    pub(crate) fn patch(&mut self, fresh: &[Entry], size: Size) {
+    /// Puts entries read again in the places of their links. An item that changed its shape leaves the rows stale
+    /// (`Shown::is_stale`), and the list is then laid out again (`relay`). `compare_again` comes after either.
+    pub(crate) fn patch(&mut self, fresh: &[Entry]) {
         if fresh.is_empty() {
             return;
         }
         let fresh: BTreeMap<LinkId, Entry> = fresh.iter().map(|e| (e.link, *e)).collect();
         let at = self.next.positions(|e| fresh.contains_key(&e.link));
-        if self.next.apply(&at, |slot| {
+        self.next.change(&at, |slot| {
             if let Some(now) = fresh.get(&slot.link) {
                 *slot = *now;
             }
-        }) {
-            self.relay(size);
-        }
+        });
     }
 
     /// Takes items out: files rejected since a list that hides rejects was read. Returns how many. Their places change the
@@ -436,7 +434,7 @@ mod tests {
                 }
                 new.iter_mut().filter(|e| e.link == old[at].link).for_each(change);
                 let fresh: Vec<Entry> = new.iter().filter(|e| e.link == old[at].link).copied().collect();
-                refresh.patch(&fresh, SIZE);
+                refresh.patch(&fresh);
                 refresh.relay(SIZE);
                 refresh.compare_again(&shown, current);
             }
@@ -472,8 +470,7 @@ mod tests {
         for k in 0..300_usize {
             let at = k * 7919 % all.len();
             if k % 3 == 0 {
-                // The drain takes the photo out of the list when it is dropped here: that is the effect wanted.
-                drop(all.drain(at..at + 1));
+                let _gone = all.remove(at);
             } else {
                 all.insert(at, entry(100_000 + i64::try_from(k).unwrap(), 900, 600));
             }

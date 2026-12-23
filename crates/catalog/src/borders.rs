@@ -2,6 +2,7 @@
 //! (`set_border_mark`, the review). Methods of `Catalog`. The sides are read by the read side's `border_sides_on`
 //! (`browse::read`), which the details read in their snapshot.
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::detection::{self, Detection};
 use pg_model::ids::FileId;
 use pg_model::verdict::Verdict;
@@ -9,7 +10,6 @@ use rusqlite::params;
 
 use crate::core::Catalog;
 use crate::current::{IS_CURRENT, query_current};
-use crate::error::one_row;
 use crate::error::{Error, Result};
 use crate::types::{DELETE_FIX, DELETE_VERDICT, SET_FIX, SET_VERDICT};
 use crate::work::work_item;
@@ -74,16 +74,15 @@ impl Catalog {
     pub fn set_border_mark(&self, file_id: FileId, marked: bool) -> Result<()> {
         let tx = crate::transaction::durable_transaction(&self.conn)?;
         if marked {
-            // A replace always writes exactly one row.
-            one_row(
+            expect_rows(
                 tx.prepare_cached("INSERT OR REPLACE INTO border_marks(file_id, marked) VALUES (?1, unixepoch())")?
                     .execute([file_id.get()])?,
-                "a border mark",
+                1,
+                format_args!("the border mark of file {}", file_id.get()),
             )?;
         } else {
-            // Clearing a mark that is not there is a normal outcome (the review may repeat), so zero rows is not an error.
-            let removed = tx.prepare_cached("DELETE FROM border_marks WHERE file_id = ?1")?.execute([file_id.get()])?;
-            tracing::debug!(file = file_id.get(), removed, "border.mark.clear");
+            // The review may clear a mark that is not there.
+            any_rows(tx.prepare_cached("DELETE FROM border_marks WHERE file_id = ?1")?.execute([file_id.get()])?);
         }
         tx.commit()?;
         Ok(())
@@ -94,12 +93,10 @@ impl Catalog {
     /// hard-linked photo shares it.
     pub fn set_verdict(&self, file_id: FileId, verdict: Option<Verdict>) -> Result<()> {
         let tx = crate::transaction::durable_transaction(&self.conn)?;
-        // Zero rows is a normal outcome here: a set to the verdict the file already has, or a clear of no verdict.
-        let changed = match verdict {
+        any_rows(match verdict {
             Some(verdict) => tx.prepare_cached(SET_VERDICT)?.execute(params![file_id.get(), verdict.code()])?,
             None => tx.prepare_cached(DELETE_VERDICT)?.execute([file_id.get()])?,
-        };
-        tracing::debug!(file = file_id.get(), changed, "border.verdict.set");
+        });
         tx.commit()?;
         Ok(())
     }
@@ -108,14 +105,8 @@ impl Catalog {
     /// alone, and nothing is queued for the file.
     pub fn set_fix(&self, file_id: FileId, marked: bool) -> Result<()> {
         let tx = crate::transaction::durable_transaction(&self.conn)?;
-        // Zero rows is a normal outcome here: a repeat set changes nothing (`ON CONFLICT DO NOTHING`), and a clear of a
-        // file with no mark deletes nothing.
-        let changed = if marked {
-            tx.prepare_cached(SET_FIX)?.execute([file_id.get()])?
-        } else {
-            tx.prepare_cached(DELETE_FIX)?.execute([file_id.get()])?
-        };
-        tracing::debug!(file = file_id.get(), marked, changed, "border.fix.set");
+        // A repeat of either changes nothing.
+        any_rows(tx.prepare_cached(if marked { SET_FIX } else { DELETE_FIX })?.execute([file_id.get()])?);
         tx.commit()?;
         Ok(())
     }

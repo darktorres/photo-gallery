@@ -225,6 +225,7 @@ mod tests {
     use crate::xmp::NS_XMP;
     use pg_container::JPEG_XMP_EXTENSION;
     use pg_model::bytes::ByteUnits;
+    use pg_model::containers::MapExt as _;
     use pg_testrng::Rng;
 
     #[test]
@@ -308,8 +309,7 @@ mod tests {
                 let rest = &file[r.clone()][JPEG_XMP_EXTENSION.len()..];
                 let full = pg_model::num::index(u32::from_be_bytes(rest[32..36].try_into().unwrap()));
                 let offset = pg_model::num::index(u32::from_be_bytes(rest[36..40].try_into().unwrap()));
-                let chunks = &mut maps.entry(&rest[..32]).or_insert((full, BTreeMap::new())).1;
-                *chunks.entry(offset).or_default() = &rest[40..];
+                maps.entry(&rest[..32]).or_insert((full, BTreeMap::new())).1.put(offset, &rest[40..]);
             }
             let want: Vec<Vec<u8>> = maps
                 .into_values()

@@ -17,20 +17,21 @@
 //! time too. A timer of an exclusive or nested class is also an open step on its thread's step stack while it runs, so
 //! the watchdog sees it before it ends.
 //!
-//! The totals are per thread: each thread that adds to a tally has its own cache-line-sized cell, made and registered at
-//! its first add. Only that thread writes the cell, so an add is a load and a store, and a reading sums the cells of
-//! every thread that has added. A per-entry loop uses [`Batched`], which adds locally and reaches the cell once per 1,024
-//! adds.
+//! The totals are sharded: each thread adds to one of [`SHARDS`] cache-line-sized cells, picked once per thread, and a
+//! reading sums the cells, so workers adding to the same tally do not fight over one cache line. The cells are fixed, so a
+//! tally that lives as long as the app does not grow with the threads that come and go. A sum stops at the maximum. A
+//! per-entry loop uses [`Batched`], which adds locally and reaches the shared cells once per 1,024 adds.
 //!
 //! A tally of a span the filter disabled is inert but still counts the thread's movement.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use pg_model::meter::{Counter, Peak};
 use tracing_subscriber::registry::{LookupSpan, Registry};
 
 use crate::breakdown;
@@ -111,68 +112,54 @@ impl Class {
     }
 }
 
-/// One thread's cell of a tally's totals, alone on its cache line. Only the thread that made it writes it (see
-/// [`Cells::mine`]), so its counters are plain loads and stores.
+/// The cells a tally's totals are spread over (see the module notes).
+const SHARDS: usize = 16;
+
+/// One cell of a tally's totals, alone on its cache line.
 #[repr(align(64))]
 #[derive(Default)]
-struct Cell {
-    count: AtomicU64,
-    total_ns: AtomicU64,
-    max_ns: AtomicU64,
-    items: AtomicU64,
-    cpu_ns: AtomicU64,
+struct Shard {
+    count: Counter,
+    total_ns: Counter,
+    max_ns: Peak,
+    items: Counter,
+    cpu_ns: Counter,
 }
 
-/// The cells of one tally: one per thread that has added to it. A cell is registered here when its thread first adds, and
-/// a reading sums the cells.
-#[derive(Default)]
-struct Cells {
-    list: Mutex<Vec<Arc<Cell>>>,
+impl Shard {
+    /// Adds occurrences summed by the caller: the maximum is kept as the larger.
+    fn add(&self, sums: &Sums) {
+        self.count.add(sums.count);
+        self.items.add(sums.items);
+        self.total_ns.add(sums.total_ns);
+        self.max_ns.raise(sums.max_ns);
+        self.cpu_ns.add(sums.cpu_ns);
+    }
 }
+
+/// The next shard a thread is given: round robin in the order threads first add to a tally.
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    /// The calling thread's cell of each tally it has added to, by the tally's cell list. The list is weak: a tally that
-    /// has closed is pruned the next time this thread makes a cell.
-    static MINE: RefCell<Vec<(Weak<Cells>, Arc<Cell>)>> = const { RefCell::new(Vec::new()) };
+    /// The calling thread's shard, once it has added.
+    static SHARD: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-impl Cells {
-    /// The calling thread's cell in this tally, made and registered on the thread's first add. `None` when the thread is
-    /// tearing down (it has no cells then, so nothing is added).
-    fn mine(self: &Arc<Self>) -> Option<Arc<Cell>> {
-        MINE.try_with(|mine| {
-            let mut mine = mine.borrow_mut();
-            if let Some((_, cell)) = mine.iter().find(|(owner, _)| owner.as_ptr() == Arc::as_ptr(self)) {
-                return Arc::clone(cell);
-            }
-            let cell = Arc::new(Cell::default());
-            lock(&self.list).push(Arc::clone(&cell));
-            mine.retain(|(owner, _)| owner.strong_count() > 0);
-            // The weak reference keeps this tally's allocation, so no other tally's address can equal `as_ptr` while
-            // the entry is here.
-            mine.push((Arc::downgrade(self), Arc::clone(&cell)));
-            cell
+/// The calling thread's shard index. A thread that has no thread-locals any more adds to the first.
+fn shard_index() -> usize {
+    SHARD
+        .try_with(|shard| {
+            let index = shard.get().unwrap_or_else(|| NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS);
+            shard.set(Some(index));
+            index
         })
-        .ok()
-    }
-}
-
-/// Adds `n` to a counter that only the calling thread writes: a load and a store.
-fn bump(counter: &AtomicU64, n: u64) {
-    counter.store(counter.load(Ordering::Relaxed).saturating_add(n), Ordering::Relaxed);
-}
-
-/// Raises a counter that only the calling thread writes to `n`, if it is smaller.
-fn raise(counter: &AtomicU64, n: u64) {
-    if n > counter.load(Ordering::Relaxed) {
-        counter.store(n, Ordering::Relaxed);
-    }
+        .unwrap_or(0)
 }
 
 /// One tally's totals, shared by every handle and every thread that adds to it.
 pub struct TallyData {
     class: Class,
-    cells: Arc<Cells>,
+    shards: [Shard; SHARDS],
 }
 
 /// A point-in-time reading of a tally's totals.
@@ -193,7 +180,7 @@ pub struct Totals {
 impl TallyData {
     /// A tally with nothing added yet.
     pub fn new(class: Class) -> TallyData {
-        TallyData { class, cells: Arc::new(Cells::default()) }
+        TallyData { class, shards: Default::default() }
     }
 
     /// The tally's class.
@@ -208,58 +195,45 @@ impl TallyData {
 
     /// Adds one occurrence with its CPU time, if it was read.
     pub(crate) fn add_full(&self, dur: Option<Duration>, items: u64, cpu_ns: Option<u64>) {
-        if let Some(cell) = self.cells.mine() {
-            bump(&cell.count, 1);
-            if items > 0 {
-                bump(&cell.items, items);
-            }
-            if let Some(dur) = dur {
-                let ns = clock::ns_of(dur);
-                bump(&cell.total_ns, ns);
-                raise(&cell.max_ns, ns);
-            }
-            if let Some(cpu) = cpu_ns {
-                bump(&cell.cpu_ns, cpu);
-            }
-        }
+        let ns = dur.map_or(0, clock::ns_of);
+        self.add_sums(&Sums { count: 1, items, total_ns: ns, max_ns: ns, cpu_ns: cpu_ns.unwrap_or(0), pending: 0 });
         pulse::tick();
     }
 
     /// Adds a batch of occurrences summed by the caller ([`Batched`]). Does not bump movement: each add did.
     fn add_sums(&self, sums: &Sums) {
-        if let Some(cell) = self.cells.mine() {
-            bump(&cell.count, sums.count);
-            bump(&cell.items, sums.items);
-            bump(&cell.total_ns, sums.total_ns);
-            raise(&cell.max_ns, sums.max_ns);
-            bump(&cell.cpu_ns, sums.cpu_ns);
+        if let Some(shard) = self.shards.get(shard_index()) {
+            shard.add(sums);
         }
     }
 
-    /// Adds a child's totals (a rollup): counts, times and items, the maximum kept as the larger.
+    /// Adds a child's totals (a rollup): counts, times and items, the maximum kept as the larger. Always to the first
+    /// shard: a rollup is rare, and it can run while its thread's own thread-locals are being torn down.
     pub fn absorb(&self, other: Totals) {
-        if let Some(cell) = self.cells.mine() {
-            bump(&cell.count, other.count);
-            bump(&cell.items, other.items);
-            bump(&cell.total_ns, clock::ns_of(from_ms(other.total_ms)));
-            raise(&cell.max_ns, clock::ns_of(from_ms(other.max_ms)));
-            bump(&cell.cpu_ns, clock::ns_of(from_ms(other.cpu_ms)));
-        }
+        let [shard, ..] = &self.shards;
+        shard.add(&Sums {
+            count: other.count,
+            items: other.items,
+            total_ns: clock::ns_of(from_ms(other.total_ms)),
+            max_ns: clock::ns_of(from_ms(other.max_ms)),
+            cpu_ns: clock::ns_of(from_ms(other.cpu_ms)),
+            pending: 0,
+        });
     }
 
-    /// The totals now: the sum of the threads' cells (the maximum the largest).
+    /// The totals now: the sum of the cells (the maximum the largest).
     pub fn snapshot(&self) -> Totals {
         let mut count = 0u64;
         let mut total_ns = 0u64;
         let mut max_ns = 0u64;
         let mut items = 0u64;
         let mut cpu_ns = 0u64;
-        for cell in lock(&self.cells.list).iter() {
-            count = count.saturating_add(cell.count.load(Ordering::Relaxed));
-            total_ns = total_ns.saturating_add(cell.total_ns.load(Ordering::Relaxed));
-            max_ns = max_ns.max(cell.max_ns.load(Ordering::Relaxed));
-            items = items.saturating_add(cell.items.load(Ordering::Relaxed));
-            cpu_ns = cpu_ns.saturating_add(cell.cpu_ns.load(Ordering::Relaxed));
+        for shard in &self.shards {
+            count = count.saturating_add(shard.count.get());
+            total_ns = total_ns.saturating_add(shard.total_ns.get());
+            max_ns = max_ns.max(shard.max_ns.get());
+            items = items.saturating_add(shard.items.get());
+            cpu_ns = cpu_ns.saturating_add(shard.cpu_ns.get());
         }
         Totals {
             count,
@@ -788,8 +762,8 @@ mod tests {
     }
 
     #[test]
-    fn adds_from_many_threads_sum_across_their_cells() {
-        const THREADS: usize = 40;
+    fn adds_from_more_threads_than_shards_sum_across_them() {
+        const THREADS: usize = SHARDS * 2;
         let data = Arc::new(TallyData::new(CLASS));
         let threads: Vec<_> = (0..THREADS)
             .map(|i| {

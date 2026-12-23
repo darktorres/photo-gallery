@@ -1,5 +1,5 @@
 //! The cxx-qt bridge of [`crate::deadline`]: the declarations alone, so that the allow the macro's output needs is
-//! on the `bridges` module (`lib.rs`), not on anything written here.
+//! on this module's line in `bridges.rs`, not on anything written here.
 
 /// The deadline timer's C++ calls (cpp/deadline.cpp).
 #[cxx_qt::bridge]

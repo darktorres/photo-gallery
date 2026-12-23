@@ -94,27 +94,28 @@ impl Drop for Permit {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    use pg_model::meter::Gauge;
 
     use super::*;
 
     #[test]
     fn no_more_permits_are_held_than_the_gate_has() {
         let gate = Arc::new(CpuGate::new(2));
-        let held = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(Gauge::new());
         let workers: Vec<_> = (0..8)
             .map(|_| {
                 let (gate, held) = (gate.clone(), held.clone());
                 std::thread::spawn(move || {
                     for _ in 0..20 {
                         let _permit = gate.acquire();
-                        let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _counted = held.share(1);
                         // Checked at each grant: no more than the gate's permits are held at once.
+                        let now = held.get();
                         assert!(now <= 2, "{now} permits held at once");
                         std::thread::sleep(Duration::from_millis(1));
-                        assert!(held.fetch_sub(1, Ordering::SeqCst) > 0, "a worker leaves only while it is counted");
                     }
                 })
             })

@@ -15,6 +15,7 @@
 //! Unix seconds (the schedule in the catalog). So a test drives the schedule with its own clock.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::{Entry, VacantEntry};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -23,12 +24,13 @@ use std::time::{Duration, Instant};
 use pg_catalog::Catalog;
 use pg_catalog::queue::{Answer, RECHECK_HORIZON_SECS};
 use pg_jobs::service::Notifier;
+use pg_model::containers::VacantExt as _;
 use pg_model::ids::{FolderId, RootId};
 use pg_model::location::Location;
 use pg_platform::mounts::{MountTable, Status};
 use pg_platform::names::disk_path;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 /// How long a probe may take before it is taken as away. A share slower than this is parked, not counted as an attempt.
 pub(crate) const PROBE_WAIT: Duration = Duration::from_secs(5);
@@ -183,11 +185,8 @@ impl Prober {
             if budget == 0 {
                 return Ok(());
             }
-            let target = Target::Root(root.root);
-            if self.flights.contains_key(&target) {
-                continue;
-            }
-            self.check(pass, target, &root.location)?;
+            let Entry::Vacant(slot) = self.flights.entry(Target::Root(root.root)) else { continue };
+            Self::check(&self.probe, &self.answers, pass, slot, &root.location)?;
             budget -= 1;
         }
         for root in pass.catalog.parked_roots_present()? {
@@ -195,37 +194,46 @@ impl Prober {
                 if budget == 0 {
                     return Ok(());
                 }
-                let target = Target::Folder(folder.folder);
-                if self.flights.contains_key(&target) {
-                    continue;
-                }
-                self.check(pass, target, &folder.location)?;
+                let Entry::Vacant(slot) = self.flights.entry(Target::Folder(folder.folder)) else { continue };
+                Self::check(&self.probe, &self.answers, pass, slot, &folder.location)?;
                 budget -= 1;
             }
         }
         Ok(())
     }
 
-    /// Checks one target at its disk path, when its drive shows that place; a drive that shows nothing answers without a
-    /// probe ([`absent_answer`]).
-    fn check(&mut self, pass: &Pass<'_>, target: Target, location: &Location) -> Result<()> {
+    /// Checks the target of `slot` (its free place among the probes in flight) at its disk path with `probe`, when its
+    /// drive shows that place; a drive that shows nothing answers without a probe ([`absent_answer`]).
+    fn check(
+        probe: &Probe,
+        answers: &Sender<(Target, bool)>,
+        pass: &Pass<'_>,
+        slot: VacantEntry<'_, Target, Flight>,
+        location: &Location,
+    ) -> Result<()> {
         let volume = location.volume();
         match pass.table.full(location) {
             Some(full) => {
                 let path = disk_path(pass.catalog.rules(), &full);
-                self.start(pass, target, path, volume)?;
+                Self::start(probe.clone(), answers.clone(), pass, slot, path, volume);
+                Ok(())
             }
-            None => apply_answer(pass.catalog, target, absent_answer(pass.table, volume), pass.now)?,
+            None => apply_answer(pass.catalog, *slot.key(), absent_answer(pass.table, volume), pass.now),
         }
-        Ok(())
     }
 
-    /// Starts the probe of `target` at `path` (its disk path), on `volume`, at the pass's time. The probe wakes the writer
-    /// when it answers. A thread that can't be started is a failure recorded, and the target stays due for the next start.
-    /// A target already in flight is an error: `start_due` never starts one.
-    fn start(&mut self, pass: &Pass<'_>, target: Target, path: PathBuf, volume: u64) -> Result<()> {
-        let probe = self.probe.clone();
-        let answers = self.answers.clone();
+    /// Starts the probe of the target of `slot` at `path` (its disk path), on `volume`, at the pass's time, and puts it
+    /// in flight. The probe sends its answer on `answers`, and wakes the writer. A thread that can't be started is a
+    /// failure recorded, and the target stays due for the next start.
+    fn start(
+        probe: Probe,
+        answers: Sender<(Target, bool)>,
+        pass: &Pass<'_>,
+        slot: VacantEntry<'_, Target, Flight>,
+        path: PathBuf,
+        volume: u64,
+    ) {
+        let target = *slot.key();
         let notifier = pass.notifier.clone();
         let spawned = std::thread::Builder::new().name("write-probe".into()).spawn(move || {
             // Registers this thread's pulse, so a probe stuck on a sleeping drive is listed by the watchdog.
@@ -238,16 +246,9 @@ impl Prober {
             notifier.wake_by("writeback.probe_answered");
         });
         match spawned {
-            Ok(_) => {
-                let flight = Flight { started: pass.now, started_at: pass.at, volume, timed_out: false };
-                // `start_due` skips a target in flight, so the target is new here: a flight it replaced would be lost.
-                if self.flights.insert(target, flight).is_some() {
-                    return Err(Error::invalid("a probe started for a target already in flight"));
-                }
-            }
+            Ok(_) => slot.fill(Flight { started: pass.now, started_at: pass.at, volume, timed_out: false }),
             Err(e) => pg_platform::diag::failure("probe_not_started", &e.to_string()),
         }
-        Ok(())
     }
 
     /// The number of probes in flight (started, not answered). Read by the tests.
@@ -319,6 +320,8 @@ mod tests {
 
     use pg_catalog::queue::ROOT_PRESENT;
     use pg_jobs::service::{Service, Woke};
+    use pg_model::meter::Counter;
+    use pg_model::num::count_u64;
     use pg_platform::native::PATH_RULES;
 
     use super::*;
@@ -341,31 +344,17 @@ mod tests {
         drive_d()
     }
 
-    /// The probes the tests count: each probe, on its own thread, records the path it checked. The tests read how many.
-    #[derive(Default)]
-    struct Count(Mutex<Vec<PathBuf>>);
-
-    impl Count {
-        fn bump(&self, path: &Path) {
-            self.0.lock().unwrap().push(path.to_path_buf());
-        }
-
-        fn get(&self) -> usize {
-            self.0.lock().unwrap().len()
-        }
-    }
-
     /// A probe that counts its checks by kind (a folder's disk path has a file name, a library folder's, the volume's root,
     /// has none), and answers `root_there` for a library folder and `folder_there` for a folder.
-    fn counting(root_there: bool, folder_there: bool) -> (Probe, Arc<Count>, Arc<Count>) {
-        let (roots, folders) = (Arc::new(Count::default()), Arc::new(Count::default()));
+    fn counting(root_there: bool, folder_there: bool) -> (Probe, Arc<Counter>, Arc<Counter>) {
+        let (roots, folders) = (Arc::new(Counter::new()), Arc::new(Counter::new()));
         let (r, f) = (roots.clone(), folders.clone());
         let probe: Probe = Arc::new(move |path: &Path| {
             if path.file_name().is_some() {
-                f.bump(path);
+                f.add(1);
                 folder_there
             } else {
-                r.bump(path);
+                r.add(1);
                 root_there
             }
         });
@@ -436,11 +425,11 @@ mod tests {
         prober.tick(&c, &on_d(), &notifier, at(base, 0), 0).unwrap();
         let_answer(&mut prober, &c, &notifier, at(base, 0), 0);
         let started = roots.get() + folders.get();
-        assert_eq!(started, MAX_FLIGHTS, "the first pass's share, the library folder among them");
+        assert_eq!(started, count_u64(MAX_FLIGHTS), "the first pass's share, the library folder among them");
         prober.tick(&c, &on_d(), &notifier, at(base, 5), 5).unwrap();
         let_answer(&mut prober, &c, &notifier, at(base, 5), 5);
         let started = roots.get() + folders.get();
-        assert_eq!(started, 2 * MAX_FLIGHTS, "the answers freed the budget for the next share");
+        assert_eq!(started, count_u64(2 * MAX_FLIGHTS), "the answers freed the budget for the next share");
     }
 
     /// A probe that blocks does not hold the pass: the pass returns at once, the probe is taken as away at [`PROBE_WAIT`],
@@ -450,16 +439,14 @@ mod tests {
         // The library folder is due at once; its folders are not due in the test.
         let c = parked_tree("prober-hung", 1, false, 0);
         let (release, hold) = channel::<()>();
-        let hold = Arc::new(Mutex::new(hold));
-        let starts = Arc::new(Count::default());
-        let (s, h) = (starts.clone(), hold);
-        let probe: Probe = Arc::new(move |path: &Path| {
-            s.bump(path);
+        let hold = Mutex::new(hold);
+        let starts = Arc::new(Counter::new());
+        let s = starts.clone();
+        let probe: Probe = Arc::new(move |_: &Path| {
+            s.add(1);
             // Blocks until the test releases it (the probe of a share that has stopped answering). A release is a send,
             // or the test dropping its sender: either way the probe answers.
-            if h.lock().unwrap().recv().is_err() {
-                tracing::debug!("the probe's release was the test's sender dropping");
-            }
+            hold.lock().unwrap().recv().unwrap_or(());
             true
         });
         let mut prober = Prober::with_probe(probe);
@@ -515,7 +502,7 @@ mod tests {
         // One second later: the answers are applied, but the start step waits for its pace.
         let_answer(&mut prober, &c, &notifier, at(base, 1), 1);
         let first = folders.get();
-        assert_eq!(first, MAX_FLIGHTS - 1, "no start before the pace: the first pass's share alone");
+        assert_eq!(first, count_u64(MAX_FLIGHTS - 1), "no start before the pace: the first pass's share alone");
         prober.tick(&c, &on_d(), &notifier, at(base, 5), 5).unwrap();
         let_answer(&mut prober, &c, &notifier, at(base, 5), 5);
         assert!(folders.get() > first, "the start step runs at its pace");

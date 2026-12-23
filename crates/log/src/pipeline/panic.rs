@@ -3,7 +3,8 @@
 //!
 //! The record goes to the run file when there is one (under the writer mutex if it can be had within 200 ms, else through
 //! the file's handle without it, because the thread that panicked may hold the mutex). Before attach, the record goes to
-//! the fallback file marked `"fallback": true`, and it is not buffered, so the attach can't write it a second time. The
+//! the fallback file marked `"fallback": true` (the hook waits for it for at most a second, as the process may end with the
+//! panic), and it is not buffered, so the attach can't write it a second time. The
 //! hook never emits a `tracing` event. A panic across an `extern "C"` boundary aborts the process after the hook runs, so
 //! the record is the last thing written and there is no session end; the record path is tested on its own for that case.
 
@@ -11,9 +12,13 @@ use std::any::Any;
 use std::backtrace::Backtrace;
 use std::panic::PanicHookInfo;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use super::file;
 use super::record::{Kind, Level, Record};
+
+/// How long a panic before the attach waits for its record to be in the fallback file.
+const FALLBACK_WAIT: Duration = Duration::from_secs(1);
 
 /// The callback the UI registers: called with the panic's message and its backtrace, after the record is written.
 static CALLBACK: OnceLock<fn(&str, &str)> = OnceLock::new();
@@ -35,8 +40,9 @@ pub(crate) fn install_hook() {
     }));
 }
 
-/// The hook body: writes the record, then calls the UI's callback. Nothing here can panic: a failed write is queued, and
-/// the message and the location are read without indexing.
+/// The hook body: writes the record, then calls the UI's callback. Nothing here can panic: a failed write is kept for
+/// the watchdog and the driver to say (never an `eprintln!`, which panics when stderr refuses it), and the message and
+/// the location are read without indexing.
 fn hook(info: &PanicHookInfo<'_>) {
     let message = payload_text(info.payload());
     let location = info.location().map(|at| format!("{}:{}:{}", at.file(), at.line(), at.column())).unwrap_or_default();
@@ -45,9 +51,12 @@ fn hook(info: &PanicHookInfo<'_>) {
     let line = panic_record(&message, &location, &backtrace, !attached).to_line();
     if attached {
         file::write_panic_line(&line);
-    } else if let Err(error) = file::write_fallback(&line) {
-        // Not an `eprintln!`: a failed stderr write would panic inside the hook and abort the process.
-        file::post_failure(format!("fallback file: {error}"));
+    } else {
+        file::write_fallback(line);
+        // The process may end with this panic, and the thread that writes the line with it.
+        if !file::flush_fallback(FALLBACK_WAIT) {
+            file::post_failure("a panic's record was not in the fallback file within its wait".to_string());
+        }
     }
     if let Some(callback) = CALLBACK.get() {
         callback(&message, &backtrace);
@@ -68,13 +77,11 @@ fn payload_text(payload: &(dyn Any + Send)) -> String {
 /// The `panic` record: the message, the location, the backtrace, and `fallback` when it goes to the fallback file.
 pub(crate) fn panic_record(message: &str, location: &str, backtrace: &str, fallback: bool) -> Record {
     let mut record = Record::new(Kind::Event, Level::Error, "pg_log::panic", "panic");
-    record.fields.extend([
-        ("message".to_string(), serde_json::json!(message)),
-        ("location".to_string(), serde_json::json!(location)),
-        ("backtrace".to_string(), serde_json::json!(backtrace)),
-    ]);
+    record.set("message", serde_json::json!(message));
+    record.set("location", serde_json::json!(location));
+    record.set("backtrace", serde_json::json!(backtrace));
     if fallback {
-        record.fields.extend([("fallback".to_string(), serde_json::json!(true))]);
+        record.set("fallback", serde_json::json!(true));
     }
     record
 }

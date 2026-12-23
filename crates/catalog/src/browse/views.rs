@@ -4,12 +4,12 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use pg_dbfile::{any_rows, expect_rows};
 use pg_model::name::Name;
 use pg_model::view::{Listing, SavedView};
 
 use crate::core::Catalog;
 use crate::error::Result;
-use crate::error::one_row;
 use crate::listing::{listing_at, listing_values, put_session};
 
 impl Catalog {
@@ -29,13 +29,13 @@ impl Catalog {
     pub fn save_view(&self, v: &SavedView) -> Result<()> {
         let (folder, recursive, query, sort) = listing_values(self.rules(), &v.listing)?;
         let tx = crate::transaction::durable_transaction(&self.conn)?;
-        // A replace always writes exactly one row.
-        one_row(
+        expect_rows(
             tx.execute(
                 "INSERT OR REPLACE INTO views(name, folder, recursive, query, sort) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![v.name, folder, recursive, query, sort],
             )?,
-            "a saved view",
+            1,
+            format_args!("the saved view {}", v.name),
         )?;
         tx.commit()?;
         Ok(())
@@ -44,9 +44,8 @@ impl Catalog {
     /// Delete the view named `name`, if there is one. Durable, as [`Catalog::save_view`] is.
     pub fn delete_view(&self, name: &str) -> Result<()> {
         let tx = crate::transaction::durable_transaction(&self.conn)?;
-        // Zero rows is a normal outcome: the view may not be there.
-        let removed = tx.execute("DELETE FROM views WHERE name = ?1", [name])?;
-        tracing::debug!(removed, "view.delete");
+        // The view may not be there.
+        any_rows(tx.execute("DELETE FROM views WHERE name = ?1", [name])?);
         tx.commit()?;
         Ok(())
     }

@@ -54,7 +54,11 @@ pub(crate) fn interruptible<T>(
         drop(ended);
         if let Some(watcher) = watcher {
             // A watcher that panicked (its `stop` did) interrupted nothing more: the statement's own result stands.
-            let _ = watcher.join();
+            if watcher.join().is_err() {
+                tracing::warn!(
+                    "the thread that watched for a stop panicked: a stop may not have reached the statement"
+                );
+            }
         }
         ran
     })

@@ -634,10 +634,9 @@ impl Query {
     /// Choose a value of a list facet, or unchoose it if it is chosen.
     pub fn toggle(&mut self, choice: Choice) {
         fn flip<T: PartialEq>(list: &mut Vec<T>, value: T) {
-            if list.contains(&value) {
-                list.retain(|v| *v != value);
-            } else {
-                list.push(value);
+            match list.iter().position(|v| *v == value) {
+                Some(i) => drop(list.remove(i)),
+                None => list.push(value),
             }
         }
         match choice {

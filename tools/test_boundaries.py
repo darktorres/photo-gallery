@@ -180,6 +180,36 @@ class LoggingRuntimeCalls(unittest.TestCase):
         text = "use pg_log::pipeline::{read, summary};\nfn f() {\n    let _ = pg_log::pipeline::read::tail(path);\n}\n"
         self.assertEqual(self.failures(LIB, text), [])
 
+    def test_a_function_value_and_a_turbofish_call_are_calls(self):
+        for code in ("set_exit_hook(pg_log::shutdown)", "pg_log::pipeline::attach::<&Path>(home)"):
+            self.assertEqual(len(self.failures(LIB, f"fn f() {{\n    {code};\n}}\n")), 1, code)
+
+    def test_an_import_that_lets_a_short_call_pass_is_refused(self):
+        for tree in (
+            "pg_log::shutdown",
+            "::pg_log::shutdown",
+            "pg_log::pipeline::shutdown as stop",
+            "pg_log::pipeline::{read, install}",
+            "pg_log::{pipeline::{\n    read,\n    attach as begin,\n}}",
+            "{std::fmt, pg_log::pipeline::attach}",
+            "pg_log::pipeline",
+            "pg_log::pipeline as log",
+            "pg_log::pipeline::{self, read}",
+            "pg_log::pipeline::*",
+            "pg_log::*",
+            "pg_log as log",
+        ):
+            self.assertEqual(len(self.failures(LIB, f"use {tree};\n")), 1, tree)
+
+    def test_an_import_that_starts_nothing_is_allowed(self):
+        for tree in (
+            "pg_log::pipeline::Attach",
+            "pg_log::pipeline::{read, summary::{self, Summary}}",
+            "pg_log::pipeline::read::*",
+            "other::pipeline::install",
+        ):
+            self.assertEqual(self.failures(LIB, f"use {tree};\n"), [], tree)
+
     def test_a_record_target_named_like_a_call_is_not_a_call(self):
         text = 'fn f() {\n    Record::new(Kind::Event, Level::Warn, "pg_log::install", "x");\n}\n'
         self.assertEqual(self.failures(LIB, text), [])

@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use pg_model::containers::SetExt as _;
+
 use super::reader::{Expiry, Waiting};
 use super::source::ReadKey;
 
@@ -40,8 +42,7 @@ impl Holds {
         if state.released.contains(&item) {
             return;
         }
-        let new = state.parked.insert(item.clone());
-        tracing::trace!(new, "mounts.holds: held");
+        state.parked.put(item.clone());
         while !state.released.contains(&item) {
             state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
@@ -50,9 +51,8 @@ impl Holds {
     /// Lets `item` pass, now and from now on.
     pub fn release(&self, item: Held) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let parked = state.parked.remove(&item);
-        let new = state.released.insert(item);
-        tracing::trace!(parked, new, "mounts.holds: released");
+        state.parked.forget(&item);
+        state.released.put(item);
         self.changed.notify_all();
     }
 

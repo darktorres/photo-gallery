@@ -30,9 +30,9 @@ fn pictures(prefix: &str) -> Result<(Catalog, Control, PathBuf)> {
     })
 }
 
-/// Whether any record says `text` (a record's name, a field's name or value).
+/// Whether any of the calling test's own `records` says `text` (a record's name, a field's name or value).
 fn mention(records: &[serde_json::Value], text: &str) -> bool {
-    records.iter().any(|r| r.to_string().contains(text))
+    pg_testkit::own_records(records).iter().any(|r| r.to_string().contains(text))
 }
 
 #[test]

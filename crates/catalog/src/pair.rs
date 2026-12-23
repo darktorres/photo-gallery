@@ -30,6 +30,8 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pg_dbfile::{any_rows, expect_rows};
+use pg_model::containers::SetExt as _;
 use pg_model::ids::FileId;
 use pg_model::location::Location;
 use pg_model::media::{Ext, Kind};
@@ -41,7 +43,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::batch::background_transaction;
 use crate::core::Catalog;
 use crate::error::{Error, Result};
-use crate::error::{at_most_one_row, one_row};
 use crate::lease::HeldLease;
 use crate::roots::ensure_seen;
 use crate::scan_lease::ScanLease;
@@ -217,7 +218,16 @@ impl PairScan<'_> {
     /// [`PairScan::pair_after_scan`], into `out`: each batch's counts and ids join it once the batch has committed.
     fn pair_into(&self, coverage: Coverage<'_>, out: &mut Pairing) -> Result<()> {
         // The pass's span: its tiers are its children, and the write transactions they run roll up into its totals.
-        let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.rebind", pass = "rebind", tally_scope = true);
+        let pass = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "pass.rebind",
+            pass = "rebind",
+            tally_scope = true,
+            rebound = tracing::field::Empty,
+            replaced = tracing::field::Empty,
+            ambiguous = tracing::field::Empty,
+            unpaired_with_data = tracing::field::Empty
+        );
         let _pass = pass.enter();
         let held = self.held;
         let rules = held.rules;
@@ -239,7 +249,7 @@ impl PairScan<'_> {
             Some(point) => point,
             None => {
                 let _statement = pg_span::in_statement("DELETE FROM temp.pair_ambiguous (rebind.setup)");
-                conn.execute_batch("DELETE FROM temp.pair_ambiguous")?;
+                any_rows(conn.execute("DELETE FROM temp.pair_ambiguous", [])?);
                 (1, i64::MIN)
             }
         };
@@ -250,7 +260,14 @@ impl PairScan<'_> {
 
         // Tier 1: the same folder and name, on another volume. Each tier has its own steps and its own span, which carries
         // the rows it found and changed and its transactions.
-        let tier1 = pg_span::pg_span!(tracing::Level::INFO, "rebind.tier1", tally_scope = true);
+        let tier1 = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "rebind.tier1",
+            tally_scope = true,
+            batches = tracing::field::Empty,
+            rebound = tracing::field::Empty,
+            ambiguous_found = tracing::field::Empty
+        );
         tier1.total(fresh_total);
         let steps1 = Steps::new(&tier1);
         let mut found1 = 0u64;
@@ -298,10 +315,7 @@ impl PairScan<'_> {
                 Ok(())
             })?;
         drop(tier1_entered);
-        steps1.close(
-            &tier1,
-            TierCounts { rebound: out.rebound.saturating_sub(rebound1), ambiguous_found: found1, ..Default::default() },
-        );
+        steps1.close(&tier1, &[("rebound", out.rebound.saturating_sub(rebound1)), ("ambiguous_found", found1)]);
 
         if coverage.complete {
             // Tier 2: the same file ID, size, mtime and extension, on a volume none of whose files this scan saw, in a
@@ -312,7 +326,14 @@ impl PairScan<'_> {
             // superset of the volumes still unseen, and the filter below drops the rest.
             let mut seen: Option<BTreeSet<i64>> = None;
             let mut unseen: Option<std::rc::Rc<Vec<rusqlite::types::Value>>> = None;
-            let tier2 = pg_span::pg_span!(tracing::Level::INFO, "rebind.tier2", tally_scope = true);
+            let tier2 = pg_span::pg_span!(
+                tracing::Level::INFO,
+                "rebind.tier2",
+                tally_scope = true,
+                batches = tracing::field::Empty,
+                rebound = tracing::field::Empty,
+                ambiguous_found = tracing::field::Empty
+            );
             tier2.total(fresh_total);
             let steps2 = Steps::new(&tier2);
             let volumes = pg_span::tally_handle(&tier2, VOLUMES);
@@ -374,7 +395,7 @@ impl PairScan<'_> {
                                     let _write = writes.timer();
                                     staged.deleted_ids.push(rebind(tx, *only, f)?);
                                     // The rebound row is on this scan's volume now: seen, as a row this scan saw would be.
-                                    seen.extend([f.volume]);
+                                    seen.put(f.volume);
                                     staged.rebound += 1;
                                 }
                                 _ => {
@@ -386,14 +407,7 @@ impl PairScan<'_> {
                         Ok(())
                     })?);
             drop(tier2_entered);
-            steps2.close(
-                &tier2,
-                TierCounts {
-                    rebound: out.rebound.saturating_sub(rebound2),
-                    ambiguous_found: found2,
-                    ..Default::default()
-                },
-            );
+            steps2.close(&tier2, &[("rebound", out.rebound.saturating_sub(rebound2)), ("ambiguous_found", found2)]);
 
             // Replacement: the file that took a name, in the same folder, with a changed or unknown creation time.
             // Candidates are rows displaced or still unpaired, or live rows this scan did not see. They are in the
@@ -407,7 +421,14 @@ impl PairScan<'_> {
             // saw are cleared: an unpaired row it did not see is a file that is gone for now, and stays unpaired, so
             // the file coming back under its identity is paired with its row (and its data) rather than taken for a
             // new file. Displaced rows (no identity) stay as they are, as tombstones a later file can replace.
-            let replace_clear = pg_span::pg_span!(tracing::Level::INFO, "rebind.replace_clear", tally_scope = true);
+            let replace_clear = pg_span::pg_span!(
+                tracing::Level::INFO,
+                "rebind.replace_clear",
+                tally_scope = true,
+                batches = tracing::field::Empty,
+                replaced = tracing::field::Empty,
+                ambiguous_found = tracing::field::Empty
+            );
             replace_clear.total(fresh_total);
             let steps_r = Steps::new(&replace_clear);
             let mut found_r = 0u64;
@@ -466,11 +487,7 @@ impl PairScan<'_> {
             drop(replace_entered);
             steps_r.close(
                 &replace_clear,
-                TierCounts {
-                    replaced: out.replaced.saturating_sub(replaced0),
-                    ambiguous_found: found_r,
-                    ..Default::default()
-                },
+                &[("replaced", out.replaced.saturating_sub(replaced0)), ("ambiguous_found", found_r)],
             );
         }
 
@@ -519,29 +536,26 @@ impl PairScan<'_> {
             )?
         };
         // The pairing is complete: its position and its ambiguous rows are done with.
-        conn.execute_batch("DELETE FROM temp.pair_cursor; DELETE FROM temp.pair_ambiguous")?;
+        any_rows(conn.execute("DELETE FROM temp.pair_cursor", [])?);
+        any_rows(conn.execute("DELETE FROM temp.pair_ambiguous", [])?);
         drop(close);
-        // The pass's counts are known only now: they are the pass's event, emitted while the pass is entered.
-        pass.in_scope(|| {
-            tracing::info!(
-                rebound = out.rebound,
-                replaced = out.replaced,
-                ambiguous = out.ambiguous,
-                unpaired_with_data = out.unpaired_with_data,
-                "pass.rebind.counts"
-            )
-        });
+        pg_span::set_field(&pass, "rebound", out.rebound);
+        pg_span::set_field(&pass, "replaced", out.replaced);
+        pg_span::set_field(&pass, "ambiguous", out.ambiguous);
+        pg_span::set_field(&pass, "unpaired_with_data", out.unpaired_with_data);
         pass.items(out.rebound.saturating_add(out.replaced));
         Ok(())
     }
 }
 
 /// Notes a fresh row as ambiguous, in `temp.pair_ambiguous` (inside the batch's transaction, so a rolled-back batch notes
-/// nothing): counted at the end, once each (3.2). The ambiguous rows are counted from the table at the end, so the count
-/// of this insert is only checked ([`at_most_one_row`]).
+/// nothing): counted at the end, once each (3.2). An earlier tier may have noted it.
 fn note_ambiguous(tx: &Transaction<'_>, id: i64) -> Result<()> {
-    let noted = tx.prepare_cached("INSERT OR IGNORE INTO temp.pair_ambiguous(id) VALUES (?1)")?.execute([id])?;
-    at_most_one_row(noted, "a row noted as ambiguous")
+    any_rows(
+        tx.prepare_cached("INSERT INTO temp.pair_ambiguous(id) VALUES (?1) ON CONFLICT(id) DO NOTHING")?
+            .execute([id])?,
+    );
+    Ok(())
 }
 
 /// Moves the replaced and deleted ids `out` holds to the outbox (`temp.pair_outbox`, 3.5) once they pass the spill threshold
@@ -554,13 +568,12 @@ fn spill_outbox(conn: &Connection, out: &mut Pairing) -> Result<()> {
     }
     let tx = conn.unchecked_transaction()?;
     {
-        // Each statement inserts one row or fails: its count is checked.
         let mut insert = tx.prepare_cached("INSERT INTO temp.pair_outbox(kind, id) VALUES (?1, ?2)")?;
-        for id in &out.replaced_ids {
-            one_row(insert.execute(params![KIND_REPLACED, id.get()])?, "a replaced row's outbox entry")?;
-        }
-        for id in &out.deleted_ids {
-            one_row(insert.execute(params![KIND_DELETED, id.get()])?, "a deleted row's outbox entry")?;
+        for (kind, ids) in [(KIND_REPLACED, &out.replaced_ids), (KIND_DELETED, &out.deleted_ids)] {
+            for id in ids {
+                let put = insert.execute(params![kind, id.get()])?;
+                expect_rows(put, 1, format_args!("the outbox entry of file {}", id.get()))?;
+            }
         }
     }
     tx.commit()?;
@@ -619,8 +632,8 @@ fn drain_outbox_paged(
         let ids: Vec<FileId> = rows.iter().map(|&(_, id)| FileId::new(id)).collect();
         forget(&ids);
         let mut delete = conn.prepare_cached("DELETE FROM temp.pair_outbox WHERE rowid = ?1")?;
-        for (rowid, _) in rows {
-            one_row(delete.execute([rowid])?, "a drained outbox row")?;
+        for (rowid, id) in rows {
+            expect_rows(delete.execute([rowid])?, 1, format_args!("the drained outbox entry of file {id}"))?;
         }
         pg_span::tick();
     }
@@ -671,29 +684,16 @@ impl Steps {
         }
     }
 
-    /// Closes a tier's span: the rows it read (its items), and its batches and `counts` as the tier's event, emitted inside
-    /// the span (the counts are known only at its end). Its steps and transactions are already its tallies.
-    fn close(&self, span: &tracing::Span, counts: TierCounts) {
+    /// Closes a tier's span: the rows it read (its items), its batches, and `counts`, the fields the tier declares for what
+    /// it changed and found. Its steps and transactions are already its tallies.
+    fn close(&self, span: &tracing::Span, counts: &[(&'static str, u64)]) {
         let (batches, rows) = self.read.totals().map_or((0, 0), |t| (t.count, t.items));
         span.items(rows);
-        span.in_scope(|| {
-            tracing::info!(
-                batches,
-                rebound = counts.rebound,
-                replaced = counts.replaced,
-                ambiguous_found = counts.ambiguous_found,
-                "rebind.tier.closed"
-            )
-        });
+        pg_span::set_field(span, "batches", batches);
+        for &(name, n) in counts {
+            pg_span::set_field(span, name, n);
+        }
     }
-}
-
-/// What one tier changed and found, as its span's counts ([`Steps::close`]).
-#[derive(Default)]
-struct TierCounts {
-    rebound: u64,
-    replaced: u64,
-    ambiguous_found: u64,
 }
 
 /// What the pages of a pairing tier share: the connection and the lease its writes run under, the folder the walk covers and
@@ -759,16 +759,14 @@ fn in_batches(
         let mut staged = Pairing::default();
         tier(&tx, &batch, &mut staged)?;
         let commit = steps.commit.timer();
-        // The position moves with the page, in its transaction: a stop after this commit resumes at `last`. The upsert
-        // writes one row either way, which is checked.
-        one_row(
-            tx.prepare_cached(
+        // The position moves with the page, in its transaction: a stop after this commit resumes at `last`.
+        let moved = tx
+            .prepare_cached(
                 "INSERT INTO temp.pair_cursor(id, scan, tier, last_id) VALUES (1, ?1, ?2, ?3)
                  ON CONFLICT(id) DO UPDATE SET scan = excluded.scan, tier = excluded.tier, last_id = excluded.last_id",
             )?
-            .execute(params![held.scan.get(), tier_no, last])?,
-            "the pairing's position",
-        )?;
+            .execute(params![held.scan.get(), tier_no, last])?;
+        expect_rows(moved, 1, "the pairing's position")?;
         #[cfg(test)]
         fault::after_batch()?;
         tx.commit()?;
@@ -1031,18 +1029,14 @@ fn forget_fresh(tx: &Transaction, from: &Fresh) -> Result<Vec<OtherName>> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // The fresh row's links leave the walk's set with it: how many there were is logged (a fresh row may have none).
-    let unlinked = tx
-        .execute("DELETE FROM temp.scan_seen_links WHERE id IN (SELECT id FROM links WHERE file_id = ?1)", [from.id])?;
-    tracing::debug!(file = from.id, unlinked, "a fresh row's links leave the walk's set");
-    one_row(
-        tx.execute("DELETE FROM files WHERE id = ?1", [from.id])?,
-        "the fresh row a rebind or a replacement deletes",
-    )?;
-    one_row(
-        tx.execute("DELETE FROM temp.scan_seen WHERE id = ?1", [from.id])?,
-        "the fresh row's mark in the walk's set",
-    )?;
+    any_rows(tx.execute(
+        "DELETE FROM temp.scan_seen_links WHERE id IN (SELECT id FROM links WHERE file_id = ?1)",
+        [from.id],
+    )?);
+    let deleted = tx.execute("DELETE FROM files WHERE id = ?1", [from.id])?;
+    expect_rows(deleted, 1, format_args!("the fresh file {}", from.id))?;
+    let unmarked = tx.execute("DELETE FROM temp.scan_seen WHERE id = ?1", [from.id])?;
+    expect_rows(unmarked, 1, format_args!("the walk's mark of the fresh file {}", from.id))?;
     Ok(others)
 }
 
@@ -1086,12 +1080,14 @@ fn take_names(tx: &Transaction, id: i64, others: &[OtherName]) -> Result<()> {
                 )?
             }
         };
-        // Marked in the walk's set, once: 1 when it was marked now, 0 when it was marked already.
-        at_most_one_row(
-            tx.execute("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)", [link])?,
-            "a link marked in the walk's set",
-        )?;
+        mark_link(tx, link)?;
     }
+    Ok(())
+}
+
+/// Marks the link `link` as seen by the walk (`temp.scan_seen_links`); it may be marked already.
+fn mark_link(tx: &Transaction, link: i64) -> Result<()> {
+    any_rows(tx.execute("INSERT INTO temp.scan_seen_links(id) VALUES (?1) ON CONFLICT(id) DO NOTHING", [link])?);
     Ok(())
 }
 
@@ -1130,24 +1126,16 @@ const TAKE_PLACE: &str = "UPDATE links SET folder_id = ?2, mid = ?3, name = ?4, 
 /// walk, and the row is paired (`unpaired = 0`), so it joins the walk's set as paired.
 fn take_identity(tx: &Transaction, sql: &str, id: i64, from: &Fresh, others: &[OtherName]) -> Result<()> {
     let _tag = pg_dbfile::write_tag("pair.identity");
-    one_row(
-        tx.execute(sql, params![id, from.volume, from.file_ref, from.created, from.kind.code()])?,
-        "the row taking a fresh row's identity",
-    )?;
+    let taken = tx.execute(sql, params![id, from.volume, from.file_ref, from.created, from.kind.code()])?;
+    expect_rows(taken, 1, format_args!("the file {id}, taking the identity of the fresh file {}", from.id))?;
     let link: i64 = tx.query_row(
         TAKE_PLACE,
         params![id, from.folder_id, from.mid, from.name, from.ext.code(), from.size, from.mtime, from.created],
         |r| r.get(0),
     )?;
-    // Marked in the walk's set, once each: 1 when marked now, 0 when marked already.
-    at_most_one_row(
-        tx.execute("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, 0)", [id])?,
-        "a taken row marked in the walk's set",
-    )?;
-    at_most_one_row(
-        tx.execute("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)", [link])?,
-        "a taken link marked in the walk's set",
-    )?;
+    // The row may be marked already.
+    any_rows(tx.execute("INSERT INTO temp.scan_seen(id, unpaired) VALUES (?1, 0) ON CONFLICT(id) DO NOTHING", [id])?);
+    mark_link(tx, link)?;
     take_names(tx, id, others)
 }
 
@@ -1168,27 +1156,27 @@ fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mu
             temps.push(stored_location(rules, serial, &bytes)?);
         }
     }
-    // What the old file left behind: each statement clears the old row's dependents, of which there may be none, so the
-    // rows cleared are summed and logged rather than required.
-    let cleared = tx.execute(
+    // What was made from the old file goes: it may have had any of it, or none.
+    any_rows(tx.execute(
         concat!("DELETE FROM file_writes WHERE file_id = ?1 AND kind = '", pg_model::write_rotation!(), "'"),
         [id],
-    )? + tx.execute(
+    )?);
+    any_rows(tx.execute(
         concat!(
             "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL WHERE file_id = ?1 AND kind = '",
             pg_model::write_rating!(),
             "'"
         ),
         [id],
-    )? + tx.execute("DELETE FROM file_ratings WHERE file_id = ?1", [id])?
-        + tx.execute("DELETE FROM analysis WHERE file_id = ?1", [id])?
-        + tx.execute("DELETE FROM border_sides WHERE file_id = ?1", [id])?
-        + tx.execute("DELETE FROM border_marks WHERE file_id = ?1", [id])?
-        + tx.execute("DELETE FROM pdq_pairs WHERE a = ?1 OR b = ?1", [id])?
-        // Another file's content now: what failed on the old one is not known to fail (the file's own trigger misses a
-        // replacement with the same size, time and turn).
-        + tx.execute("DELETE FROM file_failures WHERE file_id = ?1", [id])?;
-    tracing::debug!(file = id, cleared, "a replaced file's dependents are cleared");
+    )?);
+    any_rows(tx.execute("DELETE FROM file_ratings WHERE file_id = ?1", [id])?);
+    any_rows(tx.execute("DELETE FROM analysis WHERE file_id = ?1", [id])?);
+    any_rows(tx.execute("DELETE FROM border_sides WHERE file_id = ?1", [id])?);
+    any_rows(tx.execute("DELETE FROM border_marks WHERE file_id = ?1", [id])?);
+    any_rows(tx.execute("DELETE FROM pdq_pairs WHERE a = ?1 OR b = ?1", [id])?);
+    // Another file's content now: what failed on the old one is not known to fail (the file's own trigger misses a
+    // replacement with the same size, time and turn).
+    any_rows(tx.execute("DELETE FROM file_failures WHERE file_id = ?1", [id])?);
     // The verdict and the fix mark are only in the catalog, so a replacement drops them (logged at info, not shown).
     let marks = tx.execute("DELETE FROM verdicts WHERE file_id = ?1", [id])?
         + tx.execute("DELETE FROM fixes WHERE file_id = ?1", [id])?;
@@ -1247,8 +1235,8 @@ mod tests {
         created: Option<i64>,
     }
 
-    /// The scanner finding a file in D:\x with this identity, name, size and creation time (mtime 100). The tests that set
-    /// a file up check the rows the pairing leaves, not what the scan recorded: [`recorded`] returns that.
+    /// The scanner finding a file in D:\x with this identity, name, size and creation time (mtime 100). What it records is
+    /// checked against the rows it wrote ([`found_in`]); [`recorded`] returns it.
     fn found(c: &mut Catalog, scan: ScanId, volume: u64, file: u64, name: &str, size: u64, created: Option<i64>) {
         found_in(c, scan, r"D:\x", Found { volume, file, name, size, created });
     }
@@ -1266,11 +1254,14 @@ mod tests {
         recorded_in(c, scan, r"D:\x", Found { volume, file, name, size, created })
     }
 
-    /// [`found`], in the folder `folder` of the root D:\x.
+    /// [`found`], in the folder `folder` of the root D:\x. The scan says the file changed when it wrote its rows, and that
+    /// it is the same when it wrote none.
     fn found_in(c: &mut Catalog, scan: ScanId, folder: &str, what: Found<'_>) {
-        // Setup: what the record was (new, or the file it was) is the walk's business, not the pairing's, so it is logged.
+        let before = rows_after(c, &[]);
+        let name = what.name;
         let recorded = recorded_in(c, scan, folder, what);
-        tracing::debug!(?recorded, folder, "pair.test.found");
+        let written = rows_after(c, &[]) != before;
+        assert_eq!(recorded, if written { Recorded::Changed } else { Recorded::Same }, "{name} in {folder}");
     }
 
     /// [`recorded`], in the folder `folder` of the root D:\x.
@@ -1324,7 +1315,7 @@ mod tests {
 
     /// The pairing's spans follow the span rule: the pass is `pass.rebind`, and its steps are `rebind.<step>` (the
     /// per-batch probe too, `rebind.batch_probe`), all emitted from this module, as a capture of one pairing records them.
-    /// The pass carries its pass name; the counts it made, and each tier's batches, are events inside their spans.
+    /// The pass carries its pass name and the counts it made; a tier carries its batches and only its own counts.
     #[test]
     fn the_pairing_spans_are_named_by_the_span_rule() {
         let rules = PathRules::Windows;
@@ -1341,14 +1332,14 @@ mod tests {
         assert!(names.iter().all(|n| *n == "pass.rebind" || n.starts_with("rebind.")), "{names:?}");
         let pass = closed.iter().find(|r| r.name == "pass.rebind").expect("the pass closes");
         assert_eq!(pass.field("pass"), Some("rebind"));
-        // The counts are known only at the pass's end, so they are an event inside the pass, not fields of its span.
-        let events: Vec<&pg_testkit::Captured> =
-            records.iter().filter(|r| r.kind == pg_testkit::Kind::Event && r.target == module).collect();
-        let counts = events.iter().find(|r| r.field("unpaired_with_data").is_some()).expect("the pass's counts event");
-        assert!(counts.field("rebound").is_some(), "{:?}", counts.fields);
+        for name in ["rebound", "replaced", "ambiguous", "unpaired_with_data"] {
+            assert_eq!(pass.field(name), Some("0"), "{name}: {:?}", pass.fields);
+        }
         let tier1 = closed.iter().find(|r| r.name == "rebind.tier1").expect("tier 1 closes");
-        assert!(tier1.field("batches").is_none(), "a tier's batches are its event: {:?}", tier1.fields);
-        assert!(events.iter().any(|r| r.field("batches").is_some()), "a tier's batches are an event");
+        for name in ["batches", "rebound", "ambiguous_found"] {
+            assert!(tier1.field(name).is_some(), "{name}: {:?}", tier1.fields);
+        }
+        assert_eq!(tier1.field("replaced"), None, "tier 1 replaces nothing: {:?}", tier1.fields);
     }
 
     /// A pairing that fails after some batches committed returns what they did with its error (section 5): here tier 1's
@@ -1543,7 +1534,9 @@ mod tests {
         let scan = begin(&mut c);
         crate::fixture::state::add_folder(&c, 1, &spelled(rules, r"D:\x")).unwrap();
         // Volume 1 (serial 1): the POSIX test root's, which the folder interned first.
-        c.conn.execute_batch("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)").unwrap();
+        any_rows(
+            c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1) ON CONFLICT(serial) DO NOTHING", []).unwrap(),
+        );
         assert_eq!(
             c.conn
                 .execute(
@@ -2469,7 +2462,7 @@ mod tests {
                         staged.rebound += 1;
                     }
                     _ => {
-                        ambiguous.extend([f.id]);
+                        ambiguous.put(f.id);
                     }
                 }
             }
@@ -2522,11 +2515,11 @@ mod tests {
                         [] => {}
                         [only] => {
                             staged.deleted_ids.push(rebind(tx, *only, f)?);
-                            seen.extend([f.volume]);
+                            seen.put(f.volume);
                             staged.rebound += 1;
                         }
                         _ => {
-                            ambiguous.extend([f.id]);
+                            ambiguous.put(f.id);
                         }
                     }
                 }
@@ -2549,7 +2542,7 @@ mod tests {
                             staged.replaced_ids.push(FileId::new(*only));
                         }
                         _ => {
-                            ambiguous.extend([f.id]);
+                            ambiguous.put(f.id);
                             to_clear.push(f.id);
                         }
                     }

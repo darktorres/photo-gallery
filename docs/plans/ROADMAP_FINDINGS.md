@@ -488,7 +488,7 @@ Done 2026-12-23, by reading the roadmap, the plans, the code and the documentati
 | Not decidable by reading | 2 | Needs a test |
 | **Total** | **402** | |
 
-In the lists below, "as written" means that the finding holds and its proposed change can be used as it stands. Where a change is given here, it **replaces** the one in the entry above. "Data" marks what can lose or spoil a rating, a mark, a turn or a photo. "Owner" marks a question for the owner, listed at the end.
+In the lists below, "as written" means that the finding holds and its proposed change can be used as it stands. Where a change is given here, it **replaces** the one in the entry above. "Data" marks what can lose or spoil a rating, a mark, a turn or a photo. "Decision 1" to "Decision 16" are the owner's, listed at the end.
 
 ### Checked again in the code by the coordinator
 
@@ -513,22 +513,22 @@ The changes of A2 to A9, A15 to A17, A33 and A39 contradict each other when take
 5. Else the photo was saved over. The file at the place gets the rating, the verdict and the fix mark. They are a copy where the old file still exists (a backup by renaming, another hard link).
 6. In case 5 the old photo's data, size, time and fingerprint are kept as an entry without a place, which only a match by content can still take up.
 
-Only the photo that was present until this scan can be saved over, unless the owner decides A39 otherwise. A file that the app itself makes is always a new photo.
+Only the photo that was present until this scan can be saved over, or one deleted at most 10 seconds before (decision 4). In step 3, decision 1 says what passes without a question. A file that the app itself makes is always a new photo.
 
 ### A. How a photo keeps its data
 
 - **As written:** A10 (also store the hash that each write of the app makes), A12, A14, A15, A16, A18, A21 (name the counter `turns_queued`), A23, A28 (also flush the copy first), A29 (the temp's name comes from the record), A31, A32, A37 (with the path compared without the drive), A40 (with the entries of A22, A30 and A31), A44.
 - **Partly:** A6, A13, A17, A21, A23, A25, A31, A35, A36, A38, A43. **Duplicate:** A34 (of M3). All others are confirmed. **Data:** all but A13, A21, A23, A25, A31, A34, A36, A37, A40 to A44.
-- **A1** For data set aside and for a drive that is given up, nothing is joined without a question. "Knew it beside the old one" can't decide it, since real moves look the same.
+- **A1** Decision 1. For data set aside and for a drive that is given up, nothing is joined without a question. "Knew it beside the old one" can't decide it, since real moves look the same.
 - **A2 to A9, A17, A33, A39** The rule above. A7 is not the owner's: RM17 and the test at line 722 settle that both files get the data. A9 also needs "and no present photo with the same name, size and time".
 - **A11** A match by the values from before the app's own write is never joined without a question, and the question says what that copy lacks.
 - **A13** Store the time of the deletion on the missing photo, and the end of a copy only for finds not yet matched.
 - **A19** The rule is "while nothing is known of what the file held", not "before the first import", so that it covers a photo saved over.
 - **A20** As written. A rating the user cleared also counts as data, or the file's old rating returns after a move.
 - **A22** The entry is set aside with the photo its data went to, and comes back only to its own file. "Not set aside" would lose data.
-- **A24, A38** One rule: turns and border marks belong to the picture, not to the file's size and time. If another program changed the picture, a waiting turn is not made, and the user is told and can still make it. Dropping turns after any change would lose the turn of a video whose title was edited.
+- **A24, A38** One rule: turns and border marks belong to the picture, not to the file's size and time. If another program changed the picture, a waiting turn is not made, and the user is asked (decision 3). Dropping turns after any change would lose the turn of a video whose title was edited.
 - **A25** If the user turned the photo meanwhile, all its turns stay.
-- **A26** Owner.
+- **A26** Decision 2. It needs a value known before: on a file read for the first time, or saved over, A19 holds.
 - **A27** As written, and where the new file's own rating differs from the one shown, a write is queued if writing into files is on.
 - **A30** As written, and the list's delete button says when an entry holds a write that has begun.
 - **A35** The change is harmful: a reject could pass to a good copy that has been known for years. A journal pass notes the mark as a scan does (E2), and line 353 is narrowed to "no usable journal on the old photo's drive".
@@ -553,14 +553,14 @@ Only the photo that was present until this scan can be saved over, unless the ow
 - **B25** RM12 gets a row for a read that does not come back.
 - **B26** At the second crash a new helper decodes a built-in test picture. If that works, the file is bad; if not, the job stops.
 - **B27** As written. How a photo's file is shared with a helper still has to be designed.
-- **B29** Owner.
+- **B29** Decision 5.
 - **B33** Every file beside the catalog is closed before the lock is released; if a thread hangs, the lock goes with the process.
 - **B38** Second half as written. The first is not the owner's: a restore puts the backup's values in place.
 - **B40** "Crashes or hangs" in lines 550 and 551.
 
 ### C. Stage 1
 
-- **As written:** C1 (its wait ends with the next listing of the folder), C2 (joined with A29), C3, C4, C7, C9, C11, C12, C13, C14, C16, C17, C19, C22, C24.
+- **As written:** C1 (its wait ends with the next listing of the folder), C2 (joined with A29), C3, C4, C7, C9, C11, C12, C13, C14, C16, C17, C19, C22.
 - **Partly:** C2, C7, C9, C10, C14, C15, C21, C25. **Refuted:** C20 (line 711's "nine" is right). All others are confirmed. **Data:** C1, C11, C19.
 - **C5** Can't be read: all three off until it can be read. Can't be understood: off until the user turns them on.
 - **C6** Line 218 names the catalog's drive. What is left is the room check named above.
@@ -570,19 +570,20 @@ Only the photo that was present until this scan can be saved over, unless the ow
 - **C18** A saved search result never replaces a file. Comparing pictures is for cropped copies.
 - **C21** Only line 678 is unclear: the salvage leaves out what it can't read, and lists it.
 - **C23** The edit stays in the catalog and waits. The replaced version gets a name of the app's form.
+- **C24** Decision 14, no figure.
 - **C25** Three rows fail: two edits of one value in stage 2, RM18's reread, and equal hashes on both systems.
 
 ### D. The order of the work
 
 - **As written:** D1 to D8, D11, D12, D15 to D17. **Partly:** D8, D13. **Duplicates:** D10 (of S1), D18 (of S8). All others are confirmed.
-- **D9** Owner; see the order below. **D13** A small table made in stage 7, no columns. **D14** The generator is built before the first conversion.
+- **D9** Decision 6; see the order below. **D13** A small table made in stage 7, no columns. **D14** The generator is built before the first conversion.
 
 Proposed order:
 
 1. **Before any change to a catalog:** the one opener, the refusal to convert the user's catalog, the generator for large made-up catalogs, backup and restore.
-2. **Stage 1** adds small tables only. It takes the refusal of two drives with one serial.
-3. **Stage 2** changes the file in place. A new step 10 holds the messages between window and server and the edit shown as waiting.
-4. **Stage 3** makes the one large conversion, into a new file, with empty tables for hashes, pairs, colours and details.
+2. **Stage 1** adds small tables only, in place, part by part (decision 7), each with its step to go back. It takes the refusal of two drives with one serial, and the static app's test (decision 8).
+3. **Stage 2** ends with the first conversion, into a new file with the old one kept (decision 6). A new step 10 holds the messages between window and server and the edit shown as waiting.
+4. **Stage 3** makes the second and largest conversion, also into a new file with the old one kept, with empty tables for hashes, pairs, colours and details.
 5. **Stages 4 to 7** add small tables only. The test of RM42 comes before stage 5's design is finished.
 
 ### E. Scans and the journal
@@ -598,13 +599,13 @@ Proposed order:
 - **F6** The fork takes FTS5 out of the list that starts with every connection; only the search file's opener starts it. **F7** The key is in the index only, unless a measurement asks for a column. **F13** A client takes a new ID at each start.
 - **L1, F8** One sentence for the catalog's final size: about 93 to 111 GB, calculated.
 - **P1** A large folder's listing is sorted on disk by the index's key and walked beside the index, in pages.
-- **P2** 1.5 to 3 days at full speed, calculated. Owner: may the reread be left out?
+- **P2** Decision 9. A full reread takes 1.5 to 3 days at full speed, calculated.
 - **P3** The disk alone needs about 1.5 to 3 days; the processor probably more. No one has measured the decode at full size.
 - **P4** D: has 370 GB free (2026-12-23). All of stages 2 to 6 fits with both old catalogs kept, and 130 to 153 GB stay above the 20 GB floor. The later semantic model (225 GB) does not fit.
 - **P5** A drive that holds a known drive's folders, names, sizes and times, while that one is away, is offered as "This is the same drive".
 - **P7** "Hours" is refuted. Reading a journal of 320 MB took 2 to 16 seconds, without acting on it.
 - **P8, P9** Missing photos and known names are found by one seek in each folder. Only turns need an index, made in stage 3's conversion.
-- **P10** Measured on names of real length. **P11** The rule on pages and one answer for a group; its rows on lines 493, 524 and 947 lack only pages. **P15** The preparing screen exists; the time is to be stated. **P20** Owner, for the cache filled by online-only photos; its other rows as written.
+- **P10** Measured on names of real length. **P11** The rule on pages and one answer for a group; its rows on lines 493, 524 and 947 lack only pages. **P15** The preparing screen exists; the time is to be stated. **P20** Decision 11, for the cache filled by online-only photos; its other rows as written.
 
 ### G, H. References, words, and what the rewrite lost
 
@@ -624,50 +625,50 @@ Proposed order:
 ### J. Rows without a home
 
 - **As written:** J1, J3 to J7, J11. **Partly:** J1, J2, J4, J9 to J12, J14, J15. All others are confirmed. **Data:** J6, and the row on two drives with one serial in J12.
-- **J2** "Is in the list when its folder is opened again." **J8** The present form of O8 and O13 is dropped; they are built with L2. **J9** Five rows are real: the pairing's gaps (c) and (d), the cold runs, the raw read of E:, the check at each start, and four questions on error reports. **J10** Stage 2's new step 10. **J12** Rows on VOLUME_OFFLINE, CATALOG_SIZE 6 to 8 and Dylint have a home. **J13** Owner. **J14** As written but for C1 (whole in stage 4) and C7. **J15** NTFS 3.16 contradicts line 317; NTFS 6.4 is done.
+- **J2** "Is in the list when its folder is opened again." **J8** The present form of O8 and O13 is dropped; they are built with L2. **J9** Five rows are real: the pairing's gaps (c) and (d), the cold runs, the raw read of E:, the check at each start, and four questions on error reports. **J10** Stage 2's new step 10. **J12** Rows on VOLUME_OFFLINE, CATALOG_SIZE 6 to 8 and Dylint have a home. **J13** Decision 10. **J14** As written but for C1 (whole in stage 4) and C7. **J15** NTFS 3.16 contradicts line 317; NTFS 6.4 is done.
 
 ### K. The owner's earlier decisions
 
 - **As written:** K1, K2, K4 to K6, K9, K10, K13, K15 to K17. **Partly:** K3, K7, K11, K12, K14. All others are confirmed.
-- **K3** One sentence: the job goes on when the user asks, or with a new version. **K7** In line 766. **K8** Owner. **K11** Moved from "Kept" to "Changed". **K12** Half a sentence at line 1049. **K14** Named at line 893; it belongs to stage 5's design.
+- **K3** One sentence: the job goes on when the user asks, or with a new version. **K7** In line 766. **K8** Still open, for stage 6. **K11** Moved from "Kept" to "Changed". **K12** Half a sentence at line 1049. **K14** Named at line 893; it belongs to stage 5's design.
 
 ### M. "Done when"
 
 - **As written:** M1 to M7, M9 to M15, M17 to M21, M23, M24, M27. **Partly:** M4, M10, M22, M23, M27 to M29. All others are confirmed. **Data:** M12 to M14, M16, M19, M29.
 - **M8** The rule changes, not the test: a held file waits as in RM12, a read-only one counts as "access refused". "At the next start" can be weeks away once the server runs for weeks.
 - **M16** The test damages known pages and knows what was on them; every rating, mark and turn whose own row can be read is kept or set aside.
-- **M22** Line 844 is fine. Lines 962 and 873 need figures (owner). **M25** A table of results, from the rules. **M26** Real test placeholders made by the test. **M28** Lines 929, 998 and 1032 are fine. **M29** Background work does have a test (line 962).
+- **M22** Line 844 is fine. Lines 962 and 873 need figures (still open, for stages 6 and 5). **M25** A table of results, from the rules. **M26** Real test placeholders made by the test. **M28** Lines 929, 998 and 1032 are fine. **M29** Background work does have a test (line 962).
 
 ### N, O, Q
 
 - **As written:** N1, N2, O2, O4 to O7, O9, Q2, Q3, Q5, Q8, Q12, Q13, Q15, Q16. **Partly:** N4, O10, Q7, Q9, Q10, Q12 to Q14. **Duplicate:** O3 (of B25). **Not decidable by reading:** Q11 (the change is right either way). All others are confirmed. **Data:** N1, N2, O2, O8, Q1.
-- **N3** Owner. **N4** To stage 2's design.
-- **O1** "File reference" for the drive's number, already in line 229. It goes in before the other changes. **O6** Only a repair goes on without a backup (B11). **O8** A complete scan is one library folder walked to its end; a drive is scanned completely when each of its folders is. **O10** Lines 565, 141, 302, 400, 978, 684, 286 and 1016 are fine; line 204 is the owner's.
-- **Q1, Q4, Q6, Q7** The corrected changes are in `v4.md`, outside the repo. **Q9, Q14** Owner. **Q10** Its part on consent fails.
+- **N3** Decision 8. **N4** To stage 2's design.
+- **O1** "File reference" for the drive's number, already in line 229. It goes in before the other changes. **O6** Only a repair goes on without a backup (B11). **O8** A complete scan is one library folder walked to its end; a drive is scanned completely when each of its folders is. **O10** Lines 565, 141, 302, 400, 978, 684, 286 and 1016 are fine; line 204 is decision 13.
+- **Q1, Q4, Q6, Q7** The corrected changes are in `v4.md`, outside the repo. **Q9** Decision 15. **Q14** Decision 16. **Q10** Its part on consent fails.
 
 ### R. What the user sees and is asked
 
 - **As written:** R6, R11, R15, R16, R18, R19, R22 to R24, R26, R28. **Partly:** R3, R4, R8, R9, R11, R13, R14, R18, R25, R29. All others are confirmed; R5 is also B29, and R14 is mostly E5. **Data:** R1, R2, R4, R7 to R9, R24.
 - **One design in place of about 15 new messages:** one window for everything that must be settled before the library opens; what an edit or a drive waits for is shown at the photo or the drive; one list of questions from stage 1, the same list as line 474's; offers are buttons and not questions; the inbox tells once for each cause. It covers R1, R5, R10, R21, R22, R25 and R28 without a rule of their own.
-- **R2** As written, and a journal pass does not count as a complete scan while a gap is open. **R3** The present note stays, is updated by the journal pass, and opens the list. **R4** On a disk the user accepts as the new one, a file at the same path with the same size and time is the same photo and keeps everything. **R7** One lasting message: no good backup since a date, and why. **R8** Until the question is answered, no backup from before the drop is deleted. **R9** Writing into a photo needs only its own room on that drive. **R12** No "Continue" button; the button reads "Start again". **R17** The folders are grouped under their drive, no second list. **R20** Two answers, "Go on" and "Leave it stopped". **R27** The number opens a list, without "It is a new photo". **R29** No message for a cache that reached its limit.
+- **R2** As written, and a journal pass does not count as a complete scan while a gap is open. **R3** The present note stays, is updated by the journal pass, and opens the list. **R4** On a disk the user accepts as the new one, a file at the same path with the same size and time is the same photo and keeps everything. **R7** One lasting message: no good backup since a date, and why. Its room is decision 12. **R8** Decision 14. **R9** Writing into a photo needs only its own room on that drive. **R12** No "Continue" button; the button reads "Start again". **R17** The folders are grouped under their drive, no second list. **R20** Two answers, "Go on" and "Leave it stopped". **R27** The number opens a list, without "It is a new photo". **R29** No message for a cache that reached its limit.
 
 ### S. The order as a graph
 
 - **As written:** S1, S5, S7 to S9, S13. **Partly:** S4, S7, S9, S10, S12. **Duplicates:** S6 (of J14), S11 (of A32). All others are confirmed. **Data:** S2, S11.
-- **S2** The refusal to convert is the first piece built. Part by part: owner. **S3** As written, and "though not built" goes from line 69. **S4** In stage 2's step 10. **S10** The missing entries are added to line 759's list. **S12** Windows already refuses such drives; Linux's list and folders added earlier are left.
+- **S2** The refusal to convert is the first piece built. Part by part: decision 7. **S3** As written, and "though not built" goes from line 69. **S4** In stage 2's step 10. **S10** The missing entries are added to line 759's list. **S12** Windows already refuses such drives; Linux's list and folders added earlier are left.
 
 ### New defects found by the validation
 
 - **X1** data, today: two connected drives with one serial are merged on Windows. Stage 1: compare the volumes' GUID paths, refuse both, test it.
 - **X2** data, today: turns are written into files with writing switched off, so line 668's safeguard would not protect photos.
 - **X3** data, today: a second cut can delete the leftover of a failed one. Line 622 cures it; its test covers an early error too.
-- **X4** data, today: a rating in a file that was saved over replaces the user's. With A19 and A26.
-- **X5** data: a reject can pass to an original without a question when a backup was scanned first and the rejected backup is then deleted. A reject never passes without a question.
+- **X4** data, today: a rating in a file that was saved over replaces the user's. With A19 and decision 2.
+- **X5** data: a reject can pass to an original without a question when a backup was scanned first and the rejected backup is then deleted. Decision 1: a reject passes without a question only when the move is proven.
 - **X6** data: values a file got from its place count as "set on the new photo" in line 469. Settled by step 3 above.
 - **X7** data: the pairing's rule for a renumbered drive can't reach a library folder on that drive. With A37 and R4.
 - **X8** data: the edit log has no format version, so an upgrade could drop accepted edits.
 - **X9** data: the salvage deletes the children of lost rows, readable ratings included (`BOUNDED_MEMORY_PLAN`, 2.2.7). They are set aside.
-- **X10** data: line 733 asks that no turn is lost, line 429 drops the turn of a photo saved over. The test excludes that case, or tells the user (A24).
+- **X10** data: line 733 asks that no turn is lost, line 429 drops the turn of a photo saved over. The turn is not dropped; the user is asked (decision 3).
 - **X11** data: a write must also check that the resolved path of a temp or a copy is under its folder.
 - **X12** An older build that meets the new migration's files can't open the old catalog. The new migration uses its own file names.
 - **X13** Applying the edit log at the start has no way on when the drive is full. The start goes on, with the entries read by every reader.
@@ -681,25 +682,33 @@ Proposed order:
 - **X21** Four places of the roadmap don't say what the user can do: how often a scan is offered again (327), why RM30 asks for a scan (389), where a set-aside save lies (657, 689), and damaged rows (683, 692).
 - **X22** `MOUNT_POINTS_PLAN` line 43 says that a cloned disk gets a new identity, which is probably wrong. Two scratch volumes settle it.
 
-### Questions for the owner
+### The owner's decisions
 
-| No. | Question | Recommended |
-|---|---|---|
-| 1 | A1, X5: may data join another photo without asking? | Yes for a clear move. Never for a reject, for data set aside, or for a drive given up |
-| 2 | A26: does a rating given in another program replace yours, and does one removed there remove yours? | The first yes, unless a write waits or the file is an older copy. The second no |
-| 3 | A24, A38: a waiting turn, and another program changed the picture | Not made; the user is told and can still make it |
-| 4 | A39: is a later file with a deleted photo's name that photo? | No, but for the 10 seconds of RM43 |
-| 5 | B29: may a migration set damaged rows aside, listed and kept, and go on? | Yes, after asking |
-| 6 | D9: a small conversion after stage 2 and one large after stage 3, or one for both? | Two; the first is in place and brings stage 2 earlier |
-| 7 | S2: may each reviewed part of stage 1 reach the catalog on its own? | Yes, each after a backup |
-| 8 | N3: does the static app have to play videos in stage 1, or at the release? | At the release |
-| 9 | P2: may the reread after a gap be left out when a scan is started? | Yes, with a word on what it would miss |
-| 10 | J13: the MFT read always, or where it is quicker than a walk? | Where it is quicker |
-| 11 | P20: online-only thumbnails fill the cache | They don't count toward its limit |
-| 12 | R7: may a backup use the 20 GB that are kept free? | Yes |
-| 13 | O10: do backups made by hand, or before a migration or removal, count among the 7, 4 and 12? | No, they are kept until the user deletes them |
-| 14 | C24, R8: from what drop in ratings does the app warn? | A tenth, and more than 100 (a guess) |
-| 15 | Q9: does "Also delete my ratings and marks" offer to delete them from the backups? | Yes, as a choice of its own |
-| 16 | Q14: does a cropped copy keep the photo's position? | Yes, as today |
+Decided 2026-12-23. They win over the entries and lists above.
 
-Later, with their stage: the share of drive and processor for background work, the cold runs on E: (stage 6); Windows notifications, the time to the first pictures (stage 5); the raw read of E: (stage 7); the questions on error reports; the pairing's gaps (c) and (d), which have to be written down first.
+| No. | Findings | Question | Decision |
+|---|---|---|---|
+| 1 | A1, X5 | May ratings and marks pass to a matching photo without asking? | Everything passes silently only when the move is proven: the same file reference, or the journal shows one copy and one deletion, with no other copy known. Where a scan only finds identical content, ratings and fix marks may pass, but a reject always asks, with one question for a group. Data set aside with a removed folder, and a drive that is given up, always ask |
+| 2 | A26, A19, X4 | Do rating changes made in other programs count? | A new rating replaces the user's. If the user's still waits to be written, both changed, and the user is asked. If the file is an older copy put back, the user's stays. An explicit "no rating" (0) clears the user's, a missing rating does not |
+| 3 | A24, A38, X10 | A turn waits, and another program changed the picture | It is not made. The user sees the picture as it is now and is asked |
+| 4 | A39, A8, A17 | Is a later file with a deleted photo's name that photo? | No, it is a new photo, unless it comes within the 10 seconds of RM43. The deleted photo's data stays in the list of missing photos |
+| 5 | B29, R5 | Damaged rows in a migration | Repaired first, from the photo or a backup. The rest is listed and, after asking, set aside in a file, and the migration goes on. The old catalog stays |
+| 6 | D9 | How often is the user's catalog converted? | Twice, after stage 2 and after stage 3, each into a new file with the old one kept. A migration that only adds tables is made in place, with a tested step in the app to go back |
+| 7 | S2 | May stage 1 reach the user's catalog in parts? | Yes. Each part is reviewed, tried on a test catalog, and backed up first |
+| 8 | N3 | When must the static app play videos? | In stage 1. After that it is built and tested automatically whenever Qt, FFmpeg or the video player changes, and at every release |
+| 9 | P2 | The reread after a gap in the journal | Only the files changed in the gap are read again, found by the change number that NTFS keeps in each file's record. Where those numbers can't help (the journal was deleted or made again, there was none, the drive was used from Linux), all files are read again in the background. That can be paused or postponed, and the drive shows "not fully checked since" a date until it is done |
+| 10 | J13 | When is the MFT read instead of walking the folders? | Where it is quicker, decided from known counts (the folders to scan against the files on the drive), not from a time estimate. Both must give the same result |
+| 11 | P20 | Thumbnails of online-only photos fill the cache | They are outside the cache's limit, and the settings show their size. New ones stop only at the 20 GB kept free on the drive, and the user is told |
+| 12 | R7 | May a backup use the 20 GB that are kept free? | Yes |
+| 13 | O10 (line 204) | Do backups made by hand, or before a migration, restore or removal, count among the 7, 4 and 12? | No. They are listed apart and kept until the user deletes them |
+| 14 | C24, R8 | When does the app warn about lost ratings and marks? | As soon as one is gone without a recorded action of the user's; no percentage. No older backup is deleted until the user answers. Any action of the user's that changes many photos can be undone |
+| 15 | Q9 | Does "Also delete my ratings and marks" reach the backups? | Offered as a choice of its own. Only that data is taken out of each backup, old catalogs that hold it are offered for deletion, and a backup disk that is away is done when it is back |
+| 16 | Q14 | Does a cropped copy keep the photo's position? | Kept by default, with "Remove location" as a choice when saving. Always removed from anything the app sends out |
+
+What they change and need:
+
+- **Rules that change** (decision in brackets): RM28 and RM43 (1), RM19 (2, 3, 4), RM10a (5, 6, 7), RM18 (9), RM38 (10), RM16 (11), RM20 (12, 13, 14), RM21 (15), RM22 (16). The static build moves from "Later" (line 1062) to stage 1 (8).
+- **Decision 9 is not tested.** Windows documents that the file table can be filtered by the last change number (`FSCTL_ENUM_USN_DATA` with `LowUsn` and `HighUsn`), and that deleting a journal sets those numbers to zero. It probably needs the elevated helper. A small test on a scratch drive comes first: a gap by overwriting, a deleted journal, a change from Linux. If it fails, or the helper is not allowed, the full reread is used after every gap.
+- **Decision 14** needs a record of the user's own clearings and removals since the last backup.
+
+Still open, with their stage: the share of drive and processor for background work, the cold runs on E: (stage 6); Windows notifications, the time to the first pictures (stage 5); the raw read of E: (stage 7); the questions on error reports; the pairing's gaps (c) and (d), which have to be written down first.

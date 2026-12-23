@@ -117,7 +117,7 @@ no plan until the owner confirms it.
 | RM41 | The app may be given to others later, and that work waits for the owner's decision on a release. Until then no choice may block one. The app's licence is GPL-3.0-or-later, so parts under the GPL may be used. The licence file is not in the repository yet, and is added when the owner says so. Before a first release the licences of all bundled parts are checked, and the FFmpeg build is pinned again, since `VIDEO_PLAYER` says the present one must not be distributed | Owner, 2026-12-23 |
 | RM42 | Videos are played by the app's own player on its FFmpeg (option A of `VIDEO_PLAYER`), as described [below](#rm42-the-video-player) | Owner, 2026-12-23 |
 | RM43 | A photo that is moved or saved over is recognised from the journal, without a full scan, as described [below](#rm43-moves-in-the-journal). This changes when RM19, RM21 and RM28 decide | Owner, 2026-12-23 |
-| RM44 | A library folder must be on a local NTFS drive, for now. Another file system, such as exFAT, and a network drive are refused when the folder is added, with the reason. This keeps the decision in `WEB_CLIENT_TECH_DECISIONS`, fourth round | Owner, 2026-12-23 |
+| RM44 | For now a library folder must be on a local NTFS drive on Windows, and on a local ext4 drive on Linux, where changes are not followed yet. Everything else, such as exFAT or a network drive, is refused when the folder is added, with the reason. NTFS on Linux is refused too: its drivers write nothing to the journal (RM37), so the app on Windows would miss what the app on Linux changed. The automated tests on Linux are excepted, since they may run on another file system. This keeps the decision in `WEB_CLIENT_TECH_DECISIONS`, fourth round, and adds Linux | Owner, 2026-12-23 |
 
 RM16 replaces the cloud part of section 4 and of row 3.9 in `NTFS_MFT_SCAN_PLAN`, its refusal of library folders inside a cloud
 folder, `BOUNDED_MEMORY_PLAN` 3.1.9, decision 8 of `MOUNT_POINTS`, and S-17.7 of `OPEN_ITEMS` where it differs.
@@ -1045,7 +1045,7 @@ serves those, rescans, new drives, and the 15,676 files that failed.
    hash storage. Its design replaces `DECODE_ONCE_PLAN` and the decisions of 2026-10-30 and 2026-11-01 in `PLAN`, so the owner confirms it.
 4. **A root's files on every volume it spans** are imported, held and woken, and their disk has its lane. On Linux, photos on a nested mount are recorded
    and counted today but never imported. On Windows a mounted folder is skipped. A drive that was replaced can be chosen again ("Use this disk").
-   A folder on a drive that is not local NTFS is refused when it is added (RM44). Today the check found is only that the drive has a stable identity.
+   A folder on a drive that is not local NTFS, or on Linux not local ext4, is refused when it is added (RM44). Today the check found is only that the drive has a stable identity.
 5. **Background work gives way** while the app is in use (`PLAN` M4). The window says so by a message.
 6. **Photos moved to another drive** (RM28): the matching, the joining, the questions, and the list of missing photos.
 7. **Speed:** the other W rows but W9 (RM35), the other L rows, and X1, measured with stage 3's filing in place. The MFT read is added beside the walk, not in place of it, so they
@@ -1065,7 +1065,7 @@ serves those, rescans, new drives, and the 15,676 files that failed.
 - each of these keeps the right data (RM28): a move with the new drive scanned first; a new drive connected much later; a move there and back with another rating given
   between; an old copy whose original is deleted, which is no move; a drive that never comes back; a removed folder; a moved photo rated before the old drive is
   scanned; and a rating that waits, and one removed, while the file holds another;
-- RM36's tests pass, and a folder on an exFAT, a FAT32 or a network drive is refused with the reason (RM44);
+- RM36's tests pass, and a folder on an exFAT, a FAT32 or a network drive is refused with the reason, and on Linux one on NTFS too (RM44);
 - the speed of a rescan and of a first import is measured against a stated target;
 - by hand, once: a rescan of E:, stopped halfway, goes on where it was, and a run on two drives works on both at once;
 - RM40's review of what changed is made.

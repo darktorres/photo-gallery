@@ -7,7 +7,7 @@ What 24 reviewers found in `docs/ROADMAP.md` at commit `29006278`. The line numb
 Each finding has an ID, its severity, the lines, what is wrong, the proposed change, and its sources: `r9 F10` is finding F10 in `r9.md` in the folder
 `D:\PhotoGallery\dev\roadmap-review\round3\reports`, outside the repository, which holds the full evidence and the exact proposed wording. A finding that several reviewers made is written once with all its sources.
 
-**A finding here is a claim, not a fact.** The result of the validation is in the section "Results of the validation" at the end, by the same IDs.
+**A finding here is a claim, not a fact.** The result of the validation is in the section "Results of the validation" at the end, by the same IDs. Thirteen IDs are missing in the lists because their entries were merged into others; the results say where each went.
 
 Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped by the rewrite and still needed), *gap* (a builder would have to guess), *unclear*.
 
@@ -39,14 +39,13 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **A24** [gap] L406, 428, 653. A waiting turn is made on a picture another program has turned meanwhile, so the file is turned wrongly. A cut has a rule for this, a turn has none. *Change:* a turn names the picture it was asked on; if it changed, the user chooses. — r9 F23
 - **A25** [contradiction] L439, 428. A turn given while a find waits can't be told from the older one, since turns are one sum. *Change:* if turned meanwhile, all turns stay. — r9 F24
 - **A26** [contradiction] L414, 425, 426, 430, 722. Whether a rating by another program counts depends on how that program saves: in place it is taken, as a new file it is ignored; a program that drops the metadata in place clears the user's rating; an older copy put back in place replaces it. *Change (owner):* compare with the rating last known in the file; another value is taken unless a write of the app's waits or the file is an older copy. — r9 F25, r23 F6(a)
-- **A27** [contradiction] L468, 197, 430. RM28 copies "what RM20 keeps", which includes the rating the old file was last known to hold; if the new file holds another, the next import overwrites or deletes the user's rating. *Change:* that value is not copied. — r23 F6(b)
+- **A27** [contradiction] L468, 197, 430. RM28 copies "what RM20 keeps", which includes the rating the old file was last known to hold; if the new file holds another, the next import overwrites or deletes the user's rating. It also includes the old file's place, identity, size and times. *Change:* only the user's data and the changes that wait are copied. — r23 F6(b), r7 D3, r19 15
 - **A28** [unclear] L656–657. If a newer save is set aside by renaming it, the file ID and so the photo's data go with it. *Change:* it is copied aside. — r9 F27, r1 1
 - **A29** [contradiction; also today's code] L688, 445. A photo moved after a crash in mid-write is stuck: the temp is looked for only where the photo is now, and today the move isn't recorded while a write is. *Change:* look in both folders; a scan records the move. — r9 F28
 - **A30** [gap; today's code] L484. A begun write on a drive that never comes back can't be finished, and today's way out, `discard_removal`, deletes the temps, which can be the only whole copy. *Change:* the begun write is set aside with its temp's name and hash, and the temp is never deleted for it. — r9 F29
 - **A31** [contradiction] L464, 471. "None of these" and an undo don't hold: fingerprints made later join the two again. *Change:* both are kept for that pair of photos. — r9 F30
-- **A32** [gap, order] L440, 432, 474, 953. A find left open between stages 2 and 6 has no question to go to, and in stage 6 such photos are "only listed". *Change:* those that went missing after stage 2's marks are asked about when the questions are built; name the place of stage 1's list. — r9 F31, r2 8
+- **A32** [gap, order] L440, 432, 474, 953. A find left open between stages 2 and 6 has no question to go to, and in stage 6 such photos are "only listed". *Change:* those that went missing after stage 2's marks are asked about when the questions are built; name the place of stage 1's list. — r9 F31, r2 8, r24 18, r22 walks
 - **A33** [gap / contradiction] L348, 389, 439, 445. Same file ID with another creation time: the code takes it for another file, the roadmap calls it the same. On ext4, IDs are used again at once. *Change:* on NTFS the ID with its sequence number is enough; on ext4 a different creation time is another file unless name, size and time are equal. — r9 F32, r23 F10
-- **A34** [unclear] L720–721. The test wants one row "with the old data" for a photo saved over, but RM19 drops its turns. *Change:* "but for the turns of the one saved over". — r9 "What a done-when line leaves open", r17 A3
 - **A35** [contradiction] L346, 353, 447–449. RM28's mark ("highest ID at the last scan that found it") is not defined where the journal stands for a scan; read literally, each journal pass raises it and a real move is no longer recognised. *Change:* only scans note a mark. — r23 F5
 - **A36** [unclear / contradiction] L351, 352, 448, 464, 966, 999. "Deleted later" doesn't say which copies count: with RM28's mark a copy known before is no move, RM43 asks about it. Fingerprints made later close the question in one rule and are only mentioned in the other. No index finds the copies. *Change:* present photos whenever added, one question, fingerprints don't close it. — r23 F8
 - **A37** [lost] L428, 720, 348. No rule says how a photo on a renumbered drive is recognised, though a test wants it. "Same file ID" names no drive, so read literally it joins unrelated photos. *Change:* state the rule the code has. — r23 F9
@@ -88,7 +87,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **B26** [contradiction] L550–551, 728. By the time "several in a row" stops the job, the first files are already stored as failed, though "no file is marked". *Change:* hold them as suspect first. — r10 21, r1 9
 - **B27** [gap] L542–553. A helper can outlive the app and keep a photo's file open; a part-written result could be used. *Change:* it ends with its parent; a result counts only when declared complete. — r10 22
 - **B28** [wrong] L133–134, 780, 783. `VACUUM` does not need every other connection closed in WAL mode; as written, step 9 couldn't run. *Change:* it needs the room twice, and the file shrinks only after older reads end. — r10 23, r12 1, r2 4
-- **B29** [gap] L184, 798. After a migration that stops at a bad row, the new build can't open the old catalog, so one bad row locks the user out. *Change (owner):* offer to set such rows aside and go on. — r10 24
+- **B29** [gap] L184, 798. After a migration that stops at a bad row, the new build can't open the old catalog, so one bad row locks the user out, and "the old catalog stays in use" is true only for the older app. *Change (owner):* offer to set such rows aside and go on. — r10 24, r22 F5
 - **B30** [unclear] L181–182. If the old file stays in WAL mode, edits made in it between two steps are not noticed and are lost at the swap. *Change:* merge its log and leave WAL first. — r10 25
 - **B31** [gap] L157. The new lock file doesn't keep out a build from before it. *Change:* also hold the old `.live` file. — r10 26
 - **B32** [gap, small] L160. The holder's name file can name the wrong process. *Change:* process number with start time. — r10 27
@@ -106,7 +105,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 
 - **C1** [wrong] L692–693. SEC-001, 002, 003 and 005 are about the scan and the identity probe, not about the check before a write; their real fix is nowhere. What happens when the check fails isn't said. *Change:* a scan opens folders without following links and checks them; the write check cites SEC-128, and a write that fails it waits. — r1 2
 - **C2** [contradiction] L617, 622, 660, 688. "Every new temp has a new name" doesn't fit the fixed list of names, "the recorded path is never used", and shortened long names. *Change:* the file name is taken from the record, the folder is not; one new form of name that the scan knows. — r1 3
-- **C3** [gap] L617–618, 662. The temps of saved copies (`.pg-crop`) and saved search results (`.pg-save`) are in no list; with new names each time they pile up unseen. *Change:* recorded before writing and deleted at the next start. — r1 4
+- **C3** [gap] L617–618, 662, 726. The temps of saved copies (`.pg-crop`) and saved search results (`.pg-save`) are in no list; with new names each time they pile up unseen. *Change:* recorded before writing and deleted at the next start; the test names RM23's list. — r1 4, r17 D6
 - **C4** [contradiction, order] L399, 427, 758, 177–180. Stage 1's new marks need changes to large tables, whose migration stage 2 builds. *Change:* stage 1 uses small tables of its own. — r1 5, r6 9
 - **C5** [gap; today's code] L66, 668, 734. Preferences that can't be *read* (a locked file) turn only write-back off; both detections stay on. "Can't be understood" reads as the other case only. — r1 6
 - **C6** [wrong] L218–219, 782, 1128. SQLite's temporary files are mostly no longer on C:; the same leftover is in stage 1 as 1.1.5 and in stage 2 as C12. *Change:* say what is left, in one stage. — r1 7, r2 12, r5 3
@@ -124,7 +123,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **C18** [unclear] L604. Whether RM22 also covers a saved result of the image search. — r1 18
 - **C19** [gap] L663. No test for a copy saved through a linked folder into the library (SEC-079, SEC-083). — r1 18, r6 C
 - **C20** [small] L711. SEC-144 asks for a cap too, so nine may be ten. — r1 18
-- **C21** [contradiction] L678, 736, 184. A bad row: a salvage leaves it out, or stops? *Change:* a salvage leaves out and lists, a migration never does. — r6 20
+- **C21** [contradiction, serious] L678, 736, 183–184. A bad row: a salvage leaves it out, or stops? That a migration stops at one can be read into the repair of a damaged catalog. *Change:* a salvage leaves out and lists, a migration never does. — r6 20, r19 3
 - **C22** [gap] L487, 434, 681. Set-aside data waits in stage 1 with the waiting finds that stage 2 builds. *Change:* in stage 1 the file becomes a photo at once and is joined at the end. — r6 18
 - **C23** [gap] L621–622. Whether a rating given to a photo with an unsettled leftover waits, and where the replaced version is kept, is not said. — r6 29
 - **C24** [gap, small] L204. "Drop by much" has no figure. — r6 30
@@ -141,7 +140,6 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **D7** [contradiction] L755, 774, 803, 879, 882, 1132. STARTUP 8.2 and 8.4 (the close) are given to stage 5, while stage 2 builds them; no figure for the close's limit (5 s by Q6). — r2 13, r5 2
 - **D8** [gap] L1051, 954, 755. FIRST_IMPORT rows V1 to V4, V6 and X2, and IMAGE_SIZE part F, have no home; three rows of stage 2's plan list are in none of its steps. — r2 14, r3 18
 - **D9** [contradiction] L177, 190, 798, 820. One conversion for stages 2 and 3 excludes "only when its stage is finished". *Change (owner):* converted once, after stage 3. — r6 9
-- **D10** [wrong, small] L48. Stage 2 waits for more than stage 1's opener: also for its backup. — r6 25
 - **D11** [gap] L52, 954. Stage 6's speed step needs stage 3. — r6 30
 - **D12** [contradiction] L713, 771, 647, 1112. The fix list is deleted at the end of stage 1, though stage 2 needs its items 7, 8 and 13; it is in no cleanup group. — r5 5
 - **D13** [contradiction] L1134, 759–767. The columns that tell the app's own writes apart are stage 7's, but stage 2's scan design settles them. — r5 6
@@ -149,7 +147,6 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **D15** [gap] L1015, 1022, 69. What B2 misses must be measured before stage 3, since it decides the table. — r3 13
 - **D16** [gap] L580, 66, 948, 1015, 69. The main colours and the file's details have no tables, no stage and no plan, though the gate needs them. — r3 5, r6 27, r4 18
 - **D17** [gap] L298, 857. The list of folders found by a search has no stage and no test. — r6 26
-- **D18** [unclear, small] L633, 637. Whether RM42's test may run before stage 5. — r4 20
 
 ## E. Scans, drives, journal, names
 
@@ -164,7 +161,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **E9** [gap] L310–311, 326, 950, 979. RM44 doesn't name removable drives, RAID, iSCSI, Storage Spaces and virtual disks, volumes mounted inside a folder, or library folders that no longer pass. — r4 11, r6 21
 - **E10** [gap] L319, 987. RM18's reread: what happens to files without a hash, and that the app's own writes must store the new one. — r4 12
 - **E11** [unclear] L512. "1,000 in one run" when a server runs for weeks. — r4 13, r6 D
-- **E12** [contradiction, small] L319, 321. "Walked" against "the MFT read where allowed". — r4 15, r6 23
+- **E12** [contradiction, small] L319, 321. "Walked" against "the MFT read where allowed". — r4 15, r6 23, r19 20
 - **E13** [unclear, small] L1005, 985. The helper's two requests leave out making a journal. — r4 16
 - **E14** [lost, small] L341. The seconds to read a journal were without processing it. — r4 19
 - **E15** [contradiction] L340, 321, 1005. Elevation is asked for "only then", but the MFT read needs it too, and no text says when. — r6 22
@@ -180,10 +177,8 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **F5** [gap] L298, 301. Nothing feeds folder names into the search. — r3 9
 - **F6** [gap] L294. FTS5 is a build flag for all connections; how it stays off the others is not said. — r3 10, r12 6
 - **F7** [gap, figure] L272. RM29's key: 4 GB only if keys are as short as names, up to about 12 GB. — r3 11
-- **F8** [gap, figure] L1018. The 63 GB leaves out more than the sort tables: RM29's key and RM33's details; about 93 to 103 GB. — r3 12
 - **F9** [gap] L846, 873. Targets for a filing and for the start are named but don't exist in the plan. — r3 14
 - **F10** [unclear] L224. RM34's height: a row is drawn 0.79 to 1.24 times the height asked. — r3 16
-- **F11** [unclear, small] L235, 228. "Place" has two meanings in RM8. — r3 17
 - **F12** [gap, small] L247, 863. F5 is in RM9 and not in stage 4; whether it lets go of a rated photo isn't said. — r3 20
 - **F13** [gap] L249. The stored numbers grow with the clients. — r3 6, r6 30, r10 7
 
@@ -193,7 +188,6 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **G2** [unclear] L655, 678, 774, 781–783. Bare numbers (7.2 to 7.5, 2.2.7, 3.1.8) can be read as another plan's rows. — r2 9, r5 14, r6 D, r19 8
 - **G3** [unclear] L774, 779. "The log is emptied" can be read as the edit log. *Change:* "SQLite's log", with a row in the word table. — r2 10, r6 D, r19 2
 - **G4** [wrong in part] L168. "The rechecks every 30 s": three timers have that length, and only some go with the lock. — r2 11
-- **G5** [lost by the rewrite] L157. Why today's `.live` file can't serve. — r2 11, r10 26
 - **G6** [unclear] L853, 754. Which part of VALUE_PROVENANCE phase 7 is stage 4's. — r3 18
 - **G7** [gap] L809, 756, 939. The plan lists of stages 2, 3 and 6 don't point to their rows of the memory plan. — r3 19, r5 15
 - **G8** [wrong, small] L808, 1113. W10 is not CATALOG_SIZE_PLAN's; its item is A1. — r3 21
@@ -228,15 +222,13 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **H11** [lost] L326. RM37: why "detachable" is no sign, and that the two settings for it aren't built. — r7 15
 - **H12** [lost] L633. RM42: the passed spikes decoded in the player's own process and don't count as the test. — r7 16
 - **H13** [weaker] L86. RM41: that the present FFmpeg build must not be distributed. (r12 says that this plan statement is itself out of date: the obstacle, libzvbi, is gone.) — r7 17, r12 table
-- **H14** [lost] L157. RM7: why neither `.live` nor `window.lock` can serve. — r7 18
+- **H14** [lost] L157. RM7: why neither `.live` nor `window.lock` can serve. — r7 18, r2 11, r10 26
 - **H15** [lost] L525. RM12: why the drive's limits are two. — r7 19
 - **H16** [lost] L5–6. That the rules are the owner's to change; and now any stage note beats a plan. — r7 20
 - **H17** [lost] facts about today's code that say what must change: the creation time must differ for a replacement (L419); a new row with data is never paired (L422); a known photo whose ID went elsewhere is hidden (L439); removing a folder deletes the data (L481); what the rebuild does with bad rows (L184); every read error is one class (L501); any error sends a JPEG to the second decoder (L562); hashes come from a scaled decode (L572); placeholders stop with the cache (L582); probes (L530); folders that differ by case are one entry (L378); a rejected photo goes when the viewer closes (L247); no fuzz target decodes a whole picture (L107); a decoder crash ends the app (L544); a scan imports `.a.cut-tags.jpg` and a second cut overwrites the first one's temp (L617, 622); local photos in Dropbox are skipped (L398); a video without a decoder fails (L598). — r7 B1–B17, r8 7, 8, 19
-- **H18** [lost] L671. That the reverse image search uploads JPEG, PNG, WebP, GIF and BMP as they are today. — r8 15
 - **H19** [lost, small] reasons and caveats: one writer isn't faster (L120); why a write is reread (L131); why tombstones go (L253); that the time of the conversion isn't known (L192); a separate search server was refused (L285); the search file isn't fed by 7.16's change feed (L301, 809); RM27 isn't tested (L363); 9 to 21 million entries are listed again (L372); why ICU4X is pinned (L268); what RM35 costs, and W9 (L113); why a journal counts as a scan (L346); why the delete is the sign (L349); that a download's cancel isn't documented (L404, 708); no plan has been corrected yet (L5). — r7 C1–C15, r8 19
 - **H20** [changed] L356. "Every move" was "all four kinds tested". — r7 D1
 - **H21** [narrower] L346. A journal pass counts as a scan only for RM19, 21 and 28; confirm. — r7 D2
-- **H22** [unclear] L468. "What RM20 keeps" also holds place and identity, which must not be copied. — r7 D3
 - **H23** [stronger] L199, 295, 258, 322. "Made-up" dropped from the 100 MB; FTS5's rule "could miss names"; the scrollbar "may be" approximate; "some hours" is an estimate. — r7 D4, D5, E, r16 5, 7
 - **H24** [lost] L105, 712. That the review's findings are public already, so they may go into `OPEN_ITEMS`. — r7 C11, r8 3
 - **H25** [weaker] L711. The memory-cap findings are refused by the owner's rule, not "since the app has none". — r8 4
@@ -249,7 +241,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **H32** [unclear] L258, 830. A filtered list's file is by the letter forbidden by RM11. — r8 13
 - **H33** [lost] L818. That the code's order still ends in the link's ID. — r8 14
 - **H34** [changed] L1024. The pairing "may hold neither every picture nor the pairs"; meant is that neither may grow with the library. — r8 16
-- **H35** [lost] L1043. That the weekly fuzz run is RM40's, not VALUE_PROVENANCE's. — r8 17
+- **H35** [lost] L1043–1044, 107. That the weekly fuzz run is RM40's, not VALUE_PROVENANCE's (phase 8). — r8 17, r24 12
 - **H36** [narrower] L990. "Where there is never a journal, as on Linux" became Linux only. — r8 18
 - **H37** [small] L548, 1018, 711, 664, 929, 1109, 1111. "Today" for the number of helpers; "from samples"; "partly open"; BMP saves always fail; "as today"; MOUNT_POINTS decision 8 is replaced by RM16; UI_UX was answered. — r8 19, r16 4, 12
 
@@ -286,7 +278,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 ## J. Work without a home, or in two stages
 
 - **J1** [contradiction] L759, 938, 975. The scan tables (NTFS 1.15, 1.16, 5.2) are named only by stage 7, though stage 2 builds them. — r13 A1
-- **J2** [contradiction] L794. Stage 2 promises new files on screen during a scan; telling the window is stage 7. — r13 A2
+- **J2** [contradiction] L794. Stage 2 promises new files on screen during a scan; telling the window is stage 7. — r13 A2, r17 D6, r24 9
 - **J3** [contradiction] L643, 774. Stage 1 takes the whole Shutdown section, whose steps need stage 2's threads. — r13 A3
 - **J4** [wrong] L1045. Error reports phase 7 needs a real dump, which comes with stage 5. — r13 A4
 - **J5** [unclear] L754, 853. IMAGE_SIZE's type changes in stage 2 and its readers in stage 4; a stopgap is needed, against "unknown is never a number". — r13 A6, r14 10
@@ -298,7 +290,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **J11** [gap] L811. GRID_LOAD R6, the Linux check. — r13 B4
 - **J12** [gap, low] smaller rows without a home: the folder dialog's start folder, focus 5.3.5, VOLUME_OFFLINE 4.8, 10.11 and 13.12, CATALOG_SIZE verification 6 to 8, IMAGE_SIZE part F, the Dylint lint, phase 9, the 823 ms handler, error reports from helpers, two drives with one serial, the elevated helper's folder. — r13 B5
 - **J13** [unclear] L321. The MFT read by the letter also for a small folder, about 8 minutes; the plan's cost rule is neither kept nor dropped; the first scan isn't named. *Change (owner):* where it costs less. — r13 B6
-- **J14** [contradiction and unclear] rows that two stages take: C1 to C10 (TYPE_MISMATCH 1, LIVE_SCAN 8, VALUE_PROVENANCE 0, 2 and 7, D1, IMPORT_FAILURES 5.1, NTFS 1.12d, 1.13, 2.1 and 10.3b). — r13 C
+- **J14** [contradiction and unclear] rows that two stages take: C1 to C10 (TYPE_MISMATCH 1, LIVE_SCAN 8, VALUE_PROVENANCE 0, 2 and 7, D1, IMPORT_FAILURES 5.1, NTFS 1.12d, 1.13, 2.1 and 10.3b). C4 is the fuzz targets that decode whole pictures, in stage 1 (L107) and in stage 2 (L754). — r13 C, r24 12
 - **J15** [gap, low] seventeen rows that a rule closes without the roadmap saying so. — r13 D
 
 ## K. Owner's decisions contradicted or left unclear
@@ -323,7 +315,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 
 ## L. Figures
 
-- **L1** [gap] L1018. "All the plan's changes" isn't all; B2 and B3 aren't certain; with RM29's key, the details and the sort tables 100 to 110 GB. (Compare F8.) — r16 2
+- **L1** [gap] L1018. "All the plan's changes" isn't all; B2 and B3 aren't certain; with RM29's key, RM33's details and the sort tables, all left out of the 63 GB, it is about 93 to 110 GB. — r16 2, r3 12
 - **L2** [stale] L862. The 120 s were one query outside the app, stopped at a cap, on 2026-12-01. — r16 3
 - **L3** [inconsistent] L711. 95 defects without duplicates, "nine" with; the nine are six defects. — r16 4
 - **L4** [incomplete] L579. 50 GiB is 5% of the drive with that as the upper limit; the 5% of the library holds at the default height only. — r16 6
@@ -333,7 +325,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 
 - **M1** [contradiction, serious] L190, 848, 970, 1029. The user's catalog is converted only when a stage is finished, but stages 3 and 6 and the hash storage are finished only after work on that catalog. *Change:* points marked "after the conversion". — r17 A1, r24 1
 - **M2** [contradiction] L1029, 1016, 948. The hash storage and stage 6 wait for each other. *Change:* stage 6 waits for the tables, the run waits for stage 6. — r17 A2, r24 1
-- **M3** [contradiction] L720–722, 428. The test wants the old data on a photo saved over; RM19 drops its turns. — r17 A3
+- **M3** [contradiction] L720–722, 428. The test wants one row "with the old data" for a photo saved over, but RM19 drops its turns. *Change:* "but for the turns of the one saved over". — r17 A3, r9 "What a done-when line leaves open"
 - **M4** [wrong] L870–872, 963, 1001. "The same" counts for 10,000 and 10 million can't be equal; a fixed limit can be. — r17 A5
 - **M5** [unclear] L793. A measured time that "does not grow". — r17 A6
 - **M6** [contradiction] L847, 834. "Shown" in stage 3, while the app doesn't use the pages yet; "rare" has no number. — r17 A7
@@ -358,7 +350,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **M25** [unclear] L966. "The right data" is not stated for the nine cases. — r17 D3
 - **M26** [gap] L745. How a test gets an online-only file. — r17 D4
 - **M27** [gap] L925, 928, 931, 932, 970, 1005. What is done by hand, elevated or with a second account isn't said. — r17 D5
-- **M28** [small] L722, 726, 789, 801, 802, 923–924, 929, 998, 1032. Smaller faults of the tests, listed in the source. — r17 D6
+- **M28** [small] L722, 789, 801, 802, 923–924, 929, 998, 1032. Smaller faults of the tests, listed in the source. — r17 D6
 - **M29** [gap] Work of stages 1, 4 and 6 that no test covers; three of stage 1's can lose a photo. (Compare C25.) — r17 E
 
 ## N. Open rows of ledgers and reference documents
@@ -371,15 +363,13 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 ## O. Language
 
 - **O1** [unclear, high] L445–449, 763. "ID" is the drive's in one sentence and the catalog's in the next. *Change:* two terms. — r19 1, r11 13, r6 D
-- **O2** [contradiction, high] L183, 678. That a bad row stops can be read into the repair of a damaged catalog. (Compare C21.) — r19 3
-- **O3** [contradiction] L527, 907. A read that never returns: RM12 and stage 5 each say that the other has the rule. — r19 5
 - **O4** [unclear] L262. "Saved at once". — r19 7
 - **O5** [lost] Rules. Nothing says whether a present-tense sentence is built; only L624 carries "(to build)". (Compare H17.) — r19 9, r8
 - **O6** [unclear] L201. "Or at the next start"; "where the catalog can be read". — r19 10
 - **O7** [unclear] L259–261. "Copied into its plan first": done or to do. — r19 11
 - **O8** [gap] L317, 362, 419, 447, 615, 989. "Full scan", "complete scan" and "full rescan" aren't defined, nor whether a folder or a drive. — r19 14, r22 F20
-- **O9** [unclear] L198, 235, 501. "Place" as a sort value and as a path. (Compare F11.) — r19 16
-- **O10** [unclear, small] L511, 512, 515, 319, 536, 565, 141, 193, 204, 302, 400, 637 and 1048, 1071, 917, 978, 684, 286, 151, 668, 1016. Sentences with two readings, listed in the source. — r19 17 to 21, 23, 24, 26, 28 to 35, C
+- **O9** [unclear] L198, 228, 235, 501. "Place" as a sort value and as a path, both within RM8. — r19 16, r3 17
+- **O10** [unclear, small] L511, 512, 515, 536, 565, 141, 193, 204, 302, 400, 637 and 1048, 1071, 917, 978, 684, 286, 151, 668, 1016. Sentences with two readings, listed in the source. — r19 17 to 19, 21, 23, 24, 26, 28 to 35, C
 
 ## P. At the size of the user's library
 
@@ -407,7 +397,7 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 ## Q. Security and privacy
 
 - **Q1** [gap, serious] L157, 882, 931, 1005. Nothing protects the data folder, backups, token and program files from another Windows user; on D: every signed-in user may modify new files. — r21 F1
-- **Q2** [gap, in use today] L671. The reverse image search sends the photo's position now. *Change:* first change of stage 1. (Compare H18.) — r21 F2
+- **Q2** [gap, in use today] L671. The reverse image search sends the photo's position now: JPEG, PNG, WebP, GIF and BMP go out as they are. *Change:* first change of stage 1. — r21 F2, r8 15
 - **Q3** [gap] L553, 728. No test shows that a helper has no rights, and no means is named. (Compare I14.) — r21 F3
 - **Q4** [gap] L548–553. What a helper returns is checked for turns and crops only. — r21 F4
 - **Q5** [gap] L544, 705. ExifTool reads crafted photos with the user's full rights, and isn't named as an exception. — r21 F5
@@ -429,7 +419,6 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 - **R2** [gap] L326, 987. After a refused scan it isn't said whether the drive is still followed. — r22 F2
 - **R3** [gap] L346, 362, 474. Photos leave the grid and nothing says so. — r22 F3
 - **R4** [contradiction, serious] L419, 428, 449, 950. A replaced drive has three rules and three outcomes; one drops waiting turns. — r22 F4
-- **R5** [contradiction] L184, 798. "The old catalog stays in use" isn't true for the new app, which can't open it. — r22 F5
 - **R6** [gap] L188–193. A migration of hours starts unasked, from stage 5 at logon. — r22 F6
 - **R7** [gap] L205–217. A backup that keeps failing or an old second copy is never told. — r22 F7
 - **R8** [gap] L204. The warning about dropped ratings has no answer, and then backups grow without end. — r22 F8
@@ -457,23 +446,21 @@ Severities: *wrong* (states something untrue), *contradiction*, *lost* (dropped 
 
 ## S. Order, seen as a graph
 
-- **S1** [wrong] L48. Stage 2 needs much more of stage 1 than the opener: backup, rebuild, joining, removal, cloud mark. (Compare D10.) — r24 4
+- **S1** [wrong] L48. Stage 2 needs much more of stage 1 than the opener: backup, rebuild, joining, removal, cloud mark. — r24 4, r6 25
 - **S2** [gap, serious] L190, 649. "First" protects the user last: all of stage 1 must be finished before it reaches the catalog; and the refusal to convert is built by no stage, nor can a build tell a copy from the original. *Change (owner):* stage 1's parts reach the catalog one by one. — r24 5
 - **S3** [thrown-away work] L1016, 820, 827. `analysis` is made anew twice and the Duplicates filter written twice, unless the hash tables are made in stage 3's migration. — r24 7
 - **S4** [gap] L785, 857, 753, 102. The messages between window and catalog, the rewrite of GUI_THREAD_PLAN and the data file of reviewed versions are in no step. (Others of that list: D16, F4, Q15, S2, P16.) — r24 11
 - **S5** [contradiction] L135, 777, 1133. The adoption of hidden folders is cut into pages in stage 2 and deleted in stage 6. — r24 12
-- **S6** [contradiction] L107, 754, 1044. Fuzz targets that decode whole pictures are in stage 1 and in stage 2. (Compare J14, H35.) — r24 12
 - **S7** [gap] L774, 781. Stage 2's step 4 needs step 8, which comes after step 5, which needs step 4. — r24 13
-- **S8** [unclear] L633, 637, 895. RM42's test waits for the stage whose design needs its answer. (Compare D18.) — r24 15
+- **S8** [unclear] L633, 637, 895. RM42's test waits for the stage whose design needs its answer, and "it starts after stage 5" can mean the test or the player. — r24 15, r4 20
 - **S9** [wrong] L53, 987. RM18's reread needs the hashes themselves, not only their tables. (Compare E10.) — r24 16
 - **S10** [gap] L759–768. The scan design's list leaves out what later stages add. — r24 17
-- **S11** [gap] L474. Moves between stage 2 and stage 6: whether they get their question. — r24 18, r22 walks
 - **S12** [gap] L950, 310. RM44 is enforced four stages after it is relied on, and says nothing of folders already added. (Compare E9.) — r24 19, r22 F36
 - **S13** [small] L756, 809, 49, 772, 779. The status rows come a stage late; stage 3's row leaves out its gate; the photos' time zone needs a read; LD23 goes with the old list. — r24 20
 
 Further sources of entries above: D1 also r17 A4, r24 2; D2 also r24 3; D9 also r20 16, r24 8; D12 also r19 12, r24 20; D14 also r24 14; E1 also r15 1; E6 also r7 5, r22 F16; E9 also r18 5;
-E14 also r7 6, r16 8; E15 also r19 22, r22 F29; F2 also r7 2; F7 also r16 1, r20 5; F10 also r15 8; C12 also r17 A11; C14 also r13 A5, r19 36, r24 12; C6 also r24 12; H22 also r19 15; K15 also r22 F11;
-K3 also r22 F31; B10 also r19 27; B39 also r19 25; B29 also r22 F5; J2 also r24 9; J4 also r24 6.
+E14 also r7 6, r16 8; E15 also r19 22, r22 F29; F2 also r7 2; F7 also r16 1, r20 5; F10 also r15 8; C12 also r17 A11; C14 also r13 A5, r19 36, r24 12; C6 also r24 12; K15 also r22 F11;
+K3 also r22 F31; B10 also r19 27; B39 also r19 25; J4 also r24 6.
 
 ## Results of the validation
 
@@ -481,14 +468,35 @@ Done 2026-12-23, by reading the roadmap, the plans, the code and the documentati
 
 | Verdict | Count | Meaning |
 |---|---|---|
-| Confirmed | 257 | The defect is real. The proposed change may still be wrong, see below |
-| Partly | 117 | A part of it is real |
+| Confirmed | 252 | The defect is real. The proposed change may still be wrong, see below |
+| Partly | 116 | A part of it is real |
 | Refuted | 19 | No defect, nothing to change |
-| Duplicate | 7 | True, and held by another entry |
 | Not decidable by reading | 2 | Needs a test |
-| **Total** | **402** | |
+| **Total** | **389** | 402 were reviewed, and 13 of them merged into others |
 
 In the lists below, "as written" means that the finding holds and its proposed change can be used as it stands. Where a change is given here, it **replaces** the one in the entry above. "Data" marks what can lose or spoil a rating, a mark, a turn or a photo. "Decision 1" to "Decision 16" are the owner's, listed at the end.
+
+### Merged entries
+
+These IDs are used in the reports and in `v1.md` to `v10.md`, and no longer here. Their lines, content and sources are in the entry named.
+
+| Merged | Into |
+|---|---|
+| A34 | M3 |
+| D10 | S1 |
+| D18 | S8 |
+| F8 | L1 |
+| F11 | O9 |
+| G5 | H14 |
+| H18 | Q2 |
+| H22 | A27 |
+| O2 | C21 |
+| O3 | B25 |
+| R5 | B29 |
+| S6 | J14 (row C4, the fuzz targets) and H35 (their weekly run) |
+| S11 | A32 |
+
+Single rows of lists were merged too: line 319 of O10 into E12, and lines 726 and 794 of M28 into C3 and J2. E16 and I19 stay apart, but are settled by one change; so do E17 and A9.
 
 ### Checked again in the code by the coordinator
 
@@ -517,8 +525,8 @@ Only the photo that was present until this scan can be saved over, or one delete
 
 ### A. How a photo keeps its data
 
-- **As written:** A10 (also store the hash that each write of the app makes), A12, A14, A15, A16, A18, A21 (name the counter `turns_queued`), A23, A28 (also flush the copy first), A29 (the temp's name comes from the record), A31, A32, A37 (with the path compared without the drive), A40 (with the entries of A22, A30 and A31), A44.
-- **Partly:** A6, A13, A17, A21, A23, A25, A31, A35, A36, A38, A43. **Duplicate:** A34 (of M3). All others are confirmed. **Data:** all but A13, A21, A23, A25, A31, A34, A36, A37, A40 to A44.
+- **As written:** A10 (also store the hash that each write of the app makes), A12, A14, A15, A16, A18, A21 (name the counter `turns_queued`), A23, A28 (also flush the copy first), A29 (the temp's name comes from the record), A31, A37 (with the path compared without the drive), A40 (with the entries of A22, A30 and A31), A44.
+- **Partly:** A6, A13, A17, A21, A23, A25, A31, A35, A36, A38, A43. All others are confirmed. **Data:** all but A13, A21, A23, A25, A31, A36, A37, A40 to A44.
 - **A1** Decision 1. For data set aside and for a drive that is given up, nothing is joined without a question. "Knew it beside the old one" can't decide it, since real moves look the same.
 - **A2 to A9, A17, A33, A39** The rule above. A7 is not the owner's: RM17 and the test at line 722 settle that both files get the data. A9 also needs "and no present photo with the same name, size and time".
 - **A11** A match by the values from before the app's own write is never joined without a question, and the question says what that copy lacks.
@@ -529,8 +537,9 @@ Only the photo that was present until this scan can be saved over, or one delete
 - **A24, A38** One rule: turns and border marks belong to the picture, not to the file's size and time. If another program changed the picture, a waiting turn is not made, and the user is asked (decision 3). Dropping turns after any change would lose the turn of a video whose title was edited.
 - **A25** If the user turned the photo meanwhile, all its turns stay.
 - **A26** Decision 2. It needs a value known before: on a file read for the first time, or saved over, A19 holds.
-- **A27** As written, and where the new file's own rating differs from the one shown, a write is queued if writing into files is on.
+- **A27** "The user's data on the photo is copied, with the changes that wait; place, identity and what is known of the file stay the new photo's." And where the new file's own rating differs from the one shown, a write is queued if writing into files is on.
 - **A30** As written, and the list's delete button says when an entry holds a write that has begun.
+- **A32** From stage 2 on, a find left open is stored as a question, with its marks, and the photo is shown. Stage 6 asks these questions. Only photos that went missing before stage 2's marks are merely listed. Stage 1's list of parted rows is the one list of R1.
 - **A35** The change is harmful: a reject could pass to a good copy that has been known for years. A journal pass notes the mark as a scan does (E2), and line 353 is narrowed to "no usable journal on the old photo's drive".
 - **A36** All present photos count, whenever added; one question. Different fingerprints close it, equal ones don't, and nothing is asked if the copy already has the same data. This holds where a journal shows the deletion; otherwise the list of missing photos is enough.
 - **A41** The fingerprint is the hash of the file's bytes, made of the file as it is now. The pixel hash is a second word.
@@ -550,7 +559,7 @@ Only the photo that was present until this scan can be saved over, or one delete
 - **B15** One counter rises after each commit; the number of a kind is the counter's value at its last change.
 - **B22** One clause at line 779, with the short wait the plans already set.
 - **B24** Only while the helper has a file and is not waiting for the app.
-- **B25** RM12 gets a row for a read that does not come back.
+- **B25** RM12 gets the rule: a read that does not come back means that the drive does not answer (RM36). The file is not counted as failed, and only that drive's work waits. Line 907 keeps what stage 5 designs: when a read is given up, and what becomes of its thread, its helper and its open file.
 - **B26** At the second crash a new helper decodes a built-in test picture. If that works, the file is bad; if not, the job stops.
 - **B27** As written. How a photo's file is shared with a helper still has to be designed.
 - **B29** Decision 5.
@@ -561,21 +570,21 @@ Only the photo that was present until this scan can be saved over, or one delete
 ### C. Stage 1
 
 - **As written:** C1 (its wait ends with the next listing of the folder), C2 (joined with A29), C3, C4, C7, C9, C11, C12, C13, C14, C16, C17, C19, C22.
-- **Partly:** C2, C7, C9, C10, C14, C15, C21, C25. **Refuted:** C20 (line 711's "nine" is right). All others are confirmed. **Data:** C1, C11, C19.
+- **Partly:** C2, C7, C9, C10, C14, C15, C21, C25. **Refuted:** C20 (line 711's "nine" is right). All others are confirmed. **Data:** C1, C11, C19, C21.
 - **C5** Can't be read: all three off until it can be read. Can't be understood: off until the user turns them on.
 - **C6** Line 218 names the catalog's drive. What is left is the room check named above.
 - **C8** The cut is recorded when asked. A waiting cut is set aside with the folder, not dropped.
 - **C10** Not the owner's. The backup holds every photo with the user's data, or whose file holds a rating the catalog doesn't, since a cleared rating counts too.
 - **C15** The change is wrong: a cloud folder is itself a reparse point. The scan reads the attributes beside the tag.
 - **C18** A saved search result never replaces a file. Comparing pictures is for cropped copies.
-- **C21** Only line 678 is unclear: the salvage leaves out what it can't read, and lists it.
+- **C21** Two rules, told apart in the text. A migration follows decision 5: repair, ask, set aside, go on; it leaves nothing out without asking. The repair of a damaged catalog leaves out what it can't read, lists it, and goes on without asking. "A migration never does" in the entry above is out of date.
 - **C23** The edit stays in the catalog and waits. The replaced version gets a name of the app's form.
 - **C24** Decision 14, no figure.
 - **C25** Three rows fail: two edits of one value in stage 2, RM18's reread, and equal hashes on both systems.
 
 ### D. The order of the work
 
-- **As written:** D1 to D8, D11, D12, D15 to D17. **Partly:** D8, D13. **Duplicates:** D10 (of S1), D18 (of S8). All others are confirmed.
+- **As written:** D1 to D8, D11, D12, D15 to D17. **Partly:** D8, D13. All others are confirmed.
 - **D9** Decision 6; see the order below. **D13** A small table made in stage 7, no columns. **D14** The generator is built before the first conversion.
 
 Proposed order:
@@ -595,9 +604,9 @@ Proposed order:
 
 ### F, L, P. Grid, search, figures and scale
 
-- **As written:** F1 to F5, F8 to F12, L1 to L5, P2, P6, P12, P13, P16 to P19. **Partly:** P1, P3 to P11, P15, P20. **Refuted:** P14 (SQLite's temporary files are on the catalog's drive since 2026-12-18). All others are confirmed.
+- **As written:** F1 to F5, F9, F10, F12, L2 to L5, P2, P6, P12, P13, P16 to P19. **Partly:** P1, P3 to P11, P15, P20. **Refuted:** P14 (SQLite's temporary files are on the catalog's drive since 2026-12-18). All others are confirmed.
 - **F6** The fork takes FTS5 out of the list that starts with every connection; only the search file's opener starts it. **F7** The key is in the index only, unless a measurement asks for a column. **F13** A client takes a new ID at each start.
-- **L1, F8** One sentence for the catalog's final size: about 93 to 111 GB, calculated.
+- **L1** One sentence for the catalog's final size: about 93 to 111 GB, calculated.
 - **P1** A large folder's listing is sorted on disk by the index's key and walked beside the index, in pages.
 - **P2** Decision 9. A full reread takes 1.5 to 3 days at full speed, calculated.
 - **P3** The disk alone needs about 1.5 to 3 days; the processor probably more. No one has measured the decode at full size.
@@ -609,12 +618,12 @@ Proposed order:
 
 ### G, H. References, words, and what the rewrite lost
 
-- **As written:** G1 to G3, G6, G7, G9 to G13, G15 to G20, G22, H1, H2, H12, H20, H22, H25, H31 (by the type name, not the number), H35. **Partly:** G7, G8, G14, G20, G21, G23, H2, H7, H8, H14, H16 to H19, H23, H28, H29, H37. **Duplicate:** G5 (of H14). All others that are not refuted are confirmed. **Data:** none.
+- **As written:** G1 to G3, G6, G7, G9 to G13, G15 to G20, G22, H1, H2, H12, H20, H25, H31 (by the type name, not the number), H35. **Partly:** G7, G8, G14, G20, G21, G23, H2, H7, H8, H14, H16, H17, H19, H23, H28, H29, H37. All others that are not refuted are confirmed. **Data:** none.
 - **Refuted:** H3, H4, H5, H9, H10, H11, H13, H15, H21, H24, H26, H30, H32, H33, H34, H36. H13's change would have been wrong: the present FFmpeg is built without libzvbi.
 - **G4** Only the rechecks for another instance's lease go. **G8** "A1 (W10)". **G14** Decisions 3 and 4 and the trimming of 6 go to line 1063. **G21** Words for set aside, cut and crop, lane, root, placeholder and image key. **G23** Added to line 906, with I4.
 - **H6** RM25's list is what both builds must play; no whitelist refuses the rest.
-- **H7** The app proposes the fixed local disk with the most room, other than the catalog's. **H8** "And not a copy of the catalog" at line 198. **H14** Optional. **H16** "The rules are the owner's decisions; only the owner changes them."
-- **H17, H18** Not seventeen sentences. One at the top: the rules say what holds when their stage is built. Beside it a short list, "Until stage 1 is built": `pg-driver`, the image search, removing a folder, and a second cut after a failed one. "No fuzz target decodes a whole picture" is false.
+- **H7** The app proposes the fixed local disk with the most room, other than the catalog's. **H8** "And not a copy of the catalog" at line 198. **H14** One text with B31: "The lock is a new file. Neither `.live`, which every connection holds shared, nor `window.lock`, which lets the app go on when it can't be taken, can serve. `.live` is held beside it only to keep out builds from before the lock." **H16** "The rules are the owner's decisions; only the owner changes them."
+- **H17** Not seventeen sentences. One at the top: the rules say what holds when their stage is built. Beside it a short list, "Until stage 1 is built": `pg-driver`, the image search (Q2), removing a folder, and a second cut after a failed one. "No fuzz target decodes a whole picture" is false.
 - **H19** Only 7.16's feed at line 809 and "none is corrected yet" at line 6. **H23** "May be approximate" at line 258. **H27** One text with B10. **H28** At line 1118. **H29** Corrected in the plan. **H37** Only the number of helpers, and decision 8 of `MOUNT_POINTS_PLAN`.
 
 ### I. Facts about Windows, the libraries and the formats
@@ -634,27 +643,28 @@ Proposed order:
 
 ### M. "Done when"
 
-- **As written:** M1 to M7, M9 to M15, M17 to M21, M23, M24, M27. **Partly:** M4, M10, M22, M23, M27 to M29. All others are confirmed. **Data:** M12 to M14, M16, M19, M29.
+- **As written:** M1, M2, M4 to M7, M9 to M15, M17 to M21, M23, M24, M27. **Partly:** M4, M10, M22, M23, M27 to M29. All others are confirmed. **Data:** M12 to M14, M16, M19, M29.
+- **M3** Each photo has one row, with the new rating and the old verdict and fix mark. The one on the renumbered drive keeps its turn. For the one saved over with another picture, decision 3 replaces the wording "has none": a turn that waits is not made, and the user is asked. Line 428's "drops them" changes in the same way.
 - **M8** The rule changes, not the test: a held file waits as in RM12, a read-only one counts as "access refused". "At the next start" can be weeks away once the server runs for weeks.
 - **M16** The test damages known pages and knows what was on them; every rating, mark and turn whose own row can be read is kept or set aside.
 - **M22** Line 844 is fine. Lines 962 and 873 need figures (still open, for stages 6 and 5). **M25** A table of results, from the rules. **M26** Real test placeholders made by the test. **M28** Lines 929, 998 and 1032 are fine. **M29** Background work does have a test (line 962).
 
 ### N, O, Q
 
-- **As written:** N1, N2, O2, O4 to O7, O9, Q2, Q3, Q5, Q8, Q12, Q13, Q15, Q16. **Partly:** N4, O10, Q7, Q9, Q10, Q12 to Q14. **Duplicate:** O3 (of B25). **Not decidable by reading:** Q11 (the change is right either way). All others are confirmed. **Data:** N1, N2, O2, O8, Q1.
+- **As written:** N1, N2, O4 to O7, O9, Q2, Q3, Q5, Q8, Q12, Q13, Q15, Q16. **Partly:** N4, O10, Q7, Q9, Q10, Q12 to Q14. **Not decidable by reading:** Q11 (the change is right either way). All others are confirmed. **Data:** N1, N2, O8, Q1.
 - **N3** Decision 8. **N4** To stage 2's design.
 - **O1** "File reference" for the drive's number, already in line 229. It goes in before the other changes. **O6** Only a repair goes on without a backup (B11). **O8** A complete scan is one library folder walked to its end; a drive is scanned completely when each of its folders is. **O10** Lines 565, 141, 302, 400, 978, 684, 286 and 1016 are fine; line 204 is decision 13.
 - **Q1, Q4, Q6, Q7** The corrected changes are in `v4.md`, outside the repo. **Q9** Decision 15. **Q14** Decision 16. **Q10** Its part on consent fails.
 
 ### R. What the user sees and is asked
 
-- **As written:** R6, R11, R15, R16, R18, R19, R22 to R24, R26, R28. **Partly:** R3, R4, R8, R9, R11, R13, R14, R18, R25, R29. All others are confirmed; R5 is also B29, and R14 is mostly E5. **Data:** R1, R2, R4, R7 to R9, R24.
-- **One design in place of about 15 new messages:** one window for everything that must be settled before the library opens; what an edit or a drive waits for is shown at the photo or the drive; one list of questions from stage 1, the same list as line 474's; offers are buttons and not questions; the inbox tells once for each cause. It covers R1, R5, R10, R21, R22, R25 and R28 without a rule of their own.
+- **As written:** R6, R11, R15, R16, R18, R19, R22 to R24, R26, R28. **Partly:** R3, R4, R8, R9, R11, R13, R14, R18, R25, R29. All others are confirmed; R14 is mostly E5. **Data:** R1, R2, R4, R7 to R9, R24.
+- **One design in place of about 15 new messages:** one window for everything that must be settled before the library opens; what an edit or a drive waits for is shown at the photo or the drive; one list of questions from stage 1, the same list as line 474's; offers are buttons and not questions; the inbox tells once for each cause. It covers R1, R10, R21, R22, R25 and R28 without a rule of their own.
 - **R2** As written, and a journal pass does not count as a complete scan while a gap is open. **R3** The present note stays, is updated by the journal pass, and opens the list. **R4** On a disk the user accepts as the new one, a file at the same path with the same size and time is the same photo and keeps everything. **R7** One lasting message: no good backup since a date, and why. Its room is decision 12. **R8** Decision 14. **R9** Writing into a photo needs only its own room on that drive. **R12** No "Continue" button; the button reads "Start again". **R17** The folders are grouped under their drive, no second list. **R20** Two answers, "Go on" and "Leave it stopped". **R27** The number opens a list, without "It is a new photo". **R29** No message for a cache that reached its limit.
 
 ### S. The order as a graph
 
-- **As written:** S1, S5, S7 to S9, S13. **Partly:** S4, S7, S9, S10, S12. **Duplicates:** S6 (of J14), S11 (of A32). All others are confirmed. **Data:** S2, S11.
+- **As written:** S1, S5, S7 to S9, S13. **Partly:** S4, S7, S9, S10, S12. All others are confirmed. **Data:** S2.
 - **S2** The refusal to convert is the first piece built. Part by part: decision 7. **S3** As written, and "though not built" goes from line 69. **S4** In stage 2's step 10. **S10** The missing entries are added to line 759's list. **S12** Windows already refuses such drives; Linux's list and folders added earlier are left.
 
 ### New defects found by the validation
@@ -692,7 +702,7 @@ Decided 2026-12-23. They win over the entries and lists above.
 | 2 | A26, A19, X4 | Do rating changes made in other programs count? | A new rating replaces the user's. If the user's still waits to be written, both changed, and the user is asked. If the file is an older copy put back, the user's stays. An explicit "no rating" (0) clears the user's, a missing rating does not |
 | 3 | A24, A38, X10 | A turn waits, and another program changed the picture | It is not made. The user sees the picture as it is now and is asked |
 | 4 | A39, A8, A17 | Is a later file with a deleted photo's name that photo? | No, it is a new photo, unless it comes within the 10 seconds of RM43. The deleted photo's data stays in the list of missing photos |
-| 5 | B29, R5 | Damaged rows in a migration | Repaired first, from the photo or a backup. The rest is listed and, after asking, set aside in a file, and the migration goes on. The old catalog stays |
+| 5 | B29, C21 | Damaged rows in a migration | Repaired first, from the photo or a backup. The rest is listed and, after asking, set aside in a file, and the migration goes on. The old catalog stays |
 | 6 | D9 | How often is the user's catalog converted? | Twice, after stage 2 and after stage 3, each into a new file with the old one kept. A migration that only adds tables is made in place, with a tested step in the app to go back |
 | 7 | S2 | May stage 1 reach the user's catalog in parts? | Yes. Each part is reviewed, tried on a test catalog, and backed up first |
 | 8 | N3 | When must the static app play videos? | In stage 1. After that it is built and tested automatically whenever Qt, FFmpeg or the video player changes, and at every release |

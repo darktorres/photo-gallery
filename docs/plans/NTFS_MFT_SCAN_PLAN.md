@@ -85,7 +85,7 @@ Ledger: one row per task, grouped by build step (the Build order table, under St
 | 6.4 | `cargo deny` run for the oracle | Unrecorded | license claim checked against manifests only | Run and record |
 | **Build step 7. MFT reader** | | | | |
 | 7.1 | Record sweep | Not built | only the harness (`crates/volume/examples/measure.rs`, `records` mode) | Build |
-| 7.2 | Tree, link and value rows; join; spill; roots; access cache | Not built | — | Build |
+| 7.2 | Tree, link and value rows; join; spill; roots; access cache | Not built | — | Build in the server, not in the helper, which passes on one piece at a time and writes no file (`ROADMAP.md` RM51) |
 | **7.3 Flush before the sweep, on a separate `GENERIC_WRITE` handle** | | | | |
 | 7.3a | `flush` exists | Built | `crates/platform/src/mft/windows.rs` | — |
 | 7.3b | The flush runs before the sweep, on a separate `GENERIC_WRITE` handle | Not built | nothing calls `flush` | Build |
@@ -97,11 +97,11 @@ Ledger: one row per task, grouped by build step (the Build order table, under St
 | 8.1 | `pg-volume` bin target, protocol, helper, `build.rs` | Not built | no `crates/volume/src/bin/`, `protocol.rs`, `build.rs` | Build |
 | 8.2 | Launch with `ShellExecuteExW`; pipe server and client; DACL; PID checks | Not built | `crates/platform/src/mft.rs` exists (the module root: `VolumeReader`, `AlignedBuf`, `flush`, `AccessChecker`) but has no launch, pipe, DACL or PID code, and none exists in the repo | Build |
 | 8.3 | Cargo features for windows-sys (`Win32_UI_Shell`, `Win32_System_Pipes`, `Win32_Security_Authorization`) | Decided 2026-12-05 | — | Apply |
-| 8.4 | Cost rule and source choice | Not built | — | Build |
+| 8.4 | Cost rule and source choice | Not built | — | Build by `ROADMAP.md` RM51: a limit in folders for each drive, and no probe walk |
 | 8.5 | `--full` and `--walk` flags | Not built | — | Build |
 | 8.6 | `ResizeJournal` request (Q-S6) | Not built | MFT plan, Requests section | Build |
 | 8.7 | Pipe tests: first-instance refusal, DACL, PID check, frames | Not built | — | Build |
-| O1 | Cost-rule figures disagree: E: random-read latency (13–30 ms vs 5.3–12 ms); index runs (896,130 vs 935,822) and reads (896,131) | Open | sections 1 and Measurements | Reconcile before build step 8 (row 8.4) |
+| O1 | Cost-rule figures disagree: E: random-read latency (13–30 ms vs 5.3–12 ms); index runs (896,130 vs 935,822) and reads (896,131) | Closed 2026-12-24: RM51's limit comes from new measurements, not from these figures | `ROADMAP.md` RM51 | — |
 | **Build step 9. Live following** | | | | |
 | 9.1 | Doorbell per volume a root spans: `ReadDirectoryChangesW` on each volume's root, overlapped and cancellable (pairing rule C) | Not built | Probe evidence, below: a watch on a root did not report a file written inside a nested volume below it; a watch on the nested volume's own root did | Build (build step 9) |
 | **9.2 Device notification for volume state: `CM_Register_Notification` (mount, dismount, eject)** | | | | |
@@ -113,7 +113,7 @@ Ledger: one row per task, grouped by build step (the Build order table, under St
 | **Build step 10. Measure** | | | | |
 | **10.1 Whole MFT read on E: against the 7.8 min sweep** | | | | |
 | 10.1a | The 7.8-minute sweep figure is recorded | Built | this plan's Measurements table | — |
-| 10.1b | Whole MFT read on E: measured against the 7.8-minute sweep | Not built | — | Needs your OK (a raw read of E:); record the result outside this plan |
+| 10.1b | Whole MFT read on E: measured against the 7.8-minute sweep | Decided 2026-12-24 | `ROADMAP.md` RM51 and stage 7 | Build; the first read of E: only compares; record the result outside this plan |
 | 10.2 | Index and low-IO rows reproducible from HEAD | Not built | not in `docs/reference/IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md` | Build |
 | **10.3 `peak_private_bytes` recorded, not capped; flat as the volume grows** | | | | |
 | 10.3a | The gauge `process.private_bytes` | Built | `pg_span::gauge` in `crates/library/src/runner.rs` | — |
@@ -127,7 +127,7 @@ Ledger: one row per task, grouped by build step (the Build order table, under St
 | 10.8 | E: walk duration from `scans` timings | Withdrawn 2026-12-07: no decision needs it | — | — |
 | **Open** | | | | |
 | O2 | Measurements table not validated (the owner dropped it) | Open | Measurements section | Decide |
-| O4 | Pairing rule C: gaps (c) and (d) of the 2026-11-07 rule (bounded §3.2) | Open | — | Decide with the user |
+| O4 | Pairing rule C: gaps (c) and (d) of the 2026-11-07 rule (bounded §3.2) | Closed 2026-12-24: nothing is matched across drives any more | `ROADMAP.md` RM28, RM47 | — |
 
 The journal pass this plan depends on is the bounded-memory plan's §3.9 (build step 4), which is not built. The rows marked Open or Build are the open work.
 

@@ -672,17 +672,25 @@ graphics teardown. Pooled connections are dropped without a merge; only the keep
 
 ## Phase 9. Measure and tidy
 
-**9.1** The `startup` record gains the time to the window, whether the preparing screen was shown, each step's time, and the first
-page. Targets, to be checked against the same catalog:
+**9.1** The `startup` record gains the time to the window, whether the preparing screen was shown, each step's time, the first
+page, and when every picture on the first screen is sharp. Targets, counted from the launch. They are goals of a test: a slower
+start causes no error.
 
-| | Today | Target |
+| | Measured | Target |
 |---|---|---|
-| Window on screen, nothing owed | 0.6 to 1.5 s | No slower |
+| Cold: window on screen, nothing owed | 1.3 to 2.1 s (the last five starts, 20 and 21 December, without emptying the file cache) | 1.5 s |
+| Cold: the right photos in place as tiles, in any sort, and the visible part of the folder tree | Photos 1.3 to 2.2 s, in name order only; in another sort after the whole list. Tree 4.5 to 10.8 s | 2 s |
+| Cold: every picture on the first screen sharp, videos included | Not recorded. Loading 55 to 100 pictures from E: takes 0.3 to 1.2 s (calculated) | 3 s |
+| Repeat start: window on screen, nothing owed | 0.6 to 1.5 s (nine runs, 10 to 15 December; which were repeat starts is not recorded) | No slower |
 | Window on screen, work owed | When the work ends | The same as with nothing owed |
-| Folder tree | 21 to 103 s | About 1 s (inferred) |
-| First pictures | 9 to 24 min | Seconds (inferred) |
 | Longest freeze, replacing the big list | 42 s | 1.7 to 6.5 s after 1.3; none after 6.5 |
 | Process gone after the window | 0.6 to 4.8 s | 5 s at most |
+
+- **Cold** means that Windows' file cache was emptied before the start (`tools/purge.ps1 -Full`, elevated). 9 of 10 starts on the user's
+  library have to meet the target. The user runs them or agrees to them.
+- They hold for the last folder, without a filter, in every sort. A start that converts the catalog is not counted.
+- If the photos' drive sleeps, the first two targets still hold, and the tiles say that the app waits for the drive.
+- They are checked in stage 4 of the [roadmap](../ROADMAP.md), and again in stage 5 with the server not yet running.
 
 **9.2** Other plans to correct:
 

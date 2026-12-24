@@ -888,18 +888,19 @@ Each phase has exit criteria. A phase does not start until the one before it pas
 
 ## 22. Open decisions
 
-No decision here blocks phases 1 to 4. D3's mechanism is the Rust path, implemented in phase 5, with the fallback (11.3) if its checks fail.
-Each item is recommended, and can change with a reason.
+Only O4 is open, and it blocks no phase before 5. D3's mechanism is the Rust path, implemented in phase 5, with the fallback (11.3) if its checks fail. RM52 of `ROADMAP.md` holds the decisions of 2026-12-24, and where
+this plan's text differs from it, RM52 wins: a crash writer of its own in place of a second `gallery.exe`, `sentry-types` with the app's own sender in place of the `sentry` crate, an inbox entry in place of the startup
+dialog, a yes for one dump only, and dumps also in a build without a DSN.
 
 | ID | Question | Status and recommendation |
 |----|----------|---------------------------|
-| O1 | Write dumps while Unset, for an offer on the next start? | **Recommended: yes.** Under `<home>/crash/`, never sent without Send. Alternative: no dumps without consent; simpler, but loses the offer. |
-| O2 | Keep a pre-start ring of 32? | **Recommended: yes.** Alternative: drop everything before `start`; simpler. |
-| O3 | Test report button? | **Recommended: yes.** It is the one way the user sees reporting work. |
+| O1 | Write dumps while Unset, for an offer on the next start? | **Decided 2026-12-24: yes** (RM52). They stay on the computer until the user says yes, and are deleted after 90 days too. |
+| O2 | Keep a pre-start ring of 32? | **Decided 2026-12-24: yes** (RM52). An error takes the place of a warning, the first errors are kept, and the rest are counted. |
+| O3 | Test report button? | **Decided 2026-12-24: yes** (RM52). It says whether the server accepted the report, or why not. |
 | O4 | Dump type | **Open, phase 5.** Smallest dump that keeps stacks, modules and threads, since the module list is needed for symbolication. Chosen in phase 5 and recorded here; not measured before then. |
-| O5 | Transport if the `sentry` crate cannot use native-tls without `reqwest` | **Decided: no `reqwest`.** The app's TLS stack is Schannel. A second stack would add rustls, tokio and a CA bundle. If the crate's native-tls path needs `reqwest`, that is a phase 5 finding to bring back, not a silent change. |
+| O5 | Transport if the `sentry` crate cannot use native-tls without `reqwest` | **Decided: no `reqwest`.** The app's TLS stack is Schannel. A second stack would add rustls, tokio and a CA bundle. The question is gone with the `sentry` crate (RM52): the app sends with the `ureq` it already has. |
 | O6 | Breadcrumb text | **Decided: no breadcrumb text is sent.** A breadcrumb carries its target, level, callsite and allow-listed fields, as an event does. 50 of the 122 `warn!`/`error!` sites interpolate a path-like, file-id or error value (by a name heuristic, `git grep`, 2026-12-04). Redacting the text would leave the residual in place, so the text is dropped. The run file keeps it. |
-| O7 | Dependency policy for the new tree: two slash-form licence strings (`plain`, `range-map`) and seven unmaintained crates (15) | **Recommended: accept.** The slash-form strings pass `cargo deny` 0.22.1 (19). The unmaintained crates are stable and pinned; each is re-checked when `minidumper` or `sentry` changes. A stricter rule (no unmaintained crates) would mean dropping the `debug-images` feature and the crash path, so it is a real choice. |
+| O7 | Dependency policy for the new tree: two slash-form licence strings (`plain`, `range-map`) and the crates last released in 2023 or before (15) | **Decided 2026-12-24: accept** (RM52), for the smaller tree with `sentry-types`: about 30 new crates on Windows, six of them that old (`plain`, `hex`, `debugid`, `range-map`, `smart-default`, `scopeguard`). None had an open advisory in the RustSec database of 2026-12-11. They are pinned, `just deny` also runs once a week, and a notice brings the question back to the owner. |
 
 ## 23. Glossary
 

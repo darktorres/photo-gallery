@@ -889,8 +889,9 @@ Each phase has exit criteria. A phase does not start until the one before it pas
 ## 22. Open decisions
 
 Only O4 is open, and it blocks no phase before 5. D3's mechanism is the Rust path, implemented in phase 5, with the fallback (11.3) if its checks fail. RM52 of `ROADMAP.md` holds the decisions of 2026-12-24, and where
-this plan's text differs from it, RM52 wins: a crash writer of its own in place of a second `gallery.exe`, `sentry-types` with the app's own sender in place of the `sentry` crate, an inbox entry in place of the startup
-dialog, a yes for one dump only, and dumps also in a build without a DSN.
+this plan's text differs from it, RM52 wins: reports and dumps are always sent, without consent, dialog or setting (D1, O1 and O2 fall away); the `sentry` crate with its `minidump` feature, which starts a second copy of the program, with the app's own
+`Transport` that stores each report before it sends it; a module of the app's own, called by Windows' error reporting, for the ends that the crate never hears of; an inbox entry in place of the startup dialog; and dumps also in a
+build without a DSN.
 
 | ID | Question | Status and recommendation |
 |----|----------|---------------------------|

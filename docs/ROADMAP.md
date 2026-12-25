@@ -116,13 +116,13 @@ The owner's drives, which the tests and figures name:
 | Stage | Rules |
 |---|---|
 | Always | RM1, RM4, RM10b, RM15, RM40, RM41, RM45 |
-| 1 | RM7; RM10a's refusal to convert; RM12 for writes; RM16, RM17; RM19 to RM26; RM28; RM44 for two drives with one serial; RM46, RM47; RM49 for the decoding helper; RM53 to RM55; RM57's "Stop" |
-| 2 | RM6, RM8, RM9; RM10a's new file; RM27's tables; RM30; the rest of RM44; RM46's codes; RM48; RM57's Ctrl+Z |
-| 3 | RM5, RM13, RM29, RM35; the catalog's side of RM11; the tables of RM33 and RM56 |
+| 1 | RM7; RM10a's refusal to convert and its step back; RM12 for writes; RM16, RM17; RM19 to RM26; RM28; RM44 for two drives with one serial; RM46; RM47 but for the letting go of photos; the check of the catalog in RM48; RM49 for the decoding helper; RM53 to RM55; RM57's "Stop" |
+| 2 | RM6, RM8, RM9; RM10a's new file; RM27's tables; RM30; RM33's list of open work, for the import; the rest of RM44; RM46's codes; RM48's checksums; RM57's Ctrl+Z |
+| 3 | RM5, RM13, RM29, RM35; the catalog's side of RM11; the tables of RM33 and RM56; storing RM18's change times |
 | 4 | RM11 in the window; RM56 |
 | 5 | RM2, RM34, RM52; RM46's notifications; RM49 for the server |
-| 6 | RM12 for reads; the rest of RM27; RM33, RM36, RM38, RM50; RM18's change times |
-| 7 | The rest of RM18; RM37, RM39, RM43, RM51; RM49 for the system service |
+| 6 | RM12 for reads; the rest of RM27; RM33, RM36, RM38, RM50; comparing RM18's change times in a scan |
+| 7 | The rest of RM18; RM37, RM39, RM43, RM51; RM47's letting go of photos; RM49 for the system service |
 | Hash storage | RM14, RM31, RM32 |
 | After stage 5 | RM42 |
 | Later | RM3 |
@@ -204,9 +204,8 @@ place, with a tested step in the app to go back:
 
 - **Few doors.** Only named modules may write or delete files, change the catalog or use the network. Stage 1 builds the lint: `just lint` refuses those calls elsewhere. It is Clippy's `disallowed-methods`, which knows a function by its full path; the list stands in `clippy.toml`,
   Windows' own calls included, and a door allows them where it makes them. C++ and QML, which Clippy doesn't see, get a small check with a list of its own. The window's QML also gets a network object that refuses every request, so that
-  nothing it shows can be loaded from the network. The one
-  helper for photo writes (stage 1) and the one writer (stage 2) are such doors. A text search is no substitute, since it misses code that writes through
-  helper functions.
+  nothing it shows can be loaded from the network. The one helper for photo writes (stage 1) and the one writer (stage 2) are such doors. A text search is no substitute, since it misses code that
+  writes through helper functions.
 - **Read in full once:** those modules, the code that decides what they write or delete, the code that reads data from outside, and the code that sends data out.
 - **After that, the changes:** each changed line with its whole function and direct callers. Purely mechanical changes are skipped.
 - One data file records which version of each file was read. It is made at the start of stage 1.
@@ -244,7 +243,7 @@ the catalog costs a rating.
 
 - Every edit is stored there in one transaction, flushed before it is answered. That flush is the only one the user waits for: 0.5 ms on D:, also beside a catalog that is being written heavily (measured).
 - An edit names the client and its number, the photo (ID, place and file reference), the new value and the one it replaces. A turn or a cut also names the picture's version, since only these depend on the picture; a write of the app's own makes no new version. The edit is
-  compared with what the user file holds, stored and answered under one lock, so none is lost or made twice. An edit is refused only if the photo is gone, another client changed the value meanwhile (RM9), or, for a turn or a cut, the picture is another. A refused edit is told, and its outcome is stored with its number.
+  compared with what the user file holds, stored and answered under one lock, so none is lost or made twice. An edit is refused only if the photo is gone, its folder is being removed (RM21), a restore runs (RM20), another client changed the value meanwhile (RM9), or, for a turn or a cut, the picture is another. A refused edit is told, and its outcome is stored with its number.
 - If storing fails, the app opens the file anew and looks whether the edit is there before it answers. One that could not be saved, as on a full drive, is told at once, and the photo shows its old value again.
 - The photo shows the edit at once, in every list it stands in. Which photos a filter takes, the order and the counts follow when the catalog has copied it. Adding or removing a folder waits, and says so.
 
@@ -346,7 +345,7 @@ continued. Scans and passes stop at their next step and go on afterwards; a scan
   (tested). There the lock is on the catalog's folder (`flock`), which is opened so that no started program inherits it, since a helper that outlives the app would keep it.
 - A catalog on a network drive is not opened, since SQLite's write-ahead log does not work there, and neither is one where the lock can't be taken at all. The app says why.
 - The lock file is new. Neither `.live`, which every connection holds shared, nor `window.lock`, which lets the app go on when it can't be taken, can serve. To keep out builds from before the lock, the owner also holds `.live` and
-  `.lock` for itself alone: such a build changes the catalog once it has `.lock`, before it asks for `.live`. The app's own connections stop taking them, and the thumbnail cache's own two go, since only the owner opens it.
+  `.lock` for itself alone: such a build changes the catalog once it has `.lock`, before it asks for `.live`. The app's own connections stop taking them, and the thumbnail cache's own two are removed, since only the owner opens it.
 - If the lock can't be taken, it is tried again for a few seconds, since the lock of a crashed holder is freed late, and for as long as a holder that is closing still runs. If that fails, the catalog is not opened, and the message gives the reason.
 - The holder writes its process number and start time into the lock file, on Linux too, and is named from it. That counts only if such a process is running, since an old note stays after a crash. A holder that is frozen or hangs in a read keeps the lock:
   the message says so, and how to end it. When another Windows user has the catalog open, in a folder shared on purpose, it says that. The system frees the lock when its holder ends.
@@ -479,7 +478,7 @@ Compacting needs room for the catalog a second time (RM6), and starts only if th
 - A power cut or a crash of Windows is known by a mark that the app sets at its start, with the time Windows was started, and removes at a clean close. If the mark stands and Windows was started since, it was one of the two.
 - A checksum finds damage and does not repair it. Everything in the catalog can be made again, from the photos and from the user file (RM54). It does not find what was already wrong when it was written, nor a write that the
   drive left out, so the full check stays SQLite's own.
-- The user file has the same checksums, and is checked whole at each start and before each backup. A damaged one is made anew as RM54 says, the user is told, and no older backup is deleted until one succeeds again.
+- The user file gets the same checksums in stage 2. It is written anew with them and gets a new version, so that no older app writes into it without them (RM10a). It is checked whole at each start and before each backup, before stage 2 by SQLite's own full check alone. A damaged one is made anew as RM54 says, the user is told, and no older backup is deleted until one succeeds again.
 - The add-on is tested first with the write-ahead log, a checkpoint, compacting, a kill at each step and the app's file layer. If it fails, the rest of this rule holds without checksums.
 
 ### Clients, lists and search
@@ -585,7 +584,7 @@ Compacting needs room for the catalog a second time (RM6), and starts only if th
    - The 5 minutes, 3 days and 1 hour are chosen, not measured.
 7. **Wording.** A message says what happened to which photos or which drive, what the user can do, and what happens if they do nothing. It uses none of the app's inside words: not "journal", "pairing", "identity" or "decoder", but "what Windows remembers of the changes on E:".
 8. **Waits.** What takes longer than a second shows what is done, how far it is and what still works meanwhile, and can be stopped, or says that it can't. That holds for the backup before a removal or a Locate, for Locate's counting, a restore and a cut too.
-9. **One place.** The inbox's button is the one entry to everything that waits for the user, with one number: questions, offers, missing photos, leftover copies, files that failed. Settings stand in one panel. A photo's state, and what can be done with it ("Locate…",
+9. **One place.** The inbox's button is the one entry to everything that waits for the user: questions, offers, missing photos, leftover copies, files that failed. Its number of unread entries (point 3) is the only such number in the window. Settings stand in one panel. A photo's state, and what can be done with it ("Locate…",
    "Download", a waiting edit), stand in its details, which open from the grid and from the viewer.
 
 #### RM49. The programs
@@ -632,7 +631,7 @@ The user starts only `gallery.exe`. What has other tasks or other rights is a pr
 
 The app always sends its errors and crash dumps to the owner's Sentry server. It does not ask, and there is no setting for it.
 
-- **Library.** Sentry's own for Rust (`sentry`, with its `minidump` feature). Each program starts a second copy of itself at its start, which writes the dump when the program crashes, and only that program's or its helper's. The wait for it has a limit, after which the crashed program ends
+- **Library.** Sentry's own for Rust (`sentry`, with its `minidump` feature). Each program but the decoding helper and the system service starts a second copy of itself at its start, which writes the dump when the program crashes, and only that program's or its helper's. The wait for it has a limit, after which the crashed program ends
   without a dump, since a server that waits for ever would keep the catalog locked. The second copy looks for work 100 times a second, from sign-in on; what that costs is measured, and if it keeps the computer from resting, it is changed to wait. The parts that add details by themselves are off, and
   every report passes the app's filter of allowed fields first. The app's own way of sending takes the place of the library's (`Transport`), for the next point.
 - **Nothing gets lost.** A report is stored on disk before it is sent, and deleted only when the Sentry server has accepted it, which means the answer 200 without a limit for that kind of report. If that server loses it afterwards, that is accepted. The library alone sends once and deletes the dump whether that worked or not. What could not be sent is tried again
@@ -752,7 +751,7 @@ miss what the app on Linux changed.
   - When many differ, for example after new access rights on a whole drive, they are read in the background. The drive's row says how many and how long it takes, and that can be paused or postponed and goes on after a stop.
   - A journal record that names no change of the content, such as a new name or new access rights, only renews the stored change time.
   - Photos in cloud folders are compared by size and date only (RM16).
-- **After a gap, or on a drive without a journal,** the scan reads the MFT if the system service (RM49) is installed, also on a drive below RM51's limit. That read gives each file's own change time and NTFS's number of its last change. If the
+- **After a gap, or on a drive that had no journal until now,** the scan reads the MFT if the system service (RM49) is installed, also on a drive below RM51's limit. A drive without a journal gets one first (RM39); if it can't, it is walked. That read gives each file's own change time and NTFS's number of its last change. If the
   journal is still the same one, a file whose number was given after the gap began is read again even if its change time is the same, since a program can put that back too. In a journal that was made anew the numbers began anew as well, so there only the
   change time counts, and the drive's row says that such a change can be missed.
 - Without the service, a walk doesn't see a change if a program put back the change time too or told Windows not to renew it, if it was made through another name of the file until that name is opened, or if Linux's new
@@ -792,7 +791,7 @@ on. By one measurement 320 MB reached back 1 to 2 days on C:, D: and F: and 88 d
 The MFT is the drive's own table of its files. Windows reads it and hands out what it holds as a list (`FSCTL_QUERY_FILE_LAYOUT`): for each file its number, all its names with their folders, sizes, times, the number of its last change, and a number for its
 access rights. The system service (RM49) asks for this list, in place of a walk through the folders. The app has no code that takes the raw table apart.
 
-- **When.** A scan the user starts, the first one of an added folder included, reads the MFT if it has more folders to list than the drive's limit, or follows a gap (RM18), and walks otherwise. The limit is the number of folders whose walk
+- **When.** A scan the user starts, the first one of an added folder included, reads the MFT if it has more folders to list than the drive's limit, or if RM18 asks for it, and walks otherwise. The limit is the number of folders whose walk
   takes as long as the whole read with its sorting. The read always covers the drive's whole MFT, so each drive has a limit of its own, worked out from the size of its MFT and from times measured for its type. From
   the main read alone it is about 32,000 folders on E:, 1,500 on G: and 1,400 on F: (calculated). For a library folder that the catalog knows, the count is known. A new one is walked until that many folders have turned
   up, and what the walk stored stays. The folders of one drive share one read.
@@ -807,7 +806,7 @@ access rights. The system service (RM49) asks for this list, in place of a walk 
 - **Links and cloud files** have only a mark in the list, which does not say what they are. A folder that holds one is listed normally.
 - **One pass.** First the journal's position is noted, so that nothing that changes during the read is missed. The list is then asked for from its beginning to its end, and after a pause from the last entry on. It is never asked for in small ranges: where millions of entries are unused, as on D:, Windows searches through all of them before it answers, for
   each range again. Such a search took up to 48 s. It holds up no other program and can be broken off at once (both tested).
-- **Pause and eject.** Pausing the scan or ejecting the drive breaks off the request and closes the drive; the short waits of RM50 don't, and neither does the cutting of borders, which only makes it wait. After a pause the journal gives what changed since the read began. If the journal
+- **Pause and eject.** Pausing the scan or ejecting the drive breaks off the request and closes the drive; the short waits of RM50 don't, and neither does the cutting of borders, which only goes before it on the drive. After a pause the journal gives what changed since the read began. If the journal
   can't, or the server was restarted, the read starts over, and what was stored stays. A read that was stopped or failed marks nothing as missing.
 - **Giving way.** RM50 holds. One request is out at a time, and asks for no more entries than about 1 MB of the table holds. Larger ones are used only if stage 7's tests show that this is clearly slower.
 - **Check of each read.** Before it is stored, 1,000 folders spread over the library, but at most every tenth, are listed and compared with it in both directions. Where a size or time differs, the open file decides, since
@@ -859,7 +858,7 @@ The server follows each connected drive that holds photos of the library by its 
   - Missing is never final: a photo found later by its reference has everything back.
   - A photo of a format that only a newer version of the app knows is "not supported by this version", and never missing.
 - **Resume (D11).** A stopped scan goes on by itself, under its own number. The folders it had not finished are listed again, and so are those listed ahead and not written.
-  - A turned photo, a Retry or a new library folder does not stop a scan. A crop or a cut only pauses it.
+  - A turned photo, a crop, a cut, a Retry or a new library folder does not stop a scan. What the user started only goes before it on the drive (RM50).
   - While a scan runs or waits, its row shows how far it is and no other is offered. The button reads "Start again" and says what is given up. A scan whose drive or library folder is not the same any
     more starts fresh.
   - Changes made in finished folders while the app was closed are found by the journal pass (stage 7), and before that by the next full scan.
@@ -1097,7 +1096,7 @@ the drive there, the folder, the file), and the error's code second, since one c
 - For a failing drive only errors of the device count, not refusals or unknown errors. Each file counts once, after its last try, and one that had failed before doesn't count when it is tried again; else the 15,676 stored failures of E: could stop a sound drive.
 - A failing drive has two limits: 20 of the last 1,000 stops one that fails often, and 1,000 in all stops one that fails 1 file in 200, which the first misses. The question says how many failed out of how many,
   and whether in one folder or all over; in the second case it advises to copy the photos to another drive first. The answers are "Go on" and "Leave it stopped".
-- A drive's stop is for background work only. Photos can still be opened, and edits wait in the user file to be written. A sound drive with one damaged spot can be stopped too, so the
+- A drive's stop holds back background work and writing. Photos can still be opened, and edits wait in the user file to be written. A sound drive with one damaged spot can be stopped too, so the
   user can continue.
 - Every entry has its reason and a Retry, and one Retry does all. "May not be read" and "may not be changed" are two reasons.
 - The limits are in one place in the code. Those of a failing drive come from a simulation, not from a real one. The 1% and the day are chosen.
@@ -1281,7 +1280,7 @@ and the original is one click away.
   pixels it is cut without loss, and a cut is never moved to fit the grid.
 - **Changed elsewhere.** An edited version that another program has changed is not replaced without a question: replace it, or keep it as a photo of its own. If the original has changed since the cut was measured on it, the cut is not made, and the
   user is told. The same holds if the photo was rejected, or its border marked as none, while the cut waited.
-- **One set of data.** A rating, verdict, mark, turn or other detail given to one of the two holds for both, and is written into both files. The rectangle of a cut turns with them. If another program has given them two different ratings, the user is asked.
+- **One set of data.** A rating, verdict, mark, turn or other detail given to one of the two holds for both, and what RM55 writes into a file is written into both. The rectangle of a cut turns with them. If another program has given them two different ratings, the user is asked.
 - **The user file holds it** (RM54): which files belong together, the kind of the stack, and the edits with their rectangles. A file is in at most one stack, and no stack holds another. A stack holds files, not places, so moving or renaming one of them doesn't end it.
 - **Where the original is hidden.** It is left out of a folder's list and count only where its edited version stands in the same folder on the same drive. So a folder that holds the photo always shows one of the two, and its count fits its list. In different folders
   each shows in its own, and a list with subfolders shows both. A rejected stack counts as one hidden photo.
@@ -1323,7 +1322,7 @@ cut or other program ever meets a mixture, and a temp is never the only whole co
 - **After.** One transaction of the user file (RM54) stores the value and the photo's new number, size, date and change time, and the capture time if the write changed it, and removes the record. If the record is gone already, it stores nothing, so nothing is counted twice.
 - **At the next start,** or when the drive is back: if the file with the recorded number has the photo's name, only the transaction was missing. If not, the temp is deleted, and the edit, which still waits, is made again. This
   comes before any scan, pass, Locate or restore judges the photo.
-- The record stands in the user file, in a table of its own, apart from the edits that wait. Those go with the photo; the record stays until its temp is gone, also when the photo was removed meanwhile. One photo has at most one write at a time.
+- The record stands in the user file, in a table of its own, apart from the edits that wait. Those are deleted with the photo; the record stays until its temp is gone, also when the photo was removed meanwhile. One photo has at most one write at a time.
 - **Carried over** to the new file are the creation time, the attributes, extra streams and access rights of its own. A photo with several names (hard links) stays one photo: each name is swapped, and after a stop the rest follow.
 - If something can't be carried over, such as another owner, encryption, or a name in a folder the user may not write to, the photo is not touched. A rating or turn then stays in the user file only, as for a BMP or a video, and the
   photo's line says why. A cut only needs a new file beside the photo, and is refused with the reason in a folder that takes none.
@@ -1400,7 +1399,7 @@ The stage reaches the user's catalog in parts, each reviewed, tried on a test ca
 - **Preferences.** Both detections move into the user file (RM54), and the setting for writing into photos is removed (RM55). If the preferences can't be read or understood when the user file is first made, or are missing beside a catalog that has photos,
   both detections are off until the user turns them on, and one lasting message says so and why. In the file that stays, one bad field resets only itself. It is never overwritten without a copy, a save is flushed with its folder, and a preferences path that names the catalog is
   refused (SEC-029, SEC-109, SEC-112, SEC-113). Windows on two catalogs share this file and the learned numbers of reads (`drive-profiles.json`): each save reads the file again under a lock and changes only its own fields, so none takes back what the other set.
-- **A hold on reading originals.** A mark in the user's catalog holds every background pass that reads originals, those for thumbnails and placeholders included, until the shared read is built. The app and `pg-driver` obey it whatever the preferences say, since missing
+- **A hold on reading originals.** A mark in the user's catalog holds every background pass that reads originals already imported, those for thumbnails and placeholders included, until the shared read is built. The import of new and changed photos goes on. The app and `pg-driver` obey it whatever the preferences say, since missing
   preferences would else turn the thumbnail cache on and start such a pass.
 - **Rights of the data folder** (RM7): who else may read it or write to it is checked at each start, and logs, crash dumps and backups are closed to others.
 - **One opener** makes every SQLite connection, in tests too, and always sets the hardening of item 5. The caller says the access, and whether it attaches a file: only the rebuild and the connection that compacts
@@ -1449,13 +1448,13 @@ The stage reaches the user's catalog in parts, each reviewed, tried on a test ca
   allows.
 - **Decoder crashes and hangs** end only a helper process (RM26), which is the first program beside `gallery.exe`. With it come the program behind `cargo run`, the run folder, the fingerprint, and the helper's lines in the checks (RM49). Designed first:
   how the build profile, the features and the command line are passed on, how an editor's start button uses it, and what `pg-driver` does. How long a start takes with nothing changed is measured in the real app. RM42's test can follow.
-  With the helpers go the lowered priorities of the app's own threads (`crates/platform/src/priority.rs`: the import's readers and workers, and the pairing). The helpers get a low one instead (RM50).
+  Once the helpers are there, the app's own threads are no longer lowered in priority (`crates/platform/src/priority.rs`: the import's readers and workers, and the pairing). The helpers get a low one instead (RM50).
 
 **3. The catalog.**
 
 - **A damaged catalog is never replaced by an empty one.** Not for a corrupt page, a row the new tables refuse, a file that is no longer a database, path rules that can't be read, or a refused
   attach (SEC-092, SEC-094). One window says what is wrong, that ratings and marks are safe in the user file, and gives the choices: try again, repair, make the catalog again from the drives, choose another, quit. Each says what it keeps
-  and how long it takes. A catalog that is missing beside a user file, a backup or a kept file is asked about in the same way, not made new. The old file is always kept, under a new name and not as a copy, which would need its room twice. Damage found while the app runs is an entry in the inbox with the same choices. The texts that tell the user to rename a backup go.
+  and how long it takes. A catalog that is missing beside a user file, a backup or a kept file is asked about in the same way, not made new. The old file is always kept, under a new name and not as a copy, which would need its room twice. Damage found while the app runs is an entry in the inbox with the same choices. The texts that tell the user to rename a backup are removed.
 - **The repair of a damaged catalog** (`BOUNDED_MEMORY_PLAN` 2.2.7) leaves out what it can't read, lists it, and goes on without asking. That is another case than a migration, which leaves nothing out without
   asking (RM10a). It saves what takes days to make again, such as the hashes. The user's data doesn't depend on it, but if the user file is missing or damaged too, every record whose own row can be read is taken from the catalog's copy.
   It changes nothing in the damaged file, writes a new one, and goes page by page with SQLite's recovery extension, which also makes a damaged header anew. The plan's way by row numbers would drop everything below one damaged inner page, though its own pages are sound.
@@ -1475,7 +1474,7 @@ The stage reaches the user's catalog in parts, each reviewed, tried on a test ca
 
 **4. Damaged and crafted files.**
 
-- **Temps.** By a record of the catalog only a regular file is ever deleted whose name has the app's form with this catalog's ID and, once a number is recorded, that number (item 2, SEC-015). Nothing is ever copied from one.
+- **Temps.** By a record (RM53) only a regular file is ever deleted whose name has the app's form with this catalog's ID and, once a number is recorded, that number (item 2, SEC-015). Nothing is ever copied from one.
 - **Names.** A name from the catalog that no folder listing could have given makes the row a damaged one, and it is reported (SEC-016). Names that Windows reserves, such as `aux.jpg`, are allowed, though item 2 of the fix list refuses them: they can stand on a drive, and the app opens exactly the name. A scan opens folders without following links, and checks each name and file
   type (SEC-001, SEC-002, SEC-003, SEC-005). Before a write, the opened file is checked to be the catalog's, by its file reference too (SEC-128). If another file stands there, RM19 settles
   that name and the write goes on. Only a write that fails the check of its name or file type waits, uncounted, until the next listing of the folder.
@@ -1553,7 +1552,7 @@ The fix list follows at the end of stage 2, which needs its items 7, 8 and 13.
 
 - a photo with a rating, a verdict, a fix mark and a turn is saved over by another program, and one is on a drive that was renumbered and then located, through a real library folder; the import runs and the user rates
   during the walk. Afterwards each photo has one row, with the new rating and the old verdict and fix mark. The one on the renumbered drive keeps its turn. For the one saved over with another picture the turn is not
-  made, and the user is asked;
+  made, and the user is told;
 - a rated photo keeps its rating in each way that programs save: in place; a temp renamed over it; `ReplaceFile`; a backup by renaming; deleted and written again; each with the creation time kept and changed;
 - another photo that comes to a rejected photo's name, from a new card, by a renumbering, or as a file without capture time and preview, is never rejected. A rejected photo that is only saved again stays rejected. A folder that is renamed or
   moved, a library folder too, marks none of its photos missing;
@@ -1569,7 +1568,6 @@ The fix list follows at the end of stage 2, which needs its items 7, 8 and 13.
 - the counts and the answers before a library folder is removed are right. With the app killed at any batch its data is gone, a photo also in another library folder keeps everything, and the folder added again has new
   photos. With the unticked choice taken, the data is gone from each backup, and a backup disk that was away is done when it is back. Photos that were moved
   to another library folder just before keep their data, without a scan between. "Forget these photos…" asks with the counts and makes its backup, and a restore brings the data back;
-- "Undo" of an action on many photos (RM57) and of a "Locate" brings back each photo's own earlier value;
 - a photo that is moved, or whose folder is renamed, after a crash in mid-write is recorded as moved, and its write is finished at its new place. A folder that is swapped for a link during a scan leads nowhere else;
 - a log holds no rating and no mark: one session is run twice with other ratings and marks, and the two logs differ only in times and running numbers. A log is deleted after 90 days, that of a run still going included, file by file.
 
@@ -1579,7 +1577,7 @@ The fix list follows at the end of stage 2, which needs its items 7, 8 and 13.
   the app started still runs. A catalog on a network drive is refused with the reason;
 - a build refuses to convert an unmarked catalog or to make one with another layout anew, and after the step back from each part the catalog has exactly the layout of the build before it, which opens it without building anything anew, with every rating, verdict, mark and turn;
 - a data folder that others can read or write is told, and once closed no other Windows user reads a rating, a log, a crash dump or a backup in it;
-- with missing or damaged preferences no background pass reads an original of a catalog that has the hold, in the app and in `pg-driver`;
+- with missing or damaged preferences no background pass reads a photo already imported into a catalog that has the hold, in the app and in `pg-driver`;
 - a catalog with a damaged header or a refused row, and one with known pages damaged, leaf and inner, of `files`, `links` and the rating tables, is not replaced by an empty one, and after each choice every rating,
   verdict, mark and turn is there. The same damage with the user file missing too keeps every record whose own row can be read, and lists the rest. A catalog missing beside a user file or a backup is asked about;
 - random lives of a made-up library, with edits, scans, moves, copies, saves by other programs, the app's own writes, folders renamed and removed, "Locate", hard links and several drives, with the app killed, the power cut, the
@@ -1588,7 +1586,7 @@ The fix list follows at the end of stage 2, which needs its items 7, 8 and 13.
 - the user file is made from today's catalog with every rating, verdict, mark, waiting write, view and folder of it. One removed beside a catalog holds all writes and detections until the user confirms, and is then made again. So does an older one put in its place, whose old writes are never made, and a start
   without a change leaves the file as it was. A folder with both files put back from a copy, and another catalog that the user chose, write nothing into photos before the user has answered. A build refuses a newer user file, writes nothing into it, puts it aside and offers the backup from before the change. A value that a scan changed by rule can be put back;
 - a relative path, a foreign file and an old copy are refused as "Opening" says, one bad row fails no list, and no rename in a rebuild or backup replaces a file;
-- a backup is restored with every rating, verdict and mark, the turns that RM20 allows, and every saved view, folder and setting, also into an empty catalog whose photos are scanned afterwards, and with every stack whose files are there. The
+- a backup is restored with every rating, verdict and mark, the turns that RM20 allows, and every saved view, folder and setting, also into an empty catalog whose photos are scanned afterwards. The
   detections come on only if the user confirms them. A turn written into its file since the backup is not made twice, a rating changed or cleared in the app does not go back to the file's, a restore killed at any step
   goes on, and it can be undone. A restore of one folder, or of what is gone, changes nothing else, and the counts shown beforehand are right. One asked in the middle of a removal ends it, and nothing is deleted afterwards. A backup with a changed
   byte is refused before anything changes, and an empty app finds the backups on a connected drive;
@@ -1622,7 +1620,7 @@ The fix list follows at the end of stage 2, which needs its items 7, 8 and 13.
   the text around it;
 - a folder listing that points outside its buffer, a number from QML outside its range and an overlong line from ExifTool are errors, and an `exiftool` earlier on the search path is not started;
 - a video that names a second file opens it neither in `pg-video` nor in the player. A sample of every format on the list gives a poster and hands over its sound, in the shared build and in the static one, which also
-  decodes on the GPU. Samples are made up: with FFmpeg, and those of WMV3, VC-1 and WMA, which it can't write, with Windows' own encoders. Where neither can write a format, such as Sorenson 3 and MS-MPEG-4 v1, they are kept files that may be redistributed, never the user's;
+  decodes on the GPU. Samples are made up: with FFmpeg, and those it can't write (WMV3, VC-1, WMA Pro, Lossless and Voice) with Windows' own encoders. Where neither can write a format, such as Sorenson 3 and MS-MPEG-4 v1, they are kept files that may be redistributed, never the user's;
 - no content of an online-only file is read or written, a local one in the same folder is imported, and a known photo that goes online-only keeps its row, rating and thumbnail, also when the thumbnail cache is full or
   starts over. Stepping through a folder of them in the viewer downloads nothing, and a download that is cancelled leaves the photo online-only. Once by hand with a real cloud folder;
 - two connected drives with one serial are neither read nor written until the user says which one is the library's. The one refused is refused also when it is connected alone, and the answer can be changed. On Linux a drive without a UUID is refused with the reason;
@@ -1675,7 +1673,7 @@ Plans: [GUI_THREAD_PLAN](plans/GUI_THREAD_PLAN.md), to be rewritten before step 
    `D:\PhotoGallery\dev\runs`, to see which transaction made rounds fail with "database is locked". If it does not name the transaction, the case is made again on a made-up library. G1's histograms are built here with
    O2, O11, O14 and O27, since the target below can't be measured without them.
 7. **The reads** (RM6): each gets its name and its limit (`BOUNDED_MEMORY_PLAN` 1.2.8 with 8.3.6). The thumbnail cache's cleanup at each start, which goes through all photo numbers in one read of 1 to 5 minutes (`crates/catalog/src/work.rs:155`), is
-   cut into ranges, and so is every other read that the limit finds. Two things stay for the list's readers (LD23) until the old list is removed in stage 4: the commit that each start makes, and one connection open for the life of
+   split into ranges, and so is every other read that the limit finds. Two things stay for the list's readers (LD23) until the old list is removed in stage 4: the commit that each start makes, and one connection open for the life of
    the process.
 8. **The writer** (RM6), which is `BOUNDED_MEMORY_PLAN`'s edit worker (7.15.2). The library's start leaves the thread that stores ratings (`STARTUP_PLAN` 7.3). It copies from
    the user file, which stage 1 made (RM54) and which answers C13. It also copies the write-ahead log, with C7 and O21, and every other place that does so today stops. The revision (RM9) comes with it. Steps 5 to 8 are one design, which also says what becomes of today's queue
@@ -1712,8 +1710,8 @@ Plans: [GUI_THREAD_PLAN](plans/GUI_THREAD_PLAN.md), to be rewritten before step 
   file, and the old catalog stays. Going back gives the older app every present rating and mark;
 - a bit changed inside a stored value is found when its page is read by a list, and in the user file at the next start and before the next backup. The user is told, the user file is made anew from the catalog's copy, and no older
   backup is deleted. The repair of the catalog keeps everything else on that page (RM48);
-- the app is killed with edits that the catalog has not copied. At the next start each is seen in the first list, and a turn is made once. An edit is refused only for a stated cause: the photo is gone, another client changed the value meanwhile, or, for a
-  turn, the picture is another. Each refusal is told. A photo rated 3, written by the app and at once rated 4 has a 4;
+- the app is killed with edits that the catalog has not copied. At the next start each is seen in the first list, and a turn is made once. An edit is refused only for one of RM54's causes, each of which is tried, and each refusal
+  is told. A photo rated 3, written by the app and at once rated 4 has a 4;
 - a backup, a restore and the removal of a folder, each asked while the catalog has edits to copy, count and keep them. A record that crashes the copying twice is left out and told, and all others arrive;
 - a write that still waits can be withdrawn, and an edit on a full drive is told at once, with the old value shown again;
 - Ctrl+Z brings back exactly what was there for a rating, a verdict, a mark and a turn, "never rated" included, in the file too, and shows a photo that had left the list. It changes nothing when another client or program changed the value since, and
@@ -1782,7 +1780,7 @@ made-up catalogs.
 - an import on a made-up library is timed before and after the stage, for RM35;
 - a count changed by the test and a photo taken out of one sort are found and put right from the health panel (RM35);
 - with photos still to file, they differ only as the plan says;
-- a status row shows the first filing. A file of matches is gone when its view is, and after a crash at the next start. A backup finds the turns by their index, without reading every photo's row;
+- a status row shows the first filing. A file of matches is gone when its view is, and after a crash at the next start;
 - names that are no valid text have the same keys on Windows and Linux, and are found by a search for what can be read of them;
 - a folder of 10 million photos, like the largest real one, opens, sorts and jumps within the same targets as others;
 - a stop at any step of filling the search file leaves it right. It is made again only for another catalog ID, another key version, or a mark above the catalog's;
@@ -1811,7 +1809,7 @@ G6 of [FIRST_IMPORT_FOLLOWUPS_PLAN](plans/FIRST_IMPORT_FOLLOWUPS_PLAN.md); [MERG
 - **Stacks** (RM56) are built before anything makes one, and tested with made-up ones. The user file gets its tables for them, by a change that only adds, with its step back. A stack shows as one: a badge on the edited version with the number of files, the
   stack's own view, the switch between edited version and original in the viewer, and the deletion of the original. In an open list the edited version takes the place of its original until the list is opened again.
 - **Cuts** (RM56) come after them, as "Cut borders…".
-  - A cut is recorded in the user file when it is asked, with its rectangle and the picture it was measured on, and is made at the next start if the app was stopped. A backup need not hold a cut that waits, and the step back asks what to do with it.
+  - A cut is recorded in the user file when it is asked, with its rectangle and the picture it was measured on, and is made at the next start if the app was stopped. A restore brings no waiting cut back (RM20), and the step back asks what to do with one.
   - The stack is stored with the new file. The app adds that file to the library at once, with the original's data, and from then on a rating, mark or turn holds for both.
   - A photo that already has this cut is skipped where its edited version shows. One that has another gets its edited version made anew, by the swap (RM53).
   - A compressed BMP is cut without the ExifTool step, as in stage 1's cropped copies.
@@ -1843,11 +1841,12 @@ G6 of [FIRST_IMPORT_FOLLOWUPS_PLAN](plans/FIRST_IMPORT_FOLLOWUPS_PLAN.md); [MERG
 - "Stop" after 50 of 10,000 cuts leaves 50 edited versions and drops the rest, after a restart too, and says so. "Undo" moves the job's versions to the Recycle Bin but for one that was changed since, which it names;
 - the app is killed at each step of a cut, asked but not begun included. The original is whole, the cut is made exactly once, still waits, or its refusal is told, and no part of an edited version is left. A helper that falsifies files is found out here too;
 - stage 1's random lives run again with cuts, their undo and stacks: each photo keeps its data as there, each stack holds its own files, every count fits its list, and no folder that holds a photo shows neither file;
-- a user file with stacks goes back to the version before this stage and forward again, with ratings, moves and deletions in between, and no stack or rating is lost. If the two files then have different ratings, the user is asked;
+- a user file with stacks goes back to the version before this stage and forward again, with ratings, moves and deletions in between, and no stack or rating is lost. If the two files then have different ratings, the user is asked. A backup is
+  restored with every stack whose files are there, also into an empty catalog;
 - a photo whose rating, verdict (reject, maybe or pick), marks or turn the user changed so that it no longer passes the filter stays until the list is opened again, by F5 too, and a rejected one is dimmed;
 - crops and cuts over the whole list, the viewer's next and previous photo, its "N / M" and Reveal are right in a list that the window holds only a part of;
 - during a long scroll with an import running no photo stands in the grid twice, and once the view rests none is lacking;
-- under a narrow filter a photo that comes to match appears, and one that no longer does goes when the list is opened again or was changed by others;
+- under a narrow filter a photo that comes to match appears, and one that no longer does leaves the list when that is opened again, or at once if somebody else changed it;
 - a search by a folder's name lists the folders found, and nothing holds all of them;
 - the folder, the sort and the last photo are there after a kill right after they changed;
 - an ID above 2^53 and a missing value reach QML and come back unchanged;
@@ -1978,7 +1977,7 @@ Each item is a part that is finished by itself: reviewed, tried on a test catalo
 5. **Background work gives way** to the window (RM50, `PLAN` M4). First the test whether the helpers' low priority is enough for the processor. Then other programs: whether a service of the user's can ask for the last key or mouse move,
    what another program on a hard disk gains from the low priority, and what a virus scanner, a virtual machine and Linux do to the signs and the looks. This item is built before the run over E:.
 6. **The library panel** groups its folders under their drive, and the heading is the drive's row (RM39). A folder that spans several drives stands under the one it begins on, and names the others, each with its own state.
-7. **Speed:** X1 and the W and L rows that no stage has named yet, without W9 (RM35), measured with stage 3's filing in place. Reading in the order on disk and in larger pieces (L10) is built for each kind of drive where item 1's test shows a gain of at least 10% (chosen). The MFT read is added beside the walk, not in place of it, so they are not wasted.
+7. **Speed:** X1 and the W and L rows that no stage has named yet, without W9 (RM35), measured with stage 3's filing in place. Reading in the order on disk and in larger pieces (L10) is built for each kind of drive where item 1's test shows a gain of at least 10% (chosen). Stage 7's MFT read is added beside the walk, not in place of it, so what makes the walk faster is not wasted.
 
 The user is not asked to scan at the end of the stage. The journals of C:, D: and F: reach back only 1 to 2 days, so the positions would be lost before stage 7 uses them. Its first start asks (RM39).
 
@@ -2007,7 +2006,7 @@ The user is not asked to scan at the end of the stage. The journals of C:, D: an
 - what the process that owns the catalog holds during a scan and each pass stays under a limit written in the test, for 10,000 and for 10 million made-up photos;
 - on NTFS a file moved from a folder not yet listed into a finished one, while the scan is stopped, is not marked missing, and neither is one moved during an unbroken scan. The photos of a folder that was deleted,
   with folders inside, are marked missing at the end of a complete scan, and those of one that was moved, with folders inside, keep their data at the new place;
-- a photo turned during a scan does not stop it, and a crop only pauses it;
+- a photo turned during a scan does not stop it, and neither does a long job of crops or cuts;
 - a photo overwritten with its size and date put back is read again by the next scan, on NTFS and on ext4. One that only got new access rights is read once and keeps everything, and the app's own writes cause no read. A file whose
   listing is stale is read once, not at every scan. With new access rights on every file, the row says how many are read again, and that can be paused and postponed;
 - RM36's tests pass;
@@ -2081,7 +2080,7 @@ And with the system service:
 - a read that is paused goes on after its last entry and finds what changed meanwhile. A pause ends the read within a second, also on D:, where Windows searches through millions of unused entries, and no other program is held up. The drive can be ejected
   during a read. After a restart the read starts over;
 - a new library folder with more folders than the drive's limit goes over from the walk to the read, and one with fewer is only walked;
-- without the service, or when it doesn't answer, the scan walks. The cutting of borders during a read only makes it wait;
+- without the service, or when it doesn't answer, the scan walks. The cutting of borders during a read does not break it off;
 - no name from outside the library or from a locked folder is in the catalog or a log, and no temporary file is left, after a kill none beyond the next start;
 - a backup of the user's data exists from before the first MFT read. A drive that is followed can be ejected, also while its folders are being checked;
 - after a forced gap the app enlarges the journal by itself and offers the scan, and a drive without a journal gets one. A larger one loses no change, whether or not its ID stays. At the limit, or without room on the drive, nothing grows,
@@ -2150,9 +2149,9 @@ Not in order. The first is chosen when stage 7 is near.
 | First release to other people | [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) 12.11 to 12.13 | The owner's decision to release (RM41); the notices of the bundled parts; an installer in place of stage 5's recipe, which also runs Microsoft's own installer for the Visual C++ runtime, whose DLLs are not in the package; removing the app also removes its entries in the registry (RM52); signing and updates; the oldest processor supported; who receives the error reports; versions frozen; whether laptops whose ordinary disk reports itself as RAID (Intel RST) are refused (RM44), which nobody has measured; whether the 20 GB kept free can be lowered, since on a small disk an import would never start; a limit for the MFT read on kinds of drives that the owner doesn't have (RM51); a list of what each version changed |
 | Near-duplicates, the project's first goal | [PLAN](plans/PLAN.md) (M0, M3, M5), [TIER2_ANN_BAKEOFF_PLAN](plans/TIER2_ANN_BAKEOFF_PLAN.md) | The hand marks and the index comparison, which can start now. The comparison takes the candidates of both `PLAN` and `DATABASE`, and only those whose memory does not grow with the library. Then a model runtime; the design of the models' own run, apart from the first read (RM33); the hash storage; the design of pairs and groups, for which the points below hold; `PLAN`'s decisions 3 (mirrors) and 4 (heavy crops) and the trimming of 6; disk room, about 100 GB, which fits (RM20), and about 226 GB more (calculated) for the semantic model, which does not |
 | Web client on the phone | Stage 5's design | Stage 5; the choice of its interface; network access, login, certificates, and a test on the phone |
-| Several photos picked at once | [PAGED_GRID_PLAN](plans/PAGED_GRID_PLAN.md) 5.6, [MERGE_PLAN](plans/MERGE_PLAN.md) | Stage 4 |
+| Several photos picked at once, and with it the undo of an edit of many photos as one step (RM57) | [PAGED_GRID_PLAN](plans/PAGED_GRID_PLAN.md) 5.6, [MERGE_PLAN](plans/MERGE_PLAN.md) | Stage 4 |
 | Other shared pieces: tags and captions, written into the files (RM55), and a history for each file | [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) 3.3, 5.4, 10.9 | Stage 4 |
-| Deleting any photo to the Recycle Bin, and the list of what was recently removed | [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) | The history; what happens to a rating when a photo's last link goes |
+| Deleting any photo to the Recycle Bin, and the list of what was recently removed | [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) | The history; what happens to a rating when a photo's last link is deleted |
 | The check of the photos' files, then move and archive | [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) 10.3, 10.5, 10.7 | Stored hashes. The check comes first, so that files are known good before any is moved |
 | More on stacks: free crop and other edits, RAW with JPEG, brackets | [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) 7 | Stage 4 |
 | The other library features | [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md), in its own order, but for 12.2 (missing files), which stage 1 builds as "Locate" | Each its own. RM55 says what each does to the files, and what an export leaves out |

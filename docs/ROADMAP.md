@@ -1,6 +1,6 @@
 # Roadmap
 
-> Record: content as of commit `35dd66e5`, 2026-12-25.
+> Record: content as of commit `341a04a4`, 2026-12-25.
 
 The app shows and sorts a very large collection of photos and videos on the user's own drives. This file says what is built next, in what order, and which rules span several plans. Some rules hold a whole design;
 what they don't say is in the plan, and so is the status of a piece of work. Where a plan disagrees with this file, this file wins. Most plans still have to be corrected: each is when its stage begins or when it is [cleaned up](#cleaning-up-the-plans).
@@ -94,7 +94,7 @@ Contents:
 | Turn | A rotation the user gave |
 | Fix mark, border mark | The user's note that a photo needs work, and that what was found is not a border |
 | Temp | The new file that the app writes beside a photo before it takes the photo's name (RM53) |
-| Cut, crop | A cut makes a version of the photo without its borders, beside the original (RM56); a crop saves a cropped copy in a folder that the user chooses (RM22) |
+| Cut, crop | A cut makes a version of the photo without its borders, beside the original (RM56); a crop saves a cropped copy in a folder that the user chooses (RM22). A "free crop" is a later feature, and makes an edited version as a cut does |
 | Edited version | The file that a cut, or later another edit of the picture, makes beside the original, which stays as it is (RM56) |
 | Stack | Several files that the grid shows as one, such as an original and its edited version (RM56) |
 | Placeholder | The small blurred preview kept in the catalog. A photo whose content is only in the cloud is "online-only" (RM16) |
@@ -265,7 +265,7 @@ the catalog costs a rating.
   replaces, so passing it twice, or after a newer edit, changes nothing. If the catalog is lost in that moment, a photo that is then both moved and replaced again has to be located by the user (RM28). That is accepted.
 - After each scan the records without a photo are looked up in the catalog, not every file in the records. Until one is found it is a missing photo (RM46), but for an edited version that the app can make again (RM56).
 
-**Changes by rule.** A scan changes the user's data only by RM17, RM19 and RM28. The old value is set aside with its cause and time, for a year, and the user can put it back.
+**Changes by rule.** What the app finds out about a file, in a scan or at any other look, changes the user's data only by RM17 and RM19. A Locate changes it by RM28. The old value is set aside with its cause and time, for a year, and the user can put it back.
 
 **One at a time.** The removal of a library folder, "Forget these photos…", a Locate, a restore, a step back and a conversion never run together. Another one is refused with the reason, but for a restore: it first ends a removal or a Locate that is under way, and that is not
 continued. Scans and passes stop at their next step and go on afterwards; a scan of a removed folder ends. Compacting waits for all of them.
@@ -421,7 +421,7 @@ A last one dated in the future, after a wrong clock, doesn't keep the next from 
 Each user file has an ID, which it keeps when it is made anew from the catalog's copy or restored. Backups are counted and deleted for each ID, so an empty start never pushes out the backups of the library before it: those are listed apart, and only the user
 deletes them. A test copy (stage 3) writes none into the user's folders.
 
-**When data is gone.** Each backup is compared with the one before. If a rating or mark is gone that neither an edit of the user's nor a rule took away (RM54 records both), whatever the number, the app asks, with "That is right" and
+**When data is gone.** Each backup is compared with the one before. If a rating or mark is gone that neither an action of the user's (an edit, a removal, a Locate, a restore) nor a rule took away (the user file records them all), whatever the number, the app asks, with "That is right" and
 "Compare and restore", and no older backup is deleted until it is answered. How the user takes back a change to many photos is in RM57.
 
 **Where.** On the catalog's drive and on a second disk. The app proposes a folder on the other physical disk with the most room, and uses it once the user has agreed or chosen another. Another partition of the catalog's own disk
@@ -440,7 +440,7 @@ since a date, and why. A second place that is behind is a line in the settings, 
 - A turn is restored only if the picture is unchanged since the backup, since the turn may have been written into it. The others are listed.
 - Data of a photo that was located (RM28) since the backup goes to the photo at its new place.
 - A photo that the catalog doesn't have yet gets its data when a scan finds it, as RM54 says. Until then it is a missing photo that the user can locate (RM28). Library folders brought back into a catalog without their photos are scanned as added ones, and what still waits is a line in the result.
-- No old write is queued, but for a turn that waited and whose picture is unchanged. About ratings that are not in their files the app asks as after an older user file (RM54).
+- No old write is made by itself. About ratings that are not in their files, and turns that waited and whose picture is unchanged, the app asks as after an older user file (RM54).
 - It shows which settings and folders change. The detections come on only if the user confirms them there.
 - The catalog's ID stays as long as no ID in the catalog can come to mean another thing.
 
@@ -524,8 +524,8 @@ Compacting needs room for the catalog a second time (RM6), and starts only if th
   value.
 - **Long lists.** A list or a question that can hold thousands of entries comes in pages, with a number and a summary first, and with one answer for all or for a folder.
 - The server ties a client's ID to its connection, so no device can use another's.
-- The connection carries the numbers, for a web client a WebSocket (O27 of `WEB_CLIENT_TECH_DECISIONS`). The change numbers on `files` and `links`, which the scan reads, stay. Tombstones, delta sync,
-  `files_log` and `log_horizon` are removed.
+- The connection carries the numbers, for a web client a WebSocket (O27 of `WEB_CLIENT_TECH_DECISIONS`). The change numbers on `files` and `links`, which the scan reads, stay. Tombstones and delta sync
+  are not built, and `files_log` and `log_horizon` are removed in stage 3.
 
 #### RM46. Where the user is told and asked
 
@@ -859,7 +859,7 @@ The server follows each connected drive that holds photos of the library by its 
   - Missing is never final: a photo found later by its reference has everything back.
   - A photo of a format that only a newer version of the app knows is "not supported by this version", and never missing.
 - **Resume (D11).** A stopped scan goes on by itself, under its own number. The folders it had not finished are listed again, and so are those listed ahead and not written.
-  - A turned photo, a crop, a cut, a Retry or a new library folder does not stop a scan. What the user started only goes before it on the drive (RM50).
+  - A turned photo, a crop, a cut, a Retry or a new library folder does not stop a scan. A turn, a crop or a cut only goes before it on the drive (RM50).
   - While a scan runs or waits, its row shows how far it is and no other is offered. The button reads "Start again" and says what is given up. A scan whose drive or library folder is not the same any
     more starts fresh.
   - Changes made in finished folders while the app was closed are found by the journal pass (stage 7), and before that by the next full scan.
@@ -938,7 +938,7 @@ What stands at the photo's path decides, wherever the app opens an original: to 
   either (RM27). So a drive that was away for part of the scan costs nothing, and the scan keeps no record of it. This holds for whole folders and for retries too. When the drive is back at the same folder, its photos
   are there again without a scan.
 - A photo is saved over only by a file on the same drive.
-- Each write of the app's gives the photo a new number, which the catalog stores in the same step (RM53). A record left by a stop waits for the photo's own drive, also while another drive stands at the path.
+- Each write of the app's gives the photo a new number, which the user file stores together with the value that was written (RM53). A record left by a stop waits for the photo's own drive, also while another drive stands at the path.
 
 #### RM19. What became of a photo
 
@@ -1646,7 +1646,7 @@ Plans: [GUI_THREAD_PLAN](plans/GUI_THREAD_PLAN.md), to be rewritten before step 
 1. **The migration that builds a new file** (RM10a), before any change to a large table. What the owner's lock makes needless (RM7) is removed.
 2. **One scan design**, before any of its tables. Stages 6 and 7 build on it, and add no other scan table. It settles:
    - the record that the walk, the MFT read and the journal pass all hand over (L12), hard links and followed links included;
-   - the scan's state in the catalog (RM27): what was finished, not found and skipped, how far the pairing is, where a resume starts, and the state of a first scan. It is in the catalog, not in temporary tables of one connection. The table `bulk_walks` belongs to the import and not to this;
+   - the scan's state in the catalog (RM27): what was finished, not found and skipped, how far the pairing is, where a resume starts, and the state of a first scan. It is in the catalog, not in temporary tables of one connection. The table `bulk_walks` that `BOUNDED_MEMORY_PLAN` 2.1.23 plans belongs to the import (stage 6) and not to this;
    - a row and a state for every folder, with the due time of one that could not be read, and two rows for two folders that differ only by case (RM30). For that `folders` is made again, the merged folders and the keys
      below them too, with their three rules of uniqueness: `mfolders.key`, `folders(parent_id, name_key)` and `folders_path_key`. `links` need no rewrite if the IDs of the folders and of the merged folders stay;
      The first conversion makes this table and gives it a row for every folder that has photos; the ones without get theirs when stage 6's walk stores them;

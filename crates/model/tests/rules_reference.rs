@@ -1,6 +1,6 @@
 //! The keys against the reference corpus (`reference_keys.tsv`). The corpus was recorded from the earlier keys: its
 //! folder and name keys are the per-character lower case of the time. Today's keys are the per-unit upcase through the
-//! embedded table (`docs/plans/CATALOG_SIZE_PLAN.md`, D1), so the corpus's keys are now the old fold, kept as the
+//! embedded table (`docs/reference/NAMES.md`), so the corpus's keys are now the old fold, kept as the
 //! record, and the tests state how the new fold may differ from it.
 //!
 //! - **Equivalence:** two characters are one name under the new fold exactly when they were under the old one, except

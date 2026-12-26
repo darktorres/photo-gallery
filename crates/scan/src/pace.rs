@@ -12,7 +12,7 @@ pub(crate) const BATCH: usize = 10_000;
 
 /// The page cache a walk holds on its catalog connection, at least, in bytes (`Catalog::cache_at_least`), given back when the
 /// walk ends. A batch inserts into the pages of `files`, `links`, `folders` and their indexes across the catalog, which the
-/// lane's 8 MiB kept reading again and spilling (FAST_FIRST_IMPORT_PLAN step K); the set aside indexes' builds sort in
+/// lane's 8 MiB kept reading again and spilling (K in `docs/reference/FIRST_IMPORT.md`); the set aside indexes' builds sort in
 /// it too. A fixed size chosen for speed: the cache holds at most this many pages, whatever the library's size.
 pub const WALK_CACHE: u64 = 64 * u64::MIB;
 

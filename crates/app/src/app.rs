@@ -76,7 +76,7 @@ pub struct App {
     /// [`App::shutdown`] has run: a second one (the drop's) does nothing.
     shut: AtomicBool,
     /// [`App::stop`] left the library's job running past its wait: [`App::shutdown`] then closes the catalog connections
-    /// without the merge that would wait on the job's own connections (IMPORT_FAILURES row B).
+    /// without the merge that would wait on the job's own connections.
     job_left_running: AtomicBool,
     /// [`App::stop`] has run (set when it ends, whether or not the job was left running). [`App::shutdown`] runs it first
     /// when it has not: the lanes and services hold catalog connections until they stop.

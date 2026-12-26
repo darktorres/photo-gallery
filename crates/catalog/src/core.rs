@@ -226,7 +226,7 @@ impl Catalog {
     /// Raise this connection's page cache to at least `bytes` until the guard is dropped, which restores and gives back
     /// as [`Catalog::bounded_cache`] does; a cache already that large is left as it is. A walk holds it (`pg_scan`): its
     /// batches insert into the tables' and indexes' pages across the catalog, which a writer's small cache keeps reading
-    /// again and spilling (FAST_FIRST_IMPORT_PLAN step K). A fixed size chosen for speed, held only for the walk.
+    /// again and spilling (K in `docs/reference/FIRST_IMPORT.md`). A fixed size chosen for speed, held only for the walk.
     pub fn cache_at_least(&mut self, bytes: u64) -> Result<BoundedCache<'_>> {
         let before = pg_dbfile::cache_size(&self.conn)?;
         if before < bytes {

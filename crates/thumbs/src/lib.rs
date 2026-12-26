@@ -987,7 +987,7 @@ mod tests {
         assert_eq!(DECODES.get(), decoded_first, "the memo stops the batch before its decode");
     }
 
-    /// The pass in the run's log (section 3.6 of the import tracing plan): `pass.thumbs` is covered by its steps (the
+    /// The pass in the run's log: `pass.thumbs` is covered by its steps (the
     /// setup, the pipeline's, the finish), its flows balance (every file fed is made, not stored, changed, failed, stopped
     /// or discarded), and it says what it ran with (`thumbs.config`, `thumbcache.config` at the cache's open) and what it
     /// did (`thumbs.finished`).

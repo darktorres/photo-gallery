@@ -4,7 +4,7 @@
 //! `AnalysisWriter::store_hashes`).
 //!
 //! The owed set is built and sorted before the pipeline starts (`Cursor::build`: the `cursor.build` and `cursor.sort`
-//! spans, D-2 of `docs/plans/IMPORT_TRACING_PLAN.md`), on the lane's thread, as a step of its own: its size is the pass's
+//! spans, D-2 in `docs/reference/LOGGING.md`), on the lane's thread, as a step of its own: its size is the pass's
 //! total and its `pending.hashes`, and no reader waits on it.
 
 use std::path::{Path, PathBuf};

@@ -129,7 +129,7 @@ impl LaneTuner {
                 Some((readers, entry)) => (Prior::of_profile(readers, entry.mb_s * 1e6, kind), "profile"),
                 None => (Prior::of_kind(kind), "kind"),
             };
-        // Where the tuner starts, and why: the drive's stored profile, or its kind's prior (IMPORT_TRACING_PLAN, §3.5).
+        // Where the tuner starts, and why: the drive's stored profile, or its kind's prior.
         tracing::debug!(
             pass = pass.name(),
             kind = kind_name(kind),

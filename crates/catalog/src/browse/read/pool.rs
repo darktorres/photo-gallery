@@ -1,10 +1,11 @@
-//! A list read through several connections at once (GRID_LOAD_PLAN L5): the read is the wait, and eight connections read the
-//! drive about five times as fast as one. One connection cuts the scope into pieces (the crate's own `pieces` module) and keeps
-//! its read open to the end; the state it reads at is a snapshot ([`pg_sqlite::Snapshot`]), which the eight readers and the
-//! totals' connection begin their reads at, so all read the same rows, whatever is written meanwhile. The pieces are handed on
-//! in the list's order, as the one connection's read hands them on ([`Catalog::listed_grid_parts`]), and give the same parts.
+//! A list read through several connections at once (`docs/reference/IO.md`, "Reading the catalog", which has the LD decisions
+//! named below): the read is the wait, and eight connections read the drive about five times as fast as one. One connection
+//! cuts the scope into pieces (the crate's own `pieces` module) and keeps its read open to the end; the state it reads at is a
+//! snapshot ([`pg_sqlite::Snapshot`]), which the eight readers and the totals' connection begin their reads at, so all read
+//! the same rows, whatever is written meanwhile. The pieces are handed on in the list's order, as the one connection's read
+//! hands them on ([`Catalog::listed_grid_parts`]), and give the same parts.
 //!
-//! The pool's connections read through the read-ahead file layer ([`pg_sqlite::read_ahead`], L6), by the kind of the catalog's
+//! The pool's connections read through the read-ahead file layer ([`pg_sqlite::read_ahead`]), by the kind of the catalog's
 //! drive (LD24), and share the page cache one list connection has.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -38,7 +39,7 @@ use crate::role::{DEFAULT_CACHE, Role};
 pub const READERS: u8 = 8;
 
 /// How many pieces each reader may be ahead of the one handed on next. With four, at most about 235,000 rows waited for their
-/// turn, and the read was as fast as with no limit (L5).
+/// turn, and the read was as fast as with no limit.
 const AHEAD: usize = 4;
 
 /// The connections a list is read through, opened at its first list and kept: the cutter, the totals' connection and the

@@ -848,7 +848,7 @@ type Naming<'t> = (u64, Option<&'t str>, &'t str);
 
 /// The names due: each mounted volume whose catalog row differs from what the drive carries (its label, which is empty
 /// when it could not be read, and its GUID path, which is empty when not known). A volume the catalog has no row for is
-/// not due and not owed: its write would change nothing, yet take the write lock each time (VOLUME_OFFLINE 4.10: 98 write
+/// not due and not owed: its write would change nothing, yet take the write lock each time (in one import 98 write
 /// transactions in 14 minutes for 5 such volumes, retried on the backoff). Its name is written by the pass that follows
 /// the row's making: a folder's add and a walk that changed the catalog wake the records worker
 /// ([`MountWatch::volume_rows_changed`]).

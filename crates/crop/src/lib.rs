@@ -37,7 +37,7 @@ use pg_writeback::{ReplaceError, replace};
 use pg_model::num::count_u64;
 use pg_span::{Class as Step, Counts, TallyHandle, Unit};
 
-// The run's log of a save and a cut (section 3.7 of the import tracing plan). Each pass's span (`pass.crop`, `pass.cut`)
+// The run's log of a save and a cut. Each pass's span (`pass.crop`, `pass.cut`)
 // is the scope of its tallies. On the pass's thread, the plan is a step (`crop.plan`) with each file's catalog reads in
 // it (`crop.plan.source`). On the pipeline's workers, each file is a unit (`crop.file`) whose steps are nested in the
 // pipeline's: the presence check of a cut (`cut.present`, through the library's shared catalog), the check that the file

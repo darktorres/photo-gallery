@@ -1,6 +1,6 @@
 # Heap profile: scan, import and the passes (dhat, 2026-11-01 and 2026-11-02)
 
-> The runs below were made with the `gallery` command line, which is gone (`docs/plans/HEADLESS_SESSION_PLAN.md`, phase A2).
+> The runs below were made with the `gallery` command line, which is gone.
 > The same passes run as `pg-driver run --passes <names>`; the recipe under "Workload and runs" uses that.
 
 Every Rust heap allocation of the scan, import, borders and thumbnail passes, measured with dhat

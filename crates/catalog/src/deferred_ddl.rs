@@ -11,7 +11,7 @@
 //! **A stop.** A walk's builds stop when the walk is stopped (the app closing, a preemption: [`build`]'s `stop`), the
 //! one running as well: its `CREATE INDEX` is interrupted, its transaction rolls back, and its row stays owed. A build of
 //! 100M rows outlasts the app's close; cut off by the process's end it would be lost all the same, and hold the close
-//! meanwhile (FAST_FIRST_IMPORT_PLAN row R6).
+//! meanwhile (R6 in `docs/reference/FIRST_IMPORT.md`, which has the letters used below too).
 
 use pg_dbfile::expect_rows;
 use pg_model::location::Location;
@@ -26,10 +26,9 @@ use crate::transaction::{checkpoint_truncate_by, write_transaction};
 use crate::types::{SCAN_LEASE_SECS, stored_location, under_params};
 
 /// The indexes a first import sets aside: written in near-random order per new row, and read by no statement of the walk
-/// (each reader is gated, [`gate`]). Measured at 1M files (FAST_FIRST_IMPORT_PLAN, Results): each of these two saved the
-/// walk about 2.4 s for a 0.8 s build; `files_seq` saved 0.3 s for a 0.4 s build and `links_name` none for 0.8 s, so those
-/// stay live (step N). The gates name what each read needs, whatever is set aside: a row an older set left is still made
-/// again from its statement.
+/// (each reader is gated, [`gate`]). Measured at 1M files: each of these two saved the walk about 2.4 s for a 0.8 s build;
+/// `files_seq` saved 0.3 s for a 0.4 s build and `links_name` none for 0.8 s, so those stay live (N). The gates name what
+/// each read needs, whatever is set aside: a row an older set left is still made again from its statement.
 pub(crate) const DEFERRABLE: &[&str] = &["files_to_import", "files_present_order"];
 
 /// What the import's list reads (`cursors::import_cursor`): the pending files by volume and place.
@@ -207,7 +206,7 @@ fn build_each(
 }
 
 /// Whether the walk of `root` that begins now continues a first import: the first import's speedups that stay exact on
-/// the rows an earlier walk of it left (FAST_FIRST_IMPORT_PLAN row R1, decision D7) are kept on it. It holds when
+/// the rows an earlier walk of it left (R1) are kept on it. It holds when
 ///
 /// 1. `root` is a library folder, and no walk of it has completed (a complete walk stamps its `scans` rows finished,
 ///    `Catalog::finish_scan`; a stopped or crashed one leaves its row open, and its scan request with it);
@@ -218,7 +217,7 @@ fn build_each(
 /// On an empty catalog it holds trivially. What it keeps, and why each stays exact on the rows a stopped walk wrote:
 ///
 /// - **The set-aside indexes** (V2, `ScanLease::set_aside_indexes`): the gates hold whatever rows there are, so this is
-///   the cost rule (D2) widened by D7, and the stopped walk's owed indexes are taken over ([`adopt_orphaned`]) rather
+///   a rule of cost only, and the stopped walk's owed indexes are taken over ([`adopt_orphaned`]) rather
 ///   than made and dropped again. Under (2) and (3) every gated read is of `root`'s own files, which wait for the
 ///   import's end as they did while its first walk ran.
 /// - **Not kept: the reads by identity skipped (L) and the relist's probe skipped (R2).** The `None` prior they answer
@@ -272,7 +271,7 @@ pub(crate) fn first_walk_continues(conn: &Connection, rules: PathRules, root: &L
 /// for (`scan_requests`, kept until its complete walk ends) and whose walk continues a first import
 /// ([`first_walk_continues`]). `prepare` then leaves them owed (R6): that walk begins with them set aside, so making them
 /// at the start would hold the app's start for a build of the whole table only for the walk to drop them again. Under
-/// that rule's (2) and (3) the reads they gate are of that folder's own files. Otherwise `prepare` makes them (D4).
+/// that rule's (2) and (3) the reads they gate are of that folder's own files. Otherwise `prepare` makes them.
 pub(crate) fn left_to_a_continuation(conn: &Connection, rules: PathRules) -> Result<bool> {
     // One row per library folder asked for: a handful.
     let pending: Vec<(i64, Vec<u8>)> = conn

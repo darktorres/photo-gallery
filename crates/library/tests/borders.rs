@@ -99,7 +99,7 @@ fn an_unreadable_file_stays_due_for_the_next_pass() {
     std::fs::remove_dir_all(Path::new(&images)).expect("the test's images are removed");
 }
 
-/// The borders pass in the run's log (section 3.6 of the import tracing plan): `borders.find` is covered by its steps (the
+/// The borders pass in the run's log: `borders.find` is covered by its steps (the
 /// setup, the pipeline's, the finish), its flows balance (every file fed is found, none, undecodable, unreadable, changed
 /// or stopped), and it says what it ran with (`borders.config`) and what it did (`borders.finished`).
 #[test]

@@ -3,7 +3,7 @@
 How the scanner and the read passes behave on drives other than the library's HDD, investigated 2026-11-01.
 **Decision: only NTFS is supported for now.** The file-system table records what would break elsewhere. The behaviour described there is how Windows file systems are documented and
 known to behave. Checked 2026-11-13 on this machine: the FAT32 and network-share refusals, and junction and
-file-symlink handling on NTFS. Not tested against this code: exFAT, ReFS, and OneDrive placeholders.
+file-symlink handling on NTFS. Not tested against this code: exFAT, ReFS, and files of a cloud program.
 
 ## What assumes NTFS
 
@@ -48,14 +48,25 @@ read at once, and folders on one drive stay one stream.
 - **A disk whose backing can't be seen** (a virtual or file-backed disk, Storage Spaces, iSCSI, an unknown bus, on Linux a
   RAID array or a device over several disks) may share a spindle with another such disk, so its drive is unsupported: it gets
   no lane, and its root is refused when it is added (below). Physical drives are not merged with it.
-- **If a library folder's drive can't be told**, its root gets no lane, and it is not merged with the other roots (the old
-  collapse of every root into one lane is gone; `docs/plans/LANE_FORMATION_PLAN.md`). Its folder has no lane, and its files
-  wait under the offline notice until the drive returns, and their queued writes wait parked on it: the writer releases them
-  when the drive is connected again (a change of the drives wakes it).
-- **No escape hatch.** `serial_drives` and `--serial`, which put every folder in one lane, are removed on both platforms
-  (`docs/plans/STORAGE_AND_CLEANUPS_PLAN.md`, phase B3), and no setting forces one lane. On Windows the setups they were for
-  are refused (below). On Linux a device-mapper device over one disk (LUKS or LVM on one disk) is followed to that disk, so it
-  shares the disk's lane.
+- **If a library folder's drive can't be told**, its root gets no lane, and it is not merged with the other roots
+  ([LANES](LANES.md)). Its files wait under the offline notice until the drive returns, and their queued writes wait parked on
+  it: the writer releases them when the drive is connected again (a change of the drives wakes it).
+- **No setting forces one lane.** On Windows the setups that would need it are refused (below). On Linux a device-mapper
+  device over one disk (LUKS or LVM on one disk) is followed to that disk, so it shares the disk's lane.
+
+### How the app learns that a drive came or went
+
+The table of mounted drives is read once at the start and again when the system reports a change (`crates/platform/src/mounts/`). No timer reads it. Measured on Windows 10 (22H2), 2026-12-06:
+
+- **Windows.** `CM_Register_Notification` works without administrator rights, for the arrival and removal of a volume and, for each volume, for its events. A handle opened with access 0 is enough, and can be closed after registering.
+- A drive letter or a folder mount that is added or removed is reported by `GUID_IO_VOLUME_NAME_CHANGE` on that volume, 0.1 to 0.25 s after the call, in 24 of 24 tries on NTFS, also with the computer busy. Two earlier runs had one report
+  that came 8.6 s late and one that never came, both unexplained. Other file systems were not measured.
+- The mount manager's own notice (`IOCTL_MOUNTMGR_CHANGE_NOTIFY`) needs administrator rights.
+- A volume keeps its GUID path through a new format, a new label, a detach and going offline, so its serial is read again when the volume reports `DISMOUNT` or `MOUNT`. A clone attached beside its source has another GUID path and the same serial; attached
+  alone it has the source's.
+- A locked BitLocker drive keeps its mount point, and its identity can't be read (`0x80310000`): it shows as unreadable, not as away.
+- **Asking does not wake a disk.** The listing, the volume query and an open with access 0 left a sleeping hard disk asleep.
+- **Linux.** `poll` for `POLLPRI` on an open `/proc/self/mountinfo` reports every change. The file is opened before the first read, so no change is lost.
 
 ### Which disks are supported (Windows)
 
@@ -63,10 +74,10 @@ Only NTFS on plain physical disks. After the network, removable, link and NTFS c
 (`crates/scan/src/refusal.rs`, step 7) asks the drive probe (`pg_platform::drive::Drives`, the same one the lanes use) for the
 folder's drive, and refuses an opaque one (`RefusedReason::OpaqueDisk`): a virtual or file-backed disk (VHD, VHDX),
 Storage Spaces, a RAID controller, iSCSI, or an unknown bus. The rule is the probe's own (`OPAQUE_BUSES`), not a second
-list. A USB disk is taken; its kind is `Unknown`. SCSI and SAS are taken: "SCSI" in the rule is read as iSCSI (to be
-confirmed). A probe that can't be read refuses the folder (`Fact::Drive`). A folder already in the library on such a
-disk gets the same refusal at its next scan, through the folder ledger. Linux is unchanged: ext4 and the like are
-accepted, and opaque devices stay `DriveKey::Opaque`.
+list. A USB disk is taken; its kind is `Unknown`. SCSI and SAS are taken. A probe that can't be read refuses the folder
+(`Fact::Drive`). A folder already in the library on such a disk gets the same refusal at its next scan, through the folder
+ledger. On Linux an opaque device is refused in the same way (`DriveKey::Unsupported`), and so is a volume without a block
+device, such as btrfs, ZFS or overlay.
 
 Not measured: a SATA or NVMe disk behind a RAID driver (Intel RST "RAID On") may report the RAID bus, and be refused.
 Every scan test on Windows runs the real check, so a machine whose temp folder is on such a disk fails them.
@@ -79,7 +90,7 @@ Every scan test on Windows runs the real check, so a machine whose temp folder i
 | ReFS                                              | Refused when added or scanned (not NTFS). Its file IDs are 128-bit, and the 64-bit `FileId` collides when one doesn't fit.                                                                                                                                                                                                                                                                                                                                                                       | Refused                                      |
 | Network shares (SMB; on Linux, NFS, CIFS and SMB) | Refused when added or scanned: on Windows a UNC path by its text and a mapped network drive by its drive type, as a removable drive is (`crates/scan/src/refusal.rs`). The file IDs come from the server, which may give none or unstable ones.                                                                                                                                                                                                                                                  | Refused                                      |
 | An accepted root that reports zero file IDs       | `FileId` is 0. The folder is unreadable and reported with the other unreadable folders, not dropped silently (S-17.7 decision 10).                                                                                                                                                                                                                                                                                                                                                               | Reported                                     |
-| OneDrive / cloud-synced folders (on NTFS)         | Their files are reparse points (cloud tags) even when local. A placeholder file that already has a row keeps it and gets no content from the listing. A placeholder with no row is not added at all: the scan's message says it was indexed, but no row is written (checked 2026-11-13 with a file symlink, which takes the same path; S-17.7 decision 9). A reparse folder is not descended. Whether OneDrive placeholders carry the reparse attribute is untested here: this machine has none. | New placeholders missing; existing rows kept |
+| OneDrive / cloud-synced folders (on NTFS)         | Their files are reparse points (cloud tags) even when local. A placeholder file that already has a row keeps it and gets no content from the listing. A placeholder with no row is not added at all: the scan's message says it was indexed, but no row is written (checked 2026-11-13 with a file symlink, which takes the same path; S-17.7 decision 9). A reparse folder is not descended. What such files and folders look like in a listing is in [NTFS](NTFS.md), "Cloud folders", and stage 1 of the roadmap changes all of this (RM16). | New placeholders missing; existing rows kept |
 
 On the non-NTFS volumes, masking to 48 bits makes the read order meaningless, which is harmless: queue depth
 still helps.
@@ -101,7 +112,8 @@ commit (the Linux job runs the catalog, scan and platform tests).
   from the server and can be unstable or duplicated. FAT (`vfat`, `msdos`) and exFAT roots, as on Windows: they store
   no inode numbers, so the kernel derives each one while the volume is mounted, and a file's number is not the same
   after a remount. The kernel's pseudo file systems (`/proc`, `/sys`, ...). A mount under a root is checked the same
-  way (`refusal::check_mount`). Every other type is accepted, `9p` (WSL's drvfs) included. The other Unix systems refuse every
+  way (`refusal::check_mount`). `9p` (WSL's drvfs) and tmpfs are refused as unsupported drives, and so is every type that is
+  not on the list of local ones (`LOCAL_FS_TYPES`). The other Unix systems refuse every
   root (`refusal::check_root` fails closed). Each refusal is a `pg_model::refusal::RefusedReason`, worded by the client.
 - **Bind mounts:** a folder whose identity is already on the walk's path is not descended and is counted as a loop
   (`ScanStats::loops`, S-17.7 decision 11). A folder reached at two paths neither of which is above the other (a bind

@@ -2,7 +2,7 @@
 
 How fast each catalog engine can build the catalog of a fresh import of a 100M-file volume (E:'s size), bulk-built
 from the stream an MFT sweep gives. The results, and what they mean, are in
-[docs/plans/DATABASE.md §9](../../docs/plans/DATABASE.md#9-bulk-build-at-25m-and-100m-records). It runs natively on
+[docs/reference/DATABASE.md §9](../../docs/reference/DATABASE.md#9-building-a-catalog-at-once). It runs natively on
 Windows. It is its own workspace: RocksDB and the Postgres client aren't the app's dependencies.
 
 - `src/gen.rs`: the input, a deterministic E:-shaped volume. It has folders with Pareto-distributed sizes in a random

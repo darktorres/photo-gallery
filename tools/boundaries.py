@@ -38,7 +38,7 @@
    `fs::read_to_string`, `fs::copy`, and a `use` of std's `read`, `read_to_string` or `copy`) appear only in the files of
    `FILE_OPENERS`, each with its reason. Every read of an original goes through pg-platform's
    `open_read_keep_times` (or its `open_path_keep_times` and `read_keep_times` forms), which leaves the file's
-   last-access time alone (`docs/plans/DISK_ORDER_READS_PLAN.md` A4); a std open would update it.
+   last-access time alone (`docs/reference/IO.md`); a std open would update it.
 10. Sizes: a size in bytes is written in the shared units, `4 * u64::MIB` in Rust (`pg_model::bytes`) and `4 * MIB` in
    Python (`tools/pgtools.py`). No shift (`4 << 20`, `bytes >> 20`), no `* 1024` or `/ 1024`, no 1,048,576 or
    1,073,741,824 spelled out, and no unit defined in another file. This rule reads every Rust and Python file of the

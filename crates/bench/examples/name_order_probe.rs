@@ -1,5 +1,5 @@
 //! The name order, measured before deciding whether the folder tree and the grid sort by the user's Windows locale
-//! (`docs/plans/CATALOG_SIZE_PLAN.md`, D1: the stored key is the upcase order today).
+//! (`docs/reference/NAMES.md`: the stored key is the upcase order today).
 //! `cargo run --release -p pg-bench --example name_order_probe -- <names> <run folder> [locale=NAME]...`.
 //!
 //! The names are synthetic and deterministic: a word and a number (`img9`, `Holiday 12.jpg`), two words, or random

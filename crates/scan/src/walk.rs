@@ -5,9 +5,9 @@
 //!
 //! A folder is listed in one of two ways.
 //!
-//! - **Inline** (a folder of at most [`INLINE_ENTRIES`] rows and entries). Its rows are read before its listing, as
-//!   SCAN_OPTIMIZATION Phase F does (`ScanLease::folder_rows_upto`), and its listing is kept in a Vec. The walk decides
-//!   each entry in listing order against those rows: the rows are the folder's state from before the listing.
+//! - **Inline** (a folder of at most [`INLINE_ENTRIES`] rows and entries). Its rows are read before its listing
+//!   (`ScanLease::folder_rows_upto`), and its listing is kept in a Vec. The walk decides each entry in listing order
+//!   against those rows: the rows are the folder's state from before the listing.
 //! - **Streamed** (more rows than that, or more entries). A folder with more rows is not listed first. One with more
 //!   entries is found so by its first listing (`gather`), which stops at the first kept entry past the bound and keeps
 //!   none of them (3.1.4c): a failure it meets before then (an I/O error, an entry with no file ID) leaves the folder
@@ -15,9 +15,9 @@
 //!   per-entry decision in listing order (`Walker::relist`), with an identity probe per entry (`ScanLease::probe`) in
 //!   place of the folder's rows.
 //!
-//! ## Why the per-entry probe keeps Phase F's guarantee
+//! ## Why the per-entry probe is as safe as the inline read
 //!
-//! Phase F reads the rows before the listing so that a write-back committed during the listing is seen as a change, and
+//! An inline folder's rows are read before the listing so that a write-back committed during the listing is seen as a change, and
 //! the batch then writes nothing over it (`ScanWriter::record_file`, `ScannedFile::prior`). The relist keeps that guarantee
 //! with a different read: the relist's mark (the change number, `meta.seq`) is read before its listing begins, and each
 //! entry is probed by identity at a later instant. A row changed after the mark has a `changed` past the mark, so the probe
@@ -45,7 +45,7 @@
 //! A child's key is its parent's key and then `u64::MAX - index`, where `index` is its place in the listing, so the
 //! smallest key is the last entry and the pool's order is the stack's order (`order.rs` gives the names' keys).
 //!
-//! ## What the walk records (IMPORT_TRACING_PLAN §3.2)
+//! ## What the walk records (`docs/reference/LOGGING.md`)
 //!
 //! - **Steps.** The walk's thread is in one *exclusive* step at a time ([`WalkTallies::steps`]): taking the next frame
 //!   (`scan.pop`), the checkpoint and its pause (`scan.checkpoint`, `scan.paused`), the wait for a worker's listing
@@ -1053,7 +1053,7 @@ const AHEAD_DROPPED: Class = Class::flow("scan.ahead_dropped");
 /// folder and every [`CHECK_EVERY`] entries of a relist.
 macro_rules! flows {
     ($($field:ident => $name:literal,)*) => {
-        /// The walk's count flow so far (IMPORT_TRACING_PLAN §3.2), one plain counter per flow class: what the walk's
+        /// The walk's count flow so far, one plain counter per flow class: what the walk's
         /// thread (or a worker's) counted, published to the flow tallies of the walk's span.
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         struct FlowCounts {
@@ -1138,7 +1138,7 @@ impl FlowCounts {
     }
 }
 
-/// The walk's balances (IMPORT_TRACING_PLAN §2.3, F16): each whole is the sum of its parts, checked when the walk's span
+/// The walk's balances (F16): each whole is the sum of its parts, checked when the walk's span
 /// closes. Declared once the walk has ended and its flows are published (a walk that fails leaves through its error, with
 /// its flows part-way).
 ///
@@ -1289,7 +1289,7 @@ impl WalkTallies {
 }
 
 /// The steps the walk times per entry: each a batched tally (a local sum, added to the shared tally every 1,024 entries
-/// and when the walk ends), within the per-entry budget (IMPORT_TRACING_PLAN §2.4).
+/// and when the walk ends), so that an entry pays little for it.
 struct PerEntry<'a> {
     probe: pg_span::Batched<'a>,
     list: pg_span::Batched<'a>,
@@ -2379,7 +2379,7 @@ pub(crate) fn walk_leased<L: Listing>(
     })
 }
 
-/// The walk's tracing of its look-ahead (IMPORT_TRACING_PLAN F18, F19): the drops published while the walk runs, and the
+/// The walk's tracing of its look-ahead (F18, F19): the drops published while the walk runs, and the
 /// workers' listings in the trace stream.
 #[cfg(test)]
 mod look_ahead_tracing {

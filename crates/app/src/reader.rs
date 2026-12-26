@@ -3,7 +3,7 @@
 //! clipboard, and the folder a Reveal opens, so the inbox reads nothing on the window's thread. Three threads run them, each
 //! with its own catalog connection (`Lane`): the grid's list, which can take minutes; the tree and the counts, which can
 //! take seconds; and the quick reads, which wait behind neither. The list's thread reads a list in parts through a pool of
-//! connections of its own besides (`ListPool`, GRID_LOAD_PLAN L5), which it opens at its first list. Each thread runs its
+//! connections of its own besides (`ListPool`), which it opens at its first list. Each thread runs its
 //! requests one at a time, oldest first, and each has a kind of its own, so none cancels another.
 //!
 //! A `Session` is one client's end of it (the desktop has one). Each of its kinds keeps only its newest request: a
@@ -203,7 +203,7 @@ fn record(kind: Kind, how: &str, took: std::time::Duration) {
 }
 
 /// What a request reads with: its thread's connection (or why there is none), and on the list's thread the connections a list
-/// is read through (`ListPool`, GRID_LOAD_PLAN L5), which open at its first list.
+/// is read through (`ListPool`), which open at its first list.
 pub(crate) struct Reach<'a> {
     catalog: pg_catalog::Result<&'a Catalog, &'a pg_catalog::Error>,
     pool: Option<&'a mut ListPool>,

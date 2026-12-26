@@ -1,14 +1,14 @@
 # Profiling
 
-> The `gallery` command line that many runs here were made with is gone (`docs/plans/HEADLESS_SESSION_PLAN.md`, phase A2).
+> The `gallery` command line that many runs here were made with is gone.
 > Read `gallery <pass>` as `pg-driver run --passes <name>` against a home folder of its own, and `gallery perf <file>` as
 > `pg-driver log summary <file>` on that run's file (the perf log is gone: every run writes its run file, see
 > [Reading the run file](#reading-the-run-file)). The recorded numbers are unchanged.
 
 How the app's CPU cost is measured, and what the measurements say. Costs are counted in **instructions executed**, not
 time: the tools below instrument every instruction, so the counts are exact and do not depend on clock speed or
-machine load. Every number states the binary, the command and the data it was measured on. The open items and the
-leads that were not acted on are in [PROFILING_PLAN.md](../plans/PROFILING_PLAN.md).
+machine load. Every number states the binary, the command and the data it was measured on. What is still to be measured
+is in [OPEN_ITEMS.md](../plans/OPEN_ITEMS.md), "Needs a run".
 
 ## Tools
 
@@ -421,7 +421,7 @@ Two runs gave exactly the same counts (63,494,636 and 50,648,725 instructions, g
 even 0.1% shows. gungraun's estimated cycles, from callgrind's cache simulation, are 86.4 M and 68.7 M.
 
 > **The resize rows are from the old resampler.** They were measured with Lanczos3 through `fast_image_resize`. The
-> thumbnail path has since moved to Magic Kernel Sharp 2021 in linear light, one resize for every pipeline
+> thumbnail path has since moved to Magic Kernel Sharp 2021 on the sRGB bytes, one resize for every pipeline
 > (`crates/codec/src/resize.rs`, `a70d174`). The Lanczos rows describe the pipeline that no longer runs; the new
 > resize has not been measured.
 
@@ -1390,4 +1390,3 @@ status line doesn't show.
 - [HEAP_PROFILE.md](HEAP_PROFILE.md): heap totals of a scan, an import and the borders and thumbnail passes.
 - [JPEG_DECODERS.md](JPEG_DECODERS.md) and [JPEG_ENCODERS.md](JPEG_ENCODERS.md): the JPEG measurements.
 - [THUMBNAILS.md](THUMBNAILS.md): the thumbnail resize, encode and priority measurements.
-- [PROFILING_PLAN.md](../plans/PROFILING_PLAN.md): what is still to measure, and the leads not acted on.

@@ -1,4 +1,4 @@
-//! A list in another order than the name's (GRID_LOAD_PLAN L4): read in name order, each entry with its sort key, and then put
+//! A list in another order than the name's: read in name order, each entry with its sort key, and then put
 //! in the key's order. Beside the entries there are 16 bytes a photo, its key and its place; the order is sorted by several
 //! threads; the first entries are handed on at once, copied out; and then each entry is moved to its place once, in the memory
 //! it is in, so the list is never held twice. Entries with the same key stay in name order.
@@ -8,7 +8,7 @@ use pg_model::grid::{Entry, GridPart, GridSplit};
 use super::entry::SORT_COLUMN;
 
 /// The threads a list is sorted on, as many as read it through the pool (LD2): at 24 million photos eight sorted the order in
-/// 0.8 s (M26).
+/// 0.8 s.
 const THREADS: usize = 8;
 
 /// The bits of an [`Ordered`] that hold the entry's place in name order.

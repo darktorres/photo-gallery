@@ -22,7 +22,7 @@ a copy of the Pinterest folder, copied to `D:\PhotoGallery\datasets\pinterest`.
 - 189,528 files, 30 GB, average 170 KB (p50 126 KB, p99 548 KB).
 - Counts, one definition (checked against `files.txt`, 187,806 rows, and the folder's extensions): **187,806 image files**
   are the eval's images (every `files.txt` row); of them 187,614 are `.jpg` and 192 are `.png` or `.webp`.
-  The other **1,722 files are not images** (189,528 − 187,806), excluded for now: the 2026-11-17 snapshot in IMPORT_READS_PLAN counts 1,712 videos (875 WebM, 837 MP4), so 10 are unaccounted for until a recount. Other docs cite these counts from here.
+  The other **1,722 files are not images** (189,528 − 187,806), excluded for now: a count of 2026-11-17 gave 1,712 videos (875 WebM, 837 MP4), so 10 are unaccounted for until a recount. Other docs cite these counts from here.
 - **98.4% of files are `.mozjpeg.jpg` re-encodes**, so byte-identical matching finds few
   duplicates. The decoded-pixel hash and the perceptual tiers matter more.
 

@@ -243,9 +243,9 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
 /// migration's seed, and a prepare has brought the file to this build's version before it calls this: a catalog without
 /// the row is an error.
 ///
-/// It is also the commit a list's pool needs (GRID_LOAD_PLAN LD23): a log with no commit since the file was opened has no
-/// state SQLite can name for other connections to read at (`ListPool`), and a clean close leaves the log empty. The keeper
-/// that made it stays open as long as the app, so the log keeps one.
+/// It is also the commit a list's pool needs (LD23 of `docs/reference/IO.md`): a log with no commit since the file was opened
+/// has no state SQLite can name for other connections to read at (`ListPool`), and a clean close leaves the log empty. The
+/// keeper that made it stays open as long as the app, so the log keeps one.
 pub(crate) fn begin_run(conn: &Connection) -> Result<()> {
     let advanced = conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'run'", [])?;
     Ok(expect_rows(advanced, 1, "the meta row run")?)
@@ -383,7 +383,7 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
 /// with the name index (`links_mn`): its entries are the name key function's values, which the algorithm changed, so it
 /// is rebuilt from the rows by this build's function (on the connection's registration, `schema::register`).
 #[cfg(test)]
-#[expect(dead_code, reason = "the key_version mark's writer (CATALOG_SIZE_PLAN); no caller yet, see the ledger")]
+#[expect(dead_code, reason = "the key_version mark's writer; no caller yet (docs/plans/OPEN_ITEMS.md)")]
 pub(crate) fn set_key_version(conn: &Connection, rules: PathRules) -> Result<()> {
     set_mark(conn, "key_version", &key_version_text(), |tx| {
         recompute_keys_oracle(tx, rules)?;

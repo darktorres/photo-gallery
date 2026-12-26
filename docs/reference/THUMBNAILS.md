@@ -77,14 +77,14 @@ WebP 1.88 TB, AVIF 1.47 TB.
 
 - Compression moves the embedding more than the size does, and tall images (a 256 px-high
   infographic is ~120 px wide) lose the most. A re-analysis source would need ≥ 512 px at near-lossless
-  quality, i.e. several TB. **So thumbnails are sized for display only** (PLAN §9 decision 1), and any
+  quality, i.e. several TB. **So thumbnails are sized for display only** (PLAN §6), and any
   model wanted later should run in the ingest pass (decision 2), which reads the originals anyway.
 
 ## Background task priority (M1 import, `dups2`, 2026-10-30)
 
-> Superseded: idle priority was removed. Every background pass now runs its threads at BelowNormal CPU priority, with
-> normal I/O priority (`crates/library/src/inner.rs`; `docs/plans/STORAGE_AND_CLEANUPS_PLAN.md`), and the command line
-> this was measured with (`dce78ba0:crates/cli`) is gone. The measurement below is kept as recorded.
+> Every background pass now runs its threads at BelowNormal CPU priority, with normal I/O priority
+> (`crates/library/src/inner.rs`). Idle priority was removed by decision, without comparing the two. The command line this
+> was measured with is gone.
 
 The thumbnail task ran at idle **CPU** priority, with normal I/O priority. Windows' background mode
 (`PROCESS_MODE_BACKGROUND_BEGIN`) also throttles I/O on an idle disk: with it the task ran at 64 files/s, and at

@@ -1,13 +1,12 @@
 //! Where each volume is mounted now: the mount table. The catalog stores no drive letter
-//! (`docs/plans/NTFS_MFT_SCAN_PLAN.md`, Catalog, "Paths relative to their volume"): a folder is a location, its volume and
+//! (`docs/reference/CATALOG_MODEL.md`, "Paths relative to their volume"): a folder is a location, its volume and
 //! its place on the volume, and a volume keeps its identity (its stable serial, [`crate::dir::Lister::stable_volume`])
 //! under whatever letter it is given. The table turns the one into the other at the edges: the location of a path the
 //! user gives ([`MountTable::locate`]), and the path the system opens for a location ([`MountTable::full`]). A volume in
 //! no mount is offline, or unavailable when the records name it and its mount could not be read. A mount whose volume has
 //! no stable identity, or shares one with another device, is refused: the table keeps its points, so a folder under them is
 //! located nowhere, rather than on the volume above it (the owner's decision of 2026-12-03). A mount whose identity is not
-//! read yet is unready, and is refused the same way until it is. This is also the mounted-volumes listing of
-//! `docs/plans/MOUNT_POINTS_PLAN.md` (work package 7).
+//! read yet is unready, and is refused the same way until it is.
 //!
 //! A table is a value: the system's ([`read_system`], read in the background from the start on, and again when a device
 //! comes or goes: until the first read ends the table is [`MountTable::unknown`]), or one a test makes

@@ -570,7 +570,7 @@ fn folder_keys_are_made_per_unit() {
     }
 }
 
-/// Gate G4 of `docs/plans/CATALOG_SIZE_PLAN.md`, on a real catalog's names (read-only, any layout):
+/// The order of a name's key (`docs/reference/NAMES.md`), on a real catalog's names (read-only, any layout):
 /// `PG_TEST_CATALOG=… cargo test -p pg-catalog real_names -- --ignored --nocapture`.
 ///
 /// - **Order:** the names sorted by the new key (each part's upcase, unit by unit) against the old one (each part

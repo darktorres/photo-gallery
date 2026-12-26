@@ -33,7 +33,12 @@ The decisions from the old file, each with its status.
 7. **Typed boundaries.** Built for facets (`pg_client::facets`, the facet index at the boundary), sort (`pg_client::sort`, `sort_choice`; index 0 is ascending by name, the others are descending), viewer codes (`i32` with a test per code), and URLs (`viewedFullUrl` on `GalleryModel`).
 8. **Prefs.** Built. `pg_app::store::JsonStore<T>` (load, `.bad` quarantine, temp-and-rename, `serde(default)`). `gallery.json` is the only prefs file; `desktop.json` is no longer read.
 9. **Paths.** Built. See the baseline. The planned `Ext::of_name_utf16` is replaced by `Ext::of_name_bytes`, which returns `None` for non-UTF-8 names.
-10. **Facades.** Partly built. A facade exists where it holds logic or owns an object QML calls by id. `ViewsMenu` is a separate file. The remaining facade work is in S-12 (step 12, open).
+10. **What belongs in QML (F-48).** No component has a facade of its own. The rules, held by review and by the QML lint:
+    - A decision about the app's state (what is shown, selected, started, counted or saved) belongs to the Rust object that owns that state, and QML forwards the call or shows what the object reports. The owners are `Shell`, `GalleryModel` (places in the
+      grid), `FolderModel` (places in the tree, reveal), `Notices` and `LogModel` (selection), `Filters` (counts), `YandexSearch` (results and preview) and `Library` (folders).
+    - A component that only presents (layout, focus, scroll position, animation, opening dialogs) stays in QML.
+    - A component takes its values as required properties and reports a change by a signal. It calls no model to make a decision. Where a binding would read a property of a typed model, the window passes the value in, so the QML lint stays clean.
+    - Lookups in tables that Rust owns are allowed: `Words` for texts, `KeyMap` for keys.
 11. **Localisation.** Built. Fluent (`fluent-bundle` 0.16, `unic-langid`), with `crates/wording/locales/en/*.ftl` and the `Words` facade in QML. `en` is the only shipped locale; `--locale=pseudo` runs the pseudo-locale.
 12. **Crate splits.** Built (S-20). The pass crates are split out of `pg-library`. The ledger records one deviation in S-20.3.
 13. **Verification.** Built with gaps. `just lint` (includes the wasm32 check of `pg-model` and `pg-client`, machete, ruff, markdownlint, `lint-qml`; `just deny` runs `cargo deny`), `just test`, `just qmltest`, `just shots`, `just perf`, `just fuzz-smoke`. CI is in place but red at `15ca4e1` (S-15).
@@ -71,7 +76,5 @@ The state in sections 1 to 4 was checked on 2026-11-12 by reading the code and t
 ## 6. Risks (current)
 
 1. **CI is red at `15ca4e1`** (S-15). A Windows test on crop borders and Linux `cargo doc` links. Until a green run, the S-15 claim "CI passes" is not true.
-2. **Facades and the `CurrentItem` spike** (S-12, open). The last part of the QML split.
-3. **Measurement** (S-13.5, S-16). The LTO and inlining decisions and the `round_done` stage are unmeasured.
-4. **Reviews** (S-21). Eleven REVIEW rows remain, each needing a measured before and after.
-5. **Web stack.** Undecided. The desktop plan does not depend on it, and the code keeps `pg-model` and `pg-client` wasm32-clean.
+2. **Measurement** (S-13.5, S-16). The LTO and inlining decisions and the `round_done` stage are unmeasured.
+3. **Web stack.** Undecided. The desktop plan does not depend on it, and the code keeps `pg-model` and `pg-client` wasm32-clean.

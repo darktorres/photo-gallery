@@ -1,6 +1,5 @@
 //! The address of a result's file, parsed once: the only kind of address the app fetches. A result's address comes from
-//! Yandex's page, so it is checked here: http or https, a host, and no user name. The same type is what the security
-//! plan (`docs/plans/SECURITY_HARDENING_FIXES.md` §3) calls `ResultUrl`.
+//! Yandex's page, so it is checked here: http or https, a host, and no user name (`docs/reference/REVERSE_SEARCH.md`).
 
 use url::Url;
 

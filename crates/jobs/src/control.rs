@@ -2,7 +2,7 @@
 //! thumbnail height, quitting). It holds no text: whoever shows the progress formats it (the command line, the app).
 //! The phase and the progress are the model's (`pg_model::progress`); the clock they are timed by is here.
 //!
-//! A run can have lanes (one per drive, `docs/plans/MULTI_DRIVE_LANES_PLAN.md`): [`Control::lane`] makes a child of the
+//! A run can have lanes (one per drive, `docs/reference/LANES.md`): [`Control::lane`] makes a child of the
 //! root that has its own stop, its own pause and its own progress, and shares the root's global pause, its stop and the
 //! hooks. The root's pause stops every lane's clock; a lane's pause stops that lane alone; the root's stop stops every
 //! lane. A lane's round is admitted by [`Control::begin_round`], which waits while the lane is held or blocked.

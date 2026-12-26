@@ -1,8 +1,8 @@
-// The one set of controls in each of its states (plan 2.1, section 3): every control is made and drawn in its window, and the
-// colour, size or opacity its state asks for is checked. Plain, primary, danger, link and small buttons; enabled, disabled and
-// busy; the focus ring; checked and unchecked boxes; valid and invalid fields; the new shared pieces (the dot, the progress bar,
-// the list's row fill and pane, the panel's frame, the level's mark and tile). A state that draws wrong fails here, before a
-// screenshot shows it.
+// The one set of controls in each of its states (docs/reference/WINDOW.md, 2.1): every control is made and drawn in its
+// window, and the colour, size or opacity its state asks for is checked. Plain, primary, danger, link and small buttons;
+// enabled, disabled and busy; the focus ring; checked and unchecked boxes; valid and invalid fields; the new shared pieces
+// (the dot, the progress bar, the list's row fill and pane, the panel's frame, the level's mark and tile). A state that
+// draws wrong fails here, before a screenshot shows it.
 import QtQuick
 import QtQuick.Controls.Fusion
 import QtTest

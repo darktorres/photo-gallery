@@ -3,8 +3,8 @@
 //! drive go one after the other, since two readers on one spindle fight over its head.
 //!
 //! A root gets a lane only when its drive is known and supported: a root whose drive is unknown, unsupported, unplugged or
-//! whose folder is missing forms no group and merges with nothing (`LANE_FORMATION_PLAN.md`, the rule "act only when
-//! certain"). The grouping (`plan`, `assign`) is pure, so it is tested without a disk. The probes that ask the disks are
+//! whose folder is missing forms no group and merges with nothing (`docs/reference/LANES.md`: act only when
+//! certain). The grouping (`plan`, `assign`) is pure, so it is tested without a disk. The probes that ask the disks are
 //! `probe_place` (the root's folder where the mount table puts its volume, its drive through a `Drives`).
 
 use std::collections::{BTreeMap, BTreeSet};

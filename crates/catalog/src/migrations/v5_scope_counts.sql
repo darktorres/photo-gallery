@@ -1,4 +1,4 @@
--- Version 4 to 5: the lane totals' counts, kept by triggers (docs/plans/LANE_TOTALS_PLAN.md, D11, D12, D15, D17 to D21, D-L27).
+-- Version 4 to 5: the lane totals' counts, kept by triggers (docs/reference/LANES.md: D11 here is D-T11 there, and so on).
 --
 -- Three new columns on `files` are the unreadable marks of the passes (D11, D15, D21): each is the run number (`meta.run`)
 -- the mark was made in, and a mark counts only in that run. D20: a change of a file's content clears its marks
@@ -26,7 +26,7 @@
 -- roots change (a removal, or an add that replaces roots), after the roots row has changed. The count that makes the
 -- rows from the library is `root_sets::fill`; the rebuild's derive makes them in one statement, `root_sets::backfill`.
 --
--- No trigger sorts (FAST_FIRST_IMPORT_PLAN row T, `schema::a_links_write_sorts_nothing_in_its_triggers`): a key is built by
+-- No trigger sorts (as in version 4, `schema::a_links_write_sorts_nothing_in_its_triggers`): a key is built by
 -- a scan of `roots`, testing each root against the file's present links, without an ORDER BY and without a DISTINCT. The scan
 -- was meant to be in id order and is not: SQLite takes the index of `folder_id`. Version 6 pins it to the table.
 

@@ -1,5 +1,6 @@
 -- Version 3 to 4: the triggers that keep a file's values from its links, and those that unpark its queued writes, cost
--- the same per row whatever the file's links (FAST_FIRST_IMPORT_PLAN step T). Their rules are unchanged; no row changes.
+-- the same per row whatever the file's links (T in `docs/reference/FIRST_IMPORT.md`). Their rules are unchanged; no row
+-- changes.
 --
 -- A file's (size, mtime) is that of its present link with the greatest (mtime, size). It was read as
 -- `ORDER BY mtime DESC, size DESC LIMIT 1`, which `links_file (file_id, missing)` can't give in order, so each read sorted

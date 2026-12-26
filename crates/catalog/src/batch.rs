@@ -201,7 +201,7 @@ pub(crate) fn with_ceiling<T>(ceiling: u64, f: impl FnOnce() -> T) -> T {
 /// with [`RESTART_BUSY`] as its busy budget (or the connection's own, when that is shorter; the connection has its own
 /// again after it), then, when the RESTART was busy (a reader held frames it could not wait out), a [`RESTART_PAUSE`] for
 /// that reader to finish. A RESTART that was not busy left no reader to wait for, so no pause: every ceiling hit paid it
-/// before (FAST_FIRST_IMPORT_PLAN, 1.4.6). `stop` is checked before each step, and a set flag ends the work there.
+/// before. `stop` is checked before each step, and a set flag ends the work there.
 ///
 /// The work over the ceiling is the span `catalog.wal_ceiling` (plan §3.1): the ceiling and the WAL's bytes when it was
 /// found over it, and at its end the log's bytes (`wal_bytes_after`), whether it paused (`paused`, once the RESTART has

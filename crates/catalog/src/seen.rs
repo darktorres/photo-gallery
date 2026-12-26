@@ -33,7 +33,7 @@ impl ScanLease<'_> {
     /// Decides one listed file of a relist (3.1), by its identity: the file's row as the catalog holds it now, read in
     /// one snapshot, one read per file (the relist keeps no folder's rows in RAM).
     ///
-    /// **Why the per-entry read is as safe as the folder's rows read before the listing (Phase F).** The mark is the
+    /// **Why the per-entry read is as safe as the folder's rows read before the listing.** The mark is the
     /// change number, read before the folder's listing began. A write to a row stamps the row's `changed` with a new
     /// number, taken in the write's own transaction, past every mark read before it (`prior_states` relies on the same
     /// stamp, and so does `FolderRows::unchanged`'s caller). So a row whose `changed` is at or below the mark has not
@@ -51,7 +51,7 @@ impl ScanLease<'_> {
     /// The inline path (a folder of at most `INLINE_ENTRIES` rows and entries) keeps its folder's rows, read before the
     /// listing, as before.
     ///
-    /// **A walk that began on a catalog with no files reads nothing** (FAST_FIRST_IMPORT_PLAN row R2, as row L does for
+    /// **A walk that began on a catalog with no files reads nothing** (R2 in `docs/reference/FIRST_IMPORT.md`, as L does for
     /// `ScanLease::prior_states`): every entry is `Changed` with no prior, and the batch's own lookup in its transaction
     /// (`ScanWriter::record_file`) stays the authority. A first import's probes all missed, one read each (8.85M of them,
     /// 40.4 s, on E:). The rows such a walk can find are its own and those written since it began. Its own row at the

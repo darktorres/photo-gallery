@@ -88,7 +88,7 @@ missing_docs = "warn"
 # Unsafe code is denied everywhere: a crate with none `forbid`s it at its root, and an unsafe item says why with
 # `#[expect(unsafe_code, reason = "...")]` where it is declared (CU-005).
 unsafe_code = "deny"
-# Phase 5 of docs/plans/CLIPPY_LEDGER.md: rustc lints, enabled with their hits fixed in the tree.
+# rustc lints whose sites are all fixed. The ones still to come are in docs/plans/CLIPPY_LEDGER.md.
 unsafe_op_in_unsafe_fn = "deny"
 unnameable_types = "warn"
 single_use_lifetimes = "warn"
@@ -101,7 +101,7 @@ macro_use_extern_crate = "warn"
 meta_variable_misuse = "warn"
 unused_macro_rules = "warn"
 non_ascii_idents = "warn"
-# Phase 6 of docs/plans/CLIPPY_LEDGER.md: every value an expression statement produces is used. Its sites are fixed on every
+# Every value an expression statement produces is used. Its sites are fixed on every
 # target. An old value that nobody wants is dropped by an operation that says so (`pg_model::containers`,
 # `pg_model::meter`, `pg_dbfile::any_rows`, `pg_span::set_field`), not at the call.
 unused_results = "deny"
@@ -139,18 +139,17 @@ cast_precision_loss = "deny"
 # Every `as` is replaced by a conversion that says what it does: `From`, `try_from`, or a named helper.
 as_conversions = "deny"
 
-# Phase 5 of docs/plans/CLIPPY_LEDGER.md: clippy lints, enabled with their hits fixed in the tree. The warn ones fail the
+# Clippy lints whose sites are all fixed. The ones still to come are in docs/plans/CLIPPY_LEDGER.md. The warn ones fail the
 # gate too (`-D warnings`), so a new hit in them is caught the same way.
 try_err = "deny"
 allow_attributes_without_reason = "warn"
 rest_pat_in_fully_bound_structs = "warn"
 unneeded_field_pattern = "warn"
 # The cargo group. Priority -1 applies the group before the lints below it, so the override of
-# multiple_crate_versions wins; that lint has hits and is decided in Phase 12.
+# multiple_crate_versions wins; that lint has hits (docs/plans/CLIPPY_LEDGER.md, phase 12).
 cargo = { level = "warn", priority = -1 }
 multiple_crate_versions = "allow"
-# The Phase 5 names that the toolchain's lint list recognises, at deny. Those with hits in the tree had them fixed
-# where they occurred (docs/plans/CLIPPY_LEDGER.md, Phase 5, lists the counts).
+# Lints outside the default set, each a name that the toolchain's lint list knows.
 alloc_instead_of_core = "deny"
 as_pointer_underscore = "deny"
 as_ptr_cast_mut = "deny"
@@ -315,7 +314,7 @@ manual_string_new = "deny"
 useless_let_if_seq = "deny"
 suspicious_xor_used_as_pow = "deny"
 
-# Phase 6 of docs/plans/CLIPPY_LEDGER.md, stage A: correctness lints whose sites are fixed in the tree (test targets
+# Correctness lints whose sites are fixed in the tree (test targets
 # included). Float compares that are exact by construction are `#[expect]` at the site, or compare bits.
 case_sensitive_file_extension_comparisons = "deny"
 unchecked_time_subtraction = "deny"
@@ -326,9 +325,9 @@ significant_drop_in_scrutinee = "deny"
 redundant_clone = "deny"
 or_fun_call = "deny"
 float_cmp = "deny"
-# Phase 6, zero hits on every target: a float literal is written at full precision.
+# A float literal is written at full precision.
 lossy_float_literal = "deny"
-# Phase 6: a function that returns `Result` does not panic. Its sites are fixed on every target (tests included).
+# A function that returns `Result` does not panic. Its sites are fixed on every target (tests included).
 panic_in_result_fn = "deny"
 
 # Debug builds (and `cargo test`) with the dependencies optimized: decoding, resizing and hashing are all in

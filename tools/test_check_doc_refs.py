@@ -31,7 +31,7 @@ class LiveDocs(unittest.TestCase):
                 "README.md": "",
                 "crates/app/README.md": "",
                 "docs/plans/OPEN_ITEMS.md": "",
-                "docs/plans/REVIEW.md": "",
+                "docs/plans/PLAN.md": "",
                 "docs/reference/IO.md": "",
                 "docs/research/page.md": "",
                 "eval/jpeg-decoders/target/x/README.md": "",

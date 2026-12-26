@@ -1,4 +1,3 @@
-<!-- Restored from e634c83:docs/NOTIFICATIONS_PLAN.md (the plan as implemented), for reference. Decisions on it are in docs/plans/NOTIFICATIONS_PLAN.md. -->
 # Notifications plan: persistent inbox, failure ledger, dev log view
 
 Status (2026-11-11): S1, S2 and S3 done (see "S1 as built", "S2 as built" and "S3 as built" below), then corrected by
@@ -8,7 +7,7 @@ its own commit. The reference for the code as it is was `NOTIFICATIONS.md`, fold
 
 ## Decisions taken after the implementation (2026-11-14)
 
-These override the paragraphs they name. The open items they settle are in `docs/plans/NOTIFICATIONS_PLAN.md`.
+These override the paragraphs they name.
 
 - **Cache events (overrides "five variants" and `into_notice`).** The cache has seven events. `pg_thumbcache::Event::effect`
   maps each to a notice to post, or to a recovery that clears a kept notice. `TouchesWritten` clears only the touch

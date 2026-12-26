@@ -1,17 +1,12 @@
 # A standalone Rust reimplementation of ExifTool
 
-> Record: content as of commit `94c4dec0`, 2026-11-26.
-> **Status (2026-11-26).** Design; the engine is not built. Reviewed adversarially five times; the first dump of
-> ExifTool's tables and the classifier census have run (appendix) and are committed in photo-gallery's
-> `eval/exiftool-dump/`, with the licence deferred (phase 0). The engine is a standalone crate in a repository of its
-> own; this file and the dump move there when the repository is made. It replaces the port plans (`EXIFTOOL_PORT_PLAN.md`, `EXIFTOOL_PORT_DESIGN.md`, removed), which
-> ported ExifTool's Perl one-for-one into photo-gallery.
->
-> The reference is Perl ExifTool 13.64. Figures are **measured** (callgrind in photo-gallery's container, against the
-> exiftool-rs fork at commit 9d78ca4), **dumped** (by the first dump), **counted** (regular expressions over
-> ExifTool 13.64's `lib/Image`, so approximate), or **estimate**.
->
-> 2026-12-18: the reference stays 13.64. The stand-in re-base point is exiftool-rs `23687c9`, the last first-parent port of 13.64 before the 13.66 ports (from `66c7c95`); name it at line 406. The callgrind figures above are from `9d78ca4`, which ports 13.60, so re-measure them after the re-base. Moving to 13.66 is a separate re-dump step, and that tag needs a fetch first.
+> Record: content as of commit `26a39a84`, 2026-12-25.
+
+A project of its own, under Later in the [roadmap](../ROADMAP.md). It is designed and not built. The engine gets a repository of its own, and this file and the dump move there when that is made. The first dump of ExifTool's tables and the census of
+their code have run (appendix) and are in `eval/exiftool-dump/`. The licence is open (phase 0).
+
+The reference is Perl ExifTool 13.64. Figures are **measured** (callgrind, against the exiftool-rs fork at commit 9d78ca4, which ports 13.60), **dumped** (by the first dump), **counted** (regular expressions over ExifTool 13.64's `lib/Image`, so
+approximate), or **estimate**. A move to a newer ExifTool is a new dump.
 
 ## Goal
 
@@ -40,13 +35,11 @@ Settled before anything else, because it decides who can use the engine.
 - The engine's tables are dumped from ExifTool's. Whether that makes the engine a derived work, and under which of the
   two licences it may then be distributed, is a legal question; this design does not presume the answer.
 - exiftool-rs, which runs ExifTool's own modules, took GPL-3.0-or-later.
-- A GPL engine makes every program that links it GPL when distributed. photo-gallery, for one, carries no licence,
-  and its `deny.toml` allows neither GPL nor Artistic: it could not depend on the engine under either of ExifTool's
-  licences without changing both.
+- A GPL engine makes every program that links it GPL when distributed. photo-gallery carries no licence yet, and a
+  package of it is under the GPL already because of its FFmpeg (`VIDEO_PLAYER.md`, "Licences").
 
-Until this is settled, no consumer plans around the engine and nothing is published. The first dump is committed in
-photo-gallery's `eval/exiftool-dump/` meanwhile: on 2026-11-26 the licence was deferred, not settled, so the
-question stands for that data as for the engine.
+Until this is settled, no consumer plans around the engine and nothing is published. The question also stands for the
+first dump, which is in photo-gallery's `eval/exiftool-dump/`.
 
 ## Why a reimplementation
 
@@ -405,8 +398,8 @@ classifier (lists of formulas, chained substitutions) would take some of it.
 - **Scope of comparison.** Tags outside a phase's scope (Composite before phase 4, maker notes before phase 2) are
   excluded by group, explicitly. Warnings are compared on full reads only; requested-tag reads are compared on their
   tags. System tags are compared only for file sources.
-- **exiftool-rs as a faster stand-in** for Perl only after it is re-based on 13.64 (the local fork branch the measurements used ports 13.60; upstream ported 13.64 on 2026-12-06 and released v1.1.0, following 13.66, on 2026-12-07) and shown to
-  agree with Perl on the corpus.
+- **exiftool-rs as a faster stand-in** for Perl only at its commit `23687c9`, the last that ports 13.64, and only once
+  it is shown to agree with Perl on the corpus. The figures of this design are then measured again there.
 - **Fuzzing** of every container and decoder, with the limits above, in CI.
 - **Round trips** for writing: write, read back, compare; and Perl ExifTool reads the written file the same.
 
@@ -460,15 +453,14 @@ benches within budget.
 
 ## Consumers
 
-2026-12-18: the bullet below already names pg-exiftool. Open, not decided here: whether phase 5 retires the Perl ExifTool driver that pg-exiftool runs for writes (used by pg-writeback, per `tools/crate-layers.txt`).
-
 Planned only once the licence is settled.
 
 - **photo-gallery** would call the engine through an adapter in pg-metadata that maps the engine's semantic types to
-  pg-model's, reading from the buffer the import already holds; only if the engine's licence is compatible with
-  photo-gallery's (today photo-gallery has none, and `deny.toml` allows neither GPL nor Artistic). Once the engine
-  covers the import's fields with zero differences, pg-metadata's readers would be retired and their tests moved to
-  the engine's suite as regression cases; photo-gallery's own writers stay until phase 5: pg-codec's rewriters, pg-metadata's in-place orientation patcher (`patch_orientation`), and the Perl ExifTool that pg-exiftool runs for ratings and added orientations (pg-writeback).
+  pg-model's, reading from the buffer the import already holds, and only if the licences fit. Once the engine covers
+  the import's fields with zero differences, pg-metadata's readers would be retired and their tests moved to the
+  engine's suite. photo-gallery's own writers stay until phase 5: pg-codec's rewriters, pg-metadata's orientation
+  patcher (`patch_orientation`), and the Perl ExifTool that pg-exiftool runs for ratings and added orientations.
+  Whether phase 5 then replaces that Perl program is open.
 - **exiftool-rs** is not a consumer; it is a possible stand-in oracle (see Correctness).
 
 ## Open questions
@@ -496,6 +488,7 @@ sub a typed reference.
 
 - Three runs give identical output, byte for byte.
 - Every tag name `exiftool -list` prints (21,586) is in the dump; the dump has 1,593 more, the SubDirectory and hidden
-  entries `-list` leaves out. (21,586 + 1,593 = 23,179, which does not match the 23,177 in the table above; a recount with `eval/exiftool-dump/check.py` settles which is right.)
+  entries `-list` leaves out. That makes 23,179, two more than the table above has; `eval/exiftool-dump/check.py` can
+  tell which is right.
 - All 177 anonymous subs deparsed; all 19,463 non-ASCII strings are valid UTF-8 and none carries Perl's UTF-8 flag;
   no number needed more precision than its text; no reference cycles; no warnings while loading.

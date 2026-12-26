@@ -36,7 +36,7 @@ const CALLS_PER_TICK: u32 = 100;
 /// binding of it (or `sqlite3_clear_bindings`, which rusqlite calls each time a cached statement goes back to its cache)
 /// expires the statement: every later use of it compiled it again. The relist's probe (`WHERE file_id = ? ORDER BY
 /// missing` over the index `(file_id, missing)`) spent two thirds of the relist's time so with the SQLite of the time
-/// (IMPORT_TRACING_PLAN, C2). SQLite 3.55 marks that shape only when the index has STAT4 samples, which the files don't
+/// (`docs/reference/LOGGING.md`). SQLite 3.55 marks that shape only when the index has STAT4 samples, which the files don't
 /// make (they never run `ANALYZE`), so the guarantee now guards against a statement or a SQLite that marks again. The plans
 /// it gives up are those that read a bound value: STAT4 statistics (none), a `LIKE ?` prefix (no statement has one), and
 /// a partial index matched through a bound value (the statements write those conditions as literals).

@@ -347,7 +347,7 @@ def head_run(tag, target, command, flags=(), extra_mounts=(), env=()):
 # syscall with ADDR_NO_RANDOMIZE; Docker's default seccomp profile refuses it. Only the bench runs get this.
 BENCH_FLAGS = ["--security-opt", "seccomp=unconfined"]
 
-# The mount-watch kernel test creates a user namespace and mounts in it (step 7 of docs/plans/VOLUME_OFFLINE_PLAN.md).
+# The mount-watch kernel test (pg-platform, `a_mount_in_a_new_namespace_is_seen_by_the_source`) creates a user namespace and mounts in it.
 # Docker's default seccomp profile refuses `unshare` for a non-root user; measured in pg-dev: with seccomp unconfined it
 # succeeds, the AppArmor setting makes no difference inside the container.
 CHECK_FLAGS = ["--security-opt", "seccomp=unconfined"]

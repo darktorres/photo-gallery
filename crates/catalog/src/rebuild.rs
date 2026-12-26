@@ -3096,7 +3096,7 @@ mod tests {
         pg_testkit::remove_app_folder(&dir).unwrap();
     }
 
-    /// A rebuilt catalog has the lane totals the old one's triggers kept (LANE_TOTALS_PLAN, Phase 1), its marks included: they
+    /// A rebuilt catalog has the lane totals the old one's triggers kept, its marks included: they
     /// are made again from the carried rows, never carried.
     #[test]
     fn a_rebuilt_catalogs_lane_totals_are_the_old_ones() {

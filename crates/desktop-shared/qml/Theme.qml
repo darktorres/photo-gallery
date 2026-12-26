@@ -134,7 +134,7 @@ QtObject {
         return level === 2 ? dangerText : level === 1 ? statusWarning : infoText;
     }
 
-    // The sizes, corners and gaps of the one set of rules (docs/plans/UI_RESTYLE_PLAN.md, section 2). Controls are 30 px high
+    // The sizes, corners and gaps of the one set of rules (docs/reference/WINDOW.md, "Look"). Controls are 30 px high
     // (a title-row button) or 26 px (a row's button); their corners 6 px; panes, popups and the backings over a picture 8 px;
     // panels 12 px; check boxes and small tags 4 px.
     readonly property int controlHeight: 30

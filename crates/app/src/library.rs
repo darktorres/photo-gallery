@@ -432,7 +432,7 @@ const ADD_WAIT: Duration = Duration::from_secs(15);
 
 /// Wakes the mount watch's records worker at each walk that changed the catalog (`Change::Scanned`), on a thread of its
 /// own: a walk can make a volume's row (a mount below a library folder is walked onto its own volume), and a volume with
-/// no row is not retried on a timer, so the walk's end is what gets its name written (VOLUME_OFFLINE 4.10). A walk's end
+/// no row is not retried on a timer, so the walk's end is what gets its name written. A walk's end
 /// is rare, and the records pass it brings reads the volume rows and writes only a name that differs. The thread ends
 /// when the job's bus goes, or at the first walk after the watch has gone; a thread that can't start is logged, and the
 /// names then wait for the next folder add or change of the drives.

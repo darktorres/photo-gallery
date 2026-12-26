@@ -19,10 +19,10 @@
 //! The feed is read on a thread of its own (`pipeline-feed`), a page ahead of the readers: it fetches the next page while
 //! fewer than a page's worth of items wait to be claimed, so the queue holds at most two pages, and a reader claims an
 //! item under a lock held for a pop. A page that takes long (the hashes' owed set, built and sorted before its first item,
-//! D-2 of `docs/plans/IMPORT_TRACING_PLAN.md`) is the feed thread's own step (`feed.page`), and the readers wait for it
+//! D-2 in `docs/reference/LOGGING.md`) is the feed thread's own step (`feed.page`), and the readers wait for it
 //! marked idle (`pipeline.claim_wait`, reason `feed`), never on a lock held across a page.
 //!
-//! What a pass records (the plan's §3.4): `pipeline.start` (its configuration), a `pipeline.window` and a
+//! What a pass records: `pipeline.start` (its configuration), a `pipeline.window` and a
 //! `pipeline.window.state` record every [`WINDOW_EVERY`] for every pass, tuned or not (the clocks' deltas over the window,
 //! the queues, the oldest read, work and flush with their files, the gate and the tuner's decisions), and at its end
 //! `pipeline.report` with `pipeline.report.io` and `pipeline.report.feed` (a `tracing` event holds at most 32 fields, so a
@@ -4358,7 +4358,7 @@ mod feed_tests {
         }
     }
 
-    /// D-2 (IMPORT_TRACING_PLAN): a feed's page is fetched on the pass's feed thread, not under the readers' lock, so a
+    /// D-2: a feed's page is fetched on the pass's feed thread, not under the readers' lock, so a
     /// slow page (the hashes' owed set built in its first pages, a cursor's long seek) leaves the readers idle, waiting
     /// for the feed with that reason, not blocked in a fetch of their own.
     #[test]

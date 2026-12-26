@@ -1,10 +1,10 @@
-//! The indexes a first import's walk sets aside (FAST_FIRST_IMPORT_PLAN step 1, V2): dropped for the walk's run, so its
+//! The indexes a first import's walk sets aside (V2 in `docs/reference/FIRST_IMPORT.md`): dropped for the walk's run, so its
 //! batches don't keep them in order row by row, and made again from their saved statements once it ends, each in one
 //! sorted pass.
 //!
-//! - **Set aside** ([`ScanLease::set_aside_indexes`]): only by a walk that begins on a catalog with no files (D2: a build
+//! - **Set aside** ([`ScanLease::set_aside_indexes`]): only by a walk that begins on a catalog with no files (a build
 //!   covers every row of the table, so it pays only when the walk writes nearly all of them), or that continues a first
-//!   import a stop or a crash cut short (D7, `deferred_ddl::first_walk_continues`: the library folder's first walk has
+//!   import a stop or a crash cut short (R1, `deferred_ddl::first_walk_continues`: the library folder's first walk has
 //!   not completed, and the catalog holds its rows alone). In one transaction, each index of [`DEFERRABLE`] gets its row
 //!   in `deferred_ddl` (its name, its statement, the walk's scan) and is dropped; a continuing walk first takes over the
 //!   rows the cut-short walk left (`deferred_ddl::adopt_orphaned`), so they stay set aside to the import's end.
@@ -16,7 +16,7 @@
 //! - **Made again** ([`Catalog::build_set_aside`]): by the walk when it ends, unless it was stopped (the app closing, a
 //!   preemption): a stop stops the builds, the running one too, and leaves them owed (R6). Owed rows whose walk's lease is
 //!   gone are taken over by a walk that continues the first import, or else made by the next walk as it begins
-//!   ([`Catalog::build_orphaned`]) or by `Catalog::prepare` at the next start (D4), which leaves them to a continuing
+//!   ([`Catalog::build_orphaned`]) or by `Catalog::prepare` at the next start, which leaves them to a continuing
 //!   walk that is asked for (`deferred_ddl::left_to_a_continuation`). One index per transaction, each idempotent (the
 //!   row is read again in the transaction, and the index is made only when the file lacks it), so two builders in turn
 //!   make each once.
@@ -37,7 +37,7 @@ use crate::transaction::write_transaction;
 
 impl ScanLease<'_> {
     /// Sets aside the indexes of `DEFERRABLE` (`deferred_ddl`) for this walk, when it is a first import: the catalog has
-    /// no files (D2), or the walk continues a first import that was cut short (D7, `deferred_ddl::first_walk_continues`).
+    /// no files, or the walk continues a first import that was cut short (R1, `deferred_ddl::first_walk_continues`).
     /// The rows of walks whose lease is gone are taken over first; then each index still there has its statement saved in
     /// `deferred_ddl` under the walk's scan and is dropped, in one transaction. The names this walk now owes; none on a
     /// walk that is not a first import (the next steps make the rows of a gone lease: `build_orphaned`), and only those
@@ -370,7 +370,7 @@ mod tests {
 
     /// The indexes of a first import stopped before its builds are left owed by `prepare` while its folder's walk is
     /// asked for and will continue the import (that walk takes them over), so the start does not build what the walk
-    /// drops again; with no such walk asked for, `prepare` makes them (D4).
+    /// drops again; with no such walk asked for, `prepare` makes them.
     #[test]
     fn prepare_leaves_a_stopped_first_imports_indexes_to_the_walk_that_continues_it() {
         let (path, mut c) = file_catalog("deferred-prepare-continued");

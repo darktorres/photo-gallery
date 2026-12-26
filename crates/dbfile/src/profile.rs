@@ -30,7 +30,7 @@
 //! The hook is SQLite's C callback itself, not rusqlite's `trace_v2`, which turns each start's text into a `str` (a lossy
 //! conversion) before its closure can look at it: a trigger program's start (`-- TRIGGER …`) comes once per row and per
 //! trigger, so a walk's batch of 10,000 links paid that conversion tens of thousands of times for starts the hook then
-//! drops (FAST_FIRST_IMPORT_PLAN step H: 7.9% of a first import's CPU). Here a start is dropped on its first two bytes,
+//! drops (H in `docs/reference/FIRST_IMPORT.md`: 7.9% of a first import's CPU). Here a start is dropped on its first two bytes,
 //! and the end reads the statement's text (`sqlite3_sql`) and recompile counter from SQLite directly. The hook's state is
 //! the connection's client data, which SQLite frees when the connection closes or the hook is installed again.
 

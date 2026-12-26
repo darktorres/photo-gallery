@@ -1,9 +1,9 @@
 # Roadmap
 
-> Record: content as of commit `341a04a4`, 2026-12-25.
+> Record: content as of commit `26a39a84`, 2026-12-25.
 
 The app shows and sorts a very large collection of photos and videos on the user's own drives. This file says what is built next, in what order, and which rules span several plans. Some rules hold a whole design;
-what they don't say is in the plan, and so is the status of a piece of work. Where a plan disagrees with this file, this file wins. Most plans still have to be corrected: each is when its stage begins or when it is [cleaned up](#cleaning-up-the-plans).
+what they don't say is in the plan, and so is the status of a piece of work. Where a plan disagrees with this file, this file wins.
 
 **Rule for every choice:** the most proper design. Churn and effort are no criterion.
 
@@ -30,7 +30,7 @@ Contents:
 - Stages: [1](#stage-1-protect-photos-and-the-catalog), [2](#stage-2-foundations), [3](#stage-3-paged-grid-catalog-side),
   [4](#stage-4-the-new-grid-in-the-window), [5](#stage-5-server-split-local-only), [6](#stage-6-import), [7](#stage-7-change-tracking), and
   [the hash storage](#hash-storage)
-- [Alongside](#alongside), [Later](#later), [Cleaning up the plans](#cleaning-up-the-plans) with [the rows of two shared plans](#where-the-rows-of-two-shared-plans-go) and [live documents](#live-documents), [Open questions](#open-questions)
+- [Alongside](#alongside), [Later](#later), [Cleaning up the plans](#cleaning-up-the-plans) with [live documents](#live-documents), [Open questions](#open-questions)
 
 ## Reading this file
 
@@ -39,11 +39,11 @@ Contents:
 | RM1 to RM57 | Here, under [Rules](#rules); RM14 under [Hash storage](#hash-storage) |
 | C, D10 to D14, G1 to G6, L, O1 to O27, R, V, W, X | [FIRST_IMPORT_FOLLOWUPS_PLAN](plans/FIRST_IMPORT_FOLLOWUPS_PLAN.md) |
 | G13, G14 | [PAGED_GRID_PLAN](plans/PAGED_GRID_PLAN.md) |
-| LD | [GRID_LOAD_PLAN](plans/GRID_LOAD_PLAN.md) |
-| SEC | [SECURITY_FLOW_REVIEW](plans/SECURITY_FLOW_REVIEW.md) |
+| LD | [IO](reference/IO.md), "Reading the catalog" |
+| SEC | [SECURITY_HARDENING_FIXES](plans/SECURITY_HARDENING_FIXES.md), the small ones in [OPEN_ITEMS](plans/OPEN_ITEMS.md) |
 | "Item" 1 to 13, in stages 1 and 2 | [SECURITY_HARDENING_FIXES](plans/SECURITY_HARDENING_FIXES.md), called the fix list. The items of stage 6 are its own |
 | D1, A1 to A4, B1 to B6 | [CATALOG_SIZE_PLAN](plans/CATALOG_SIZE_PLAN.md) |
-| Another ID | Its plan is named beside it. The web files use some O numbers twice, so their file is named too |
+| Another ID | Its plan is named beside it |
 
 | Word | Meaning |
 |---|---|
@@ -100,7 +100,6 @@ Contents:
 | Placeholder | The small blurred preview kept in the catalog. A photo whose content is only in the cloud is "online-only" (RM16) |
 | Image key | The name of one version of a picture |
 | The user's data | Ratings, verdicts, fix marks, border marks, turns, and stacks with their edits, together with what still waits to be written into files |
-| The web files | The five designs in `docs/webclient/` that stage 5 replaces |
 
 The owner's drives, which the tests and figures name:
 
@@ -524,7 +523,7 @@ Compacting needs room for the catalog a second time (RM6), and starts only if th
   value.
 - **Long lists.** A list or a question that can hold thousands of entries comes in pages, with a number and a summary first, and with one answer for all or for a folder.
 - The server ties a client's ID to its connection, so no device can use another's.
-- The connection carries the numbers, for a web client a WebSocket (O27 of `WEB_CLIENT_TECH_DECISIONS`). The change numbers on `files` and `links`, which the scan reads, stay. Tombstones and delta sync
+- The connection carries the numbers, for a web client a WebSocket (O27 of `WEB_CLIENT`). The change numbers on `files` and `links`, which the scan reads, stay. Tombstones and delta sync
   are not built, and `files_log` and `log_horizon` are removed in stage 3.
 
 #### RM46. Where the user is told and asked
@@ -662,9 +661,7 @@ The app always sends its errors and crash dumps to the owner's Sentry server. It
 
 - The paged grid is the only grid. It pages from SQLite's own indexes, and the scrollbar may be approximate. No list is saved to disk, except the few matches of a narrow filter, for as long as
   its view is open (stage 3).
-- Still to be copied into `PAGED_GRID_PLAN`, before it is worked on: D29 and D30 of `BOUNDED_MEMORY_PLAN` with the Qt findings of its 7.7 to 7.10; the edits kept over a page until a read holds
-  them (its 7.7); and from its 7.13 that a job refuses before it writes, and goes on after a stop in any order.
-- With nothing selected, the first arrow key selects the first photo in view (`FOCUS_LEDGER` 5.10). 7.9 of `BOUNDED_MEMORY_PLAN` says otherwise and doesn't hold.
+- With nothing selected, the first arrow key selects the first photo in view (`FOCUS_LEDGER` 5.10).
 - The folder, the sort and the last photo are saved right away, without waiting for a list. Stage 4 builds this.
 
 #### RM29. The order of names
@@ -696,7 +693,7 @@ The app always sends its errors and crash dumps to the owner's Sentry server. It
 - Every index is derived and can be made again. Embeddings cost much to compute, so they are kept in a file of their own that depends on no engine. They stand
   there under the hash of the file's bytes, which every photo gets (RM33), so they outlive a catalog that is made again. When the app itself rewrites a file, it changes the key with it.
 - One engine for all is not used: a part of a name, the nearest vectors and ranked text are different tasks.
-- The vector engine is chosen by a test on the real embeddings before semantic search is built, from the candidates of section 6 of `DATABASE`. Only those whose memory
+- The vector engine is chosen by a test on the real embeddings before semantic search is built, from the candidates of section 6 of [DATABASE](reference/DATABASE.md). Only those whose memory
   does not grow with the library count. The embeddings of 98 million photos take about 226 GB (calculated) at 1152 dimensions in fp16.
 - For captions and text in pictures, SQLite or tantivy is chosen when that feature is built.
 
@@ -729,7 +726,7 @@ network drive, is refused when the folder is added, with the reason. NTFS on Lin
 miss what the app on Linux changed.
 
 - A removable NTFS drive and a volume mounted in a folder are allowed. A RAID, iSCSI or Storage Spaces volume and a virtual disk are refused, as the code does already (D-L10 of
-  `LANE_FORMATION_PLAN`).
+  [LANES](reference/LANES.md)).
 - A folder that no longer passes is not scanned, says why, and none of its photos is marked missing.
 - On Linux the type is taken from its name in `/proc/self/mountinfo`, since ext2 and ext3 share ext4's number. A drive that gives no UUID is refused, and never gets an identity made another way.
 - Two connected drives with one serial, such as a cloned drive and its original, are told apart by the disk's own maker, model and serial number. A volume's GUID path won't do, since a clone connected alone has the original's. Neither is read or written until the user says which
@@ -1102,7 +1099,7 @@ the drive there, the folder, the file), and the error's code second, since one c
 - Every entry has its reason and a Retry, and one Retry does all. "May not be read" and "may not be changed" are two reasons.
 - The limits are in one place in the code. Those of a failing drive come from a simulation, not from a real one. The 1% and the day are chosen.
 - Read failures stored earlier as permanent are queued again once.
-- The marks "for this run" of `LANE_TOTALS_PLAN` are removed, and so are the write queue's own counts and tables.
+- The marks "for this run" (D-T11 of [LANES](reference/LANES.md)) are removed, and so are the write queue's own counts and tables.
 
 #### RM36. Drives that do not answer
 
@@ -1379,11 +1376,11 @@ and plays, with one list of formats (RM25), and videos and animations are drawn 
 
 ## Stage 1. Protect photos and the catalog
 
-Plans: [SECURITY_HARDENING_FIXES](plans/SECURITY_HARDENING_FIXES.md), [SECURITY_FLOW_REVIEW](plans/SECURITY_FLOW_REVIEW.md),
-[BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md) (its rows are listed under [Cleaning up](#where-the-rows-of-two-shared-plans-go)),
+Plans: [SECURITY_HARDENING_FIXES](plans/SECURITY_HARDENING_FIXES.md),
+[BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md), whose Status table has the stage of each row,
 [STARTUP_PLAN](plans/STARTUP_PLAN.md) 8.1 and 8.3 with "Closing the window" and "The operating system ending the session" of [GUI_THREAD_PLAN](plans/GUI_THREAD_PLAN.md), built on today's worker,
 [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) 10.1 as RM20 changes it, 10.2 and 10.4, [NTFS_MFT_SCAN_PLAN](plans/NTFS_MFT_SCAN_PLAN.md) 3.5, 3.8b, 3.8c and the cloud part of 3.9,
-[VOLUME_OFFLINE_PLAN](plans/VOLUME_OFFLINE_PLAN.md) 4.8, 6.8, 10.10, 10.11 and 13.10 to 13.12, what is left of step 7 of [MOUNT_POINTS_PLAN](plans/MOUNT_POINTS_PLAN.md), and of
+[VOLUME_OFFLINE_PLAN](plans/VOLUME_OFFLINE_PLAN.md) 4.8, 6.8, 10.10, 10.11 and 13.10 to 13.12, [MOUNT_POINTS_PLAN](plans/MOUNT_POINTS_PLAN.md) 1, and of
 [VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md) phase 0 the fuzz targets that decode whole pictures.
 
 Built already: item 3 fully; items 1, 2, 5, 9, 11 and 13 in part. Items 7, 8 and 13's leftovers are in stage 2, step 3.
@@ -1463,9 +1460,8 @@ The stage reaches the user's catalog in parts, each reviewed, tried on a test ca
 - **Removing a library folder** follows RM21, and the logs its last paragraph. The one line that has marks (`pair.rs`) loses them.
 - **The health panel** (`LIBRARY_FEATURES_PLAN` 10.2): the check of the catalog when asked or offered (RM48), the kept files, and the newest backup. All background writes pause during the check, and ratings go on.
 - **A full thumbnail cache** gives no message any more (RM33). Today's text gives the number of thumbnails made as the number not made (`notice.rs`, `CacheFull`; `text.ftl`).
-- **The library panel** shows each folder's last scan, and its text no longer reads as if new photos were noticed. Of step 7 of `MOUNT_POINTS_PLAN` it gets what is not built: the state of each library folder (there, its drive is away, the folder is gone while its
-  drive is there, or another drive is in its place) with its words, and that a folder in one of the last three gets no background work. The state is a field of the folder's row in the list's model, not a list beside it, so `FOCUS_LEDGER` 5.3.5 is part of this. For another drive in its place there is "Locate…" (RM28)
-  instead of the plan's "Use this disk".
+- **The library panel** shows each folder's last scan, and its text no longer reads as if new photos were noticed. By `MOUNT_POINTS_PLAN` 1 it gets the state of each library folder (there, its drive is away, the folder is gone while its
+  drive is there, or another drive is in its place) with its words, and that a folder in one of the last three gets no background work. The state is a field of the folder's row in the list's model, not a list beside it, so `FOCUS_LEDGER` 5.3.5 is part of this. For another drive in its place there is "Locate…" (RM28).
 - **Opening.** A relative `PG_HOME`, `PG_CATALOG_DIR` or `PG_PREFS` is refused (SEC-028). Nothing is written to a file before it is known to be this app's catalog, of a version it knows
   (SEC-020). One bad row is skipped and reported, and does not fail a whole list (SEC-021): the message says that the photo isn't shown, that its file is untouched, and that a scan makes the row again; its rating comes from the user file.
   No rename in a rebuild or backup replaces a file (SEC-091). The copy before a migration is always made anew, and one left from an earlier migration is not used in its place (SEC-090).
@@ -1641,7 +1637,7 @@ Plans: [GUI_THREAD_PLAN](plans/GUI_THREAD_PLAN.md), to be rewritten before step 
 [LANGUAGES](plans/LANGUAGES.md) phase 5, the list of the app's errors; [VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md) phases 0 to 4 and 6, and the checked numbers and IDs of 7, but for the fuzz targets of stage 1 and the photos' time zone, which needs a read of every file (stage 6);
 [IMAGE_SIZE_PLAN](plans/IMAGE_SIZE_PLAN.md) parts A to C; [TYPE_MISMATCH_VALIDATION](plans/TYPE_MISMATCH_VALIDATION.md) 4 and 5; [LIVE_SCAN_VIEW_PLAN](plans/LIVE_SCAN_VIEW_PLAN.md) step 1;
 [NTFS_MFT_SCAN_PLAN](plans/NTFS_MFT_SCAN_PLAN.md) 1.15 and 1.16; [IMPORT_FAILURES_PLAN](plans/IMPORT_FAILURES_PLAN.md) 5.1; [STARTUP_PLAN](plans/STARTUP_PLAN.md) 7.1 to 7.3, 7.5, 8.2 and 8.4;
-[BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md), its rows [listed below](#where-the-rows-of-two-shared-plans-go).
+[BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md), its rows of stage 2.
 
 1. **The migration that builds a new file** (RM10a), before any change to a large table. What the owner's lock makes needless (RM7) is removed.
 2. **One scan design**, before any of its tables. Stages 6 and 7 build on it, and add no other scan table. It settles:
@@ -1730,8 +1726,8 @@ Plans: [GUI_THREAD_PLAN](plans/GUI_THREAD_PLAN.md), to be rewritten before step 
 ## Stage 3. Paged grid, catalog side
 
 Plans: [PAGED_GRID_PLAN](plans/PAGED_GRID_PLAN.md), phases 1 to 4; [CATALOG_SIZE_PLAN](plans/CATALOG_SIZE_PLAN.md) the order of D1, and A1 (W10); [VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md) phase 5, and 9
-for it; [NTFS_MFT_SCAN_PLAN](plans/NTFS_MFT_SCAN_PLAN.md) 1.14; [BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md), its rows [listed below](#where-the-rows-of-two-shared-plans-go), with its 7.16 fed as RM13 says and not by
-its own change feed; of [GRID_LOAD_PLAN](plans/GRID_LOAD_PLAN.md) R3 and R7 only what the first fill uses: the reading connections with an empty file cache, on a hard disk and on the copy of the user's catalog.
+for it; [NTFS_MFT_SCAN_PLAN](plans/NTFS_MFT_SCAN_PLAN.md) 1.14; [BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md), its rows of stage 3.
+The connections that read the catalog for the first fill ([IO](reference/IO.md), "Reading the catalog") are measured with an empty file cache, on a hard disk and on the copy of the user's catalog.
 
 **First.** The first three change the new tables. The others are cheaper before the new tables are written.
 
@@ -1742,7 +1738,7 @@ its own change feed; of [GRID_LOAD_PLAN](plans/GRID_LOAD_PLAN.md) R3 and R7 only
 - The total order of names (D1), which RM8's list position carries whole. Photos of one equal key are sorted as they are read, since the index on links can't hold the volume and the reference. The name's key
   is RM29's, in the index only unless a measurement asks for a column, and the folders' keys are made again with it. The length of ICU4X's keys is measured first.
 - The new tables are `STRICT` and have their checks, as the others have since stage 2 (RM10a).
-- `links_name` is not made in the new file (W10), which saves 6.4 GB. Seven reads choose it today. First tests show that each of them uses another index, with the check of which statement uses which index that `FAST_FIRST_IMPORT_PLAN` plans as its row 0.
+- `links_name` is not made in the new file (W10), which saves 6.4 GB. Seven reads choose it today. First tests show that each of them uses another index, with a check of which statement uses which index (`CATALOG_SIZE_PLAN` W10).
 - `files_log`, `log_horizon`, their triggers and their pruning are removed (RM9), once the search file has its own tables of changed links and folders.
 - The tables for hashes, main colours and the files' details, with what the gate before this stage names, are made empty, so that `analysis` is made again once and the Duplicates filter written once. The
   detections are changed to write them in this stage, and only the run over E: waits.
@@ -1799,9 +1795,9 @@ Then the user's catalog is converted, and the figures are looked at once more th
 ## Stage 4. The new grid in the window
 
 Plans: [PAGED_GRID_PLAN](plans/PAGED_GRID_PLAN.md) phases 5 and 6; [BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md) 1.7.4, 7.2, 7.11, 7.12 and 8.4; [FOCUS_LEDGER](plans/FOCUS_LEDGER.md) 5.10 and
-5.9.3, with its decisions D1 to D9 as rules; [VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md), the rest of phase 7 (no automatic WRITE, enums, text from files) and its IDs where they cross to QML, with
-[QT_SENTINEL_SWEEP](plans/QT_SENTINEL_SWEEP.md) and [TYPE_MISMATCH_VALIDATION](plans/TYPE_MISMATCH_VALIDATION.md) 1 and 6; [IMAGE_SIZE_PLAN](plans/IMAGE_SIZE_PLAN.md) parts D to F;
-[LIVE_SCAN_VIEW_PLAN](plans/LIVE_SCAN_VIEW_PLAN.md) 8 to 10, as far as they are page reads, the tree and the counts; [STARTUP_PLAN](plans/STARTUP_PLAN.md) 6.2 of "Phase 6 as the order uses it" (changes are saved at once), and 9.1, which stage 5 measures again;
+5.9.3, with the decisions D1 to D9 of [WINDOW](reference/WINDOW.md) as rules; [VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md), the rest of phase 7 (no automatic WRITE, enums, text from files) and its IDs where they cross to QML, with
+[TYPE_MISMATCH_VALIDATION](plans/TYPE_MISMATCH_VALIDATION.md) 1 and 6; [IMAGE_SIZE_PLAN](plans/IMAGE_SIZE_PLAN.md) parts D to F;
+[LIVE_SCAN_VIEW_PLAN](plans/LIVE_SCAN_VIEW_PLAN.md) 8 to 10, as far as they are page reads, the tree and the counts; [STARTUP_PLAN](plans/STARTUP_PLAN.md) 6.2 (changes are saved at once), and 9.1, which stage 5 measures again;
 G6 of [FIRST_IMPORT_FOLLOWUPS_PLAN](plans/FIRST_IMPORT_FOLLOWUPS_PLAN.md); [MERGE_PLAN](plans/MERGE_PLAN.md) 8 and
 [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) 7.1 and 7.3, as RM56 changes them.
 
@@ -1857,8 +1853,8 @@ G6 of [FIRST_IMPORT_FOLLOWUPS_PLAN](plans/FIRST_IMPORT_FOLLOWUPS_PLAN.md); [MERG
 
 ## Stage 5. Server split, local only
 
-Plan: one new server and web client design, in place of the five designs in `docs/webclient/`. Also [STARTUP_PLAN](plans/STARTUP_PLAN.md) 9.1, and [SENTRY_PLAN](plans/SENTRY_PLAN.md) phases
-3, 5, 6 and 8, whose D9 covers only `gallery.exe`.
+Plan: one new design of the server and the web client. It starts from [WEB_CLIENT](webclient/WEB_CLIENT.md) and replaces it. Also [STARTUP_PLAN](plans/STARTUP_PLAN.md) 9.1, and [SENTRY_PLAN](plans/SENTRY_PLAN.md) phases
+5, 6 and 8, and the real dump of 7.
 
 - The server owns the catalog, the thumbnail cache, the originals and the jobs. Closing the window does not stop an import: a close during a job offers "Go on in the background" and "Stop and close". The first start of this stage says that a program now starts
   with Windows and runs on when the window is closed, with the switch for it (RM49). The server's close is stage 2's.
@@ -1896,14 +1892,8 @@ Plan: one new server and web client design, in place of the five designs in `doc
 | The log | Two processes and two sets of run files: which the view shows, whose level it sets, who deletes the old ones |
 | Developer tools | `pg-driver`, screenshots, and the tests that open an `App` in the window's process |
 
-**From the web files.** The new design lists every owner decision in them as kept, changed or dropped.
-
-- Kept: the server as the only writer, the controller in every client, the change numbers (O27 of `WEB_CLIENT_TECH_DECISIONS`), keep-awake by job, and the later decisions on login, certificates and the phone.
-- Changed: the start at sign-in and after a crash is a per-user service in place of a scheduled task (O5 of `WEB_CLIENT_TECH_DECISIONS`, by RM49). Edits name the value they replace, and turns are added (RM9). The thumbnail address (RV-0532 and RV-0533 of `CODEBASE_REVIEW_VALIDATION`) needs the hash of a file's bytes, which no file has yet. Until then
-  pictures are asked for by the image key.
-- Dropped: list copies, the sync designs apart from O27, the model in which the desktop writes, the rules for a command-line client that writes, as there is none, and the test on the phone before the new view is
-  written (O4 of `WEB_CLIENT_TECH_DECISIONS`). The phone's interface is chosen when we get there.
-- Recommendations that the owner never accepted are not carried over as decisions.
+**The earlier decisions** on the server, the login and the phone are listed in [WEB_CLIENT](webclient/WEB_CLIENT.md) as kept, changed or dropped. What was only recommended there is no decision. The addresses of pictures need the hash of a file's bytes, which no file has yet. Until
+then pictures are asked for by the image key.
 
 **Done when**
 
@@ -1940,9 +1930,8 @@ Plan: one new server and web client design, in place of the five designs in `doc
 ## Stage 6. Import
 
 Plans: [FIRST_IMPORT_FOLLOWUPS_PLAN](plans/FIRST_IMPORT_FOLLOWUPS_PLAN.md); [IMPORT_FAILURES_PLAN](plans/IMPORT_FAILURES_PLAN.md) but 5.1; [NTFS_MFT_SCAN_PLAN](plans/NTFS_MFT_SCAN_PLAN.md) 2.1, 3.7, the link rules of
-3.9, 3.10 to 3.16 and 10.3b, 3.16 as RM38 changes it: a walk after a rebuild is only offered; [LIVE_SCAN_VIEW_PLAN](plans/LIVE_SCAN_VIEW_PLAN.md) step 4; [MOUNT_POINTS_PLAN](plans/MOUNT_POINTS_PLAN.md) steps 3 and 8;
-[VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md) phase 2's time zone from the file; [BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md), its rows
-[listed below](#where-the-rows-of-two-shared-plans-go).
+3.9, 3.10 to 3.16 and 10.3b, 3.16 as RM38 changes it: a walk after a rebuild is only offered; [LIVE_SCAN_VIEW_PLAN](plans/LIVE_SCAN_VIEW_PLAN.md) step 4; [MOUNT_POINTS_PLAN](plans/MOUNT_POINTS_PLAN.md) 2 to 4;
+[VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md) phase 2's time zone from the file; [BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md), its rows of stage 6.
 
 On E: the files are listed and their metadata is read. Their hashes (97.7 million), borders (97.0 million) and placeholders are not made. This stage serves those, rescans, new drives, and the 15,676 files
 that failed.
@@ -1970,7 +1959,7 @@ Each item is a part that is finished by itself: reviewed, tried on a test catalo
    - The owner starts the test, since attaching a virtual drive needs administrator rights. The file is deleted afterwards. The 10% and 80% are chosen.
 2. **Failures** (RM12), in all passes, which join the list that stage 1 made for the writes, with a list and a Retry for each. Only the listing of one folder depends on item 1. With them, drives that do not answer (RM36). The failures stored before get their reasons
    here, without being news again (RM46).
-3. **One read and one decode for each image** that lacks anything RM33 names, the images already in the library included. Videos are part of it, with the hash of their bytes, their preview and their details. It waits until the hash storage is built and its tests on made-up data pass. Its design replaces
+3. **One read and one decode for each image** that lacks anything RM33 names, the images already in the library included. Videos are part of it, with the hash of their bytes, their preview and their details. It waits until the hash storage is built and its tests on made-up data pass. Its design is written in
    `DECODE_ONCE_PLAN`, and the owner confirms it. It also changes two of the owner's decisions in `PLAN`, on thumbnails (2026-10-30) and on borders (2026-11-01). It stores that a photo has been decoded, and by which
    version, and that mark stays when the file changes. So a photo that no longer opens can be told (RM46).
 4. **A root's files on every volume it spans** are imported, wait while their drive is away and go on when it is back, and their disk has its lane, also on a nested mount on Linux and in a mounted folder on Windows.
@@ -2025,9 +2014,8 @@ neighbouring stretches are compared, while every worker lists. The number change
 Plans: what stages 1, 2, 3 and 6 leave of [NTFS_MFT_SCAN_PLAN](plans/NTFS_MFT_SCAN_PLAN.md); [BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md) 3.9 and its rows for the journal;
 [VOLUME_OFFLINE_PLAN](plans/VOLUME_OFFLINE_PLAN.md) 7.7; [LIVE_SCAN_VIEW_PLAN](plans/LIVE_SCAN_VIEW_PLAN.md) steps 5 to 15, but for what stage 4 took, designed again after stage 5.
 
-**Before it starts,** one design for the journal pass replaces three texts: `NTFS_MFT_SCAN_PLAN`, `BOUNDED_MEMORY_PLAN` 3.9, and the older 3.9 that exists only at
-`14856c5f:docs/plans/BOUNDED_MEMORY_PLAN.md`. It is written in `NTFS_MFT_SCAN_PLAN`. RM43 is its core. A virtual disk is refused, not placed on its host's disk; the tests admit a scratch volume with stage 1's tool. The rules on
-hashes move there from the web files, before those are deleted with stage 5. Their full verification that starts by itself, its window of 30 days and their one request for elevation don't, by RM18, RM38 and RM39.
+**Before it starts,** one design for the journal pass is written in `NTFS_MFT_SCAN_PLAN`, from that plan, `BOUNDED_MEMORY_PLAN` 3.9, and the older 3.9 that exists only at
+`14856c5f:docs/plans/BOUNDED_MEMORY_PLAN.md`. RM43 is its core. A virtual disk is refused, not placed on its host's disk; the tests admit a scratch volume with stage 1's tool.
 
 - It is the server's work, with the user's own rights. Each look goes on from the stored position (RM43), so the server's start, a drive's return and the computer's waking need no pass of their own.
 - In this order: letting go of photos (RM47); the journal pass with its looks, together with telling the app's own writes apart; the live view; the system service; the MFT read. Each is a part that is finished by itself, as in stage 6.
@@ -2130,7 +2118,7 @@ A sweep skips code that an open stage is about to replace.
 | Lints, phase by phase | [CLIPPY_LEDGER](plans/CLIPPY_LEDGER.md) | — |
 | CodeQL | [VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md) phase 8 | — |
 | Tests that keep the types from slipping back | [VALUE_PROVENANCE_PLAN](plans/VALUE_PROVENANCE_PLAN.md) phase 8 | The types of stages 2 to 4 |
-| Error reports: the pipeline without network, the audit of call sites, Qt messages, symbols (phases 1, 2, 4 and 7), in this order and not the plan's own, as RM52 changes them; `just deny` once a week | [SENTRY_PLAN](plans/SENTRY_PLAN.md) | Phase 7's check on a real dump waits for stage 5 |
+| Error reports: the pipeline without network, the audit of call sites, Qt messages, symbols (phases 1, 2, 4 and 7), in this order; `just deny` once a week | [SENTRY_PLAN](plans/SENTRY_PLAN.md) | Phase 7's check on a real dump waits for stage 5 |
 | Keyboard and screen reader, but for what stage 4 takes; text in Windows' size, high contrast, and less motion where the system asks for it. Each stage tests its new lists and questions for these, and in every question the harmless answer has the focus | [FOCUS_LEDGER](plans/FOCUS_LEDGER.md), [LIBRARY_FEATURES_PLAN](plans/LIBRARY_FEATURES_PLAN.md) 12.7 | — |
 | What the restyle left: the owner's choices, among them one filter style of seven | [UI_RESTYLE_PLAN](plans/UI_RESTYLE_PLAN.md) | The owner |
 | RM42's test | [VIDEO_PLAYER](plans/VIDEO_PLAYER.md) | Stage 1's helpers. It comes before stage 5's design is finished |
@@ -2139,7 +2127,7 @@ A sweep skips code that an open stage is about to replace.
 | Qt's font fallback | [FONT_FALLBACK_PLAN](plans/FONT_FALLBACK_PLAN.md) | The owner's four decisions there |
 | Instruments and tracing: the G and O rows that no stage names, and V1, V2 and V4 | [FIRST_IMPORT_FOLLOWUPS_PLAN](plans/FIRST_IMPORT_FOLLOWUPS_PLAN.md) | — |
 | Tests, lints and small rows of the memory plan | [BOUNDED_MEMORY_PLAN](plans/BOUNDED_MEMORY_PLAN.md) | — |
-| Measurements: the performance baseline, a run on two drives, device checks | [PROFILING_PLAN](plans/PROFILING_PLAN.md), S-16.4 of [REFACTOR_LEDGER](plans/REFACTOR_LEDGER.md), V5 of [MULTI_DRIVE_LANES_PLAN](plans/MULTI_DRIVE_LANES_PLAN.md) | The user's drives, for some |
+| Measurements: the performance baseline, a run on two drives, device checks | [OPEN_ITEMS](plans/OPEN_ITEMS.md), "Needs a run" | The user's drives, for some |
 | Everything small | [OPEN_ITEMS](plans/OPEN_ITEMS.md) | — |
 
 ## Later
@@ -2167,7 +2155,7 @@ Not in order. The first is chosen when stage 7 is near.
 | Drives without a lasting number for each file, such as exFAT and network drives | — | A plan. The catalog can give such files numbers of its own |
 | Taskbar progress | [TASKBAR_PROGRESS_PLAN](plans/TASKBAR_PROGRESS_PLAN.md) | Stage 5 |
 | A second reverse image search | [REVERSE_SEARCH_ENGINES_PLAN](plans/REVERSE_SEARCH_ENGINES_PLAN.md) | The owner's choice of engine; a probe |
-| GPU thumbnails | [GPU_BATCHED_ENCODER_PLAN](plans/GPU_BATCHED_ENCODER_PLAN.md), [GPU_BATCH_FEASIBILITY](plans/GPU_BATCH_FEASIBILITY.md) | The open checks of the study. Hashes stay on the processor and at full size (RM31, RM32) |
+| GPU thumbnails | [GPU_BATCH_FEASIBILITY](plans/GPU_BATCH_FEASIBILITY.md) | The open checks of the study. Hashes stay on the processor and at full size (RM31, RM32) |
 | ExifTool in Rust | [EXIFTOOL_RUST_REWRITE_DESIGN](plans/EXIFTOOL_RUST_REWRITE_DESIGN.md) | A project of its own; its licence |
 
 **Near-duplicates: what the design of pairs and groups keeps to.** How they are found and stored, and with which software, is open.
@@ -2177,119 +2165,30 @@ Not in order. The first is chosen when stage 7 is near.
   pans (2026-12-25).
 - The image hashes alone never split a group. In a real collection that tore 15 to 24 of 2,214 pairs apart, and no group held an unrelated picture (2026-12-25).
 - No pair is stored between pictures with the same pixels: one picture stands for them (B6). To design: how the others take over its pairs, what happens when it goes, and whether pairs in a large group of near-identical
-  pictures are capped (R-109 of `REVIEW`).
+  pictures are capped.
 - It holds neither every picture in memory, about 26 GB by calculation, nor the pairs it finds, which grow with the square of a group.
 
 ## Cleaning up the plans
 
-Nothing here has started. One group at a time, each shown to the owner before it is deleted. The row-by-row findings on the plans are in `D:\PhotoGallery\dev\roadmap-review`, and are kept until the cleanup is done.
-Which statement of which plan each rule above replaces is in `0eaa1bf3:docs/ROADMAP.md`.
+A plan holds only open work and what its design needs. What is built leaves it in the same commit, and git keeps the text. A plan whose last row is closed is shown to the owner and deleted. Before that, in the same commit:
 
-**Before a file is deleted or moved, in the same commit:**
-
-1. Each row is checked against the code and gets one outcome:
-   - done or overtaken: dropped, and the commit message says why;
+1. Each row left gets one outcome:
+   - done or overtaken: dropped;
    - work of a stage: to that stage's plan;
    - a question for the owner: to [Open questions](#open-questions) if a stage waits for it, else to `OPEN_ITEMS`;
    - refused, or an accepted risk: to `docs/reference/`, with the reason;
    - anything else: to `OPEN_ITEMS`.
-2. Its decisions and measurements still in force move to `docs/reference/`, with their IDs. One that a rule above replaces is marked with it, or left out. IDs that code cites and the file no longer has are looked up in
-   the commit that had them: `31c22647` for the job audit, `6933bb76` for the lanes.
+2. Its decisions and measurements still in force move to `docs/reference/`, with their IDs. One that a rule above replaces is marked with it, or left out.
 3. Everything that cites it is changed: code, SQL, tools, `Justfile`, `Cargo.toml` and `deny.toml`, `site/`, `eval/`, READMEs, reference documents, other plans. Many comments give only an ID ("LD23", "D-L27", "D11"), so
    the IDs are searched for, not only the file's name. A comment states the reason itself; only history is cited as `commit:path`.
 4. The statements of `baseline.sql` and of a migration never change. Their comments are changed like any other, since the schema check ignores comments.
 
-**Order.** A row never moves to a file that is itself to be deleted. So: the checker; `DOCS_STALENESS_REVIEW_PARTIAL`; the ledgers; `MOUNT_POINTS` and `VOLUME_OFFLINE`; the lanes; the built plans; then those that go with
-a stage. Any other plan goes the same way when its last row is closed.
-
-| Group | Files | What must move first |
-|---|---|---|
-| An unfinished review: delete | `DOCS_STALENESS_REVIEW_PARTIAL` | Its questions for the owner. Those on stage 2, the window's writes thread and `Settling`, go to its design (step 8). Many of the others concern files that are deleted too, so they go to `OPEN_ITEMS`, and so do its unchecked claims about documents that stay |
-| Ledgers: split by where each row belongs, then delete | `REFACTOR_LEDGER`, `REVIEW`, `REVIEW_LEDGER`, `NOTIFICATIONS`, `PROFILING`, `THUMBNAIL_RESAMPLING`, `CODEBASE_REVIEW_VALIDATION`, `CONSISTENCY_PROGRAM`, `BACKGROUND_JOB_AUDIT_FIXES`, `LINT_TOOLS` | The audit's decisions, and F-48 of `REFACTOR_LEDGER` on what belongs in QML, to reference. Two of the audit's are replaced: that a failure never leaves a job idle until the user acts (RM12, RM26), and that a folder removed and added again gets its analyses and ratings back (RM21). `LINT_TOOLS`: clippy matters to the clippy ledger, the rest to `OPEN_ITEMS`. `THUMBNAIL_RESAMPLING`: T-01, T-02, T-04, T-06 and T-08 are closed, and `docs/reference/PROFILING.md` line 424, which still speaks of linear light, is corrected with them. `REFACTOR_LEDGER`: F-04 is built, F-20 half |
-| Mostly built or stale: reduced, then deleted with their stage | `MOUNT_POINTS` (6), `VOLUME_OFFLINE` (7) | `MOUNT_POINTS`: a mounted folder as a root and following links to stage 6, and what is left of its step 7 to stage 1, as part of the library panel. Its decision 8, on cloud folders, is replaced by RM16. `VOLUME_OFFLINE`: 6.8, the write states, 4.8, 10.11 and 13.12 to stage 1, 7.7 to stage 7, 8.6 and 8.7 closed by RM11, Q2 built, the rest to `OPEN_ITEMS`. Two of its rows are numbered 4.10 |
-| Lanes: delete | `LANE_FORMATION`, `LANE_TOTALS`, `MULTI_DRIVE_LANES` | Their decisions, to a new `LANES.md` in `docs/reference/`. RM36 changes D-L2, D-L4 and D-L12 of `LANE_FORMATION`, and RM12 replaces D8, D11, D15, D20, D21 and D23 of `LANE_TOTALS`, and of D12 what it says of a mark for the current run. The plans number theirs alike, so two of them get prefixes (`D-T`, `D-M`). 147 lines of code cite `D-L` IDs, and some 50 to 60 more the others. Their open rows: nested mounts to stage 6, "database is locked" to stage 2, the second probe is answered by RM36, the rest to `OPEN_ITEMS` |
-| Built: delete | `HEADLESS_SESSION`, `STORAGE_AND_CLEANUPS`, `DISK_ORDER_READS`, `IMPORT_TRACING`, `SCAN_OPTIMIZATION`, `FOLDER_NAME_ORDER`, `VERDICT_FIX`, `QML_FUNCTION_PLACEMENT`, `UI_UX` | Each has tests, measurements and decisions to move. The large ones: `IMPORT_TRACING`, its field contract to `LOGGING.md`, its decisions Q1 to Q9, its F and C rows and sections 2.3 to 3.5 and 7.3, which code cites, and what the code cites of its defects D-1 to D-11; `VERDICT_FIX`, the choices it asks the owner to confirm; `FOLDER_NAME_ORDER`, its figures and refused options, to the paged grid's plan; `SCAN_OPTIMIZATION`, what was never measured; `UI_UX`, a few leftovers |
-| Delete with their stage | `SECURITY_FLOW_REVIEW` (1), `SECURITY_HARDENING_FIXES` (2), `GRID_LOAD` (4), `TYPE_MISMATCH_VALIDATION` and `QT_SENTINEL_SWEEP` (4), `FAST_FIRST_IMPORT`, `DECODE_ONCE` and `IMPORT_READS` (6), `UI_RESTYLE` (when its choices are made) | `FAST_FIRST_IMPORT`: what stage 2 borrows moves in stage 2; its row 0 to stage 3; the bulk writer's design, to the MFT plan. `IMPORT_READS`: whether reading the headers first and the whole file later is slower on a hard disk, to the design of the shared read (stage 6, item 3); the folder on the screen first, smaller reads for videos, WebP and BMP, and a check that stops at the first error, to `OPEN_ITEMS`. `GRID_LOAD`: its LD decisions still in force, to `IO.md`; its bug, that a window with a far selection never stops drawing, and its Linux check (R6) to `OPEN_ITEMS` now. `UI_RESTYLE`: its rules (section 2), to reference; the log's font, the log's scroll bar and the argument `held` of `relayout`, none of them built, to `OPEN_ITEMS` |
-| Not finished: keep | `CATALOG_SIZE` | Reduced to D1, A1 (W10) and the hash storage. A3, A4 and B5 to `OPEN_ITEMS`; the refused A2 to reference; D6, compacting by itself, is closed, since only the user starts it (stage 2, step 9) |
-| Kept, but sorted | `OPEN_ITEMS` | Only what is left stays, in three lists: needs code or a decision, needs a run, needs a person |
-| To reference | `DATABASE`, `VALUE_PROVENANCE_IDEAS`, and `scan-optimizations-validation` from `docs/webclient/` | `DATABASE`: its open measurements of engines are closed (RM15), and "attached" is corrected (RM13). Line citations become names, and the folder's README lists them. `STORAGE.md` is corrected with it |
-| Ideas out, then delete | `UROCISSA_COMPARISON` | Three ideas, to the paged grid and the memory plan |
-| One design in place of five | `WEB_CLIENT`, `WEB_CLIENT_DESIGN`, `WEB_CLIENT_RECONCILED`, `WEB_CLIENT_TECH_DECISIONS` and `INCREMENTAL_SYNC` in `docs/webclient/` | With stage 5. The rules for stage 7 move first, to `NTFS_MFT_SCAN_PLAN` |
-| Goals and design only | `PLAN` | Its milestones and later list are here, and the open decisions found so far are under Later. Two decisions change when the owner confirms the shared decode (stage 6), and "One program" is replaced by RM2 and RM49 |
-
-Tasks found in `docs/eval` and `docs/reference` move to `OPEN_ITEMS` the same way. So do these, now: the folder dialog's start folder (step 6 of `MOUNT_POINTS`), "Not planned anywhere" of `IMAGE_SIZE_PLAN`, the handler that
-held the window for 823 ms (`GUI_THREAD_PLAN`, "Dispatch stalls named"), `populateFontDatabase` (`FONT_FALLBACK_PLAN`), and the three questions of `FOCUS_LEDGER` that no stage waits for: a held Shift+Right that goes on as Right, Enter on a closed drop-down, and new reference screenshots.
-
-**Known errors in the plans that stay,** corrected when the plan is next worked on:
-
-- `VIDEO_PLAYER` lines 39 and 910 say that the pinned FFmpeg must not be distributed because of libzvbi, and lines 481–482 and 914–921 that another one must be pinned. That is done: the present build is made without it.
-- `NTFS_MFT_SCAN_PLAN` 1.11 says "built", which is wrong. In 1.10 only the test of where a virtual disk is placed is gone; the one that detaches and reattaches a drive exists.
-- `MOUNT_POINTS_PLAN` line 43 says that a cloned disk gets a new identity, which is probably wrong (stage 1 tests it).
-- `FIRST_IMPORT_FOLLOWUPS_PLAN` L3 still names `MULTI_DRIVE_LANES_PLAN` as its owner and waits for its runs. It is stage 6's, item 1.
-- `PAGED_GRID_PLAN` 0.1 says "not committed" and line 507 that the dialog for cuts is still to do. Both are done.
-- `scan-optimizations-validation` lines 406 to 433 call two things open that are built, and `OPEN_ITEMS` asks four questions that RM16, RM17, RM34 and RM42 have answered.
-- `IMPORT_FAILURES_PLAN` still asks the owner what exactly was seen. The list and the Retry of stage 6 answer it.
-
-### Where the rows of two shared plans go
-
-Every open row found of `BOUNDED_MEMORY_PLAN` and `STARTUP_PLAN` has one home. Step 1 above is the safeguard for one that is missing here.
-
-| Home | `BOUNDED_MEMORY_PLAN` | `STARTUP_PLAN` |
-|---|---|---|
-| Stage 1 | 2.1.29 with 4.3.9, but for the scan that 4.3.9 queues, which RM38 forbids; 2.2.7 to 2.2.10; 2.2.14 to 2.2.16, with `built_token` of 2.1.15, and 2.2.16 by a plain read-only open under the hold, since URIs are off; 3.1.8; 3.1.9 as RM16 changes it; what is left of 1.1.5; Q-R1 with its option (a); 8.1 | 8.1, 8.3 |
-| Stage 2 | 1.2.8 with 8.3.6 and the read census of 8.2; 1.2.9; 1.4.7 to 1.4.12; 2.1.28 with 3.5.4 to 3.5.6; 3.1.7; 3.4.4 to 3.4.6 with 2.1.27; 3.4.8; 7.15.2. In the scan design: 2.1.19, 2.1.21, 3.1.5 | 7.1, which is also 2.5.9 of the other plan; 7.2, 7.3, 7.5; 8.2, 8.4 |
-| Stage 3 | Pre-1.3 and Pre-4.2 first; 2.1.25 with 2.5.12 to 2.5.14; 7.16 | — |
-| Stage 4 | 1.7.4, 7.2, 7.11, 7.12, 8.4 | 6.2 of "Phase 6 as the order uses it"; 9.1 |
-| Stage 5 | — | 9.1, measured again |
-| Stage 6 | 1.6.7; 1.6.8 without `detachable()`; 2.1.23, 2.1.26, 2.5.10, 2.5.11 and 4.1.8 as one piece; 2.6.5; 3.4.7; 4.3.7, 4.3.8, 4.3.10; 4.4.4, which is also 4.5.4; 4.6.5 to 4.6.7; 4.7.3 | — |
-| Stage 7 | 1.6.10, 1.8.7, 2.1.20, the journal's side of 3.1.5, 3.9 | — |
-| Hash storage | The identity counters of 2.6.6, 2.6.7, 6.5.6 | — |
-| Alongside | 1.2.10, 1.3.3, 1.8.6, 2.2.18, 2.5.15, 2.5.17, the rest of 8.2, 8.3.4, 8.3.5, 8.5 | — |
-| Later, near-duplicates | 1.7.5, 1.8.8, 2.1.22, the band counters of 2.6.6, phase 5, 6.1 to 6.4, 6.5.4, 6.6 to 6.8, the pairing's part of 8.6 | — |
-| `OPEN_ITEMS` | Pre-1.2, Pre-2.7.2, Pre-2.8, Q-SC1 | The timing of 1.1, 1.2 and 2.2; the windowed looks of 1.3, 4.2 to 4.5 and 5.3; 5.1 with a drive that sleeps; the two scenarios of 4.2; the Linux build of 5.4; the first frame of 5.5 |
-| With this cleanup | Pre-1.4 | 9.2 |
-
-These are closed:
-
-- by RM11: 7.4 to 7.10, 7.13, 7.17, 2.5.16, Q-G2 to Q-G4, and `STARTUP_PLAN`'s phase 6 but for 6.2 of "Phase 6 as the order uses it";
-- by RM10a: 2.3;
-- by RM9: 2.1.13, `view_epoch` (2.1.15, 2.2.13), 6.5.5, and 7.1.3 to 7.1.5;
-- by RM33's one list of open work: 2.1.24, 4.1.7;
-- by RM37 to RM39: Q-S3 to Q-S7, `detachable()` of 1.6.8, and the journal's part of 8.6;
-- with no use or no content left: 1.6.9, 1.8.5, 2.1.30, 7.14;
-- because something else does the work: Pre-2.4 to Pre-2.6, Pre-3.3, 2.1.16 to 2.1.18, 3.2.4, 3.2.5, 7.3;
-- because they are built, though the plan says not: 1.8.9 for the passes, 2.2.17, 2.7, 3.1.10.
-
-And in the other plans:
-
-- `LIVE_SCAN_VIEW_PLAN` 2, its tests for a possible match included, and 3: RM19 and RM28;
-- `NTFS_MFT_SCAN_PLAN`:
-  - its refusal of an atomic replace for writes into photos: RM53;
-  - O1, the probe walk, the question for elevation, the join and temporary files in the helper, and all that takes the raw table and `$Secure` apart, 6.1 included: RM51;
-  - O2, its measurements that nobody checked: RM51's own;
-  - O3 and the verification walk: RM18 and RM38;
-  - O4: RM28 and RM47, since nothing is matched across drives any more, though its text on gaps (c) and (d) was not found;
-  - the watch on each library folder that wakes the pass (9.1, the debounce of 9.3, and 9.2b and 9.4 as far as they serve it), with the rejected wait on the journal: RM43;
-  - 4.3: RM39; 6.4: done; 1.12d and 1.13: they are `VOLUME_OFFLINE_PLAN`'s;
-- `FIRST_IMPORT_FOLLOWUPS_PLAN` C6, C11 and D13, `STARTUP_PLAN` 7.4 and the indexes that `FAST_FIRST_IMPORT_PLAN` sets aside (V2, N): RM27 and RM33; C1, C3 and C9, with 1.4.6 and D18 of `BOUNDED_MEMORY_PLAN`: RM6; C13 for other processes: RM7; what is left of C12: stage 1; R2's interim: stage 6;
-- `GRID_LOAD_PLAN` R4, R5 and R8: RM11 and stage 4;
-- `LIBRARY_FEATURES_PLAN` 12.2, which finds missing files by their hashes: RM28 and RM46; writing into files only by a setting or on request (1, 3.3, 5.1 to 5.4 and 14), 6.1's proposal to keep names of people out of them, the turn as a new
-  file (7.1), the old file of a move in the Recycle Bin (10.5), 9.1's import that never empties the card, and the export that always drops the position by default (8.1 and 14): RM55; 12.1, where undo waits for the history: RM57;
-- `MERGE_PLAN` 8, a rating for each file and a root that starts with none, as far as edited versions go: RM56;
-- `IMPORT_FAILURES_PLAN` 5.6: RM44, RM12 and RM36;
-- `NOTIFICATIONS_PLAN` D1: RM46;
-- `SENTRY_PLAN` O1 to O3, O5 and O7, its D1 with the consent and the dialog, and the `crash-handler` and `minidumper` of its D3 used directly: RM52;
-- `VOLUME_OFFLINE_PLAN` Q1 and 7.8: RM44; 8.6 and 8.7, which time the list that stage 4 deletes: RM11;
-- `PAGED_GRID_PLAN`'s two instances and big folder moves: RM7 and RM6;
-- `TYPE_MISMATCH_VALIDATION` 3: RM45; 2: built;
-- `FIRST_IMPORT_FOLLOWUPS_PLAN` V3, the CI checks of an old commit: overtaken; V6, the logs of two runs: one log is kept in `D:\PhotoGallery\dev\runs`, the other and both traces are gone;
-- `CATALOG_SIZE_PLAN` D1's rule for names that differ by case: RM30; its B2: RM14;
-- `VALUE_PROVENANCE_PLAN` 8's fuzz run: RM40. Its phase 9 is done for each phase, with its stage;
-- `QT_SENTINEL_SWEEP`'s order against 7.9: RM11.
+These end with a stage: `SECURITY_HARDENING_FIXES` with 2, `TYPE_MISMATCH_VALIDATION` with 4, `WEB_CLIENT` with the design of 5, `DECODE_ONCE` and `MOUNT_POINTS` with 6, `VOLUME_OFFLINE` with 7. `UI_RESTYLE` ends when the owner has made
+its choices.
 
 ### Live documents
 
-`tools/check_doc_refs.py` is extended first. A document is a record if it has the record header, and live if not; the two lists in the tool are removed. A plan's short name in the table above counts as its full one. In live documents, links and their anchors are checked, a plan named without a
+`tools/check_doc_refs.py` is extended first. A document is a record if it has the record header, and live if not; the two lists in the tool are removed. A plan's name without `_PLAN` counts as its full one. In live documents, links and their anchors are checked, a plan named without a
 path must exist, and a file not made yet carries a mark that fails once it exists. Then this file drops its header, and a plan does when its stage, or its work under Alongside, starts, with its line numbers replaced by
 names. Plans under Later stay records.
 

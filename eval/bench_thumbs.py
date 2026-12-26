@@ -19,7 +19,7 @@ are a random sample of the work dir's files.txt.
    uncompressed thumbnail, encode and decode time (one thread, files in RAM). Then the bytes each format needs for
    the same quality (interpolated at fixed scores) and the projected size of 70M thumbnails.
 3. Re-use: SSCD embedding of the thumbnail vs of the original (cosine): could a later model run on thumbnails
-   instead of re-reading the originals (PLAN open decision 1)?
+   instead of re-reading the originals?
 
 SSIMULACRA2 (-inf..100; ~90 visually lossless, 70 high, 50 medium quality) is libjxl's reference tool, and
 cjpegli is run as a program, so its encode speed is its own report. Both come from libjxl 0.11.1, the last

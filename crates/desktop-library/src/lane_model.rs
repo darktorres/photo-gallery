@@ -824,10 +824,10 @@ mod tests {
         assert_eq!(rows.iter().map(|row| row.key).collect::<Vec<_>>(), vec![RowKey::Lane(1)], "the folder's row went");
     }
 
-    /// The bar across a restart, a re-key and a merge (LANE_TOTALS_PLAN, Phase 5). The counts are what the jobs layer gives a
-    /// resumed phase (`Control::begin_resumed`: the carried `done`, and that plus the pending as the total). The same work
-    /// in a new round, or under a lane of another number, is the same bar. Two lanes' work in one lane is one bar of both:
-    /// its count is their sum, and it is not behind the lane that was further from its end.
+    /// The bar across a restart, a re-key and a merge (D-T13 in `docs/reference/LANES.md`). The counts are what the jobs
+    /// layer gives a resumed phase (`Control::begin_resumed`: the carried `done`, and that plus the pending as the total).
+    /// The same work in a new round, or under a lane of another number, is the same bar. Two lanes' work in one lane is
+    /// one bar of both: its count is their sum, and it is not behind the lane that was further from its end.
     #[test]
     fn a_lanes_bar_does_not_go_back_across_a_restart_a_rekey_or_a_merge() {
         let shown = |number: usize, done: u64, total: u64| {

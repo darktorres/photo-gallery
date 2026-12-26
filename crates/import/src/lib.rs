@@ -8,7 +8,7 @@
 //! say), so a camera file is not read whole for its facts. A PNG is read at its two ends (`pg_container::png_import_bytes`):
 //! the chunks before its image data and those after it, without the image data; so a large PNG is not read whole either.
 //!
-//! **Tracing** (`docs/plans/IMPORT_TRACING_PLAN.md`, §3.5). Each pass opens one span of its own, `import.run`,
+//! **Tracing** (`docs/reference/LOGGING.md`). Each pass opens one span of its own, `import.run`,
 //! `hashes.run` or `pairing.run`, inside the lane's `pass.<name>` (a pass is one span name: C15), at the round's level
 //! ([`PassLevel`]: debug while the lane's rounds keep failing). The span has a `tally_scope`: the pipeline's steps, the
 //! analysis's (`analysis.meta`, `hashes.decode`, ...) and the store's are its tallies, and its flows balance at its close
@@ -504,8 +504,7 @@ fn store(
                     }
                 }
                 // A read that failed is not a result of the file: no analysis is stored, and the file stays pending, marked
-                // unreadable for this run (D11, D15's import mark), and due again at the next run (any media;
-                // BACKGROUND_JOB_AUDIT_FIXES D7).
+                // unreadable for this run (D11, D15's import mark), and due again at the next run (any media).
                 Err(e) if e.is_read() => {
                     if writer.store_unreadable(&item)? {
                         done.unreadable += 1;

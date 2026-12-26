@@ -92,8 +92,8 @@ pub(crate) fn read_response(
     Ok(body)
 }
 
-/// Whether `ip` is a public address, which the result files may be fetched from. The table (SECURITY_HARDENING_FIXES.md
-/// §3) lists what is refused and why; `IpAddr::is_global` is unstable, so it is written out here.
+/// Whether `ip` is a public address, which the result files may be fetched from. What is refused, and why, is in
+/// `docs/reference/REVERSE_SEARCH.md`; `IpAddr::is_global` is unstable, so it is written out here.
 pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),

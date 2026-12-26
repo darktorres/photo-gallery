@@ -132,8 +132,7 @@ pub enum RefusedReason {
     /// A system whose identities the scanner doesn't check (neither Windows nor Linux).
     UnsupportedSystem,
     /// The folder's volume has no stable identity (Linux: a file system with no UUID): only a device number, which a
-    /// restart can change, so the library could not find the folder again (`docs/plans/NTFS_MFT_SCAN_PLAN.md`,
-    /// Refused).
+    /// restart can change, so the library could not find the folder again (`docs/reference/STORAGE.md`, Linux).
     NoStableIdentity,
     /// The library folder's volume is mounted nowhere now: its files are offline until it is connected again.
     VolumeOffline,

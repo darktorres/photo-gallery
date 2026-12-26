@@ -5,7 +5,7 @@
 //! when the library is not running, runs [`finish`] on the caller. Every step is idempotent, so a removal interrupted
 //! anywhere is finished by the next call.
 //!
-//! The run's log (section 3.7 of the import tracing plan): a drive is the span `removal.drive`, the scope of its steps. The
+//! The run's log: a drive is the span `removal.drive`, the scope of its steps. The
 //! catalog's steps (`removal.page`, `removal.batch_files`, `removal.delete`, `removal.watermark`, `removal.finish`) are
 //! exclusive steps of the thread, and so are this module's between them: `removal.forget` (a batch's thumbnails), then
 //! `removal.checkpoint`, `removal.shrink`, `removal.sweep` and `removal.cache_shrink` at the end. The drive ends with an

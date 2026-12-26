@@ -1,4 +1,4 @@
-//! Gate G1 of `docs/plans/CATALOG_SIZE_PLAN.md`: what the name index's key function costs against an index of the exact
+//! The cost of a name's key (`docs/reference/NAMES.md`): what the name index's key function costs against an index of the exact
 //! bytes. `name_index_probe <catalog.sqlite>` copies a catalog of this layout (a carried one) and, on the copy, times:
 //!
 //! - building each index: `links_mn(mid, missing, path_name_key(name))`, the catalog's, and `(mid, missing, name)`;

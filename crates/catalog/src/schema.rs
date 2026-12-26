@@ -110,12 +110,12 @@ pub(crate) const SCHEMA: SchemaSet<'static> = SchemaSet { baseline: BASELINE, mi
 pub(crate) const MIGRATIONS: &[Migration] = &[
     // 2: the placeholders pass's marks (D-6), a new table.
     additive(&[Step::Sql(include_str!("migrations/v2_placeholder_marks.sql"))]),
-    // 3: the objects a walk set aside (FAST_FIRST_IMPORT_PLAN step 1), a new table.
+    // 3: the objects a walk set aside (`deferred`), a new table.
     additive(&[Step::Sql(include_str!("migrations/v3_deferred_ddl.sql"))]),
-    // 4: the link triggers with no sort and the unparking ones guarded (FAST_FIRST_IMPORT_PLAN step T), triggers only.
+    // 4: the link triggers with no sort and the unparking ones guarded (T in `docs/reference/FIRST_IMPORT.md`), triggers only.
     additive(&[Step::Sql(include_str!("migrations/v4_link_triggers_unsorted.sql"))]),
     // 5: the lane totals' counts (`root_sets`, counted after the catalog opens: see 6), the unreadable marks of the passes
-    // (new columns, NULL in every row, so no row is written), and the paused disks (LANE_TOTALS_PLAN).
+    // (new columns, NULL in every row, so no row is written), and the paused disks (`docs/reference/LANES.md`).
     additive(&[Step::Sql(include_str!("migrations/v5_scope_counts.sql"))]),
     // 6: the gate that lets the Upgrade count the lane totals while the catalog is in use (STARTUP_PLAN 2.1): a `meta` key,
     // two views, and version 5's ten triggers made again. The counts are emptied, to be made again (derived rows).
@@ -1091,7 +1091,7 @@ mod tests {
     }
 
     /// A migrated catalog has the lane totals of one that was at this version all along and was given the same rows
-    /// (LANE_TOTALS_PLAN, Phase 1; STARTUP_PLAN 2.1), whether it comes from version 4, from a version 5 whose count cannot be
+    /// (STARTUP_PLAN 2.1), whether it comes from version 4, from a version 5 whose count cannot be
     /// trusted, or with no file to count. The migration counts nothing itself, and files written on either side of the gate
     /// while the count is under way are counted once.
     #[test]

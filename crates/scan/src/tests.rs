@@ -1600,7 +1600,7 @@ fn a_stop_during_a_relist_marks_nothing_missing() {
     assert_eq!((resumed.files, status.files, status.missing), (10, 10, 0));
 }
 
-// The walk's tracing (IMPORT_TRACING_PLAN §3.2, C2): its exclusive steps cover its time, its flows balance, a folder that
+// The walk's tracing (C2 in `docs/reference/LOGGING.md`): its exclusive steps cover its time, its flows balance, a folder that
 // comes back from the spill is listed ahead again (D-1), and a stopped walk's workers break their listings (D-8).
 
 /// A tree whose walk is mostly its steps: eight inline folders of 200 files, and a folder of 20,000 that is streamed under

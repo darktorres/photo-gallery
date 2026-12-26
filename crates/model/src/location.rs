@@ -1,5 +1,5 @@
-//! A location: a volume and a place on it. The catalog stores no drive letter (`docs/plans/NTFS_MFT_SCAN_PLAN.md`,
-//! Catalog, "Paths relative to their volume"): a library folder, a folder, a file's folder and every record that names
+//! A location: a volume and a place on it. The catalog stores no drive letter (`docs/reference/CATALOG_MODEL.md`,
+//! "Paths relative to their volume"): a library folder, a folder, a file's folder and every record that names
 //! one hold its volume's stable identity (its serial, as a scan reads it) and its place on the volume, a path with no
 //! anchor. A drive given another letter, or mounted at another folder, keeps every location. The path the system opens
 //! is made from a location only where a file or folder is opened or shown (`pg_platform::mounts::MountTable::full`); a

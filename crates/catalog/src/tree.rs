@@ -1,4 +1,4 @@
-//! The folder tree (`docs/plans/NTFS_MFT_SCAN_PLAN.md`, Catalog, "Folders are one tree per volume"). Every place the catalog
+//! The folder tree (`docs/reference/CATALOG_MODEL.md`, "Folders are one tree per volume"). Every place the catalog
 //! names is a `folders` row, and a row's parent is the row of the place above it, up to the volume's root (the one row with
 //! no parent, whose place is empty). A directory's identity is a `directories` row, which a folder row names
 //! (`folders.directory_id`).
@@ -294,7 +294,7 @@ pub(crate) fn move_folder(conn: &Connection, rules: PathRules, old: i64, new: &L
             rules.display_location(new)
         )));
     }
-    // The files under `old`, and under a row it takes the place of, may change their root sets (LANE_TOTALS_PLAN D17).
+    // The files under `old`, and under a row it takes the place of, may change their root sets (D-T17).
     let stale = row_of(conn, rules, new)?.map(|(id, _)| id).filter(|&id| id != old);
     let folders: Vec<i64> = std::iter::once(old).chain(stale).collect();
     crate::root_sets::across_a_move(conn, &folders, || {

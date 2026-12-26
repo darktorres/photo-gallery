@@ -4,7 +4,7 @@
 //! not part of a folder's key, so one folder on every drive is one key (as the tree and the catalog have always had
 //! it); the anchor is kept for display and compared in [`PathRules::is_under`].
 //!
-//! A name has three facets (`docs/plans/CATALOG_SIZE_PLAN.md`, D1): its identity is its exact bytes; its equivalence
+//! A name has three facets (`docs/reference/NAMES.md`, D1): its identity is its exact bytes; its equivalence
 //! (when two names are one name) is the file system's, which is the name key ([`PathRules::push_name_key`]: NTFS's
 //! unit-by-unit upcase on Windows, the exact bytes on Posix); and the catalog's order is the byte order of the key, then
 //! the row's id.

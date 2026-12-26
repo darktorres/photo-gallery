@@ -12,8 +12,8 @@
 //!   Writes `dirs-<first>.bin` (32 bytes a directory: record, parent, security ID, reparse tag, sequence, flags) to
 //!   `<out>`.
 //! - `positions <X:> <in flight> <out file>`: the same sweep over the whole MFT, writing each file's disk position (the
-//!   first cluster of its data) for `docs/plans/DISK_ORDER_READS_PLAN.md`'s Step 0b: 16 bytes a file, its reference then
-//!   the cluster (-1: none).
+//!   first cluster of its data) for the bench of read orders (`docs/reference/IO.md`): 16 bytes a file, its reference
+//!   then the cluster (-1: none).
 //! - `access <X:> <dir>`: `$Secure:$SDS`'s descriptors, and the access check of each against this user's unelevated token
 //!   (`pg_platform::mft::AccessChecker`), timed; with the directories of `<dir>`, how many each security ID covers and how
 //!   many are denied.
@@ -376,7 +376,7 @@ fn position_of(n: u64, rec: &mut [u8]) -> Option<(u64, i64)> {
 
 /// `positions <X:> <in flight> <out file>`: the sweep over the whole MFT, writing each file's disk position
 /// ([`position_of`]) as 16 bytes, its file reference then its first cluster (-1: none), both little-endian: the
-/// positions Step 0b's sweep arm reads in (`docs/plans/DISK_ORDER_READS_PLAN.md`, the prototype of B1).
+/// positions the bench of read orders reads in (`docs/reference/IO.md`).
 fn positions(args: &[String]) -> Result<()> {
     let root = root(args)?;
     let inflight = inflight(args)?;

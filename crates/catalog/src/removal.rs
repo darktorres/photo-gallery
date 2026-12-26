@@ -46,7 +46,7 @@ use pg_span::Class as Step;
 /// present link elsewhere (`links_file_updated`). A tagged write (`removal.hide`).
 const HIDE: &str = "UPDATE links SET missing = 1 WHERE id = ?1 AND missing = 0";
 
-// The removal's steps (section 3.7 of the import tracing plan), each an exclusive step of the thread that runs it, tallied
+// The removal's steps, each an exclusive step of the thread that runs it, tallied
 // into the nearest scope above it (the removal's span, `removal.drive` or the coordinator's): the steps of a drive do
 // not nest in one another, and the thumbnails' forget between them is the caller's (`removal.forget`).
 

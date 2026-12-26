@@ -1,6 +1,6 @@
-//! Step 0b's bench (`docs/plans/DISK_ORDER_READS_PLAN.md`): reads a list of files through the pipeline as the import
-//! does (`pg_import::image_read`, the opener that keeps last-access times, a fixed count of readers), in one of three
-//! orders, and prints one line of results.
+//! The bench of read orders (`docs/reference/IO.md`): reads a list of files through the pipeline as the import does
+//! (`pg_import::image_read`, the opener that keeps last-access times, a fixed count of readers), in one of three orders,
+//! and prints one line of results.
 //!
 //! `cargo run --release -p pg-bench --example order_read_bench -- <list.tsv> <readers> <order>`
 //!

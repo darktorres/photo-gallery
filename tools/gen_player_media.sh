@@ -1,7 +1,7 @@
 #!/bin/sh
 # Player test bed: generates every fixture the video-player spikes need into one directory, then checks the
 # properties each file exists for (colour tags, HDR metadata, display matrix, Dolby Vision record, channels).
-# docs/plans/VIDEO_PLAYER.md ("Research → Test media") says why each case is made the way it is.
+# docs/plans/VIDEO_PLAYER.md ("Test media") says why each case is made the way it is.
 #
 #   sh tools/gen_player_media.sh OUT_DIR
 #

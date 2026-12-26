@@ -28,11 +28,10 @@ just deploy     # the release build, with Qt's DLLs and QML modules next to gall
 
 ## Documentation
 
-- `docs/plans/PLAN.md`: goals, constraints and milestones.
-- `docs/reference/REFACTOR_DESIGN.md`: how the code was restructured, and why. Open refactor work is in `docs/plans/REFACTOR_LEDGER.md`.
+- `docs/ROADMAP.md`: what is built next, in which order, and the owner's rules. It wins over every plan.
+- `docs/plans/`: one file for each piece of open work. `PLAN.md` has the goals and constraints, `OPEN_ITEMS.md` the small work that belongs to no plan.
+- `docs/reference/REFACTOR_DESIGN.md`: how the code was restructured, and why.
 - `crates/README.md`: the crates, their layers, and the build in detail.
 - `docs/eval/`: the model and verifier measurements: `MODELS.md` (models and accelerators), `VERIFIER.md` (PDQ, the verifier and grouping), and `TEST_SET.md` (hardware, test set and labels).
 - `docs/reference/`: facts that stay true, e.g. `IO.md` (HDD read order, buffers, long paths), `START_PROFILE.md` (where the start goes, thread by thread) and `THUMBNAILS.md` (thumbnail resize, encode and priority measurements) and `JPEG_DECODERS.md` (which JPEG decoder the app uses, and why) and `REVERSE_SEARCH.md` (Yandex reverse image search: what it returns and how the port reads it).
-- `docs/webclient/`: the web client's design, tech decisions and sync notes (`WEB_CLIENT*.md`, `INCREMENTAL_SYNC.md`), and `scan-optimizations-validation.md`, the scan measurements.
-- `docs/plans/PROFILING_PLAN.md`: what the profiling still has to measure, and the leads not acted on.
-- `docs/plans/OPEN_ITEMS.md`: the open items from the measurements, each checked against the code.
+- `docs/webclient/WEB_CLIENT.md`: what the design of the server and the web client starts from.

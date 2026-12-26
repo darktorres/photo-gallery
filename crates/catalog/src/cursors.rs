@@ -284,7 +284,7 @@ impl<T> Cursor<T> {
         self.reads.volumes_done
     }
 
-    /// Builds the hashes' owed set now, to the end, and sorts it (D-2 of `docs/plans/IMPORT_TRACING_PLAN.md`): a pass
+    /// Builds the hashes' owed set now, to the end, and sorts it (D-2 in `docs/reference/LOGGING.md`): a pass
     /// calls it before its readers start, so the build is a step of its own (the `cursor.build` span, info, with its
     /// pages' `cursor.build_page` steps, then `cursor.sort`), and the owed set's size is then the cursor's known total
     /// (an upper bound on what it yields, as D6 asks: a row is yielded only if it still qualifies). `stopped` is asked
@@ -1251,7 +1251,7 @@ mod tests {
     }
 
     /// A file with present links in two roots of one drive (`D:\x` and `D:\y`) is listed once and counted once in the
-    /// set of both roots, and in each root's own set it is counted in that root's lane (D16, D17).
+    /// set of both roots, and in each root's own set it is counted in that root's lane (D17).
     #[test]
     fn a_file_in_two_roots_is_listed_and_counted_once() {
         let (c, _dir) = catalog();
@@ -1503,7 +1503,7 @@ mod tests {
             .unwrap()
     }
 
-    /// The invariant (LANE_TOTALS_PLAN, Phase 1; STARTUP_PLAN 2.1): after each write of a deterministic random sequence,
+    /// The invariant (D-T3 in `docs/reference/LANES.md`; STARTUP_PLAN 2.1): after each write of a deterministic random sequence,
     /// `root_sets` is the count of the files the Upgrade has reached, as a reader at the current run takes it. The writes
     /// change a file's state (pending, borders, both marks, size, its thumbnail's failure), its links (missing, removed, added
     /// in another root), the files themselves, the run, and the tree: a folder moved across roots, moved onto a row that is at
@@ -1698,7 +1698,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A measurement, not a check (LANE_TOTALS_PLAN, Phase 1): the count's time per batch on a synthetic library of 300,000
+    /// A measurement, not a check: the count's time per batch on a synthetic library of 300,000
     /// files over six roots, and the one-statement recount's time for comparison. It asserts each split gives the recount's
     /// rows. Run by hand: `cargo test -p pg-catalog --lib measure_the_count_by_batch_size -- --ignored --nocapture`.
     #[test]
@@ -2175,8 +2175,8 @@ mod tests {
         out
     }
 
-    /// Every statement of the lane totals' triggers finds its file, its links and its `root_sets` row by key (LANE_TOTALS_PLAN,
-    /// Phase 2): they run once a written row, so a scan of the library would cost it per row. Only `roots` is scanned (the
+    /// Every statement of the lane totals' triggers finds its file, its links and its `root_sets` row by
+    /// key: they run once a written row, so a scan of the library would cost it per row. Only `roots` is scanned (the
     /// key is built in its id order, see `v5_scope_counts.sql`). So do the triggers that keep `folder_roots`
     /// (`v7_folder_roots.sql`), which scan only the subtree they go down (`sub`).
     #[test]

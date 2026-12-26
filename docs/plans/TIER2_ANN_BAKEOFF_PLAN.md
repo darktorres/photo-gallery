@@ -1,144 +1,78 @@
-# Tier 2 candidate retrieval bake-off: remaining work (exact vs tuned ANN, real embeddings, 50k scale)
+# Near-duplicates: open evaluation work
 
-> Record: content as of commit `d4908be4`, 2026-11-23.
+> Record: content as of commit `26a39a84`, 2026-12-25.
 
-## Purpose and bounds
+What has to be measured or marked by hand before the near-duplicate search is designed ([PLAN](PLAN.md) sections 5 and 9, and the roadmap's [Later](../ROADMAP.md#later)). All of it can start now. It is Python in `eval/`.
+Results so far are in [VERIFIER](../eval/VERIFIER.md) and [MODELS](../eval/MODELS.md), the test set in [TEST_SET](../eval/TEST_SET.md). `<data>` is `PG_ROOT`, on this computer `D:\PhotoGallery`.
 
-The first ANN bake-off (`eval/bench_ann.py`, 41eaa1c) is invalid (see the last section). The redo runs on real SSCD
-embeddings, with tuned indexes and a validated harness. It settles PLAN §9 decision 5: exact GPU search or an
-approximate index for Tier 2.
+## Status
 
-Decisions that bound it: **no 70M targets or extrapolation, no reads from E:** (2026-11-01); **much smaller sizes,
-not ~35 h** (2026-11-02). Quality over speed, but not days of runtime.
+| # | Work | State |
+|---|---|---|
+| 1 | Hand marks on the candidates, then the verifier's decision and the groups | No run has a marks file |
+| 2 | Exact search or an index, [below](#exact-search-or-an-index) | The harness and the embeddings exist. No result; every stage starts at the beginning |
+| 3 | The verifier's speed | Not measured since its resampling fix |
+| 4 | The runtime of the semantic model | Not chosen (PLAN section 9, decision 2) |
+| 5 | Runs over the whole test set | Embeddings exist, the verifier has not run |
+| 6 | Pinned model weights (`eval/weights.py`) | Built. `eval/test_weights.py` and a rerun of the figures not run |
 
-`<data root>` below is `PG_ROOT`, which is `D:\PhotoGallery` on this machine. It holds the datasets, the work folder
-and the caches.
+## 1. Hand marks
 
-## State (checked 2026-11-14)
+- Mark pairs in the viewer (`eval/viewer.py` writes a `pair_marks.json` for each run), then tune or learn the verifier's decision from the marks. The thresholds wait for this.
+- Look at the pairs whose median residual swings when a few keypoints change, about 0.3% (measured before the fix), and at the 56 pairs that the combined rule flips.
+- The marks also settle the groups that are still wrong: different frames of one shoot (670 with 671) against local warps (429), and portraits of one template with different faces (the group of 12). All are in
+  VERIFIER, "Shortcut and grouping".
+- Mark a sample of `review_<model>.csv` (`eval/evaluate.py`) to estimate the precision on real photos.
+- Put off: a learned decision between a duplicate and a variant, from features of each region and a comparison of faces (VERIFIER, "Verifier prototype, first run").
 
-### Done
+## 2. Exact search or an index
 
-- Embeddings of the 187,806 test images and 18,000 planted edits, model `sscd_trt_fp16_trim_draft` (`embed.py --trim
-  --draft`), in `<data root>\eval_ann`: `emb_sscd_trt_fp16_trim_draft.npy` holds 205,806 rows, `files.txt` lists them,
-  `planted.json` lists the 18,000 edits.
-- The harness is committed. `eval/ann/` (data, exact, methods, cpu_worker, metrics, charact, run, report),
-  `eval/plant.py`, the `--draft` changes in `common.py` / `imgload.py` / `embed.py`, and the `verify.py --list` option
-  came in `addc480` (2026-11-07). `0fc1b95` (2026-11-11) moved the CPU worker into the container. `4bc7e46` (2026-11-09)
-  moved the eval's folders under `PG_ROOT`. None of these files has uncommitted changes.
+It settles decision 5 of PLAN on real SSCD embeddings, with tuned indexes and a harness that is checked first. It is bounded: no extrapolation to the whole library, no reads from E:, and hours of running, not days.
 
-### Gone
+**Which indexes count.** Only one whose memory does not grow with the library can be used (RM13, RM45). So the list is settled before the run: the candidates of section 6 of [DATABASE](../reference/DATABASE.md), and USearch and FAISS in their
+forms that stay on the disk. The families in the harness that hold everything in memory show what recall is possible.
 
-- The ANN cache. `D:\PhotoGallery\cache` (the default, since `PG_CACHE_DIR` is unset) has no `ann` folder. The user
-  reports none on E:. The earlier version of this plan listed what it held: validation gates, characterization, exact
-  ground truths for 25k and 50k, a partial tune run (7 of 64 configurations), the 206k results and the 5M files. None
-  of it is on D:. Every stage runs again from the start.
+**What there is**
 
-**Scale** (`eval/ann/data.py`)
+- `<data>\eval_ann`: embeddings of the 187,806 test images and of 18,000 planted edits (`sscd_trt_fp16_trim_draft`), with `files.txt` and `planted.json`.
+- `eval/ann/`: data, exact, methods, cpu_worker, metrics, charact, run, report. `eval/plant.py` makes the edits.
+- Sizes (`eval/ann/data.py`): 50,000 rows with about 4,800 planted copies, 12,500 and 25,000 for the trend. One configuration searches for at most 600 s.
+- An exact search on the GPU compares 10.4 billion pairs a second. All of 98 million against all is about 260 GPU hours, half of that if each pair is computed once, and 10,000 new images against all take about 95 s, without
+  the reading from the disk (calculated).
 
-- `MAIN = 50_000`: 50k test rows plus ~4.8k planted copies (18 edits, about 266 per edit).
-- Trend sizes 12.5k and 25k; `VALIDATE = 25_000`. 100k and the full base are not used.
-- Each configuration's search is capped at **600 s** (`methods.MAX_SEARCH_S`). A sweep also stops once fewer than 0.01%
-  of rows change their top 10 (`cpu_worker.py`).
+**Steps,** from `eval/`, with `PG_DATA_ROOT=<data>\datasets` and `PG_WORK_DIR=<data>\eval_ann`:
 
-## Steps
+1. `python -m ann.run validate charact exact`. `tune` refuses to run before `validate` passes. Its gates are SIFT1M (downloaded), the ceiling at 25,000 rows, and the GPU join against float64.
+2. Decide the USearch grid. The full grid has 64 configurations: 1 exact, 9 IVF on the GPU, 27 USearch, 4 FAISS HNSW, 19 FAISS IVF, 4 NN-descent. Recommended for USearch: M 16 and 32, `ef_add` 128 and 256, f32 and i8, with f16 and M 64 as
+   single points at the best setting. That is safe only if the cheapest setting with a recall of 0.999 needs neither M 64 nor `ef_add` 512, which the first results show.
+3. `python -m ann.run tune`. It goes on after a stop.
+4. `python -m ann.run pca finalists verify report`. The finalists are the cheapest setting of each family at 0.99, 0.995 and 0.999, built three times.
+5. Check `<data>\cache\ann\report.md`: the exact ceiling at 1.0, every planted pair in the exact join, the recall of the `dups2` groups and of true duplicates with its bounds.
+6. Write the result here and into PLAN's decision 5. Say that the GPU IVF times are inflated by a Python loop over the lists (`methods.gpu_ivf`), and that the processor's figures come from the Linux wheels in the container.
+7. Delete `eval/bench_ann.py`, which `eval/ann/` replaces, and add the `plant` and `ann.run` lines to `eval/README.md`.
 
-The run starts at `validate`, because `tune` refuses to run until `cache/ann/validate.json` passes.
+**Method**
 
-1. **Validate, characterize, build the exact ground truth.** From `eval/`:
-   `PG_DATA_ROOT=<data root>\datasets PG_WORK_DIR=<data root>\eval_ann python -m ann.run validate charact exact`.
-   The gates are the SIFT1M check (it downloads the corpus into `cache\ann\sift`), the 25k ceiling, and the GPU join
-   against float64. The earlier run's validation exceptions cannot be reproduced; these gates decide now. Record each
-   gate's result in step 6.
-2. **Decide the USearch grid** (see the grid section), then edit `grid()` in `eval/ann/run.py` if it changes.
-3. **Run tune** in the background, from `eval/`, with the same environment: `python -m ann.run tune`. Log to
-   `<data root>\experiments_<date>.log`. It is resumable by configuration name. Record the first USearch sweep's time
-   and the total.
-4. **Run `pca finalists verify report`** after tune. Check each stage's first lines before waiting out the rest.
-   - Finalists: the cheapest setting per family at 0.99, 0.995 and 0.999 on the tuning half, rebuilt 3 times (shuffled
-     insertion for graphs, new seeds for k-means), and its trend at 12.5k and 25k.
-   - Verify: `verify.py --pairs listed --list knn --model sscd_trt_fp16_trim_draft --rotations 45`, on ~250 pairs per
-     kind and band stratum plus 400 misses per family. This is what `ann.run verify` runs.
-5. **Read `cache/ann/report.md`** and sanity-check it: the exact ceiling, planted copies per edit (about 266 pairs per
-   edit, so the intervals are wide), dups2 recall, and true-duplicate recall with Clopper-Pearson bounds.
-6. **Write the results section** here: validation gates and any failures, characterization, Pareto tables, finalists,
-   trend, planted copies per edit, true-duplicate recall. Say that GPU IVF timings are inflated by its per-list Python
-   loop (`methods.gpu_ivf`), and that the CPU numbers come from the Linux wheels in the container, since the Windows
-   wheels of FAISS and USearch have no SIMD kernels (see the last section). Update PLAN §9 decision 5 and the M0 line
-   from "being redone" to the result.
-7. **Cleanup.** Add the plant, `ann.run` and `--draft` lines to the Run block of `eval/README.md` (not there yet). Delete
-   `eval/bench_ann.py` (tracked; superseded by `eval/ann/`).
-8. **Commit** the results and docs once step 6 is done, with explicit paths only. The harness is already committed. No
-   push.
+- **Truth:** an exact fp32 join on the GPU, the first 64 of each row. Rows whose 64th neighbour is still above the floor get a radius query without a limit.
+- **A required pair** is among the first 10 with a cosine of at least 0.4, and beats the row's 11th by 1e-6.
+- **Scoring:** the candidates of every method are compared exactly before the rule is applied. Settings are chosen on one half of the pairs and reported on the other (`data.pair_half`).
+- Processor indexes run in the `pg-eval` container (`eval/requirements.txt`), GPU methods in `<data>\venv-eval`. The Windows wheels of FAISS and USearch have no SIMD code, so their times say nothing, and a build for the
+  app on Windows has to be checked for it.
+- The vectors must be real. On vectors drawn from one Gaussian an index has no clusters to go by, and the result measures the generator.
 
-## The open choice: the USearch grid
+## 3. The verifier's speed
 
-The 27 USearch configurations (M 16/32/64 × ef_add 128/256/512 × f32/f16/i8) are the only open cost lever. The full
-grid is 64 configurations: 1 exact, 9 GPU IVF, 27 USearch, 4 FAISS HNSW, 19 FAISS IVF and 4 NN-descent.
+- Measure DISK on TensorRT again (`eval/verify.py`, `--disk-runtime trt`): the 6.7 pairs a second are from before the fix. LightGlue still runs in PyTorch, and a runtime for it is the next lever.
+- Limit the tries with turned images. `--rotations` is off by default, and when it is on every pair that doesn't match pays for them.
 
-| Option                                                                                                                                       | Total run time   |
-|----------------------------------------------------------------------------------------------------------------------------------------------|------------------|
-| Keep the 64-configuration grid                                                                                                               | ~2–7 h (guess)   |
-| **Recommended:** USearch M 16/32 × ef_add 128/256 × f32/i8 (8 configurations), plus f16 and M 64 as single extra points at the best settings | ~1.5–2 h (guess) |
+## 4. The semantic model's runtime
 
-The totals are guesses, not derived from the cap. The cap bounds each sweep at 10 minutes. The 27 USearch sweeps take
-at most 4.5 h, and the trimmed 8 plus up to 2 extra points take at most ~1.7 h. The other 36 configurations take at most
-~6 h in either option. Both rows assume most sweeps stop early.
+- So400m NaFlex (MODELS, "Why So400m loses precision on TensorRT"): TensorRT in fp16 loses precision. ONNX Runtime with its GELU fusion gives 84 images/s at the fidelity of PyTorch's fp16, which gives 87.
+- Not run: the small test with text queries (MODELS, NaFlex).
+- Its index is chosen on real vectors, which don't exist yet.
 
-The recommendation is the trimmed grid, and its justification is not measured. M and ef_add change the recall each
-search reaches, not only memory and build time. The trim is therefore safe only if the cheapest 0.999 setting does not
-need M 64 or ef_add 512. f16 sits between f32 and i8, so the family's frontier is probably covered too. Check this
-against the first USearch results before dropping the rest. The other families stay as designed.
+## 5. The whole test set
 
-## Method
-
-- **Ground truth:** exact fp32 GPU join (`eval/ann/exact.py`), top 64 per row. Hubs, rows whose 64th neighbour is still
-  above the floor, get an uncapped radius query.
-- **Required pair:** in the rule set (k = 10, cosine ≥ 0.4, `data.py`) and beating the row's 11th neighbour by 1e-6.
-- **Scoring:** every method's candidates are rescored exactly before the rule (`metrics.rescore`). Settings are chosen on
-  one half of the pairs and reported on the other. The half is a fixed hash of the pair key (`data.pair_half`).
-- **CPU indexes** run in the `pg-eval` container (`/opt/eval`, Linux wheels with SIMD, at the pins in
-  `eval/requirements.txt`: `faiss-cpu==1.15.1`, `usearch==2.26.6`). `eval/ann/methods.run_cpu` starts
-  `eval/ann/cpu_worker.py` through `tools/linux.py ann-worker`, with `OPENBLAS_NUM_THREADS=1` and
-  `OMP_WAIT_POLICY=PASSIVE`.
-- **GPU methods** run in `<data root>\venv-eval`.
-- CPU indexes ran in WSL (`/root/annenv`) until 2026-11-11, then moved to the container.
-
-## Constraints
-
-- Python only. No cargo builds are run for this work.
-- The viewer for `eval_ann` needs `PG_DATA_ROOT=<data root>\datasets` (the folder that holds `pinterest`). Its run list
-  comes from the parent of `PG_WORK_DIR`. Reload it after the runs.
-
-## Verification
-
-- `ann.run tune` writes `cache/ann/results_tune.jsonl`, with names tagged `50k|...`. The first lines should read exact
-  1.0 and GPU IVF nlist 256 r1 at 1.0, the values of the earlier interrupted run. Its output is not kept, so these are
-  expected values, not a check.
-- `report.md` shows the exact ceiling at 1.0 and every planted source-to-copy pair present in the exact join.
-- The viewer's k-NN tab shows the verifier samples and misses (`verify_knn_sscd_trt_fp16_trim_draft.csv`).
-- Lint: `ruff check` and `ruff format --check` pass on the harness files (checked 2026-11-14). The repo-wide
-  `ruff check .` reports 9 errors and one format diff, all outside the harness: `eval/jpeg-decoders/restart.py` and
-  `win_build.py`, and `eval/png-decoders/make_inputs.py`, `make_real16.py` and `make_variants.py`. `just lint` runs
-  the repo's own checks.
-
-## First attempt: invalid (5M synthetic vectors, 2026-10-31)
-
-The first bake-off (`eval/bench_ann.py` at 41eaa1c) ran on 5M vectors drawn from **one Gaussian**, fitted to the
-subset's SSCD mean and covariance, with 10,000 planted partners. **Its index results are not valid.** A single Gaussian
-has no cluster structure, so HNSW and IVF had nothing to navigate by, and each index ran at one untuned setting. It
-measured the generator, not the indexes. The figures it reported (background neighbours at ~0.29; USearch HNSW int8
-finding at most 26% of planted partners; FAISS IVF 77%) are as reported. Their output is not kept in the repo or on D:,
-so they cannot be re-checked.
-
-These parts of that run do not depend on its data:
-
-- **Exact search speed:** an fp16 GEMM with fp32 accumulation plus top-10 runs at **10.4 G pairs/s** on the RTX 2060.
-  70M × 70M is ~131 GPU hours (~5.5 days; half that if only one triangle is computed). 10,000 new images against 70M
-  take ~70 s. Streaming the base from disk is not included. This is arithmetic from the measured rate.
-- **USearch int8 storage** of 512-d unit vectors moves cosines by 0.003 on average (p99 0.009). As reported.
-- **Windows wheels have no SIMD kernels** (found 2026-11-01, re-checked 2026-11-14 in `venv-eval`). FAISS 1.15.1
-  reports empty `get_compile_options()` and has no `swigfaiss_avx2`. USearch 2.26.6 reports `serial` for f32, f16 and
-  i8. So the first run's USearch build speed (1,320 vectors/s at 5M, as reported) and all its CPU index timings are
-  scalar-code numbers. The Linux wheels of the same versions have SIMD: the container reports `OPTIMIZE DD AVX2` for
-  FAISS and `haswell` for USearch, for all three dtypes. For production in Rust on Windows, the SIMD build has to be
-  checked the same way.
+- `verify.py` over the k-NN pairs of all 187,806 images, hours for each run, and `verify_synth.py` after the fix.
+- Whether SSCD's tolerance of mirrored images holds there (PLAN, decision 3).
+- The partners of nine single-file folders of `dups2` (230, 348, 416, 417, 423, 530, 538, 540, 628): a nearest-neighbour search over the embeddings that exist, without the verifier.

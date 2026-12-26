@@ -100,7 +100,7 @@ impl Catalog {
 
     /// [`Catalog::open_for`], through the file layer that reads `ahead` around each page (`pg_sqlite::read_ahead`), or
     /// SQLite's own with `None`: a list's connections read most of the file, page by page, and take the layer
-    /// (GRID_LOAD_PLAN L6).
+    /// (`docs/reference/IO.md`, "Reading the catalog").
     pub(crate) fn open_through(
         path: &Path,
         rules: PathRules,
@@ -477,7 +477,7 @@ impl<'a> Prepare<'a> {
         drop(migrate);
         brought?;
         // The indexes a first import's walk set aside and did not make again, its lease gone (a crash, or a walk stopped
-        // before its builds): made now, before the catalog opens (D4). A live walk's are left to it, and so are those a
+        // before its builds): made now, before the catalog opens. A live walk's are left to it, and so are those a
         // walk asked for will take over as it continues the first import (`deferred_ddl::left_to_a_continuation`, R6):
         // the schema check passes them as owed.
         let owed = !crate::deferred_ddl::orphaned(&conn)?.is_empty();

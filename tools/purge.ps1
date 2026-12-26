@@ -6,7 +6,7 @@
 #
 # -Full empties the whole file cache, as RAMMap does: the system cache's working set first (SetSystemFileCacheSize, with
 # SeIncreaseQuotaPrivilege), then the modified list written out, then the standby list. The standby list alone can leave
-# the cache's working set warm (docs/plans/DISK_ORDER_READS_PLAN.md, Step 0b).
+# the cache's working set warm.
 #
 # Usage (from an elevated PowerShell): pwsh -NoProfile -File tools\purge.ps1 [-Full]
 

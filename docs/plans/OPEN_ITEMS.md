@@ -1,200 +1,163 @@
 # Open items
 
-Open items moved from the former `FINDINGS.md` log. Some may overlap with the open decisions in [PLAN.md](PLAN.md) §9; check before acting on one.
+Small work that belongs to no stage of the [ROADMAP](../ROADMAP.md) and to no plan. An item leaves this file when it is done or refused.
 
-Checked against the code and the eval outputs on 2026-11-12. Items that name 2026-11-14 were rechecked that day. Rechecked again on 2026-11-18: the code and docs had moved, so each item whose status or location changed that day says so ("2026-11-18"). The eval outputs are in `D:\PhotoGallery` (`eval`, `eval_smoke`, `eval_ann`, `cache`).
+## Needs code or a decision
 
-- Hand marks on the k-NN candidates (viewer), then tune or learn the verifier decision on them. **Open.** The viewer
-  already takes marks on verifier pairs (`eval/viewer.py`, one `pair_marks.json` per run), but no run has a marks file yet.
-- Verifier speed, next levers. **Open.** DISK runs on TensorRT by default (`eval/verify.py`, `--disk-runtime trt`). The
-  6.7 pairs/s figure was measured before the 262004b verifier fix and has not been re-measured. LightGlue still runs in
-  PyTorch (kornia); `eval/` has no LightGlue-ONNX or TensorRT path. 768 px was tried and not adopted (../eval/VERIFIER.md,
-  "not adopted"). The rotation retries are not gated: `--rotations` defaults to `none`, and when it is on, every
-  non-matching pair pays for the retries.
-- Verifier robustness: the median-residual measure swings for ~0.3% of pairs when a few keypoints change
-  (TensorRT vs torch flips); look at those with the hand marks. **Open.** The 0.3% figure was measured before the fix
-  (../eval/VERIFIER.md, the rotations section, which says so). It has not been re-measured since, and there are no hand marks.
-- Second model (So400m NaFlex): choose a runtime. **Open.** No So400m code exists in the crates, only in `eval/` and
-  the docs. The cause is recorded in ../eval/MODELS.md ("Why So400m loses precision on TensorRT"), and so is the ONNX
-  Runtime GELU-fusion result (84 img/s at torch fp16's fidelity). Not recorded in any doc: the neighbour-agreement
-  numbers (0.939 vs 0.984; top-5 0.961 vs 0.990; 0.949 vs 0.996 on the subset), the torch fp16 cosine of 0.9993, and
-  the claim that fp32 LayerNorm doesn't help. Those need a measurement note or a rerun before they are cited. The
-  small text-query test (../eval/MODELS.md, NaFlex section) has not been run. PLAN.md §9 item 2 says TensorRT fp16 was decided on 2026-10-30, but MODELS.md's precision section shows that choice loses precision, so PLAN §9 item 2 needs correcting.
-- Hand marks also decide the remaining grouping errors: different frames (670+671) vs local warps (429), and
-  template portraits with different faces (the 12-image group). **Open.** 670+671 and 429 are in the "Shortcut and grouping" section of ../eval/VERIFIER.md
-  The template-portrait case is in that section too; the AI-portrait group (12) is there as well, so
-  use the group list there before marking it.
-- (Deferred) duplicate vs variant: learned decision on per-region features + face-focused comparison (see
-  "Verifier prototype, first run"). **Deferred.** That section ("Verifier prototype, first run" in ../eval/VERIFIER.md, its steps included) is still the only record.
-- Hand-label a sample of `review_*.csv` to estimate real precision. **Open.** `eval/evaluate.py` writes
-  `review_<model>.csv`, but no such file exists in `D:\PhotoGallery\eval` or `eval_smoke`, so no sample has
-  been drawn for any model.
-- Thumbnail cache format. **Open.** The cache is JPEG at quality 85, 4:2:0
-  (`JPEG_QUALITY` in `crates/render/src/maker.rs`), in its own SQLite file (`crates/thumbcache`). THUMBNAILS.md
-  says disk is the binding constraint and AVIF is ~38% smaller than JPEG at score 80 (but encodes ~100× slower), and
-  the reason is in the code comment in `crates/render/src/maker.rs` (fastest to make and to show). PLAN §9 item 1
-  still asks for a decision on the format (2026-11-18: the reference was §9.1, which does not exist; the maker's comment has since moved).
-- Candidate retrieval, exact vs approximate (PLAN §9 decision 5): the redo runs on the test set's real
-  embeddings plus planted edits, with tuned indexes (the first attempt was invalid, "Nearest-neighbour search,
-  first attempt"). **Open.** The harness is committed (`eval/ann/`), and the embeddings and planted edits exist in
-  `D:\PhotoGallery\eval_ann`. No tune results exist, and `cache/ann` (validate.json, charact.json) is not in
-  `D:\PhotoGallery\cache`. TIER2_ANN_BAKEOFF_PLAN.md's status was checked 2026-11-06, when it said the harness was uncommitted. It was rechecked 2026-11-14 and now says the harness is committed (f0e4b0f).
-- Semantic search's index (So400m, 1152-d): FAISS IVF on real vectors once they exist. **Open, blocked.** No So400m
-  vectors exist, and the crates have no semantic search.
-- Full-set runs (on hold). **Unclear.** No doc says "on hold". What exists: full-set SSCD embeddings
-  (`D:\PhotoGallery\eval\emb_sscd_fp16.npy`, 187,806 rows of 512 fp16) and a cross-group verify (2026-11-09, `verify_cross_sscd_fp16.json`). That file records 4,637 pairs, the subset's count in VERIFIER.md, and no set size, so it is not shown to be full-set. Not run: the
-  full k-NN verify (187,806 images, "hours per run", ../eval/VERIFIER.md; the same count as the embeddings' 187,806 rows, defined in ../eval/TEST_SET.md). 2026-11-18: ../eval/TEST_SET.md no longer has the "full set, not run yet" wording. Its line 41 says nine single-file folders "need a full-set run", and the full-set embeddings exist. Confirm
-  whether this is still on hold.
-- Video player: Qt Multimedia plays videos now, with hardware decoding turned off on a GPU without AV1 decoding
-  (a stopgap, "Videos and animations"). Choose between our own engine on our FFmpeg 9 and libmpv with its D3D11
-  render API ([VIDEO_PLAYER.md](VIDEO_PLAYER.md)). **Open.** Qt Multimedia is in use (`crates/desktop/build.rs`, its QML list,
-  `qml/MediaView.qml`), and on a GPU without AV1 decoding the player decodes on the CPU (`crates/desktop-media/src/gpu_device.rs`).
-  Neither libmpv nor our own engine is in the code, and VIDEO_PLAYER.md says "not decided".
-- Yandex: whether the browser shows all 18 other sizes or about 5 is not measured; only one photo was tested.
-  **Open.** This needs a live check with the desktop app (`--find-similar`). A search of the Rust code found no cap on the
-  other sizes, and REVERSE_SEARCH.md records 18 for the one photo.
-- Page cache per catalog connection (formerly the start profile's lead 6). **Open.** The premise changed on 2026-11-18.
-  `apply_settings` (in `crates/catalog/src/schema.rs`) now sets `DEFAULT_CACHE` (8 MiB) on each connection, not 256 MB.
-  `Catalog::prepare` sets `PREPARE_CACHE`, 16 MiB (in `crates/catalog/src/types.rs`). The grid reader's
-  own connection has 256 MiB (`GRID_CACHE` in `crates/catalog/src/role.rs`), and drops the pages its jobs
-  read after each job (in `run`, `crates/app/src/reader.rs`). The thumbnail reader sets -131072 (`ReaderPool` in `crates/thumbcache/src/reader.rs`) and only
-  reads a few rows each. SQLite's memory is outside dhat, so this has not been measured. Measure the resident
-  set of the start with the grid reader's 256 MB cache before changing it.
-- Tier-1 index offsets per import (from the import profile). **Open.** The few-owed path in `crates/dedup/src/join.rs`
-  holds, per `FewChunk`, a table of `VALUES + 1` `u32` offsets (`VALUES = 1 << 16`, so 65,537 entries, 4.2 MB), beside the
-  `FewTable` of codes and hashes. Confirm how many such chunks an import holds, then measure an import into a copy of the
-  pinterest catalog (190k files) before deciding. The rebuild's `(i64, Hash)` list (about 7.6 MB, an estimate) is not
-  measured either.
-- Resizer buffers are never trimmed (from the import profile). **Open, premise changed (2026-11-18).** The resizer no
-  longer keeps its own `src` and `dst` copies: `crates/codec/src/resize.rs` holds only fast_image_resize's `Resizer`,
-  and `run` reads the caller's image and writes into the caller's `out`. The buffers that stay full size are
-  the caller's: `Analyzer::trim` (in `crates/analysis/src/analyze.rs`) releases the image, the spare, the PDQ buffer,
-  the decoder and the detector, but no resize output that is not one of those. Not checked: which buffer each resize call
-  writes into, and whether fast_image_resize's own scratch grows with the image. The earlier 290 MB estimate used the old
-  `src`/`dst` and no longer applies.
-- Windows path copies per file (from the import profile). **Open.** `set_file` (`crates/platform/src/names.rs`) builds
-  the folder's and the name's UTF-16 buffers for every file, then copies them into the reused `NativePath` (`crates/platform/src/native.rs`). Lead: write the
-  units straight from the work list's arena.
-- Dihedral hashes collected per analysis (from the import profile). **Resolved (2026-11-18).** The analysis stores the four
-  kept orientations (`pg_model::pdq::ORIENTATIONS = 4`), not eight, and `pg_model::pdq::to_blob` returns a fixed
-  `[u8; BLOB_BYTES]` (128 bytes, `to_blob` in `crates/model/src/pdq.rs`), which the writer binds in `crates/catalog/src/writers.rs`.
-  No per-analysis `Vec<u8>` remains. Remove this item once the bind has been confirmed.
-- Import at scale, not profiled. **Open.** The 305-JPEG sample has no EXIF, no earlier hashes, no large files and no
-  non-JPEG decodes, so the import's costs for those are estimates. Profile an import of a copy of the pinterest catalog.
-- On-demand thumbnails and viewer reads, not profiled. **Open.** The heap profile covered the scan, the import and the
-  borders and thumbnail passes, and the app's start. The app's on-demand thumbnail requests and viewer reads were checked
-  by screenshots and the cached bytes only.
-- Grid thumbhash shows when scrolling up, never when scrolling down (opened 2026-11-15). **Open, not measured.** Seen while
-  fast-scrolling the grid. (2026-11-17: the ThumbHash is now made by the Placeholders pass after the thumbnails, so a file
-  shows one only after that pass has made it; the question of the direction is unchanged.) From the code: a cell shows its thumbhash until its thumb is `Ready` and has faded in
-  (`crates/desktop-gallery/qml/GridCell.qml`); cells and their requests are made 1500 px ahead of the view (`GalleryGrid.qml`,
-  `cacheBuffer`); thumb requests run on a LIFO pool whose comment assumes the newest requests are the ones on screen
-  (`crates/desktop-search/cpp/providers.cpp`, its comment). Nothing has shown which of these gives the direction difference. Plan: thumbnail
-  all of `D:\PhotoGallery\datasets\planted` first (18,000 images, confirmed 2026-11-18; `gallery scan`, `import`, `thumbs --height 220`, with
-  nothing else running), then time a fast scroll down and back up with per-request timestamps. Temporary logs tagged
-  `DEBUGLOG` were in those three files; 2026-11-18: no `DEBUGLOG` is in `crates/` now, so the cleanup step applies only if the logs are added again.
-- Cross-language LTO with the bundled SQLite (opened 2026-11-15). **Open, not tried.**
-  - **Today.** SQLite is built by `libsqlite3-sys`'s `cc` build: MSVC's `cl` on Windows, gcc in the Linux container.
-    Either way it sits outside Rust's LTO.
-  - **What was measured.** Fat LTO with one codegen unit on the Rust side alone gave −0.7% on the scan
-    (`docs/webclient/scan-optimizations-validation.md`, item 21). That was a callgrind run in the container, so with gcc,
-    not MSVC.
-  - **Cross-language LTO** brings SQLite in: Rust built with `-Clinker-plugin-lto`, SQLite compiled by clang with
-    `-flto=thin`, and both optimized together at the link by `lld-link`. The rustc book's "Linker-plugin-based LTO"
-    chapter covers it.
-  - **The toolchain fits.** `rustc 1.101.0-nightly` uses LLVM 23.1.5, and `C:\Program Files\LLVM\bin` has clang 23.1.5,
-    `clang-cl`, `lld-link` and `llvm-lib`. They aren't on PATH.
-  - **The compiler is chosen for SQLite alone.**
-    - The `cc` variables (`CC_x86_64_pc_windows_msvc`, `CFLAGS_x86_64_pc_windows_msvc`) are global. In `Cargo.lock`,
-      `cc` also builds blake3, libwebp-sys, parajpeg, cxx and the cxx-qt build crates, and turbojpeg-sys builds through
-      `cmake`, which reads `CC` and `CFLAGS` too.
-    - Set globally, they would make build 2 measure every C dependency's compiler change, and `-flto=thin` would turn
-      all of them into bitcode.
-    - So the fork's `libsqlite3-sys/build.rs` picks the compiler and flags behind a variable or feature only it reads,
-      as the scan plan's Phase 2 does for its defines. (2026-11-18: rusqlite comes from a git fork, the rusqlite entry in `[patch.crates-io]`; `vendor/` has no `libsqlite3-sys` to edit.)
-  - **The link.** The MSVC linker can't read bitcode, so the LTO builds also need `-Clinker=lld-link`.
-  - **What it can gain.** SQLite is one translation unit, so its own code is already optimized as a whole. The gain is at
-    the Rust-to-SQLite boundary: inlining the per-row bind, step, column and reset calls into rusqlite.
-    - Expected: a few percent at most.
-    - The scan plan's Phases 1 and 3 (`docs/plans/SCAN_OPTIMIZATION_PLAN.md`) shrink that boundary further, so measure
-      after them.
-  - **What to check first:**
-    - whether any static library the app links was built with MSVC's `/GL`, which `lld-link` can't read (the Qt static
-      build is the one to check);
-    - which rustc flag selects fat LTO across the languages;
-    - for the container, a clang built on the same LLVM as rustc in `pg-tools`, since GCC objects can't take part.
-  - **Plan: four release builds,** each measured on the scan probe's first scan and rescan at 200k (instruction counts in
-    the container, wall time on Windows) and on `just perf`:
-    1. MSVC, as today;
-    2. clang, no LTO;
-    3. clang with cross-language ThinLTO;
-    4. clang with cross-language fat LTO.
+**The window**
 
-    Build 2 separates the compiler change from LTO: a different compiler alone may make SQLite faster or slower.
-  - **The rule for adopting one:** it must beat build 1 on both instruction counts and Windows time, with no loss
-    elsewhere in `just perf`. Fat LTO is chosen over ThinLTO only if it also beats ThinLTO on both, since its link is
-    serial and much heavier. Record the build-time cost of the winner.
+- **Size and position** are not kept between starts. To decide: what happens when the saved place is off the screen after a monitor was changed, and whether the state is one for each set of monitors. They are the window's own
+  settings (roadmap stage 5).
+- **A menu in the grid.** A verdict and a fix mark can be set with the mouse only in the viewer's rating bar (`RatingBar.qml`). To decide: whether the grid gets a menu on right click, and what is in it.
+- **The status line** says nothing, or still "Scanning", while a scan is being paired, while a pass looks for its work, and while the thumbnail cache forgets replaced files. The run log records each of these stretches (`rebind.*`,
+  `pending.*`), so a status row can follow them.
+- **Choices about verdicts that the owner never confirmed.** Up and Down in the viewer, and a swipe, pick and reject, so one slip can reject a photo (Left, then the button's clear, takes it back). Left and Right walk through photos that were rejected
+  while the viewer is open. The list is read again when the viewer closes after a rejection. "Cut borders" leaves out rejected photos. No key clears a verdict. A photo with two names counts twice in "rejected hidden".
+- **Buttons:** Remove and "Discard removal" in the library panel are not red, unlike other actions that take something away. `flat: true` stands at eleven `KeyButton`s, which ignore it, and is removed.
+- **Separators and signs.** `" · "` stands in `Hud.qml`, `TopBar.qml` and `SaveViewDialog.qml`, ▴/▾ in `FilterPanel.qml`, ⚠️ in `StatusBar.qml`, × in `ResultTile.qml`. To decide: whether they move into the texts, so that a language can change
+  them.
+- **`inbox.svg`** (`crates/desktop-shared/resources/icons/`) is used nowhere, since the button keeps its emoji bell. It is removed.
+- **`showAsked`** in `GalleryPage.qml` is a function with a signal's name. It is renamed.
+- **Comments** in `Viewer.qml` and `ImageLayers.qml` still say Lanczos. The resize is Magic Kernel Sharp.
+- **Screen reader in the inbox.** `InboxPanel.qml` keeps the view's current row at -1, because the list applies changes late and a key press in between would act on the wrong entry. Each row says that it is selected. To decide, with a
+  screen reader: whether that is enough.
+- **The folder dialog's first folder.** A start folder that Windows' dialog refuses, such as one from the environment in another form, must leave the dialog without a start folder, not with an error (`crates/platform/src/picker.rs`). A path by volume
+  (`\\?\Volume{GUID}\…`) is refused with its reason. Today the app turns one into a relative path. Three pieces of code decide what a full path is (`dirs.rs`, `native.rs`, `picker.rs`), and one is enough.
+- **The words for a drive that is away** and for writes are partly in the code and not in `text.ftl`, so they can't be translated.
+- **Large animations.** One whose frames take more than 128 MiB is decoded again in each loop (`FRAME_BUDGET` in `crates/render/src/player.rs`). To decide: whether that stays, since it is a limit for one animation and no memory cap of the app.
 
-## S-17.7: file identity and placeholders (moved from `edb432f3:docs/temp/S17_7_PLAN.md`, checked 2026-11-14, items marked 2026-11-18 rechecked)
+**Reverse image search**
 
-The S-17.7 plan is removed. Its last committed copy is `7086cc5:docs/temp/S17_7_PLAN.md`, which also holds decisions 6 and 13 (the refusal policy), not repeated here. Windows probe results (volume serials, file IDs on overwrite, rename and delete) and WSL device numbers were not re-run; the scripts are in `docs/probes/`.
+- **How many similar pictures.** The search reads 5 pages of up to 55 pictures (`DEFAULT_MAX_SIMILAR_PAGES` in `crates/yandex/src/client.rs`). Yandex gives 27 pages, 1,423 different pictures for the one photo tried. To decide: a setting in pages or
+  pictures, its default and its place.
+- **The pause of up to 1.5 s** between requests can't be stopped, so a closed search goes on for that long (`pace` in the same file).
 
-- **Cloud-file placeholders are read by the app (defect).** **Open.** The scanner takes its reparse flag from the listing's `FileAttributes` (`crates/platform/src/dir.rs`), and that flag is clear for these cloud files. On Dropbox, 2026-11-14: 15 online-only media files (14 on a recheck the same day; their `GetFileAttributes` value also includes `REPARSE_POINT`, 0x400) (`0x501620`, `Offline` and `RecallOnDataAccess` set) are listed as `reparse = false`, recorded as new rows, and left pending. The import reads every pending row (`pending_import` in `crates/catalog/src/work.rs`, called from `crates/import/src/lib.rs`). A one-byte read of one of them downloaded it (162,158 bytes, 1.5 s, attributes `0x501620` to `0x420`). The grid lists rows with no analysis (`crates/catalog/src/browse/read/grid.rs` (its `LEFT JOIN analysis`)), and a thumbnail request reads the original (`source` in `crates/app/src/images.rs`). I traced the grid path in code; I did not run the Qt app, so that download is not observed. Hydrated Dropbox files (2,396 media files, `0x420`) are local, not placeholders. 2026-11-18: `crates/platform/src` has no `OFFLINE` or `RECALL_ON_*` test, so nothing in the code has changed.
-- **Cloud-file placeholder design (proposed).** **Open.** A cloud-file placeholder is a file whose bytes download when read: the file record has `FILE_ATTRIBUTE_OFFLINE` (0x1000), `RECALL_ON_DATA_ACCESS` (0x400000) or `RECALL_ON_OPEN` (0x40000). `REPARSE_POINT` is not the test. The state is read per entry from the file record, without opening the file's data. A cloud-file placeholder gets a row with a `placeholder` flag, new or known. Nothing reads it: the import, the on-demand thumbnail and full image (`images.rs`), the thumbs job, write-back and rotation all skip it. The flag is separate from `pending` (which means "not analyzed yet"), because a placeholder hydrated back with the same size and mtime still needs its import, and `pending` alone cannot say so. When a scan reads the file record without the placeholder bits, the flag clears. `ScanStats.skipped_reparse` should count by the new rule. 2026-11-18: in code, "placeholder" already names the ThumbHash pass (`Placeholders`, `crates/library/src/passes.rs`), so the flag needs another name.
-- **Checks before building it.** **Open.** The cost of reading the file record per entry on a large library. Whether `GetFileAttributesEx` (or the file ID info) gives the same bits as the file record in every case. Why the listing's `FileAttributes` disagrees with it (not found; the file's `GetFileAttributes` value has `REPARSE_POINT` set, and the listing's does not, per the item above). Whether a reparse folder can be a placeholder (a Dropbox folder was not tested). Tests: the fake listings set `reparse` directly, so they cannot show this defect; the new tests need real attributes.
-- **Older-binary end-to-end run.** **Not possible.** The history is squashed at `88e780b`, which already holds S-17.7, so no older-binary catalog exists. The rest of the end-to-end run was done on 2026-11-11 (`docs/reference/PROFILING.md`). (2026-11-18: `88e780b` is in the repo's history; I did not check the squash.)
-- **Code and plan disagree on three points.** **Open.** (1) Tier 2 counts candidates only after the seen-volume and skipped-folder filters (`pair_into` in `crates/catalog/src/pair.rs`, where the filter is); the plan said every row counts (`7086cc5:docs/temp/S17_7_PLAN.md`, its tier 2 section). (2) Replacement candidates must be unseen by this scan (`pair_into` in `crates/catalog/src/pair.rs`, which also takes live rows this scan did not see); the plan said "displaced or still unpaired" (its replacement section). (3) `replace()` also deletes `border_sides` and `file_failures` (in `replace`, `crates/catalog/src/pair.rs`), which the plan's reset list (decision 7) omits; it also deletes the `verdicts` and `fixes` rows (see the verdict and fix mark entry below). Decide which is intended, then align the code or the record.
-- **Stale comment.** **Resolved (2026-12-05).** No code comment still names the device number as the volume: the device-number fallback was removed (`051b6cec`, the refusal rule), and `new` in `crates/platform/src/dir.rs` gives the file system's UUID or none. The volume comment in `crates/catalog/src/baseline.sql` (its `volumes` table, around line 273) says "the serial is the volume's identity", which is exact on Windows and on Linux means the UUID-derived 64-bit value. It is not reworded: `baseline.sql` is the schema, and I did not check whether its text is compared.
-- **Not built, by decision** (kept so they are not reopened by accident): a fallback identity for FAT32, exFAT or ReFS (those are refused); repointing a fresh row's children; a repair pass for duplicates in an old catalog (an old catalog is rebuilt); a layout number (`LAYOUT_CHECK`): the schema is compared whole, and later changes are `MIGRATIONS` steps.
-- **Accepted risks.** On drvfs, `created` is NULL, so a reused inode keeps the old row and its rating (not observed: 0 of 2000 delete-create cycles). Same-name reuse inherits the rating (decision 4, candidates a and b), since a rename-over and an inode reuse look the same to the scanner. The verdict and the fix mark of the old file are not inherited: `replace` drops them, and a NULL `created` does not protect them (see the verdict and fix mark entry below). The FAT32 refusal is tested through a fake `RootFacts`, since no FAT32 drive is on CI.
+- **One failed download** of a result, such as a connection that broke, takes the picture out of the search for good (`crates/app/src/yandex/images.rs`; SEC-060). Failures that can pass are tried again a few times.
+- **The check for a captcha** looks for a word anywhere in an answer, so a good page that mentions it counts as one (`is_captcha_page` in `crates/yandex/src/parse.rs`; SEC-051, 071). It is asked only where the request failed, or by the captcha page's own form.
+- **Saving a result** makes an empty file under the final name first, which a crash leaves there (`crates/app/src/yandex/save.rs`; SEC-062, 063). It gets RM22's way of saving. An address with `%+1` in it is decoded wrongly (`parse.rs`; SEC-054).
+- **The recorded sessions** used by tests (`crates/app/src/yandex/replay.rs`): a file that can't be read ends the results without an error (SEC-068), and an empty `--yandex-fixture=` reads from the working folder (SEC-070).
 
-## Pipeline: crops, cuts, the pairing name and the status line (added 2026-11-17)
+**Drives and the thumbnail cache**
 
-Found while reading the background job's round (`crates/library/src/runner.rs`). Agreed to do the first three; none is started. The rename and the crop/cut move are not prerequisites of the logging change (decided 2026-11-17; the logging change is in the logging plan, in git history up to commit `4edbffab`), but they change the round. (2026-11-18: crops and cuts have already left the round, see the first two items.)
+- **On Linux** a drive that is mounted but missing under `/sys` counts as unplugged and not as unknown, so its folder isn't scanned (`crates/platform/src/drive.rs`; SEC-131). One drive can get two identities, by which of three sources answers, and its photos then get second entries without
+  their ratings (`crates/platform/src/dir.rs`; SEC-132). **This one can lose ratings, so it comes first.** A link on a drive without a UUID can get the identity of the drive it leads to (SEC-004).
+- **A cache made anew** after a crash gets the default limit and not the user's (SEC-023). Its daily check doesn't run while the time of the last one lies in the future, as after a wrong clock (SEC-025). Damaged copies (`.bad`), of up to the cache's whole size, are never deleted (SEC-027). All in
+  `crates/thumbcache/src`.
 
-- **Cuts are not part of the import round.** **Partly resolved (2026-11-18).** There is no `Cuts` pass. A confirmed cut is a request on the crop job's own thread (`Runner::cut_borders` in `crates/library/src/runner.rs`, then `Coordinator::request_cut` in `crates/library/src/coordinator.rs`). The cut still rewrites the original: `pg_crop::cut` (`crates/crop/src/lib.rs`) replaces it through `pg_writeback::replace`. Still open: queue each confirmed cut as a `file_writes` entry and let the writer apply it, as rotations do (`Catalog::queue_rotation`, `crates/catalog/src/queue.rs`). Check that the writer's queue can carry a cut's data (the cut's JPEG quality and TIFF/WebP handling, and the "no borders" state it stores).
-- **Crops are not part of the import round.** **Resolved (2026-11-18).** `Lanes::request_crop` (in `crates/library/src/coordinator.rs`) queues the request on the crop job, a service thread of its own (`Service::start("crop job", …)`, in `crates/library/src/coordinator.rs`), with its own queue (`registry().crops`). The "before anything else" promise in `Runner::save_crops` (`crates/library/src/runner.rs`) is kept by holding the lanes while a crop works (`crates/library/src/lane.rs`). That has not been tested.
-- **Two meanings of "pairing".** **Partly applied.** `pair_after_scan` (`crates/catalog/src/pair.rs`) rebinds a scanned file to its old row (volumes renumbered, files moved while the app was closed, files replaced). The `Pairing` pass (`crates/library/src/passes.rs`, `crates/import/src/pairs.rs`) makes duplicate pairs from perceptual hashes. Both use the word, and the catalog's `Pairing` struct (`crates/catalog/src/pair.rs`) and the runner's `Pairing` pass share a name. Plan: rename the identity one (`rebind` or `reidentify`) and its result type and the `ScanStats` field (`stats.pairing`, `crates/scan/src/lib.rs`). Keep "pairing" for the duplicate pass, which the `PAIRING_*` plans use. The logging change's span names for it follow the rename: `pass.rebind` and `rebind.*` (`rebind` applied, because this item settles neither `rebind` nor `reidentify`: decision 2 of the logging plan (in git history up to commit `4edbffab`)). The code emits `pass.rebind` and `rebind.*` as of the logging change (applied). Still to do: the catalog's result type
-  `Pairing` and its error `PairingFailed` (`crates/catalog/src/pair.rs`), and the `ScanStats` field `pairing`
-  (`crates/scan/src/lib.rs`), which keep the old word and should become `Rebind`, `RebindFailed` and `rebind`. The Rust
-  method `pair_after_scan` keeps its name, which is public. The duplicate-pairs pass keeps the word "pairing".
-- **The status line is idle, or says "Scanning", while real work runs.** **Open.** After the scan walk, `pair_after_scan` and `mark_missing` run inside the scan's phase (`Phase::Scan`, `crates/model/src/progress.rs`), so the status keeps saying "Scanning" with no count moving. After the phase closes, the runner's post-scan work (`scanned()`, `forget_replaced`, which waits on the thumbnail cache's writer thread, temp files, notices) runs with the status idle. Before a pass's phase begins, its `pending_*` query runs (import, hashes, placeholders, borders), and the duplicate pairing's load and store, and the thumbnails' pending query, run too: the status shows nothing for those. The run file (`<home>/logs/`, always on; `PG_LOG` raises its detail) records each stretch as a span (`pass.*`, `pending.*`, `rebind.*`, `pass.rebind`), so `pg-driver log summary` shows them; the fix is a status line that follows them, which is a UI change and is not part of the logging change ([LOGGING.md](../reference/LOGGING.md) describes the run file).
+**Options and screenshots,** used by tests only (`crates/desktop-shared/src/command_line.rs`, `screenshot.rs`, `controller.rs`)
 
-## UI: the inbox button shows a bell icon, not text (added 2026-11-17)
+- An option whose name is no valid text is ignored without an error (SEC-038). An empty `--screenshot=` writes into the working folder (SEC-118).
+- A picture is written in place, over any file there (SEC-036, 115), an older one stays when no new one was made (SEC-116), and a failed save ends with 0 (SEC-117). A record whose write failed goes on after half a line (SEC-119).
 
-- **Bell icon in place of the inbox's text.** **Partly done** in stage 4 of the UI restyle (`5d12adc7`): the status bar's inbox button (`crates/desktop-shared/qml/StatusBar.qml`, `inboxButton`) shows the emoji bell 🔔 in the emoji font, with the unread count beside it and no text, and its accessible name is `ui-inbox-title`. The `ui-inbox` string is not used for the button now. **Decided (2026-12-20, the owner):** keep the emoji bell 🔔 (yellow), not the SVG. The `inbox.svg` icon (added in stage 1, `5ca007f5`) is unused and can be removed. **Still open:** checking the dark theme and the status bar's height for the emoji.
+**Code**
 
-## UI: progress on the taskbar (added 2026-11-18)
+- **A handler that held the window for 823 ms** during the import of 2026-12-09, on `Library`. What it was isn't known. The log now names the call (`ui.dispatch_slow`), so the next one of that length answers it.
+- **A window that never stops drawing.** With a photo selected two million rows down, something draws all the time, though nothing loads. With photo 200 selected it stops. The cause hasn't been looked for. The paged grid may end it, so it is tried again there first.
+- **Two meanings of "pairing".** The one that recognises known photos after a scan is called `Pairing`, `PairingFailed` and `ScanStats::pairing` (`crates/catalog/src/pair.rs`), like the search for duplicates. It becomes `Rebind`, as in the logs. It is
+  best done with stage 1's work on RM19.
+- **One type for stopping.** `Catalog::cancel_when` takes a bare `Arc<AtomicBool>`, and so does the readers' pool. A `Cancel` type replaces it, best with stage 2's writer.
+- **In the wrong crate:** `reencoded` in `pg-edit` belongs to `pg-codec`, and `extended_packets` in `pg-metadata` to `pg-container`.
+- **Visible fields.** `HeldLease` and `MetaScratch` have `pub(crate)` fields. To decide for each: plain data with public fields, or private ones with functions.
+- **`debug_assert`** that the list of open panels is never longer than the kinds of panels, as the design says (`crates/client/src/controller/panels.rs`).
+- **Buffers cleared for nothing.** PNG, WebP and GIF pictures with transparency are decoded into zeroed memory (`crates/codec/src/codecs/convert.rs`). It can go where a decoder is shown to write every byte.
+- **The edge reads of the border detector** go down columns of the full picture, one cache line for each pixel. Copying the strip once would avoid it. Its share is a guess of a few ms; it is measured first.
+- **Smaller rows in the catalog,** weighed after the passes have run over E: and the sizes are measured again. A link's size and dates left empty where they equal the file's would save about 2 GB, and the triggers would read both. Placeholders without their own copy of size and dates would save about 1.3 GB, against the rule that every derived value says what it was
+  made from.
+- **The scan's look at earlier states** (`prior_states`) asks for each file by itself. Asking for a batch at once was planned and never measured, and neither was another memory allocator (mimalloc). Each is measured on the scan's bench, then built or refused.
+- **Import first what is on the screen.** The import goes by the order of the drive's table. A new photo in the open folder could go before it, so that its shape is known at once. The list of open work (RM33) has room for an urgency.
+- **Smaller reads in the import.** A video is opened with a buffer of 256 KB where its details need 64 to 140 KB (`IO_BUFFER` in `crates/video/src/ffi/io.rs`), and WebP and BMP files are read whole. Each saves under a second on an SSD for 190,000 files, so it is measured on a hard disk first.
+- **`gather_check`** (`crates/import/examples`) stops at the first file that can't be read, where it should count it as a difference.
+- **Qt reads the names of all fonts** at the first use of one (`populateFontDatabase`), 31% of the instructions while the window loads. Whether that can be put off is not known. It is apart from `FONT_FALLBACK_PLAN`.
+- **Names and numbers around a picture's size:** 14 builders of test pictures take plain numbers (`pg_codec::fixtures`), and `store_borders` and the swap of sides at a turn stay plain SQL. To decide: how a photo looks in the grid whose size isn't known, and whether one that failed looks different from one that waits.
+- **`scan.flush_staged`** is missing from the names in `docs/reference/LOGGING.md`.
+- **Three run stages for the profiler:** a scan and a thumbnail pass mark no start and end (`crates/trace`), so SDE and Pin can't stop at them.
+- **The program that reads the GPU settings** in C++ (`env_flag` in `crates/desktop-media/cpp/gpu_device.cpp`) is checked only for its spelling, not by a run.
 
-- **Progress bar on the taskbar button.** **Open, not started.** Show the background job's progress on the app's taskbar
-  button, using the Windows taskbar progress indicator (`ITaskbarList3::SetProgressValue` / `SetProgressState`). Nothing in
-  the code sets it yet (rechecked 2026-11-18): `crates/desktop-shared/cpp/app_icon.cpp` only sets the window icon. Open decisions: which job progress to
-  show (the background job's round as a whole, or the current pass), and the states to show (paused, error, indeterminate).
+**Tests**
 
-## UI: remember the window's size and position (added 2026-11-22)
+- A photo turned while it is imported, with the turn written into the file. Today's test covers only the catalog.
+- A folder is walked again after a lost lease through the lane's own wait of 5 s. Today's test puts the folder back itself.
+- Two lanes: they work at the same time, they give the same catalog as one lane, a turned file wakes only its own, and after a stop the thumbnails go on only where they were unfinished.
+- **Two tests that fail now and then:** `a_file_that_doesnt_decode_is_recorded_and_one_unread_is_not` (thumbnails; the failed file is sometimes listed again) and `the_close_gives_up_after_its_deadline` (inbox; it measures a window of 3 s).
+- Whether the job says that it is quiet while a lane waits after a failed round, though work is left (`quiescent` in `crates/library/src/runner.rs`).
+- **A drive that comes or goes:** the lists and the message of "Reveal" get new words, a change that alters nothing emits no `dataChanged`, the drives are read again when the window is activated, nothing of it runs on the window's thread, and a change between the
+  start and the first round is seen. The parts are tested, their wiring is not.
+- **Verdicts:** the viewer reads the list again once after a rejection, also when Escape comes before the write has run, which can miss it today; the photo last seen stays selected; the popup and the info line show a verdict and a fix mark; a stored session with an
+  unknown verdict falls back.
+- The selection in the inbox and in the log stays on its entry when the list changes or is shortened (`notices.rs`, `log_model.rs`).
+- On Linux: the stack sampler (`a_linux_sample_climbs_a_whole_chain_of_calls`), and two drives that are clones and share a UUID.
+- `GridCellFade::test_qt_still_keeps_an_opacity_near_1` fails at a scale of 2.
+- The labels of "All folders" and the row of the drives' own files in `tst_folder_tree.qml`.
+- The query plan with hidden rows, on a small catalog and without `ANALYZE`, which the app never runs.
+- The time limits of a download in the reverse image search, against a local server.
+- ExifTool whose pipe breaks.
+- The Yandex panel in the reference screenshots.
+- `crates/library/tests/video.rs` tests the decoder and belongs to `crates/video`. `crates/dbfile/tests/live.rs` and `crates/video/src/lib.rs` have small helpers of their own for a scratch folder, and `video.rs` its own search for FFmpeg; both belong to `pg-testkit`.
 
-- **Window size and position are not kept between launches.** **Open, not started.** The app does not save the main
-  window's size, position or maximized state, and does not restore them at start (checked 2026-11-22: the only geometry
-  match in `crates/` is Qt's `--qwindowgeometry` option in `crates/desktop-shared/src/command_line.rs`). Open decisions: where
-  to store the values (the app's settings, or the catalog), how to handle a saved position that is off screen after a
-  monitor change, and whether the state is per monitor setup or global.
+**Tools**
 
-## Yandex: the number of similar images is hardcoded (added 2026-11-27)
+- **To decide:** `typos` and `cargo-hack` in `just lint`, or by hand; how often `cargo miri` runs on the crates with `unsafe` code; whether `just perf` gets a limit in callgrind itself, or its budgets are enough.
+- **`cargo msrv verify`** has not confirmed the `rust-version` in `Cargo.toml`.
+- **Versions of the apt packages** in `docker/` and in `tools/profiling/ci_setup.py` are not pinned. A snapshot date would do it.
+- **Two recipes in `docs/reference/PROFILING.md`** (heap profile, pairing) start `gallery.exe` with `import` or `pair`, which it no longer knows. The heap profiler is built into `gallery.exe` only, so either `pg-driver` gets it too or the recipes
+  go through the window.
+- **`docker/check.py`** names a function `missing_tool` in its description that does not exist.
+- **Two texts for one error:** `eval/jpeg-decoders/timing.py` and `nvjpeg_dll.py` word a CUDA error differently.
+- **CI's step "Restored target"** (`.github/workflows/ci.yml`, RV-0019) asks why a restored build folder is empty. The next run answers it, and then the step goes.
+- **`docs/probes/win_probe.ps1`** empties any folder it is given as `-Dir` (SEC-164). It gets a marker file, as `tools/profiling/pairing/probe.py` has, or is deleted. **First of these.**
+- **The setup and build scripts** (`tools/setup_ffmpeg.py`, `install_exiftool.py`, `build_static_ffmpeg.py`, `build_static_qt.py`, `build_jpeg_turbo.py`):
+  - the old build is deleted before the new one is in place or has been checked, so a failure leaves none, half of one, or an unchecked one (SEC-141, 145, 147, 148, 154, 155). The new one is made beside it, checked, and swapped in;
+  - manifests are written in place (SEC-156), and two runs at once share folders (SEC-151, 161);
+  - `install_exiftool.py` deletes any `lib` under the folder it is given (SEC-146) and reads its download whole, with no limit of time (SEC-144);
+  - a path with special characters reaches `cmd.exe` or `sh` (SEC-160), also from the `Justfile`, which doesn't quote Qt's folder (SEC-143). An archive whose names hold a backslash fails on Linux after the old build is gone (SEC-150). Another installed version of an MSYS2 package only warns (SEC-158).
+- **`crates/video/build.rs`:** a relative `FFMPEG_DIR` is stored as it is (SEC-136), and so is the build computer's own folder (SEC-138). FFmpeg's version isn't compared with the one Qt expects (SEC-139). DLLs are copied over the old ones in place (SEC-140). At a start each DLL is taken from the first
+  folder that has it, so they can come from two builds (`crates/video/src/ffi/load.rs`; SEC-135).
+- **The pairing probe** (`tools/profiling/pairing/probe.py`): the number of photos marked isn't compared with the number asked for (SEC-166); a run that is killed leaves the processor's boost off (SEC-170); the catalog is copied without its log (SEC-171); and two runs use the same folder (SEC-172).
+- **The test programs in `eval/`** write their results without checking that it worked: `png-decoders` (SEC-183), `jpeg-decoders` (SEC-184), `jpeg-encoder` (SEC-185), and the call graph tool (SEC-186). `bench_thumbs.py` writes only at the end (SEC-179). `evaluate.py` and `bench_hdd.py` write in place. Two pictures with one
+  name overwrite each other's result, and sizes are taken from the file's header (`png-decoders`; SEC-180, 187). A probe of the pairs leaves its copy of a catalog behind when it fails (`crates/catalog/examples/pairs_write_probe.rs`; SEC-189).
+- **The paper behind the resize.** `crates/codec/src/kernel.rs` cites Costella 2021 (equations 27 and 33 to 35) for its numbers. An excerpt goes to `docs/research/papers/`, and the numbers are checked against it.
 
-- **Make the similar-image count configurable.** **Open, not started.** The reverse search always reads the same number
-  of similar pages: `DEFAULT_MAX_SIMILAR_PAGES = 5` (`crates/yandex/src/client.rs`), passed to `source.similar(...)` in
-  `crates/app/src/yandex.rs`. No setting or option changes it. The unit is pages, not images: how many images a page
-  holds comes from Yandex's answer, so the count the user sees depends on that. **Yandex's limit is 27 pages** (measured
-  2026-12-05 on `yandex.ru`, one photo, at the app's pacing): pages 0 to 26 return results (55 items each, page 26 has 6),
-  and page 27 and up return HTTP 404. That is 1,436 items, 1,423 of them unique. No captcha appeared in 28 requests.
-  The constant is still 5 (about 275 images); this note does not change it. Open decisions: whether the setting is a
-  page count or an image count (an image count needs the page size, which the code does not read), its default (5 today),
-  a maximum (each page is one more request to Yandex), and where it is stored (the app's preferences, or per run only,
-  as `--find-similar` would take it).
+## Needs a run
 
-## Catalog: verdict and fix mark, separate from the stars (added 2026-12-05)
+**Speed**
 
-- **Verdict and fix mark, built as the library plan's culling flags with rejects hidden by default.** **Resolved (2026-12-05).** `docs/plans/LIBRARY_FEATURES_PLAN.md` §3.5 proposed none, pick and reject. The build (`docs/plans/VERDICT_FIX_PLAN.md`) has a verdict (none, reject, maybe, pick) and an independent fix mark. Both are catalog only and are never written into a file. The stars are the quality rating, and 5 stars is the favorite. Rejects are hidden from the lists and the counts unless `Query.hide_rejected` is turned off. Nothing is compiled or run yet: the plan's Verification section lists the checks.
-- **`replace` drops a verdict and a fix mark, which departs from decision 4 for those marks.** **Open.** Decision 4 (`7086cc5:docs/temp/S17_7_PLAN.md`) says a same-name reuse inherits the rating. For the verdict and the fix mark, `replace()` in `crates/catalog/src/pair.rs` deletes the rows instead: a kept reject or pick would hide or label a different photo that took over the file name. The rating is kept, since the file holds it. A NULL `created` does not protect the marks, because the `replace` match also takes files with no `created`. Confirm the drop with the user, or keep the marks on a same-name reuse.
-- **The web client's sync design must include `verdicts` and `fixes`.** **Open.** The sync design (`docs/webclient/INCREMENTAL_SYNC.md`, `docs/webclient/WEB_CLIENT_RECONCILED.md`) lists the tables whose changes reach a replica (`ratings`, `border_marks` and the rest), and it does not name `verdicts` or `fixes`. Both must be in that list when the design is taken up. Those records are not edited; this entry is where the change is recorded.
-- **Mouse path to a verdict or fix mark in the grid.** **Open.** The grid has no context menu, so a verdict (pick, reject, maybe, or clear) and the fix mark can be set by mouse only from the buttons in the viewer's rating bar (`RatingBar.qml`, in `crates/desktop-shared/qml`). The keys work in the grid. Open decisions: whether the grid needs a right-click menu at all, and if it does, which entries it holds. The recommendation for this change is to leave the grid keyboard-only and decide the menu as a separate item.
+- **The baseline** (`docs/perf/baseline.json`) is older than the present schema and passes. First the bench catalogs are made again (`tools/profiling/bench_data.py`, `--replace`), then `just perf` and `just perf --budgets` run. In the last run
+  `tree.all` was 15% lower without a known reason. A miss is looked into, not baselined away. The bench catalog has no verdicts, so the cost of hiding rejected photos isn't measured either.
+- **What no bench covers:** the thumbnail pass and the import as the app runs them, the resize as it is now, a PNG, a WebP, a JPEG of 12 megapixels and one decoded at a reduced scale.
+- **`box_columns`** in PDQ: its share of `analyze` after the change to columns. `NIGHTLY_AND_BUILD_FLAGS_PLAN` waits for it.
+- **Two drives at once,** E: and D: against one after the other: both disks busy, thumbnails for D: while E: imports, the memory of two lanes, and the time against one lane.
+- **The number of files read at once.** The tuner's limits are provisional (`TunerConfig` in `crates/jobs/src/tuner.rs`). An SSD starts at 4 where 8 was best, and hard disks were not measured.
+- **The start:** what a kept result of the GPU check saves, and why Qt makes a Direct3D 9 object with the window (0.55 billion instructions). The time to the first frame on a quiet computer, and on the user's catalog the time of the tree, of the list's total and
+  hidden count, and of the count of the lanes' totals.
+- **Where the large tests run,** with catalogs of 10 and 100 million made-up photos: a computer of its own for CI, or a local disk. The room is checked first.
+- **The scan's wall time** with `tools/profiling/scan_timing.py`, on Windows and Linux, and whether SDE gives the same counts twice.
+- **Memory:** the buffers that `fast_image_resize` keeps after a very large picture; thumbnails made on demand and the viewer's reads, which no profile covers.
+- **Video:** the time to seek with several threads, and whether skipping filters before the wanted frame is worth it. Many workers may start too many threads.
+- **`mmap` for reading the thumbnail cache** on Windows, while `incremental_vacuum` shortens the file.
+- **Reading cold originals** and scrolling on a real display. No run has timed either.
+
+**Other**
+
+- **Yandex, live:** whether its page shows all 18 other sizes of a photo or about 5; and the browser name the app sends (Chrome 108) before it is changed.
+- **On the computer with the GPU:** `test_encoder.exe`, the memory counts of the PNG decoders, `colour_check`, the JPEG decoders at the fork's present commit (`docs/reference/JPEG_DECODERS.md` has the figures of an older one), and the callgrind benches
+  of `eval/jpeg-decoders`.
+- **CI on `main`** after the next push: that no test was skipped on Windows or in the container, and that `eval/jpeg-decoders` builds.
+- **The reference screenshots** against the present window. `tools/compare_shots.py` refuses a reference made with other fixtures; then they are recorded anew. The preparing screen and the failed opening have no reference yet (`--opening=preparing`, `--opening=failed`).
+- **On Linux:** the parts of the start that differ (the question to PipeWire in a child process, `qt_env.rs`), and the tests of the layer that reads ahead and of the shared state (`crates/sqlite`), with the Linux checks.
+
+## Needs a person
+
+- **The inbox** with the keyboard alone, and how soon a failed file's link appears while a pass runs (about 2 s).
+- **The bell** in the dark theme and in the height of the status bar.
+- **The row of the drives' own files** in the folder tree: its count, its click, and the label at the top.
+- **Verdicts on the screen:** the ★ and the signs in the grid, the rating bar in a narrow window, the length of the hint line, and the letter keys on another keyboard layout.
+- **The start in a real window:** the preparing screen, a failed opening with "Try again", closing while it opens, a second start that brings the first window to the front, a start with a drive that sleeps, and one with a graphics driver that hangs.
+- **`gallery.exe --screenshot --wait=1`** ends with 0, and with 1 where no window can open.
+- **In the running app:** a folder added during a round is scanned; quitting during a long video hash is quick; quitting during a removal finishes it at the next start; photos turned during a rescan don't stop it.
+- **The mark of a drive that is away,** in the grid at two sizes and in the viewer, while a virtual disk is attached and detached. It needs a window: without one Windows reports no drives. The app refuses a library folder on a virtual disk, so a real drive serves
+  for the grid.
+- **Folders without a lane:** their rows and words on the screen (`msg-unlaned-*` in `crates/wording/locales/en/text.ftl`), such as "Waiting for its drive to answer (42 s)".
+- **With a disk that has no serial number:** whether the identity of its partition table is read (D-L29 of [LANES](../reference/LANES.md)), and is the same after it was unplugged.
+- **With a mapped network share:** that it is refused.
+- **With Windows' "Controlled folder access" on:** that photos are still read.
+- **Sharpening.** The resize sharpens a little. A sample of the library's pictures, with and without it, at the sizes in use, tells whether that stays.

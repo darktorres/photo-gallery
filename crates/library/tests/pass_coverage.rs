@@ -1,4 +1,4 @@
-//! The import crate's passes as their records tell them (IMPORT_TRACING_PLAN, §3.5 and §7.3): each pass's own span
+//! The import crate's passes as their records tell them (`docs/reference/LOGGING.md`): each pass's own span
 //! (`import.run`, `hashes.run`, `pairing.run`) has its threads' active time covered by its exclusive steps, and its flows
 //! balance (no `flow imbalance` record). Each runs on a few real files, through the real file layer
 //! (`pg_testkit::capture_records`).

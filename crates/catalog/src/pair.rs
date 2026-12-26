@@ -963,7 +963,7 @@ const FRESH_ROWS: &str = concat!(
 ///
 /// The root's subtree is tested per row through the link's folder (`link_folder_under_root!`), not with an `IN` list of
 /// the root's folders, which SQLite built again on each of the statement's runs (two a batch): 42 ms a batch of 1,000
-/// at 5M files in 29k folders, against 1.7 ms (`docs/plans/FAST_FIRST_IMPORT_PLAN.md`, Results).
+/// at 5M files in 29k folders, against 1.7 ms (P in `docs/reference/FIRST_IMPORT.md`).
 fn fresh_rows(conn: &Connection, under: &Subtree, after: i64, limit: usize) -> Result<Vec<Fresh>> {
     let mut stmt = conn.prepare_cached(FRESH_ROWS)?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);

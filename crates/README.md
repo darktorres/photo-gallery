@@ -1,7 +1,7 @@
 # The crates: library, import and desktop UI (Rust)
 
 See `docs/plans/PLAN.md` §4–7 and §8 (M1, M2); measurements are in `docs/plans/PLAN.md` (§8, M1). The layering is in
-`docs/reference/REFACTOR_DESIGN.md`, and the open refactor work is in `docs/plans/REFACTOR_LEDGER.md`.
+`docs/reference/REFACTOR_DESIGN.md`.
 
 Every directory under `crates/` is one package, named `pg-<directory>`. From the bottom up:
 

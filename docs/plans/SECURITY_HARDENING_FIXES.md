@@ -1,138 +1,176 @@
-# Fix list: hardening found by the value provenance research
+# Hardening: what is left
 
-> Record: content as of commit `3ee33730`, 2026-11-28.
-> **Status (2026-11-26).** Nothing here is built. The items come from two research passes for `VALUE_PROVENANCE_IDEAS.md` (the rationale) and land before `VALUE_PROVENANCE_PLAN.md` (the type work), which does not block them. Each item is marked **read** (seen in the code, working tree of this date), **probed** (reproduced in a scratch crate outside the repo, against the repo's toolchain and SQLite build), or **to verify** (the check that settles it is named). Where `SECURITY_FLOW_REVIEW.md` already has the finding, its SEC id is given and this list adds only the fix design.
->
-> Cite by symbol; line numbers drift.
+> Record: content as of commit `26a39a84`, 2026-12-25.
 
-## Order
+What can still make the app read, write or delete the wrong file, lose data, or end because of a file from outside. Stage 1 of the [roadmap](../ROADMAP.md) builds this, but for items 7, 8 and 13, which are stage 2's. The roadmap says what is built, and wins where the two differ. This file says where
+the fault is in the code and how it is fixed. `SEC-` numbers name single findings.
 
-High first: 1 (allocations abort the process), 2 (writes outside the chosen file), 3 (LAN reach), 4 (FFmpeg nested opens), 5 (SQLite). The rest in any order.
+The file is deleted at the end of stage 2.
 
-## 1. Allocations sized by a file's header abort the process
+## Status
 
-SEC-059 (partial), SEC-012, SEC-187. **Read.**
+| Item | What | Stage and part | State |
+|---|---|---|---|
+| 1 | Sizes that a file declares | 1, part 4 | Built for JPEG, GIF, APNG and the pipeline's buffers; the rest open |
+| 2 | Paths that come from the catalog | 1, parts 2 and 4 | Only the check of a temp's content before it is copied is built |
+| 4 | A video that opens further files | 1, part 4 | Open |
+| 5 | How SQLite is opened and built | 1, parts 1 and 4 | FTS5 is out of the build; the rest open |
+| 6 | The listing of a folder | 1, part 4 | Open |
+| 7 | Local time of past dates | 2, step 3 | Open |
+| 8 | An unknown video length | 2, step 3 | Open |
+| 9 | Numbers from QML | 1, part 4 | `View::Fit`, `file_id_of`, the animation and the grid's layout are built; the rest open |
+| 10 | Text from outside | 1, part 4 | Open |
+| 11 | ExifTool's answers | 1, part 4 | JSON is asked for on some calls; the rest open |
+| 12 | Small arithmetic | 1, part 4 | Open |
+| 13 | Comments that say the wrong thing | 2, with item 8 | Two left |
+| — | [Single findings](#single-findings) | 1, some 2 | Open |
 
-- `decode_jpeg` (`crates/codec/src/decode.rs`): with `MinSize::Full` the scale is 1, then `out.pixels.resize(w * h * 3)` with no reservation. A small JPEG declaring 65500×65500 asks for 12.9 GB and aborts (`Vec::resize` cannot fail softly). `find_borders` in `crates/analysis/src/analyze.rs` reaches it for every image, with no user action. The parajpeg `rgb_len()` branch, `encode.rs` `jpeg_cropped` and `webp_lossy_cropped` have the same shape.
-- `crates/codec/src/animation.rs`: the GIF and APNG decoders run with `Limits::no_limits()`.
-- `crates/jobs/src/pipeline.rs` `Pool::take` uses an infallible `reserve_exact(size)`.
+## 1. Sizes that a file declares
 
-Fix: every decoder goes through `codecs/limits.rs` `reserve` before its first allocation, as the other codecs already do, and the allocation is `try_reserve_exact`, so a refusal is a `LimitError`, not an abort. The animation decoders get the same `Limits` the stills use. `Pool::take` uses `try_reserve_exact`. This is the existing format check, applied everywhere; it adds no memory cap.
+A size is checked against the limit of its format before memory is taken for it, and memory that can't be had is an error, not the end of the app. This is no memory cap (RM45).
 
-## 2. Paths built from catalog rows reach destructive writes
+- `jpeg_cropped` and `webp_lossy_cropped` (`crates/codec/src/encode.rs`) take memory from the size without a check.
+- `to_rgb` (`crates/video/src/lib.rs`): the shape of a video's pixels, which the file declares, decides the width of the picture. With `MinSize::Full` nothing bounds it (SEC-012).
+- `decode_jpeg` and `transform_into` check the size and then use `resize`, which ends the app if the memory isn't there. They use `try_reserve_exact`.
+- `read_keep_times` reads a whole file of any size (SEC-014).
 
-SEC-016 (names), SEC-015, SEC-018, SEC-072, SEC-126 (the recorded temp), SEC-083 (crop's lexical check). **Read.**
+## 2. Paths that come from the catalog
 
-- `pg_platform::names::disk_path` joins the bytes of `files.name` and `folders.path` and checks only for NUL. `\`, `..`, `:` and drive anchors pass. Writeback rewrites the file at that path in place; `crop::save_with`'s `is_under` is lexical.
-- `finish_copy` (`crates/writeback/src/lib.rs`) reads a stored temp path, copies it over the original and deletes it.
-- A real scan cannot produce these names. A damaged or crafted `catalog.sqlite` can.
+A damaged or crafted catalog can name a file outside the library.
 
-Fix:
+- **Names.** `disk_path` (`crates/platform/src/names.rs`) joins the stored names of folder and file, and refuses only NUL. A separator, `.`, `..`, and on Windows `:` pass. A listing never gives such a name, so the row is a damaged one and is reported, wherever a name is read from the catalog
+  (`Name::from_raw` in `crates/catalog/src/lookup.rs` and in `crates/platform/src/mounts/table.rs`). Names that Windows reserves are allowed.
+- **Temps.** `finish_copy`, `lost_temp` and `copy_lost` (`crates/writeback/src/lib.rs`) take the temp's path from the catalog. What they copy is checked by its hash, but what they delete is not, so a damaged row can delete any file (SEC-015). With RM53 nothing is copied from a temp any more, and one is deleted only
+  under the conditions of the roadmap's part 4. The recorded path alone is never trusted: it doesn't follow a folder that was renamed.
+- **The opened file** is checked to be the catalog's by its reference, beside its size and time (`open_for_copy` in `crates/platform/src/file.rs`; SEC-128).
+- **The target folder** of a copy is checked as text (`is_under`, `crates/crop/src/lib.rs`), so a junction below the chosen folder can lead into the library, and the copy then replaces an original (SEC-079, SEC-083).
 
-- The catalog refuses, on read, a stored name holding a separator, `.` or `..`, `:`, NUL or a reserved device name (`file_path_of`). Such a row is a damaged row, reported as one.
-- A recorded temp is never used as a path. It is derived again with `temp_of(original, kind)` and compared, or not stored at all.
-- Writers check that the final path, resolved, is under its root (with the reparse checks of SEC-079 and SEC-128).
+## 4. A video that opens further files
 
-## 3. Yandex result URLs are fetched from any host
+HLS, concat and `image2` make FFmpeg open other files that the video names. The release build knows only the protocol `file`, which is exactly the one to stop.
 
-SEC-052, SEC-055. **Read**; ureq APIs checked against the ureq 3.5.2 source.
+In `Input::open` (`crates/video/src/ffi.rs`), before `avformat_open_input`:
 
-`Fetcher::download` (`crates/yandex/src/fetch.rs`) GETs whatever URL the page returned, with no scheme, host or address check. Downloads start as results arrive, six at a time from each server (`crates/yandex/src/gate.rs`, `crates/app/src/yandex/images.rs`), up to 100 MB each, into the decoders. ureq's defaults: 10 redirects, and the `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` variables are read.
+1. `io_open` is set to a function that refuses with `AVERROR(EPERM)`, and `io_close2` stays as it is. The app's own input has its reader already (`s->pb`) and never calls it. Nested inputs take it over; that was read in FFmpeg 9.0.2 and is read again in the pinned version.
+2. The formats and codecs come from RM25's list. The codec is checked before `avcodec_find_decoder`.
+3. If the dictionary of options isn't empty after the open, that is an error, so a misspelled option can't go unnoticed. `av_dict_set`, `av_dict_count` and `av_dict_free` are added to `Api` in `load.rs`.
+4. An `interrupt_callback` ends a slow probe when the job is stopped.
 
-Fix:
+The player is Qt's own FFmpeg and has no such hook. `QT_FFMPEG_PROTOCOL_WHITELIST` is set before the application starts. It must neither hold `file` nor be empty. To verify: that Qt 6.12 still reads it (`qffmpegmediadataholder.cpp`).
 
-- **`ResultUrl`** in pg-yandex, private field, built by the parser: http or https, a host, no userinfo. `Fetcher::download` takes `&ResultUrl`.
-- **A resolver that admits public addresses only.** Implement `ureq::unversioned::resolver::Resolver` around `DefaultResolver`; refuse the host when any resolved address is not public, with `ureq::Error::Other`. Install with `Agent::with_parts(config, DefaultConnector::default(), PublicOnly)`. Every redirect hop resolves through it (`run.rs` `connect`), and the TCP connector dials exactly the checked addresses, so DNS rebinding cannot get past it. IP literals and odd forms (a decimal integer host) are covered, since the check is on the resolved result.
-- **`.proxy(None)`.** With a proxy set, ureq does not resolve the target, so the policy would silently stop. A proxy, if ever wanted, is an explicit preference.
-- **`.max_redirects(5)`** on the search agent; keep `max_redirects_will_error(true)`. The result files do not use the agent's
-  redirects: `Fetcher::download` requests each hop with `max_redirects(0)` and follows the `Location` itself, with
-  `MAX_REDIRECTS = 5` (`crates/yandex/src/fetch.rs`), so that every hop takes the slot of its own server. Each hop's
-  address is parsed with `ResultUrl::parse` and resolves through the resolver below.
-- **`.https_only(true)`** on the search `Client` only. Many result images are http-only, and https does nothing against a hostile host.
-- **No host allowlist**: results are on third-party hosts.
-- **The address table**, written out (`IpAddr::is_global` is unstable), with a test for each row. IPv4: 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4. IPv6: `::/128`, `::1`, `::/96`, `::ffff:0:0/96` (check the embedded v4 with `to_ipv4_mapped`), `64:ff9b::/96` and `64:ff9b:1::/48` (embedded v4), `100::/64`, `2001::/32` (refuse), `2001:db8::/32`, `2002::/16` (embedded v4), `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`.
-- The `unversioned` module is outside ureq's semver promise; re-check it on each ureq bump.
+## 5. How SQLite is opened and built
 
-## 4. FFmpeg can open nested inputs
+Measured with the app's SQLite: a view in an old catalog that is named like a table runs the app's functions during a rebuild; a virtual table named `analysis` is read even with `trusted_schema` off; a stored counter of `i64::MAX` makes every later insert fail with "database or disk is full".
 
-**Read**; checked against FFmpeg n9.0.2 and qtmultimedia's 6.10 and dev branches.
+- **One opener** makes every connection, in tests too. It sets `DEFENSIVE`; `TRUSTED_SCHEMA`, `DQS_DDL` and `DQS_DML` off; and the limit of attached files: 1 for the rebuild and the connection that compacts, since `VACUUM` attaches a file itself, and 0 for all others. On the rebuild's,
+  `ATTACH_WRITE` and `ATTACH_CREATE` are off, so the old file is attached by its plain path and read-only. `clippy.toml` refuses every way to open one elsewhere: `open`, `open_with_flags`, `open_with_flags_and_vfs`, `open_in_memory`, `open_in_memory_with_flags` and `from_handle_owned`.
+- **The connections of today** that go through it: `core.rs`, `open.rs`, `rebuild.rs` in the catalog; `schema.rs`, `lib.rs`, `reader.rs` in the thumbnail cache; `copy.rs` and `judge.rs` in `pg-dbfile`.
+- **The fork's build** (`photo-gallery-defaults`): without `SQLITE_USE_URI`, FTS3 and its option for brackets, RTREE, DBSTAT, SOUNDEX and the loading of extensions; with `SQLITE_TRUSTED_SCHEMA=0` and `SQLITE_DQS=0`. The list of `ENABLE_*` in `build.rs` is edited, not switched off again by `-U`.
+  `SQLITE_ENABLE_DBPAGE_VTAB` is on, for the repair.
+- **When FTS5 comes in** (stage 3, RM5), it is not dropped from a connection after the open: that frees memory its functions still point to. The fork takes it out of the list of what starts with every connection.
+- **The app's functions:** `pg_ext`, `pg_ext_rank` and `pg_contains` get `SQLITE_DIRECTONLY`, since no stored statement uses them. `path_name_key` stays `SQLITE_INNOCUOUS`, because an index needs it.
+- **The rebuild** carries only what is a table with pages of its own (`type = 'table' AND rootpage > 0`), runs `quick_check` on the old file first, with the app's functions there, and sets `cell_size_check`. Counters of rows: RM8 and the roadmap's part 4.
+- **A refused attach or a failed check** never leads to an empty catalog (roadmap, part 3).
+- **What was tried:** the app's whole schema works with all of this, triggers, views and both checks included. `ENABLE_VIEW` off does not, since the app has views. With `DQS` off, a text in double quotes such as `key = "seq"` is refused, so any of those is changed.
 
-Release builds link a static FFmpeg built with `--disable-network --enable-protocol=file` and five demuxers (`tools/build_static_ffmpeg.py`). A dev build against a full FFmpeg (`FFMPEG_DIR`) is not limited: HLS, concat and `image2` with `split_planes` open further inputs through `AVFormatContext::io_open`. `protocol_whitelist=file` is not the fix: `file` is exactly the nested local read to stop.
+## 6. The listing of a folder
 
-pg-video, in `Input::open` (`crates/video/src/ffi.rs`), before `avformat_open_input`:
+`Lister::each` (`crates/platform/src/dir.rs`) follows `NextEntryOffset` and `FileNameLength` of each record without comparing them with the buffer. Before a record is read, its header and its name must lie inside, and the next one must lie further on. A bad chain ends the listing with an error. Network drives are
+refused before they are listed, so this guards against a faulty driver.
 
-1. `(*ctx).io_open = Some(refuse)`, where `refuse` returns `AVERROR(EPERM)`; leave `io_close2` at its default. The main input never calls `io_open`, since `s->pb` is set, and nested contexts inherit the callback. This holds whichever FFmpeg is linked.
-2. `format_whitelist=mov,matroska,avi,mpegts,image2` and `codec_whitelist=h264,hevc,vp9,mpeg4,mjpeg` in the options dictionary. In `Decoder::open`, check the codec id against a Rust enum before `avcodec_find_decoder`.
-3. After the open, a non-empty options dictionary (`av_dict_count`) is an error, so a misspelled option cannot silently do nothing. Add `av_dict_set`, `av_dict_count` and `av_dict_free` to `Api` in `load.rs` and to `linked()`.
-4. An `interrupt_callback`, so a job's stop interrupts a slow probe.
+## 7. Local time of past dates
 
-Qt Multimedia's own context (`crates/desktop/cpp/video_source.cpp`, `QMediaPlayer::setSourceDevice`) has no `io_open` hook. Set `QT_FFMPEG_PROTOCOL_WHITELIST` to a value naming no protocol (device playback needs none) with `qputenv` in C++ before `QGuiApplication`. **To verify:** that Qt 6.12.0's `qffmpegmediadataholder.cpp` still reads this variable.
+SQLite's `'localtime'` uses today's rules of the time zone for every date. In São Paulo's zone, 2015-01-15 12:00 UTC gets −3 hours, and Windows says −2, since there was summer time until 2019. Wrong today: every date taken that comes from UTC, from a summer before 2019; the modified date where it stands in for one; the limits of a day in
+filters; and the mark that tells when the zone has changed (`TAKEN_ZONE_QUERY`).
 
-## 5. SQLite opens crafted files with its defaults
+One function, `pg_localtime(instant)`, from `pg_platform` (`GetDynamicTimeZoneInformation`, `SystemTimeToTzSpecificLocalTimeEx`), takes its place in `store_analysis`, `set_taken_zone`, `local_start_sql` and `key_sql`. The mark becomes the zone's name with a hash of the function's results over many years. When it changes, the
+dates that come from UTC are worked out again. The sort by date rests on this value, so it comes before stage 3.
 
-**Probed** (`scratchpad\sqlprobe`, SQLite 3.54.1 from the repo's rusqlite fork).
+## 8. An unknown video length
 
-Today: `trusted_schema` on, DEFENSIVE off, double-quoted strings on, URIs on (`SQLITE_USE_URI`, and `OpenFlags::default()` includes `SQLITE_OPEN_URI`); FTS3, FTS5, RTREE, DBSTAT and extension loading compiled in and unused. Measured:
+`probe` (`crates/video/src/lib.rs`) turns FFmpeg's "unknown" into 0 ms (`input.duration().max(0) / 1000`). It becomes none, and NULL in the catalog. The type is phase 1's of [VALUE_PROVENANCE_PLAN](VALUE_PROVENANCE_PLAN.md).
 
-- A crafted view `files` in an old catalog runs `pg_contains` during the rebuild's carry. With `trusted_schema` off it is refused.
-- A generated column that calls an app function makes the `ATTACH` itself fail once `trusted_schema` is off (DatabaseCorrupt). The rebuild must report this as `Carried::Nothing`, and `Catalog::prepare`'s open path must be retested.
-- **An FTS5 virtual table named `analysis` in the old file is read even with `trusted_schema` off**, so a crafted file reaches the FTS5 and RTREE code.
-- A carried `sqlite_sequence` value of `i64::MAX` makes every later insert fail with "database or disk is full".
-- The real `baseline.sql` creates and runs cleanly under DEFENSIVE, `trusted_schema` off, DQS off and both `ATTACH_*` settings off (triggers, `thumb_*` views, `pg_contains`/`pg_ext`, `quick_check`, `integrity_check`). DQS off rejects `key = "seq"`; fix any such literal.
-- `ENABLE_VIEW` off blocks the app's own views, so it is not usable.
+## 9. Numbers from QML
 
-Fix:
+- The viewport's `setMedia`, `setWindow`, `zoomAt` and `pan` refuse NaN and infinity.
+- `step_preview` (`crates/desktop-search/src/yandex.rs`) adds two `i32` without a check.
 
-- **One opener**, `pg_dbfile::open(path, mode)`, for every connection. It omits `SQLITE_OPEN_URI` and sets `SQLITE_DBCONFIG_DEFENSIVE`, `TRUSTED_SCHEMA` off, `DQS_DDL` and `DQS_DML` off, `SQLITE_LIMIT_ATTACH` 1, and on connections that attach a file, `ATTACH_WRITE` and `ATTACH_CREATE` off. `clippy.toml` bans `rusqlite::Connection::open*` so tests run hardened too.
-- **The fork's build** (`photo-gallery-defaults`): drop `-DSQLITE_USE_URI`; add `-DSQLITE_TRUSTED_SCHEMA=0`, `-DSQLITE_DQS=0`, `-DSQLITE_OMIT_LOAD_EXTENSION`; drop FTS3, FTS5, RTREE, DBSTAT and SOUNDEX by editing the `ENABLE_*` list in `build.rs`, not by `-U` order.
-- **Function flags**: `pg_ext` and `pg_contains` are `SQLITE_DIRECTONLY` (no schema uses them); `path_name_key` stays `SQLITE_INNOCUOUS` (the `files_mn` index needs it).
-- **The rebuild**: carry only tables with `type = 'table' AND rootpage > 0` in `carried.sqlite_schema`; run `PRAGMA carried.quick_check` with the app's functions registered first; `cell_size_check` on the rebuild connection; clamp the carried `sqlite_sequence` to the largest carried rowid.
-- `Layout` paths are made absolute (a relative `PG_CATALOG_DIR` is SEC-028).
+## 10. Text from outside
 
-## 6. Directory listing walks a buffer without bounds checks
+- The status text of the image search (`YandexPanel.qml`) sets no `textFormat`. It is set to plain text, and the test in `qml_text.rs` covers `TextEdit` and the `text` of Qt's controls too, which show names of folders and views. To verify: whether those can show markup at all.
+- `notice::tidy` removes control characters, but not those that change the direction of the text around them, and paths in notices skip it. What the console writes is raw. One `display_text()` serves all; `crates/platform/src/mounts/label.rs` already removes them for the names of drives.
 
-**Read.** `Lister::each` (`crates/platform/src/dir.rs`) follows `NextEntryOffset` and `FileNameLength` of each `FILE_ID_BOTH_DIR_INFO` without checking them against the buffer length. On a network drive the buffer holds the server's answer.
+## 11. ExifTool's answers
 
-Fix: before reading a record, check offset + header + `FileNameLength` ≤ `len` and that `NextEntryOffset` advances; a bad chain ends the listing with an error.
-
-## 7. Local time for past dates is off by an hour
-
-**Probed** (`scratchpad\tzprobe`). SQLite's `'localtime'` goes through the C runtime, which applies today's zone rules to every date. In `E. South America Standard Time`, 2015-01-15 12:00 UTC gets −3 h; Windows' `TimeZoneInfo` gives −2 h (DST until 2019). Wrong: every UTC-sourced `taken` from a pre-2019 summer, the mtime fallback in `key_sql` (Taken), the day bounds in `local_start_sql`, and the `TAKEN_ZONE_QUERY` fingerprint, which samples with the same function.
-
-Fix: one registered function, `pg_localtime(instant)`, from `pg_platform`, using `GetDynamicTimeZoneInformation` and `SystemTimeToTzSpecificLocalTimeEx` (historical rules), used by `store_analysis`, `set_taken_zone`, `local_start_sql` and `key_sql`. The fingerprint becomes the zone key name plus a hash of `pg_localtime` offsets sampled across years. Changing it re-derives `taken` for UTC-sourced rows (`set_taken_zone`).
-
-## 8. An unknown video length is stored as 0
-
-**Read.** `probe` (`crates/video/src/lib.rs`) does `input.duration().max(0) / 1000`, so FFmpeg's unknown (`AV_NOPTS_VALUE`, `i64::MIN`) becomes 0 ms. `NO_DURATION` is reached only for a negative length or one over 49.7 days, and the comments in `analyze.rs` and `writers.rs` say the opposite. Fix: unknown is `None` from `probe` and NULL in the catalog; correct the comments. The type is `Option<DurationMs>` in plan phase 1; the behavior fix does not wait for it.
-
-## 9. QML entries that do not check their arguments
-
-**Read.**
-
-- `Viewport.fitSource(key, w, h)` (`crates/desktop/src/viewport.rs`): `view_of` clamps regions to 8192 but not `View::Fit` (`crates/client/src/image.rs`), and QML can write any `image://full/...` id. An allocation sized by a QML number. Clamp `Fit` as regions are.
-- `GalleryModel.relayout` and the Viewport inputs (`setMedia`, `setWindow`, `zoomAt`, `pan`): no finiteness check. Refuse NaN and infinity at entry.
-- `step_preview(by)` (`crates/desktop/src/yandex.rs`): `preview_item + by` is unchecked `i32` math, a panic across FFI in dev builds. Use checked math.
-- `file_id_of` (`crates/desktop/src/rows.rs`) accepts 0; it should accept `1..=2^53`. `set_file_id_and_play` (`animation.rs`) stores the raw `i64` and checks `<= 0` only later, in `restart`; convert at entry.
-
-## 10. Untrusted text shown or logged
-
-**Read.**
-
-- The Yandex status `TextEdit` (`YandexPanel.qml`) shows URL text from error wording and sets no `textFormat`. Qt 6's default is plain text; set `TextEdit.PlainText` explicitly. Extend the `crates/desktop/src/qml_text.rs` test to `TextEdit` and to Controls' `text:` (`ItemDelegate`, `MenuItem`, `Chip`, fed from folder and view names). **To verify:** whether Controls' `text:` can render rich text.
-- `notice::tidy` removes control characters but not bidi overrides (U+202E), and notice path fields skip it; the stderr fallback `Record::plain` is raw. One `display_text()` for every untrusted string, removing control and bidi-format characters, used by notices and the fallback.
-
-## 11. ExifTool output
-
-SEC-082. **Read.** The output is matched with `contains` (`crates/exiftool/src/lib.rs`) and read with no cap per line. Fix: run with `-j` and deserialize into a struct; cap a line at the longest answer the protocol can give.
+They are searched with `contains` (`crates/exiftool/src/lib.rs`) and read without a limit for a line (SEC-082). They are asked for as JSON (`-j`) and read into a type. A line longer than the longest answer the protocol can give is an error.
 
 ## 12. Small arithmetic
 
-**Read.**
-
-- `Detection::cut` (`crates/model/src/detection.rs`) computes `self.width - r` unchecked; nothing enforces that `content` lies inside the image. Checked math now; `ContentBox` in plan phase 4.
-- `png_grid_search` (`crates/container/src/lib.rs`): `step = len.saturating_add(12)` can saturate to `usize::MAX`, then `run_at + (lo + 1) * step` overflows. 32-bit targets only. Use checked math.
-- GIF frame counting (`images += 1`, `crates/metadata/src/container.rs`) is unchecked, unlike WebP's `saturating_add`. Use `saturating_add`.
+- `Detection::cut` (`crates/model/src/detection.rs`) subtracts from the width without knowing that the content lies inside the picture.
+- `png_grid_search` (`crates/container/src/lib.rs`) can overflow on 32-bit targets.
+- The count of a GIF's frames (`crates/metadata/src/container.rs`, `crates/codec/src/rewrite/gif.rs`) is not checked, unlike WebP's.
+- The time of a video's frame minus its start can wrap (`crates/video/src/lib.rs`; SEC-013).
 
 ## 13. Comments that say the wrong thing
 
-**Read.** The `Analysis.orientation` doc says "EXIF orientation the file asks for"; the value is the file's orientation with the catalog turns composed in (`Decoder::dimensions`, `analyze_video`). The `NO_DURATION` comments (item 8). `baseline.sql`'s `pdq_pairs` comment says "dihedral variant"; the writer stores a Hamming distance.
+The comments on `NO_DURATION` (`crates/model/src/analysis.rs`, `crates/analysis/src/analyze.rs`) go with item 8. In `baseline.sql` the one on `pdq_pairs` says "dihedral variant", and the column holds a distance.
+
+## Single findings
+
+What the items above don't cover. Where the roadmap already says how it is solved, only the place in the code stands here.
+
+**Stage 1, part 1**
+
+| Finding | What is wrong | Where |
+|---|---|---|
+| SEC-028 | A relative `PG_HOME` or `PG_CATALOG_DIR` opens another, empty catalog, depending on the folder the app was started from | `crates/library/src/layout.rs` |
+| SEC-029 | `PG_PREFS` can name the catalog, which is then moved aside as damaged preferences | `crates/app/src/store.rs` |
+| SEC-109, SEC-110 (also 031) | Preferences are renamed without flushing the folder, and a failed save leaves its `.tmp` | `crates/app/src/store.rs` |
+| SEC-112, SEC-113 | One wrong value drops all preferences, and if the unreadable file can't be moved aside, the next save overwrites it | `crates/app/src/prefs.rs`, `store.rs` |
+
+**Stage 1, part 2**
+
+| Finding | What is wrong | Where |
+|---|---|---|
+| SEC-086 (also 127) | A cut writes into the original, and after a crash nothing looks for the whole copy | `crates/writeback/src/inplace.rs`, `crates/crop/src/lib.rs` |
+| SEC-074 | After a crash the copy goes on over a newer save by another program | `finish_copy` |
+| SEC-032 (also 084) | A cropped copy is renamed without being flushed | `publish` in `crates/crop/src/lib.rs` |
+| SEC-037 | A cropped copy replaces any file of its name | `publish` |
+| SEC-064, SEC-065 | A temp with a fixed name is opened by cutting off what is there, also through a link | `crates/app/src/yandex/save.rs`, `publish` |
+| SEC-075 | Some failures leave a temp beside the photo | `crates/writeback/src/lib.rs` |
+| SEC-076 | A photo with a name near 255 characters can never take a rating, since the temp's name is too long | `temp_of` in `crates/writeback/src/file.rs` |
+| SEC-077 | Any failure of ExifTool turns a rotation into one that is kept only in the catalog | `crates/writeback/src/lib.rs` |
+| SEC-087 | A photo in a compressed BMP is saved without the turn given in the app. It follows from the code and wasn't tried | `crates/crop/src/lib.rs` |
+
+**Stage 1, part 3**
+
+| Finding | What is wrong | Where |
+|---|---|---|
+| SEC-020 | The settings of a file are changed before its version is checked | `open_for` in `crates/catalog/src/open.rs` |
+| SEC-021 | One row with an unknown type fails the whole list | `crates/catalog/src/browse/read/entry.rs` |
+| SEC-022 | Each open reads all of `meta` and the whole schema into memory, however large a crafted file makes them. The expected keys are asked for one by one instead | `crates/dbfile/src/schema.rs` |
+| SEC-024 (also 095, 125) | A crash between two renames parts the thumbnail cache from its log | `move_aside` in `crates/platform/src/file.rs` |
+| SEC-090 | The copy made before a migration can be an old one | `back_up` in `crates/catalog/src/rebuild.rs` |
+| SEC-091 | That copy is renamed with a call that replaces | `back_up` |
+| SEC-092 (also 094) | One bad row makes the catalog anew without any rows | `restart_without_rows` |
+
+**Stage 1, part 4**
+
+| Finding | What is wrong | Where |
+|---|---|---|
+| SEC-001 | A folder is opened by its path after it was checked for a link, so one swapped in between is followed | `crates/scan/src/listing.rs`, `crates/platform/src/file.rs` |
+| SEC-002, SEC-005 | On Linux a device or a pipe with a photo's name is taken in, and an entry on another device is opened before it can be refused | `crates/scan/src/walk.rs` |
+| SEC-003 | A folder's name with NUL in it is cut short, and another folder is listed | `crates/scan/src/listing.rs` |
+| SEC-053 | A text with many `&` in Yandex's answer takes time that grows with its square | `crates/yandex/src/parse.rs` |
+| SEC-058 (also 061, 121) | Every file of an image search's results stays in memory until the next search | `crates/app/src/yandex/images.rs` |
+| SEC-080 (also 134) | `exiftool` is started by its bare name, which Windows looks for in the app's folder first | `crates/env/src/lib.rs` |
+
+**Stage 2**
+
+| Finding | What is wrong | Where |
+|---|---|---|
+| SEC-008 | A thumbnail is stored in the cache and its old failure is cleared in the catalog, in two files. A crash between leaves the failure. The pass clears it when it finds the thumbnail there; whether it does so already wasn't checked | `crates/thumbs/src/lib.rs` |
+| SEC-047 | When a removal was stored and a later step fails, the message says that the folder was not removed | `remove_folder` in `crates/app/src/library.rs` |
+| SEC-073 | Two processes can write with the same temp. The owner's lock ends it (RM7) | `crates/writeback/src/lib.rs` |
+
+**Refused:** SEC-006, 007, 033 with 049, 069 and 111 ask for a limit on what is read into memory (RM45).

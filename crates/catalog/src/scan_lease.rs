@@ -52,7 +52,7 @@ impl<'c> ScanLease<'c> {
     /// other names of hard links, which a batch stages without a prior) and those another writer made since, and for
     /// either `None` is the answer that never overwrites a row (the file is only marked seen, and the next walk records
     /// it). The batch's own lookup in its transaction (`ScanWriter::record_file`) still finds every row
-    /// (FAST_FIRST_IMPORT_PLAN step L: a first import read each new file's identity twice, both misses).
+    /// (L in `docs/reference/FIRST_IMPORT.md`: a first import read each new file's identity twice, both misses).
     pub fn prior_states(&self, rows: &FolderRows, listed: &[(FileIdentity, &Name)]) -> Result<Vec<Option<Prior>>> {
         self.catalog.prior_states_with(rows, listed, !self.began_empty.get())
     }

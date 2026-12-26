@@ -1,7 +1,7 @@
 """Generate the embedded upcase table (crates/model/src/upcase_table.rs) from the Unicode Character Database.
 
 The catalog's Windows name key maps each UTF-16 unit through an upcase table, as NTFS's `$UpCase` does
-(docs/plans/CATALOG_SIZE_PLAN.md, D1). The table is embedded and versioned, not the running OS's
+(docs/reference/NAMES.md). The table is embedded and versioned, not the running OS's
 `RtlUpcaseUnicodeChar` (which varies by Windows build and cannot run on Linux) nor the toolchain's case folding (which
 moves with the Rust toolchain's Unicode version), so the keys are the same on every machine.
 

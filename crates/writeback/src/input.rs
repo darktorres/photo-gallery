@@ -7,8 +7,8 @@
 //! takes the same format from its extension and names the same file in its messages. The folder goes when the copy is
 //! dropped, and a crash's folder is swept when the root is next opened.
 //!
-//! ExifTool reading the bytes on its standard input gave the same output on every sample (JPEG, PNG, TIFF, DNG, CR2:
-//! `docs/plans/DISK_ORDER_READS_PLAN.md` A3), but each such read is an ExifTool process of its own, ~230 ms to start,
+//! ExifTool reading the bytes on its standard input gave the same output on every sample (JPEG, PNG, TIFF, DNG, CR2),
+//! but each such read is an ExifTool process of its own, ~230 ms to start,
 //! where the copy of an 8 MB photo takes ~25 ms and the kept process is reused.
 
 use std::io;

@@ -66,8 +66,8 @@ pub enum ReadHint {
 
 /// The file at `path` opened for reading with `hint` (`None`: no hint), without changing its last-access time where the
 /// file system lets the open say so: the library's reads of a user's files leave that time as the user's own reads set
-/// it (`docs/plans/DISK_ORDER_READS_PLAN.md` A1). Every read of an original opens it here, so a bench and the pipeline
-/// open a file the same way.
+/// it (`docs/reference/IO.md`). Every read of an original opens it here, so a bench and the pipeline open a file the
+/// same way.
 ///
 /// `volume` is the serial of the volume the caller knows the file is on (the catalog's `folder_volume`), or `None`.
 /// With it, what the volume's file system allows is learnt once (the process's `KeepTimes`) and later opens there take

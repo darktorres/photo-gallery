@@ -1,5 +1,5 @@
 //! The name order on a real catalog, measured: an index rebuilt in SQLite against the same sort done in RAM, and the grid
-//! for one folder in both (`docs/plans/CATALOG_SIZE_PLAN.md`, D1; `name_order_probe` has the synthetic numbers).
+//! for one folder in both (`docs/reference/NAMES.md`; `name_order_probe` has the synthetic numbers).
 //! Run on a COPY of the catalog: `sqlite` builds and rebuilds indexes in it, and `grid` reads it through the app's own
 //! `Catalog`. The copy is the caller's; nothing here opens the live catalog for writing.
 //!

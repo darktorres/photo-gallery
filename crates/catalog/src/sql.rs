@@ -83,7 +83,7 @@ macro_rules! under_root {
 /// key, tested per row through the folder's primary key. A statement run once per page or once per row tests the subtree
 /// this way, not with `l.folder_id IN (under_root!())`: SQLite builds an `IN` list again on every run of its statement
 /// (the plan's `LIST SUBQUERY`), so each run would read every folder of the root, and the pairing, which runs its page
-/// query twice a page, would cost pages × folders (`docs/plans/FAST_FIRST_IMPORT_PLAN.md`, Results). `CROSS JOIN` keeps
+/// query twice a page, would cost pages × folders (P in `docs/reference/FIRST_IMPORT.md`). `CROSS JOIN` keeps
 /// the folder after the link in the loop order. The statement selects `lf.path_key` where it needs the folder's key.
 macro_rules! link_folder_under_root {
     () => {

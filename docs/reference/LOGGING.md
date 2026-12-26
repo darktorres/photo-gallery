@@ -4,10 +4,8 @@ The app and the driver write one always-on log file per run. It records which st
 moving, what each thread is doing (its open steps, its waits and why, its CPU), and what the process is doing (CPU, I/O,
 blocked), so a stall can be read after the fact without anything having been switched on beforehand. Beside it, a
 binary trace stream follows every file through the run (`<run>.trace`), and the stacks of a thread caught in a long
-step are sampled into `<run>.stacks`. `PG_LOG` raises the detail; it never switches the log on. The design and its
-decisions were in the logging plan (complete and removed; in git history up to commit `4edbffab`) and in
-[`IMPORT_TRACING_PLAN.md`](../plans/IMPORT_TRACING_PLAN.md) (the steps, units, trace stream, sampler and schema 2). This
-file is the reference for what the code does now.
+step are sampled into `<run>.stacks`. `PG_LOG` raises the detail; it never switches the log on. This
+file is the reference for what the code does now; the decisions behind it are under [Decisions](#decisions).
 
 ## Pipeline
 
@@ -88,6 +86,42 @@ entry for logging:
 Too costly per entry: `note`, `in_statement`, `tally_here`, a shared `TallyData::add` from several threads, a span's
 create, enter or exit, `span.record`, and any `tracing` event. A per-entry loop sums locally (`Batched`, a local count)
 and adds once per batch.
+
+### Decisions
+
+- **The trace stream follows every file, always (Q1).** A stall must be readable afterwards without anything having been switched on, and a sample would leave out the one file that misbehaved. A full ring makes the emitting thread wait for the drain, so no event
+  is lost; the wait is counted. The rings have a size for each thread, not for the library.
+- **Stacks are sampled inside the process (Q2)** when the watchdog sees a long step, so the moment of the stall is caught on any computer without tools. A debugger by hand is the fallback.
+- **What a record belongs to (Q4):** during a scan a file is known by its volume and number, before it has an ID. The scan writes once which ID it got, so one file can be followed from its listing to its thumbnail. A folder has a number that holds for one
+  walk.
+- **The record has a version (Q5),** and the readers take the older one too.
+- **One thread writes the records (Q6),** so no thread that works waits for the disk or a lock. A process that ends without `shutdown` loses what is queued; a panic writes at once.
+- **The data for each thread come from one call for each tick (Q7),** with its CPU time, its waits and their reasons.
+- **Every SQL statement is profiled, always (Q8),** for about 100 ns each.
+- **`self_ms` (Q9)** is the time in which a span was neither idle, nor paused, nor waiting for others.
+
+**Other numbers in comments:**
+
+| | What |
+|---|---|
+| F8, F13 | A file, folder or batch is a unit. Its number goes with every event, and a slow one is reported with its steps |
+| F11 | The profile of SQL statements, and who holds the write lock |
+| F12 | The trace stream |
+| F14 | The readers in `pg-driver log` |
+| F15 | The stack samples |
+| F16 | Flows, and the check at a span's end that they add up |
+| F17 | Threads outside any span, and the window's heartbeat |
+| F18, F19 | What the scan's look-ahead dropped, and its events in the trace |
+| C2 | The steps of a scan |
+| C14 | One record for each pass, and one for the job, with the settings it runs with |
+| C15 | One span name for each pass |
+| D-1 | Folders that come back from the disk are offered to the scan's workers again |
+| D-2 | A pass's list is made on a thread of its own, before its readers start and outside their lock |
+| D-4 | A start waits only so long for another instance that holds the folders' keys |
+| D-6 | Placeholders are looked for only among the files changed since the drive's last complete pass |
+| D-7 | A removal streams its files and folders and keeps no list of them |
+| D-8 | When a scan stops, its workers break off their listings |
+| D-9 | The log of changes is never counted whole |
 
 ## The record
 
@@ -582,7 +616,7 @@ the flows `sql.reprepare:<statement>` beside it: their `items` are the recompile
 (`pg_dbfile::install_progress`), so a bound value never asks for one; a count is a schema change (a `CREATE TEMP TABLE`
 on the connection, an `ALTER`) or a regression. Without the guarantee, a cached statement whose plan SQLite tied to a
 bound value (the relist's probe: `WHERE file_id = ? ORDER BY missing` over `links_file`) was compiled again at every
-use: in the relist, that was two thirds of the walk's time (IMPORT_TRACING_PLAN, C2).
+use: in the relist, that was two thirds of the walk's time.
 
 ## Retention
 

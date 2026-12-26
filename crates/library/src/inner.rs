@@ -78,7 +78,7 @@ impl Inner {
             number,
             ctl,
             label: Mutex::new(String::new()),
-            // A new lane reads nothing until the coordinator gives it its roots (`LANE_FORMATION_PLAN.md`, Phase 2).
+            // A new lane reads nothing until the coordinator gives it its roots (`docs/reference/LANES.md`).
             roots: Mutex::new(Vec::new()),
             scans: Mutex::new(VecDeque::new()),
             scanning: Mutex::new(None),

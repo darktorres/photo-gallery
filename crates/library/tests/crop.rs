@@ -530,7 +530,7 @@ fn a_failure_mid_write_leaves_the_original_intact_and_the_rest_go_on() {
     assert_ne!(std::fs::read(&files[1]).unwrap(), originals[1], "the rest are cut");
 }
 
-/// A cut of originals in the run's log (section 3.7 of the import tracing plan): the pass's thread is covered by its
+/// A cut of originals in the run's log: the pass's thread is covered by its
 /// steps (the plan, the pipeline's), its flows balance (every file asked for is done, left, failed, or not planned), and
 /// it ends with its `crop.finished` record.
 #[test]

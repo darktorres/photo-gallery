@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-description = "Write ceilings of catalog engines for a fresh import of a 100M-file volume (docs/plans/DATABASE.md §9)"
+description = "Write ceilings of catalog engines for a fresh import of a 100M-file volume (docs/reference/DATABASE.md §9)"
 
 # The SQLite is the gallery's own build: the same rusqlite fork, revision and `photo-gallery-defaults` features.
 [dependencies]

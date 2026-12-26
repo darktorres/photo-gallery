@@ -1,4 +1,4 @@
-//! Where the time of the grid's list read goes (`docs/plans/STARTUP_PLAN.md`, Phase 6), on samples of a real catalog.
+//! Where the time of the grid's list read goes, on samples of a real catalog.
 //! `cargo run --release -p pg-bench --example list_read_probe -- <catalog.sqlite> <mode> [places] [rows] [seed]`.
 //!
 //! The catalog is opened read-only (`fixture::open_read_only`) and nothing is written. Each sample starts at a random
@@ -153,7 +153,7 @@ struct Probe {
 
 impl Probe {
     /// A read-only connection with a page cache of `cache` bytes. `MMAP_MIB` (when set) gives it a memory map of that many
-    /// MiB (`PRAGMA mmap_size`), so the reads go through the file's mapping: the probe's knob for `GRID_LOAD_PLAN` L6. A
+    /// MiB (`PRAGMA mmap_size`), so the reads go through the file's mapping, to compare with reading ahead. A
     /// probe's own input, read like `RANGE_ROWS` (not a registered `PG_*` variable).
     fn open(&self, cache: u64) -> Result<Connection> {
         let conn = pg_catalog::fixture::open_read_only(&self.file, PathRules::Windows, cache)?;

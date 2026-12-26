@@ -1,8 +1,8 @@
-//! A read-ahead for long reads of a database (GRID_LOAD_PLAN L6): a file layer over SQLite's own that, before SQLite reads a page
-//! of the main database, reads the block around it, unless that block is one of the last the thread read. The pages that follow
-//! are then in the system's file cache when SQLite asks for them, so a cold read of many single pages takes far fewer trips to
-//! the drive. What the block holds is not used: SQLite still reads each page itself, so no page can be taken from an older
-//! read, and an error of the drive is the error of SQLite's own read.
+//! A read-ahead for long reads of a database (`docs/reference/IO.md`): a file layer over SQLite's own that, before SQLite
+//! reads a page of the main database, reads the block around it, unless that block is one of the last the thread read. The
+//! pages that follow are then in the system's file cache when SQLite asks for them, so a cold read of many single pages takes
+//! far fewer trips to the drive. What the block holds is not used: SQLite still reads each page itself, so no page can be
+//! taken from an older read, and an error of the drive is the error of SQLite's own read.
 //!
 //! A connection takes the layer by its name ([`read_ahead`]) when it opens. The layer is a copy of SQLite's default one with
 //! its open replaced, and the main database's file methods are a copy of that file's with its read replaced: every other call
@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use pg_model::bytes::ByteUnits;
 use rusqlite::ffi;
 
-/// How much is read around a page: by the kind of drive the database is on (GRID_LOAD_PLAN LD24).
+/// How much is read around a page: by the kind of drive the database is on (LD24 of `docs/reference/IO.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadAhead {
     /// 64 KiB: a solid drive, or one whose kind is not known. More is slower there.

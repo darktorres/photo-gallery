@@ -6,7 +6,7 @@
 //! file (`SQLITE_CONFIG_STMTJRNL_SPILL`; SQLite's default is 64 KiB). A statement that writes many rows with triggers or
 //! foreign keys, a walk's batch `INSERT … SELECT`, keeps each page it first changes in its statement journal, so that it can
 //! roll back alone; with temporary storage on disk (the catalog's rule: no `temp_store = MEMORY`, whose temp tables grow
-//! with the library), each page went to a temp file through a write call (FAST_FIRST_IMPORT_PLAN step J: 10.5 s of a 5M
+//! with the library), each page went to a temp file through a write call (J in `docs/reference/FIRST_IMPORT.md`: 10.5 s of a 5M
 //! first import's CPU). A statement journal is bounded by its statement's writes, which a batch bounds, not by the library,
 //! so a fixed threshold keeps that rule: past it, the journal spills to its temp file as before.
 

@@ -45,8 +45,8 @@ mod tests {
         }
     }
 
-    /// The answers an NTFS volume gave (gate G2 of `docs/plans/CATALOG_SIZE_PLAN.md`, Windows 10 19045, every BMP
-    /// character): what it folds, and what it keeps apart.
+    /// The answers an NTFS volume gave (`docs/reference/NAMES.md`, Windows 10 19045, every BMP character): what it folds,
+    /// and what it keeps apart.
     #[test]
     fn the_cases_ntfs_folds_by_one_unit() {
         // σ to Σ, é to É, ÿ to Ÿ, the dz digraph to its capital, Latin Extended-C and Cyrillic Extended-B (Unicode 5.1).

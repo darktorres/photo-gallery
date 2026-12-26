@@ -1,8 +1,8 @@
-//! The lane totals' counts per set of roots (`root_sets`, LANE_TOTALS_PLAN D17): one row per distinct set of roots that
-//! files' present links reach. The triggers (`migrations/v5_scope_counts.sql`, gated by `migrations/v6_root_sets_gate.sql`,
-//! a new link's made again by `migrations/v7_folder_roots.sql`) keep the rows as links and files change. They find a link's
-//! root in `folder_roots`, a row for each folder under a root, which version 7's own triggers keep as the tree and the roots
-//! change. This module holds what is not a trigger:
+//! The lane totals' counts per set of roots (`root_sets`, D-T17 in `docs/reference/LANES.md`): one row per distinct set of
+//! roots that files' present links reach. The triggers (`migrations/v5_scope_counts.sql`, gated by
+//! `migrations/v6_root_sets_gate.sql`, a new link's made again by `migrations/v7_folder_roots.sql`) keep the rows as links
+//! and files change. They find a link's root in `folder_roots`, a row for each folder under a root, which version 7's own
+//! triggers keep as the tree and the roots change. This module holds what is not a trigger:
 //!
 //! - the count of the files the triggers have not met ([`fill`]): the Upgrade's last step runs it in batches
 //!   (`upgrade::Step::RootSets`), and a rebuild's derive over every file at once ([`backfill`]);

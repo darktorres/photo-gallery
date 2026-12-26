@@ -45,7 +45,19 @@ Measured with the same URLs and the same test image:
 - **Captcha.** On `yandex.com`, Yandex returned `showcaptcha` after a few dozen requests from the automated browser.
   It was cleared by hand. Nothing in this section gets past it. The user reports that the failure seen on
   `yandex.com` went away on `yandex.ru`; that is not measured here, and the `showcaptcha` check is a bare substring
-  match that can report a captcha for a body that only contains the text (see `docs/plans/SECURITY_FLOW_REVIEW.md`).
+  match that can report a captcha for a body that only contains the text.
+
+### Which addresses are fetched
+
+The address of a result's file comes from Yandex's page and can name any host, so what may be fetched is checked (`crates/yandex/src/result_url.rs`, `http.rs`, `fetch.rs`).
+
+- **The address** is http or https, has a host and no user name (`ResultUrl`). There is no list of allowed hosts, since results stand on sites of others, and no limit to https, since many of them have only http.
+- **The host** must resolve to public addresses only. The check is in the resolver, so it covers every redirect, addresses written as numbers, and a name whose address changes between the check and the connection: the connector dials exactly the addresses that were checked.
+- **Refused in IPv4:** 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4 and 240/4.
+- **Refused in IPv6:** `::/128`, `::1`, `::/96`, `100::/64`, `2001::/32`, `2001:db8::/32`, `fc00::/7`, `fe80::/10`, `fec0::/10` and `ff00::/8`. Where an IPv4 address is inside (`::ffff:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2002::/16`), that one is checked.
+- **No proxy.** With one, ureq doesn't resolve the host itself, and the check would silently stop.
+- **At most five redirects,** each requested by itself, so that each waits for the turn of its own server.
+- The resolver is part of ureq's `unversioned` module, which can change with any version, so it is looked at with each new one.
 
 ### Crawlers script: `crawlers/yandex-reverse/search.py` (2026-10-31)
 
@@ -93,7 +105,7 @@ the Sites list above was the wrong target for group 1:
   handling of its own, though: it keeps every cookie Yandex sets (`crates/yandex/src/client.rs`, its cookie handling), so a
   `spravka` that a response sets would be sent back. Whether Yandex sets it for a client that has not passed a
   captcha is not established.
-- **The port** (`pg_yandex`, the panel in `crates/desktop`, usage in PLAN §8 M2): plain HTTP to `yandex.ru`
+- **The port** (`pg_yandex`, the panel in `crates/desktop-search`): plain HTTP to `yandex.ru`
   (`UPLOAD_URL` in `crates/yandex/src/client.rs`). Every measurement above is on `yandex.com`, so the cookie and captcha
   behaviour on `.ru` is not measured (the user's report of `.ru` working is not verified here). Group 1 comes from the results page's `cbirOtherSizes`, group 2 from the
   similar JSON API with `yp`, up to 5 pages. The `yp` value is fixed at `1920x1080:1920x937`

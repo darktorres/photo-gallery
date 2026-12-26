@@ -173,7 +173,7 @@ fn build_one(path: &Path, ds: &Dataset, shard: u32, shard_of: &[u32], rx: Ordere
     let t0 = Instant::now();
     let conn = Connection::open(path)?;
     register(&conn)?;
-    // CEILING_APP_PRAGMAS set: the app's durability and checks instead of the bulk ones (FAST_FIRST_IMPORT_PLAN M4):
+    // CEILING_APP_PRAGMAS set: the app's durability and checks instead of the bulk ones:
     // WAL, synchronous NORMAL, foreign keys on, temporary tables in files, the normal locking mode. The WAL is folded in
     // by SQLite's own automatic checkpoint (the app runs its own instead).
     let durability = if std::env::var_os("CEILING_APP_PRAGMAS").is_some() {

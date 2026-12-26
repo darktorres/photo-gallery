@@ -1,6 +1,6 @@
-//! A volume's state as the grid shows it: the legend of the items that live on it (`docs/plans/VOLUME_OFFLINE_PLAN.md`,
-//! "Derived state"). The mount table's own status (`pg_platform::mounts::Status`) is the source; this is the one shape the
-//! model and QML share, with the code QML reads.
+//! A volume's state as the grid shows it: the legend of the items that live on it. An item carries only its volume's id,
+//! so a drive that comes or goes changes this one list and no row. The mount table's own status
+//! (`pg_platform::mounts::Status`) is the source; this is the one shape the model and QML share, with the code QML reads.
 
 /// Where a volume is, as an item on it sees it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

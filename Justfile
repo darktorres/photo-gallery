@@ -61,7 +61,7 @@ doctor:
 build profile="release": _qt
     cargo build --locked {{ if profile == "release" { "--release" } else { "" } }}
 
-# Type-check every target of the workspace (G-check in docs/plans/CONSISTENCY_PROGRAM_PLAN.md) against the lockfile.
+# Type-check every target of the workspace against the lockfile.
 check: _qt
     cargo check --workspace --all-targets --locked
 

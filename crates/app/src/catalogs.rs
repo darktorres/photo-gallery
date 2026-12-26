@@ -83,9 +83,8 @@ impl Catalogs {
     /// [`Catalogs::with_catalog`] is refused.
     ///
     /// `job_running`: the library's job outlived its stop and still has its own connections open. Each close's merge would
-    /// then wait out the busy timeout on the job's readers and still not finish (IMPORT_FAILURES row B), so the
-    /// connections are dropped without it, and the log is merged by the job's own end or at the next open. Said once
-    /// (`catalog.close`, info).
+    /// then wait out the busy timeout on the job's readers and still not finish, so the connections are dropped without
+    /// it, and the log is merged by the job's own end or at the next open. Said once (`catalog.close`, info).
     pub(crate) fn close(&self, job_running: bool) -> Option<pg_catalog::Error> {
         let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
         *open = false;

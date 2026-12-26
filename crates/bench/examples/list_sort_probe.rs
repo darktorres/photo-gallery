@@ -2,11 +2,11 @@
 //! time and entry count. A name sort reads in SQL order with no sort in RAM; the other keys sort the entries in RAM
 //! (`crates/catalog/src/browse/read/grid.rs`), so the difference from name is the sort's share. Each list is then read in
 //! parts (`Catalog::listed_grid_parts`), as the window asks for it, and in parts through the list's pool of connections
-//! (`ListPool`, GRID_LOAD_PLAN L5), as the app reads it.
+//! (`ListPool`), as the app reads it.
 //!
-//! It prepares the catalog as the app does (`Catalog::preparing`, whose commit the pool needs: LD23) and keeps it open, then
-//! opens it with `Catalog::open`. A preparation can recover the log, take the catalog's lock, or migrate the file, so it is
-//! run on a synthetic catalog only. The real catalog is not opened by it.
+//! It prepares the catalog as the app does (`Catalog::preparing`, whose commit the pool needs: LD23 of
+//! `docs/reference/IO.md`) and keeps it open, then opens it with `Catalog::open`. A preparation can recover the log, take the
+//! catalog's lock, or migrate the file, so it is run on a synthetic catalog only. The real catalog is not opened by it.
 //!
 //! `cargo run --release -p pg-bench --example list_sort_probe -- <catalog.sqlite> <all|largest> [key,key,...]`
 //! `all`: every folder, recursively. `largest`: the folder with the most present links, not recursive. Keys are the

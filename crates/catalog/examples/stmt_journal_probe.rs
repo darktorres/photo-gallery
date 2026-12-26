@@ -13,10 +13,10 @@
 //! `ScanWriter`'s statements prepared and held, its `known` lookup before each write, and one change number for the
 //! batch. A new file is two rows, its `files` row and its link (`links`), as the writer writes them; the set-based
 //! variants stage the batch in a temporary table and write each table with one `INSERT … SELECT … RETURNING`, the shape
-//! the MFT plan gives the writer. The rows are those of the scan probe's library (`folder-NN/IMG_NN_MMMM.jpg` under
-//! `/bench-lib`), in their folders' merged folders as the writer makes them, with made-up identities (one interned
-//! volume), sizes and times. A link seen by a walk is marked in the walk's sets (`temp.scan_seen` for its file,
-//! `temp.scan_seen_links` for the link), as the writer marks it.
+//! the writer has (`docs/reference/CATALOG_MODEL.md`). The rows are those of the scan probe's library
+//! (`folder-NN/IMG_NN_MMMM.jpg` under `/bench-lib`), in their folders' merged folders as the writer makes them, with
+//! made-up identities (one interned volume), sizes and times. A link seen by a walk is marked in the walk's sets
+//! (`temp.scan_seen` for its file, `temp.scan_seen_links` for the link), as the writer marks it.
 
 use std::io::Write as _;
 use std::time::Instant;

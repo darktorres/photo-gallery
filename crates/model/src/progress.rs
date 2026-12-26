@@ -29,7 +29,8 @@ pub struct LaneProgress {
     pub readers: Option<usize>,
 }
 
-/// A library folder no lane reads now, and why (LANE_FORMATION_PLAN, D-L6): a row of the lanes' list, as [`LaneProgress`] is.
+/// A library folder no lane reads now, and why (D-L6 in `docs/reference/LANES.md`): a row of the lanes' list, as
+/// [`LaneProgress`] is.
 /// A folder whose volume is mounted nowhere has none: the folder list says it is offline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnlanedRoot {

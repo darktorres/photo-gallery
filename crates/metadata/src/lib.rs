@@ -408,11 +408,10 @@ mod tests {
         block[at..at + 4].copy_from_slice(&end.to_le_bytes());
     }
 
-    // The Exif IFD pointer finding, completed and removed from docs/plans/TYPE_MISMATCH_VALIDATION.md. Each test names the rule it checks. A control assertion comes
-    // first where the test corrupts a block, so a failure is about the rule and not the block.
+    // The pointer to the Exif IFD. Each test names the rule it checks. A control assertion comes first where the test
+    // corrupts a block, so a failure is about the rule and not the block.
 
-    // Rule: the Exif IFD pointer may be an IFD (type 13, TIFF Technical Note 1), not only a LONG. Fails today: `uint`
-    // has no arm for type 13, so the dates are dropped.
+    // Rule: the Exif IFD pointer may be an IFD (type 13, TIFF Technical Note 1), not only a LONG.
     #[test]
     fn exif_pointer_of_type_ifd_reads_its_dates() {
         let date = (EXIF_TAG_DATE_TIME_ORIGINAL, TIFF_ASCII, 20, b"2023:07:15 18:30:05\0".to_vec());
@@ -438,7 +437,7 @@ mod tests {
         assert_eq!(rating(&tiff_block(true, &ifd0, &[]), Format::Tiff), Some(5));
     }
 
-    // Pinned: the top of the Windows scale is 5 stars, and 100 is in range. Passes today.
+    // Pinned: the top of the Windows scale is 5 stars, and 100 is in range.
     #[test]
     fn a_rating_percent_of_100_is_five_stars() {
         let ifd0 = [(EXIF_TAG_RATING_PERCENT, TIFF_SHORT, 1, le_short(100))];
@@ -454,7 +453,7 @@ mod tests {
     }
 
     // Rule: an entry whose value can't be read is skipped, so the last readable entry of the tag wins (ExifTool's
-    // rule: `Bad offset` skips the entry before FoundTag). Fails today: an unreadable last rating makes it absent.
+    // rule: `Bad offset` skips the entry before FoundTag).
     #[test]
     fn an_unreadable_last_rating_keeps_the_earlier_one() {
         let ifd0 = [
@@ -467,7 +466,7 @@ mod tests {
         assert_eq!(rating(&block, Format::Tiff), Some(2));
     }
 
-    // Rule: as above, for a date. Fails today: an unreadable last DateTimeOriginal makes the date absent.
+    // Rule: as above, for a date.
     #[test]
     fn an_unreadable_last_date_keeps_the_earlier_one() {
         let date = |s: &[u8]| (EXIF_TAG_DATE_TIME_ORIGINAL, TIFF_ASCII, 20, [s, b"\0"].concat());
@@ -478,7 +477,7 @@ mod tests {
         assert_eq!(taken(&block, Format::Tiff), Some(1_689_445_805));
     }
 
-    // Rule (plan item 1): an Exif IFD pointer of type 13 (IFD) reads its dates. These 64 bytes were written by hand
+    // Rule: an Exif IFD pointer of type 13 (IFD) reads its dates. These 64 bytes were written by hand
     // (not by this crate's builder), and ExifTool reads the same date from them (DateTimeOriginal 2023:07:15 18:30:05).
     #[test]
     fn a_hand_written_tiff_with_an_ifd_typed_exif_pointer_reads_its_date() {
@@ -492,8 +491,7 @@ mod tests {
         assert_eq!(taken(&bytes, Format::Tiff), Some(1_689_445_805));
     }
 
-    // Rule: as above, for orientation. Passes today: the orientation keeps the last one that reads, which is the rule
-    // the plan generalises to every field.
+    // Rule: as above, for orientation.
     #[test]
     fn duplicate_orientation_keeps_the_last_readable_entry() {
         let ifd0 = [
@@ -506,7 +504,7 @@ mod tests {
         assert_eq!(orientation(&block, Format::Tiff).get(), 6);
     }
 
-    // Pinned: 9 is not an orientation, so a file whose last readable orientation is 9 is shown as stored. Passes today.
+    // Pinned: 9 is not an orientation, so a file whose last readable orientation is 9 is shown as stored.
     #[test]
     fn duplicate_orientation_ending_in_an_invalid_value_reads_as_upright() {
         let ifd0 =

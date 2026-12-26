@@ -1,4 +1,4 @@
-//! The first import of a large volume, measured (`docs/plans/FAST_FIRST_IMPORT_PLAN.md`, M1–M3):
+//! The first import of a large volume, measured (`docs/reference/FIRST_IMPORT.md`, which has the letters used below):
 //! `cargo run --release -p pg-bench --example first_import_probe -- <files> <run folder> [option...]`.
 //!
 //! The walk is the app's (`pg_scan::scan_with`), over a synthetic E:-shaped tree with no file system under it: about
@@ -11,13 +11,13 @@
 //!
 //! The library folder's scan is asked for before the walk (`Catalog::request_scan`), as the app asks for it, and its
 //! request is done only when a complete walk ends (`resume` does it): so a walk cut short leaves what the app's would, a
-//! request that the next start's preparation and walk continue the first import for (FAST_FIRST_IMPORT_PLAN R1, R6).
+//! request that the next start's preparation and walk continue the first import for (R1, R6).
 //!
 //! Options, each a change from today's path:
 //! - `cache=KIB`: the lane connection's page cache, in KiB (today 8,192). The walk raises it to at least
 //!   `pg_scan::WALK_CACHE` for its run, so only a larger size changes the walk's.
 //! - `drop=NAME,...`: these indexes are dropped before the walk and built after it, each timed with the WAL it wrote.
-//!   `drop=links_mn` is the walk without the name index (M7): its expression calls `path_name_key` per new link, and no
+//!   `drop=links_mn` is the walk without the name index: its expression calls `path_name_key` per new link, and no
 //!   statement of a first import's walk reads it (the pairing's tiers that name it read fresh rows, which a settled first
 //!   import has none of), so it needs no option of its own.
 //! - `notrig`: the INSERT triggers on `files` and `links` are dropped for the walk (a reference: the catalog is left
@@ -41,7 +41,7 @@
 //! - `second=N`: after the walk, a second library folder (another volume) of N files is imported into that catalog.
 //! - `pairq`: after everything, the pairing's page query is timed in today's shape and in a join shape.
 //! - `abort=walk:S` or `abort=build:S`: the process ends itself as a crash would, S seconds into the walk or into the
-//!   builds after it (M5).
+//!   builds after it.
 //! - `stop=walk:S`: the walk is stopped through its control S seconds in, as the app's close stops it: it commits what it
 //!   has, makes none of the indexes it set aside (they stay owed, R6), and the probe ends.
 //!
@@ -262,7 +262,7 @@ fn add(files: u64, dir: &Path, sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// After a crash (M5): the catalog opened again as the app opens it at startup (`Catalog::prepare`, timed: the WAL's
+/// After a crash: the catalog opened again as the app opens it at startup (`Catalog::prepare`, timed: the WAL's
 /// recovery, and whatever the preparation decides about what it finds), its integrity check (timed), what it holds, and
 /// the same walk run again over it (timed), as the next scan would.
 fn resume(files: u64, dir: &Path) -> Result<()> {
